@@ -4,17 +4,16 @@ This is a small PowerShell module for everyday network checks and lab tasks.
 
 It is built to run cross platform on Windows and Linux with PowerShell 7.
 
-It currently includes seven commands:
+It currently includes eight commands:
 
 - Send-Stimulus: sends UDP broadcast traffic from a chosen local interface and source port.
 - Test-TcpPort: tests TCP connectivity to one or more ports with timeout and latency details.
 - Resolve-MacVendor: normalizes MAC addresses and maps OUI prefixes to likely vendors.
 - Convert-FromCidr: converts CIDR notation into a dotted subnet mask.
-- Invoke-NetworkScan: runs a parallel ping sweep and returns IP, MAC, latency, and optional MAC vendor mapping.
+- Invoke-NetworkScan: runs a parallel ping sweep and returns each host's IP address, MAC address, latency, and optional MAC vendor as soon as it discovers the host.
 - Get-SnmpInterface: reads interface inventory plus traffic, error, and discard counters over SNMP v1/v2c/v3, optionally sampling rates.
 - Invoke-BandwidthMonitor (alias Invoke-BwMon): a live, htop-style SNMP bandwidth and error-counter monitor for every interface on a device.
-
-Invoke-NetworkScan now emits result objects as hosts are discovered, so output appears live during the scan.
+- Invoke-BandwidthTest (alias Invoke-BWTest): measures sustainable throughput between peers in both directions, along with packet loss, round-trip time, and jitter.
 
 ## Requirements
 
@@ -184,6 +183,52 @@ To try the monitor without a device, the tests include a loopback SNMP agent:
 $agent = Start-SnmpTestAgent -ModulePath .\Network-Tools.psm1 -Mib (New-SnmpTestMib -InterfaceCount 8)
 Invoke-BwMon 127.0.0.1 -Port $agent.Port
 Stop-SnmpTestAgent $agent
+```
+
+## Peer bandwidth testing
+
+Run `Invoke-BWTest` on both hosts, giving each one the other host's address. Both listen on TCP and UDP port 5301 by default.
+
+You can list up to 32 distinct host and port pairs per instance. If two entries connect to the same running instance at the same address and port, the test reports a non-terminating error for the duplicate and continues with the established peer by default. To test every address behind a DNS name concurrently, list the addresses separately.
+
+Like other speed tests, this one assumes you control both endpoints or are working with a trusted peer. It trusts the peer's IP address, so another process on the same host can impersonate the peer. In multicast mode, anyone who can send to the group can appear as multiple senders and crowd out legitimate traffic.
+
+```powershell
+# On 192.0.2.10
+Invoke-BWTest -Peer 192.0.2.20
+
+# On 192.0.2.20
+Invoke-BWTest -Peer 192.0.2.10
+```
+
+The default test drives traffic in both directions until you press Ctrl+C. Each sender adjusts its own TCP stream count, so an asymmetric link can settle at different rates and counts in each direction. The throughput graph draws the local sender's stream count alongside the rates. **Adapting** means the sender is evaluating the count. **Steady** means it has settled on a count and is watching for changes. Packet loss, round-trip time, and jitter come from UDP probes.
+
+Automatic stream selection is experimental. On lossy paths it can report **steady** even when more streams would deliver higher throughput. After conditions improve, it can also keep more streams than the link needs. PRs that improve either behavior are welcome. A comparison of automatic mode and a fixed `-Streams` count on the same path is especially useful.
+
+The minimum supported link speed is 64 kbit/s. We hope to support slower links in a future release.
+
+For an unpaced TCP sender using automatic stream counts, durations of 30 seconds or less allow up to 30 extra seconds for adaptation when both stream limits permit at least two streams. With `-Duration 10`, the sender measures 10 seconds after settling. If adaptation reaches its deadline, the sender warns and summarizes up to the last 10 seconds of connected measurements. Paced, fixed-stream, UDP, and receive-only runs use the ordinary timer. For a one-way test, set `-Duration` on the sender and leave the receiver running until the sender finishes.
+
+Use `-Streams` for a fixed count. `-MaxStreams` limits all inbound and outbound data streams combined across the instance. `-MaxPerPeer` limits the share any one peer can use, counting both directions. Both limits default to 128.
+
+### Reading and saving results
+
+The live meter shows the share of traffic in each direction. Inbound fills from the left with solid blocks, outbound fills from the right with shading, and the rates appear beside the meter. Equal rates meet in the middle.
+
+In the SVG, solid blue and orange lines show inbound and outbound traffic. The stream count uses red dots while adapting and green dashes while steady. On the timing graph, RTT uses the left axis and jitter uses the right when both are present. A dot marks a trace’s highest bucket value if it exceeds the mean of its bucket highs by more than two standard deviations. The legend gives the peak value.
+
+**Throughput** counts traffic belonging to this test at the lowest layer the host can observe. With packet capture, that includes visible headers, retransmissions, control traffic, and UDP probes. Capture access can depend on privileges. With socket counters, the rate counts TCP data and UDP datagrams. The CSV records the source separately for each direction in `InLayer` and `OutLayer`.
+
+**Goodput** counts test payload delivered to the destination. A retransmitted TCP segment contributes payload only once. Use `-Goodput` to add a second graph showing delivered payload in both directions alongside the throughput graph.
+
+Each run starts a new SVG in the current directory. Its filename includes the UTC start time and sample interval, for example `bwtest-20261130T184512.037Z-1s.svg`. Use `-PlotFile name.svg` to continue a recording at its saved interval. A new named plot defaults to one-second samples. Relative plot filenames are resolved under `-OutputPath`.
+
+Add `-Csv` to start a fresh CSV with five-second samples, or use `-CsvInterval 1` for one-second rows. CSVs and SVGs from the same run share the timestamp. Use `-CsvFile name.csv` to append to a specific file under `-OutputPath`. Set `-CsvInterval` when appending if you want an interval other than five seconds. Each row's `IntervalSeconds` gives the elapsed time used to calculate its throughput.
+
+For long runs, a larger `-PlotInterval` reduces the number of samples kept in memory. Use `-NoPlot -Csv` to record samples without retaining plot history.
+
+```powershell
+Invoke-BWTest -Peer 192.0.2.20 -Goodput -CsvInterval 1 -OutputPath ./results -OutputPrefix vpn
 ```
 
 ## Tests

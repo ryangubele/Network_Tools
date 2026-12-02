@@ -1,0 +1,5 @@
+"Scenario","TailBps","AverageBps","FinalStreams"
+"Shared plateau","99775771.73333333","100031103.06666666","2"
+"Per-flow cap","99775772.8","96937674.53333333","4"
+"Loss-limited flows","897981955.2","660930468.6","36"
+"Surplus after recovery","100000000","86536112.22222222","2"

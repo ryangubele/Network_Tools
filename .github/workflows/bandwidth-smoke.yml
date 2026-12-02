@@ -1,0 +1,55 @@
+name: Bandwidth smoke tests
+
+on:
+  pull_request:
+  push:
+
+jobs:
+  controller:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run deterministic controller scenarios
+        shell: pwsh
+        run: ./tests/development/Test-StreamControllerEstimate.ps1
+      - name: Compare simulated throughput and stream counts with the baseline
+        shell: pwsh
+        run: ./tests/bandwidth/Compare-StreamController.ps1
+
+  link-behavior:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [accounting, per-flow, reverse-demand]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run controlled link scenario
+        env:
+          BW_SCENARIO: ${{ matrix.scenario }}
+        run: |
+          if ! command -v ethtool || ! command -v tc || ! command -v iptables-save; then
+            sudo apt-get update -qq && sudo apt-get install -y ethtool iproute2 iptables
+          fi
+          sudo env "PATH=$PATH" pwsh -NoProfile -File tests/Test-BandwidthLinks.ps1 -Scenario "$BW_SCENARIO"
+
+  bandwidth:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install traffic control tools
+        run: |
+          if ! command -v ethtool || ! command -v tc; then
+            sudo apt-get update -qq && sudo apt-get install -y ethtool iproute2
+          fi
+      - name: Run bandwidth smoke test
+        run: sudo env "PATH=$PATH" pwsh -NoProfile -File tests/bandwidth/Invoke-BandwidthMatrix.ps1 -OutputDirectory "$RUNNER_TEMP/bwtest-ci"
+      - name: Keep failed measurements
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bandwidth-smoke
+          path: ${{ runner.temp }}/bwtest-ci
+          retention-days: 3

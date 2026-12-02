@@ -20,12 +20,14 @@ Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams resul
         'Convert-FromCidr',
         'Invoke-NetworkScan',
         'Get-SnmpInterface',
-        'Invoke-BandwidthMonitor'
+        'Invoke-BandwidthMonitor',
+        'Invoke-BandwidthTest'
     )
 
     AliasesToExport = @(
         'Send-InterfaceStimulus',
-        'Invoke-BwMon'
+        'Invoke-BwMon',
+        'Invoke-BWTest'
     )
 
     FormatsToProcess = @(
