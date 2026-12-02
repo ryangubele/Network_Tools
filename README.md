@@ -201,7 +201,7 @@ Invoke-BWTest -Peer 192.0.2.20
 Invoke-BWTest -Peer 192.0.2.10
 ```
 
-The default test drives traffic in both directions until you press Ctrl+C. Each sender adjusts its own TCP stream count, so an asymmetric link can settle at different rates and counts in each direction. The throughput graph draws the local sender's stream count alongside the rates. **Adapting** means the sender is evaluating the count. **Steady** means it has settled on a count and is watching for changes. Packet loss, round-trip time, and jitter come from UDP probes.
+The default test drives traffic in both directions until you press Ctrl+C. Each sender adjusts its own TCP stream count, so an asymmetric link can settle at different rates and counts in each direction. The throughput graph draws the local sender's stream count alongside the rates. **Adapting** means the sender is evaluating the count. **Steady** means it has settled on a count and is watching for changes. Packet loss, round-trip time, and jitter come from UDP probes. Packet loss shows `N/A` (and is blank in CSV, with a gap in the SVG) whenever the peer's reports are not arriving, so only a measured `0%` means no loss.
 
 Automatic stream selection is experimental. On lossy paths it can report **steady** even when more streams would deliver higher throughput. After conditions improve, it can also keep more streams than the link needs. PRs that improve either behavior are welcome. A comparison of automatic mode and a fixed `-Streams` count on the same path is especially useful.
 

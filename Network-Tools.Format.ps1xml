@@ -159,10 +159,10 @@
                 <ScriptBlock>if ($null -eq $_.OutPeakBps) { '' } else { $v = [double]$_.OutPeakBps; $u = 'bps', 'kbps', 'Mbps', 'Gbps', 'Tbps'; $i = 0; while ($v -ge 999.5 -and $i -lt 4) { $v /= 1000; $i++ }; '{0:0.##} {1}' -f $v, $u[$i] }</ScriptBlock>
               </TableColumnItem>
               <TableColumnItem>
-                <ScriptBlock>if ($null -eq $_.InLossPct) { '' } else { '{0:0.###}%' -f $_.InLossPct }</ScriptBlock>
+                <ScriptBlock>if ($null -eq $_.InLossPct) { 'N/A' } else { '{0:0.###}%' -f $_.InLossPct }</ScriptBlock>
               </TableColumnItem>
               <TableColumnItem>
-                <ScriptBlock>if ($null -eq $_.OutLossPct) { '' } else { '{0:0.###}%' -f $_.OutLossPct }</ScriptBlock>
+                <ScriptBlock>if ($null -eq $_.OutLossPct) { 'N/A' } else { '{0:0.###}%' -f $_.OutLossPct }</ScriptBlock>
               </TableColumnItem>
               <TableColumnItem>
                 <ScriptBlock>if ($null -eq $_.RttMsAvg) { '' } else { '{0:0.###}/{1:0.###}/{2:0.###}' -f $_.RttMsMin, $_.RttMsAvg, $_.RttMsMax }</ScriptBlock>
