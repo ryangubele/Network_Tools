@@ -92,5 +92,94 @@
         </TableRowEntries>
       </TableControl>
     </View>
+    <View>
+      <Name>NetworkToolsBandwidthTestResultTable</Name>
+      <ViewSelectedBy>
+        <TypeName>NetworkTools.BandwidthTestResult</TypeName>
+      </ViewSelectedBy>
+      <TableControl>
+        <AutoSize />
+        <TableHeaders>
+          <TableColumnHeader>
+            <Label>Peer</Label>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>Seconds</Label>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>In</Label>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>Out</Label>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>InPeak</Label>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>OutPeak</Label>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>InLoss</Label>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>OutLoss</Label>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>RTT ms (min/avg/max)</Label>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>In jitter ms</Label>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>Out jitter ms</Label>
+          </TableColumnHeader>
+          <TableColumnHeader>
+            <Label>Layer (in / out)</Label>
+          </TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+              <TableColumnItem>
+                <PropertyName>Peer</PropertyName>
+              </TableColumnItem>
+              <TableColumnItem>
+                <PropertyName>Seconds</PropertyName>
+              </TableColumnItem>
+              <TableColumnItem>
+                <ScriptBlock>if ($null -eq $_.InAvgBps) { '' } else { $v = [double]$_.InAvgBps; $u = 'bps', 'kbps', 'Mbps', 'Gbps', 'Tbps'; $i = 0; while ($v -ge 999.5 -and $i -lt 4) { $v /= 1000; $i++ }; '{0:0.##} {1}' -f $v, $u[$i] }</ScriptBlock>
+              </TableColumnItem>
+              <TableColumnItem>
+                <ScriptBlock>if ($null -eq $_.OutAvgBps) { '' } else { $v = [double]$_.OutAvgBps; $u = 'bps', 'kbps', 'Mbps', 'Gbps', 'Tbps'; $i = 0; while ($v -ge 999.5 -and $i -lt 4) { $v /= 1000; $i++ }; '{0:0.##} {1}' -f $v, $u[$i] }</ScriptBlock>
+              </TableColumnItem>
+              <TableColumnItem>
+                <ScriptBlock>if ($null -eq $_.InPeakBps) { '' } else { $v = [double]$_.InPeakBps; $u = 'bps', 'kbps', 'Mbps', 'Gbps', 'Tbps'; $i = 0; while ($v -ge 999.5 -and $i -lt 4) { $v /= 1000; $i++ }; '{0:0.##} {1}' -f $v, $u[$i] }</ScriptBlock>
+              </TableColumnItem>
+              <TableColumnItem>
+                <ScriptBlock>if ($null -eq $_.OutPeakBps) { '' } else { $v = [double]$_.OutPeakBps; $u = 'bps', 'kbps', 'Mbps', 'Gbps', 'Tbps'; $i = 0; while ($v -ge 999.5 -and $i -lt 4) { $v /= 1000; $i++ }; '{0:0.##} {1}' -f $v, $u[$i] }</ScriptBlock>
+              </TableColumnItem>
+              <TableColumnItem>
+                <ScriptBlock>if ($null -eq $_.InLossPct) { '' } else { '{0:0.###}%' -f $_.InLossPct }</ScriptBlock>
+              </TableColumnItem>
+              <TableColumnItem>
+                <ScriptBlock>if ($null -eq $_.OutLossPct) { '' } else { '{0:0.###}%' -f $_.OutLossPct }</ScriptBlock>
+              </TableColumnItem>
+              <TableColumnItem>
+                <ScriptBlock>if ($null -eq $_.RttMsAvg) { '' } else { '{0:0.###}/{1:0.###}/{2:0.###}' -f $_.RttMsMin, $_.RttMsAvg, $_.RttMsMax }</ScriptBlock>
+              </TableColumnItem>
+              <TableColumnItem>
+                <ScriptBlock>if ($null -eq $_.InJitterMs) { '' } else { '{0:0.###}' -f $_.InJitterMs }</ScriptBlock>
+              </TableColumnItem>
+              <TableColumnItem>
+                <ScriptBlock>if ($null -eq $_.OutJitterMs) { '' } else { '{0:0.###}' -f $_.OutJitterMs }</ScriptBlock>
+              </TableColumnItem>
+              <TableColumnItem>
+                <ScriptBlock>if ($_.InLayer -eq $_.OutLayer) { $_.InLayer } else { @($_.InLayer, $_.OutLayer) -join ' / ' }</ScriptBlock>
+              </TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
   </ViewDefinitions>
 </Configuration>

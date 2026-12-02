@@ -637,8 +637,6 @@ function Invoke-NetworkScan {
             $_
         } -ThrottleLimit $ThrottleLimit
 }
-
-#region SNMP protocol (v1 / v2c / v3 USM) -------------------------------------
 #
 # A small, dependency-free SNMP manager: BER encoding, community (v1/v2c) and
 # USM (v3) message security, and a pipelined UDP request engine. Only what the
@@ -1298,8 +1296,6 @@ function ConvertTo-SnmpCommunityMessage {
     return , (ConvertTo-SnmpBerTlv -Tag 0x30 -Content $content)
 }
 
-#region SNMPv3 USM crypto
-
 function New-SnmpHashAlgorithm {
     param ([string]$Name)
 
@@ -1883,10 +1879,6 @@ function Set-SnmpV3Engine {
         }
     }
 }
-
-#endregion SNMPv3 USM crypto
-
-#region SNMP transport and request engine
 
 function ConvertTo-SnmpPasswordBytes {
     # Returns @{ Bytes (UTF-8, module-owned: clear after use); Characters } or $null for $null.
@@ -2925,12 +2917,6 @@ function Invoke-SnmpWalk {
     return , $results.ToArray()
 }
 
-#endregion SNMP transport and request engine
-
-#endregion SNMP protocol
-
-#region Interface counters ----------------------------------------------------
-
 $script:IfMib = @{
     SysDescr     = '1.3.6.1.2.1.1.1.0'
     SysUpTime    = '1.3.6.1.2.1.1.3.0'
@@ -3318,10 +3304,6 @@ function Format-SnmpCount {
     if ($Value -lt 1e10) { return ('{0:0}M' -f ($Value / 1e6)) }
     return ('{0:0}G' -f ($Value / 1e9))
 }
-
-#endregion Interface counters
-
-#region Bandwidth monitor TUI -------------------------------------------------
 
 $script:BandwidthBarGlyphs = @{
     # Index = filled fraction of a cell in steps of 1/(Count-1); the last entry is a full cell.
@@ -4167,7 +4149,8 @@ function Join-BandwidthHeader {
         [switch]$NoColor
     )
 
-    $inner = [Math]::Max(0, $Width - 2)
+    if ($Width -lt 2) { return (' ' * [Math]::Max(0, $Width)) }
+    $inner = $Width - 2
     $all = @($Left) + @($Right)
     $order = @{}
     for ($i = 0; $i -lt $all.Count; $i++) { $order[$all[$i]] = $i }
@@ -4977,9 +4960,7922 @@ function Invoke-BandwidthMonitor {
     }
 }
 
-#endregion Bandwidth monitor TUI
+$script:BandwidthTestEngineSource = @'
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Xml;
+using Microsoft.Win32.SafeHandles;
+
+namespace NetworkTools.BandwidthTest
+{
+
+    public static class Wire
+    {
+        public const uint Magic = 0x42575432;
+        public const int HeaderSize = 52;
+        public const int MaxControlLineBytes = 2048;
+        public const long MaxRttMicroseconds = 3000000;
+        public const int MaxJitterMilliseconds = 60000;
+        private static readonly Stopwatch Clock = Stopwatch.StartNew();
+
+        public static long NowMicroseconds()
+        {
+            return 1 + (long)(Clock.ElapsedTicks * (1000000.0 / Stopwatch.Frequency));
+        }
+
+        public static ulong NewId()
+        {
+            var bytes = new byte[8];
+            RandomNumberGenerator.Fill(bytes);
+            return BitConverter.ToUInt64(bytes, 0);
+        }
+
+        public static Socket NewTcpSocket(AddressFamily family, IPAddress localAddress)
+        {
+            var socket = new Socket(family, SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                if (localAddress != null) { socket.Bind(new IPEndPoint(localAddress, 0)); }
+                return socket;
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+
+        public static bool TokensEqual(ulong expected, ulong actual)
+        {
+            Span<byte> expectedBytes = stackalloc byte[sizeof(ulong)];
+            Span<byte> actualBytes = stackalloc byte[sizeof(ulong)];
+            BinaryPrimitives.WriteUInt64BigEndian(expectedBytes, expected);
+            BinaryPrimitives.WriteUInt64BigEndian(actualBytes, actual);
+            return CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
+        }
+
+        public static void DisableUdpConnectionReset(Socket socket)
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) { return; }
+            const int SIO_UDP_CONNRESET = -1744830452;
+            try { socket.IOControl(SIO_UDP_CONNRESET, new byte[] { 0, 0, 0, 0 }, null); }
+            catch (SocketException) { }
+        }
+    }
+
+    public sealed class LineReader
+    {
+        private readonly byte[] _bytes;
+        private int _used;
+
+        public LineReader(int maxBytes) { _bytes = new byte[maxBytes + 1]; }
+
+        public string Line { get; private set; }
+        public bool Failed { get; private set; }
+
+        public bool Poll(Socket socket)
+        {
+            if (Line != null) { return true; }
+            if (Failed) { return false; }
+            try
+            {
+                if (!socket.Poll(0, SelectMode.SelectRead)) { return false; }
+                int peeked = socket.Receive(_bytes, _used, _bytes.Length - _used, SocketFlags.Peek);
+                if (peeked == 0) { Failed = true; return false; }
+                int newline = Array.IndexOf(_bytes, (byte)'\n', _used, peeked);
+                int consume = newline < 0 ? peeked : newline - _used + 1;
+                int read = socket.Receive(_bytes, _used, consume, SocketFlags.None);
+                if (read == 0) { Failed = true; return false; }
+                _used += read;
+                if (newline >= 0 && _used > newline)
+                {
+                    Line = Encoding.UTF8.GetString(_bytes, 0, newline);
+                    return true;
+                }
+                Failed = _used == _bytes.Length;
+            }
+            catch (SocketException) { Failed = true; }
+            catch (ObjectDisposedException) { Failed = true; }
+            return false;
+        }
+    }
+
+    public sealed class Counter
+    {
+        private long _value;
+        public long Value { get { return Interlocked.Read(ref _value); } }
+        public void Add(long amount) { Interlocked.Add(ref _value, amount); }
+    }
+
+    public sealed partial class PacketObservation : IDisposable
+    {
+        public sealed class Totals
+        {
+            public string Layer { get; internal set; }
+            public long InBytes { get; internal set; }
+            public long TcpSinkIngressBytes { get; internal set; }
+            public long OutBytes { get; internal set; }
+            public long InPackets { get; internal set; }
+            public long OutPackets { get; internal set; }
+            public long Drops { get; internal set; }
+            public bool Valid { get; internal set; }
+        }
+
+        private sealed class Owner
+        {
+            public readonly Totals Counts = new Totals();
+            public bool Failed;
+            public bool ExpectIn, ExpectOut;
+        }
+
+        private readonly struct Address : IEquatable<Address>
+        {
+            public readonly ulong High, Low;
+
+            public Address(byte[] bytes, int offset, bool ipv6)
+            {
+                High = ipv6 ? BinaryPrimitives.ReadUInt64BigEndian(new ReadOnlySpan<byte>(bytes, offset, 8)) : 0;
+                Low = ipv6 ? BinaryPrimitives.ReadUInt64BigEndian(new ReadOnlySpan<byte>(bytes, offset + 8, 8)) :
+                    0xffff00000000UL | BinaryPrimitives.ReadUInt32BigEndian(new ReadOnlySpan<byte>(bytes, offset, 4));
+            }
+
+            public bool Equals(Address other) { return High == other.High && Low == other.Low; }
+            public override bool Equals(object other) { return other is Address && Equals((Address)other); }
+            public override int GetHashCode() { return HashCode.Combine(High, Low); }
+        }
+
+        private readonly struct Flow : IEquatable<Flow>
+        {
+            public readonly Address Source, Destination;
+            public readonly int SourcePort, DestinationPort, Protocol, Interface;
+
+            public Flow(Address from, int fromPort, Address to, int toPort, int protocol, int index)
+            {
+                Source = from; Destination = to; SourcePort = fromPort; DestinationPort = toPort;
+                Protocol = protocol; Interface = index;
+            }
+
+            public bool Equals(Flow other)
+            {
+                return Source.Equals(other.Source) && Destination.Equals(other.Destination) &&
+                    SourcePort == other.SourcePort && DestinationPort == other.DestinationPort &&
+                    Protocol == other.Protocol && Interface == other.Interface;
+            }
+            public override bool Equals(object other) { return other is Flow && Equals((Flow)other); }
+            public override int GetHashCode() { return HashCode.Combine(Source, Destination, SourcePort, DestinationPort, Protocol, Interface); }
+        }
+
+        private sealed class Binding
+        {
+            public Owner Owner;
+            public bool Outgoing, Multicast, TcpSinkIngress, Removed;
+            public ulong Token, Key;
+        }
+
+        private sealed class Fragments
+        {
+            public long Created, PendingBytes, PendingPackets;
+            public List<Binding> Matches;
+            private int contiguous, end = -1;
+            private System.Collections.BitArray later;
+
+            public bool Complete(int offset, int size, bool more)
+            {
+                int limit = (offset + size + 7) / 8;
+                int start = offset / 8;
+                if (!more) end = limit;
+                if (start <= contiguous)
+                {
+                    contiguous = Math.Max(contiguous, limit);
+                    while (later != null && contiguous < later.Length && later[contiguous]) contiguous++;
+                }
+                else
+                {
+                    if (later == null) later = new System.Collections.BitArray(8192);
+                    for (int i = start; i < limit; ++i) later[i] = true;
+                }
+                return end >= 0 && contiguous >= end;
+            }
+        }
+
+        private sealed class Registration : IDisposable
+        {
+            public PacketObservation Observer;
+            public Flow Forward, Reverse;
+            public Binding Outgoing, Incoming;
+            public string RemoveOwner;
+
+            public void Dispose()
+            {
+                var observer = Interlocked.Exchange(ref Observer, null);
+                if (observer == null) { return; }
+                lock (observer._gate)
+                {
+                    if (Outgoing != null) { observer.Remove(Forward, Outgoing); }
+                    if (Incoming != null) { observer.Remove(Reverse, Incoming); }
+                    if (RemoveOwner != null) { observer._owners.Remove(RemoveOwner); }
+                }
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential, Size = 20)]
+        private struct PacketAddress
+        {
+            public ushort Family, Protocol;
+            public int Interface;
+            public ushort Hardware;
+            public byte Type, Length;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PacketFilter
+        {
+            public ushort Code;
+            public byte True, False;
+            public uint Value;
+            public PacketFilter(ushort code, byte yes, byte no, uint value)
+            {
+                Code = code; True = yes; False = no; Value = value;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PacketProgram
+        {
+            public ushort Length;
+            public IntPtr Instructions;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PollDescriptor
+        {
+            public int Fd;
+            public short Events, Reply;
+        }
+
+        private static class Linux
+        {
+            [DllImport("libc", SetLastError = true)]
+            public static extern int socket(int domain, int type, int protocol);
+            [DllImport("libc", SetLastError = true)]
+            public static extern int setsockopt(int fd, int level, int option, ref int value, uint length);
+            [DllImport("libc", SetLastError = true)]
+            public static extern int setsockopt(int fd, int level, int option, ref PacketProgram value, uint length);
+            [DllImport("libc", SetLastError = true)]
+            public static extern int getsockopt(int fd, int level, int option, [Out] uint[] stats, ref uint length);
+            [DllImport("libc", SetLastError = true)]
+            public static extern int poll(ref PollDescriptor descriptor, UIntPtr count, int timeout);
+            [DllImport("libc", SetLastError = true)]
+            public static extern IntPtr recvfrom(int fd, [Out] byte[] bytes, UIntPtr size, int flags, out PacketAddress address, ref uint length);
+            [DllImport("libc", SetLastError = true)]
+            public static extern int close(int fd);
+        }
+
+        private sealed class WindowsCapture
+        {
+            public Socket Socket;
+            public Thread Thread;
+        }
+
+        private readonly object _gate = new object();
+        private readonly Dictionary<string, Owner> _owners = new Dictionary<string, Owner>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<Flow, List<Binding>> _flows = new Dictionary<Flow, List<Binding>>();
+        private readonly Dictionary<(Address, Address, int), int> _udpPaths = new Dictionary<(Address, Address, int), int>();
+        private readonly Dictionary<(Flow, uint), (Fragments Data, LinkedListNode<(Flow, uint)> Order)> _fragments =
+            new Dictionary<(Flow, uint), (Fragments, LinkedListNode<(Flow, uint)>)>();
+        private readonly LinkedList<(Flow, uint)> _fragmentOrder = new LinkedList<(Flow, uint)>();
+        private readonly Dictionary<IPAddress, WindowsCapture> _windows = new Dictionary<IPAddress, WindowsCapture>();
+        private readonly Dictionary<IPAddress, int> _interfaces = new Dictionary<IPAddress, int>();
+        private readonly HashSet<int> _ports = new HashSet<int>();
+        private readonly uint[] _linuxStats = new uint[2];
+        private volatile bool _stopped, _failed;
+        private int _disposeStarted;
+        private int _fd = -1;
+        private Thread _linuxThread;
+        private long _drops;
+
+        public static PacketObservation TryOpen(int testPort)
+        {
+            return TryOpen(testPort, null);
+        }
+
+        public static PacketObservation TryOpen(int testPort, int[] remoteTestPorts)
+        {
+            if (testPort < 1 || testPort > 65535) { return null; }
+            var observer = new PacketObservation();
+            observer._ports.Add(testPort);
+            if (remoteTestPorts != null)
+            {
+                foreach (int port in remoteTestPorts)
+                {
+                    if (port >= 1 && port <= 65535) { observer._ports.Add(port); }
+                    if (observer._ports.Count > 256) { return null; }
+                }
+            }
+            try
+            {
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+                {
+
+                    observer._fd = Linux.socket(17, 3 | 0x80000, (ushort)IPAddress.HostToNetworkOrder((short)3));
+                    if (observer._fd < 0) { return null; }
+                    int receiveBuffer = 8 * 1024 * 1024;
+
+                    if (Linux.setsockopt(observer._fd, 1, 33, ref receiveBuffer, 4) != 0)
+                        Linux.setsockopt(observer._fd, 1, 8, ref receiveBuffer, 4);
+                    if (!observer.InstallLinuxFilter()) { observer.Dispose(); return null; }
+                    observer._linuxThread = new Thread(observer.RunLinux) { IsBackground = true, Name = "bwtest-packet-observation" };
+                    observer._linuxThread.Start();
+                }
+                else if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) { return null; }
+                return observer;
+            }
+            catch (Exception ex) when (ex is SocketException || ex is DllNotFoundException || ex is EntryPointNotFoundException)
+            {
+                observer.Dispose();
+                return null;
+            }
+        }
+
+        private bool InstallLinuxFilter()
+        {
+            var filter = new List<PacketFilter>();
+            var labels = new Dictionary<string, int>();
+            var jumps = new List<KeyValuePair<int, string>>();
+
+            void Emit(ushort instruction, uint value)
+            {
+                filter.Add(new PacketFilter(instruction, 0, 0, value));
+            }
+
+            void Jump(string destination)
+            {
+                jumps.Add(new KeyValuePair<int, string>(filter.Count, destination));
+                Emit(0x05, 0);
+            }
+
+            void Equal(uint value, string destination)
+            {
+                filter.Add(new PacketFilter(0x15, 0, 1, value));
+                Jump(destination);
+            }
+
+            void Mark(string label) { labels.Add(label, filter.Count); }
+
+            Emit(0x20, unchecked((uint)(-4096 + 28)));
+            Equal(1, "Ethernet");
+            Equal(772, "Ethernet");
+            Emit(0x01, 0);
+            Jump("Version");
+            Mark("Ethernet");
+            Emit(0x28, 12);
+            Equal(0x0800, "L3");
+            Equal(0x86dd, "L3");
+            Equal(0x8100, "Vlan");
+            Equal(0x88a8, "Vlan");
+            Jump("Reject");
+            Mark("Vlan");
+            Emit(0x28, 16);
+            Equal(0x0800, "L3Vlan");
+            Equal(0x86dd, "L3Vlan");
+            Equal(0x8100, "DoubleVlan");
+            Equal(0x88a8, "DoubleVlan");
+            Jump("Reject");
+            Mark("DoubleVlan");
+            Emit(0x28, 20);
+            Equal(0x0800, "L3DoubleVlan");
+            Equal(0x86dd, "L3DoubleVlan");
+            Jump("Reject");
+            Mark("L3");
+            Emit(0x01, 14);
+            Jump("Version");
+            Mark("L3Vlan");
+            Emit(0x01, 18);
+            Jump("Version");
+            Mark("L3DoubleVlan");
+            Emit(0x01, 22);
+
+            Mark("Version");
+            Emit(0x50, 0);
+            Emit(0x54, 0xf0);
+            Equal(0x40, "IPv4");
+            Equal(0x60, "IPv6");
+            Jump("Reject");
+            Mark("IPv4");
+            Emit(0x50, 9);
+            Equal(6, "IPv4Ports");
+            Equal(17, "IPv4Udp");
+            Jump("Reject");
+            Mark("IPv4Udp");
+            Emit(0x48, 6);
+            Emit(0x54, 0x3fff);
+            Equal(0, "IPv4Ports");
+            Jump("Accept");
+            Mark("IPv4Ports");
+            Emit(0x50, 0);
+            Emit(0x54, 15);
+            Emit(0x64, 2);
+            Emit(0x0c, 0);
+            Emit(0x07, 0);
+            Jump("Ports");
+            Mark("IPv6");
+            Emit(0x50, 6);
+            Equal(6, "IPv6Ports");
+            Equal(17, "IPv6Ports");
+
+            Equal(0, "Accept");
+            Equal(43, "Accept");
+            Equal(44, "Accept");
+            Equal(51, "Accept");
+            Equal(60, "Accept");
+            Jump("Reject");
+            Mark("IPv6Ports");
+            Emit(0x00, 40);
+            Emit(0x0c, 0);
+            Emit(0x07, 0);
+            Mark("Ports");
+            Emit(0x48, 0);
+            foreach (int port in _ports) { Equal((uint)port, "Accept"); }
+            Emit(0x48, 2);
+            foreach (int port in _ports) { Equal((uint)port, "Accept"); }
+            Mark("Reject");
+            Emit(0x06, 0);
+            Mark("Accept");
+            Emit(0x06, uint.MaxValue);
+            foreach (var jump in jumps)
+            {
+                filter[jump.Key] = new PacketFilter(0x05, 0, 0, (uint)(labels[jump.Value] - jump.Key - 1));
+            }
+            var pin = GCHandle.Alloc(filter.ToArray(), GCHandleType.Pinned);
+            try
+            {
+                var program = new PacketProgram { Length = (ushort)filter.Count, Instructions = pin.AddrOfPinnedObject() };
+                return Linux.setsockopt(_fd, 1, 26, ref program, (uint)Marshal.SizeOf<PacketProgram>()) == 0;
+            }
+            finally { pin.Free(); }
+        }
+
+        private Owner GetOwner(string owner)
+        {
+            if (!_owners.TryGetValue(owner, out var result))
+            {
+                result = new Owner();
+                _owners.Add(owner, result);
+            }
+            return result;
+        }
+
+        private static IPAddress Normalize(IPAddress address)
+        {
+            return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+        }
+
+        private int GetInterface(IPAddress address)
+        {
+            if (_interfaces.TryGetValue(address, out int index)) { return index; }
+            index = 0;
+            try
+            {
+                foreach (var item in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    var properties = item.GetIPProperties();
+                    foreach (var local in properties.UnicastAddresses)
+                    {
+                        var candidate = Normalize(local.Address);
+                        if (!candidate.Equals(address)) { continue; }
+                        var ipv4 = address.AddressFamily == AddressFamily.InterNetwork;
+                        int found = ipv4 ? properties.GetIPv4Properties().Index : properties.GetIPv6Properties().Index;
+                        if (index != 0 && found != index) { return 0; }
+                        index = found;
+                    }
+                }
+            }
+            catch (System.Net.NetworkInformation.NetworkInformationException) { return 0; }
+            _interfaces[address] = index;
+            return index;
+        }
+
+        private bool OpenWindows(IPAddress address, int index)
+        {
+            if (OpenNpcap(address, index)) { return true; }
+            if (_windows.ContainsKey(address)) { return true; }
+            if (_windows.Count >= 32 || address.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(address)) { return false; }
+            Socket socket = null;
+            try
+            {
+                socket = new Socket(AddressFamily.InterNetwork, SocketType.Raw, ProtocolType.IP);
+                socket.ReceiveTimeout = 200;
+                socket.ReceiveBufferSize = 4 * 1024 * 1024;
+                socket.Bind(new IPEndPoint(address, 0));
+                socket.IOControl(IOControlCode.ReceiveAll, BitConverter.GetBytes(1), null);
+                var capture = new WindowsCapture { Socket = socket };
+                capture.Thread = new Thread(() => RunWindows(socket, address)) { IsBackground = true, Name = "bwtest-packet-observation" };
+                capture.Thread.Start();
+                _windows.Add(address, capture);
+                return true;
+            }
+            catch (SocketException)
+            {
+                socket?.Dispose();
+                return false;
+            }
+        }
+
+        public IDisposable RegisterTcp(string owner, Socket socket, bool tcpSink = false)
+        {
+            try
+            {
+                return Register(owner, (IPEndPoint)socket.LocalEndPoint, (IPEndPoint)socket.RemoteEndPoint, 6, 0, 0, 0, 0, tcpSink);
+            }
+            catch (SocketException) { return null; }
+            catch (ObjectDisposedException) { return null; }
+        }
+
+        public IDisposable RegisterUdp(string owner, IPEndPoint local, IPEndPoint remote, ulong localToken, ulong remoteToken, ulong localKey, ulong remoteKey)
+        {
+            if (local != null && remote != null && (local.Address.Equals(IPAddress.Any) || local.Address.Equals(IPAddress.IPv6Any)))
+            {
+                var address = FindLocalAddress(remote);
+                local = address == null ? null : new IPEndPoint(address, local.Port);
+            }
+            return Register(owner, local, remote, 17, localToken, remoteToken, localKey, remoteKey);
+        }
+
+        private static IPAddress FindLocalAddress(IPEndPoint remote)
+        {
+            try
+            {
+
+                using (var route = new Socket(remote.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
+                {
+                    route.Connect(remote);
+                    return ((IPEndPoint)route.LocalEndPoint).Address;
+                }
+            }
+            catch (SocketException) { return null; }
+        }
+
+        public IDisposable RegisterMulticast(string ownerName, IPAddress sourceAddress, IPAddress group, int port,
+            IPAddress localAddress, int interfaceIndex, ulong token, ulong key, bool outgoing)
+        {
+            if (String.IsNullOrEmpty(ownerName) || group == null || port < 1 || port > 65535) { return null; }
+            if (localAddress == null && (outgoing || interfaceIndex == 0))
+            {
+                localAddress = FindLocalAddress(new IPEndPoint(group, port));
+            }
+            if (outgoing) { sourceAddress = localAddress; }
+            if (sourceAddress == null || sourceAddress.AddressFamily != group.AddressFamily) { return null; }
+            lock (_gate)
+            {
+
+                if (_stopped || _fd < 0 || !_ports.Contains(port) || _owners.ContainsKey(ownerName)) { return null; }
+                int index = interfaceIndex == 0 && localAddress != null ? GetInterface(localAddress) : interfaceIndex;
+                if (index == 0) { return null; }
+                bool ipv6 = group.AddressFamily == AddressFamily.InterNetworkV6;
+                var source = new Address(sourceAddress.GetAddressBytes(), 0, ipv6);
+                var destination = new Address(group.GetAddressBytes(), 0, ipv6);
+                var flow = new Flow(source, port, destination, port, 17, index);
+                var owner = GetOwner(ownerName);
+                owner.ExpectIn = !outgoing;
+                owner.ExpectOut = outgoing;
+                var binding = new Binding { Owner = owner, Outgoing = outgoing, Token = token, Key = key, Multicast = true };
+                Add(flow, binding);
+                return new Registration
+                {
+                    Observer = this, Forward = flow, Reverse = flow, RemoveOwner = ownerName,
+                    Outgoing = outgoing ? binding : null, Incoming = outgoing ? null : binding
+                };
+            }
+        }
+
+        private IDisposable Register(string ownerName, IPEndPoint local, IPEndPoint remote, int protocol,
+            ulong localToken, ulong remoteToken, ulong localKey, ulong remoteKey, bool tcpSink = false)
+        {
+            if (String.IsNullOrEmpty(ownerName)) { return null; }
+            lock (_gate)
+            {
+                if (_stopped) { return null; }
+                var owner = GetOwner(ownerName);
+                if (local == null || remote == null) { owner.Failed = true; return null; }
+                var localAddress = Normalize(local.Address);
+                var remoteAddress = Normalize(remote.Address);
+                bool ipv6 = localAddress.AddressFamily == AddressFamily.InterNetworkV6;
+                int index = GetInterface(localAddress);
+                if (localAddress.AddressFamily != remoteAddress.AddressFamily || index == 0 ||
+                    (_fd < 0 && !OpenWindows(localAddress, index)))
+                {
+                    owner.Failed = true;
+                    return null;
+                }
+
+                if (_fd >= 0 && !_ports.Contains(local.Port) && !_ports.Contains(remote.Port))
+                {
+                    if (_ports.Count >= 256) { owner.Failed = true; return null; }
+                    _ports.Add(remote.Port);
+                    if (!InstallLinuxFilter()) { _ports.Remove(remote.Port); owner.Failed = true; return null; }
+                }
+
+                var localKeyAddress = new Address(localAddress.GetAddressBytes(), 0, ipv6);
+                var remoteKeyAddress = new Address(remoteAddress.GetAddressBytes(), 0, ipv6);
+                var registration = new Registration
+                {
+                    Observer = this,
+                    Forward = new Flow(localKeyAddress, local.Port, remoteKeyAddress, remote.Port, protocol, index),
+                    Reverse = new Flow(remoteKeyAddress, remote.Port, localKeyAddress, local.Port, protocol, index),
+                    Outgoing = new Binding { Owner = owner, Outgoing = true, Token = remoteToken, Key = localKey },
+                    Incoming = new Binding { Owner = owner, Token = localToken, Key = remoteKey, TcpSinkIngress = tcpSink }
+                };
+                Add(registration.Forward, registration.Outgoing);
+                Add(registration.Reverse, registration.Incoming);
+                owner.ExpectIn = true;
+                owner.ExpectOut = true;
+                return registration;
+            }
+        }
+
+        private void Add(Flow flow, Binding binding)
+        {
+            if (!_flows.TryGetValue(flow, out var list))
+            {
+                list = new List<Binding>(2);
+                _flows.Add(flow, list);
+            }
+            list.Add(binding);
+            if (flow.Protocol == 17)
+            {
+                var path = (flow.Source, flow.Destination, flow.Interface);
+                _udpPaths.TryGetValue(path, out int count);
+                _udpPaths[path] = count + 1;
+            }
+        }
+
+        private void Remove(Flow flow, Binding binding)
+        {
+            var list = _flows[flow];
+            list.Remove(binding);
+            binding.Removed = true;
+            if (flow.Protocol == 17)
+            {
+                var path = (flow.Source, flow.Destination, flow.Interface);
+                if (--_udpPaths[path] == 0) _udpPaths.Remove(path);
+            }
+            if (list.Count == 0) { _flows.Remove(flow); }
+        }
+
+        public Totals Snapshot(string ownerName)
+        {
+            lock (_gate)
+            {
+                if (_fd >= 0)
+                {
+                    uint length = 8;
+                    if (Linux.getsockopt(_fd, 263, 6, _linuxStats, ref length) == 0) { _drops += _linuxStats[1]; }
+                    else { _failed = true; }
+                }
+                if (!_owners.TryGetValue(ownerName, out var owner)) { return new Totals { Drops = _fd >= 0 ? _drops : -1 }; }
+                var counts = owner.Counts;
+                long drops = _fd >= 0 ? _drops : counts.Layer == "Link" ? NpcapDrops() : -1;
+                return new Totals
+                {
+                    Layer = counts.Layer, InBytes = counts.InBytes, OutBytes = counts.OutBytes,
+                    TcpSinkIngressBytes = counts.TcpSinkIngressBytes,
+                    InPackets = counts.InPackets, OutPackets = counts.OutPackets, Drops = drops,
+                    Valid = !_failed && !owner.Failed &&
+                        (!owner.ExpectIn || counts.InPackets > 0) && (!owner.ExpectOut || counts.OutPackets > 0)
+                };
+            }
+        }
+
+        private void RunLinux()
+        {
+            var buffer = new byte[256];
+            var poll = new PollDescriptor { Fd = _fd, Events = 1 };
+            while (!_stopped)
+            {
+                int ready = Linux.poll(ref poll, (UIntPtr)1, 100);
+                if (ready == 0 || (ready < 0 && Marshal.GetLastWin32Error() == 4)) { continue; }
+                if (ready < 0 || (poll.Reply & 1) == 0) { _failed = true; return; }
+                while (!_stopped)
+                {
+                    uint addressSize = (uint)Marshal.SizeOf<PacketAddress>();
+                    int size = Linux.recvfrom(_fd, buffer, (UIntPtr)buffer.Length, 0x60, out var address, ref addressSize).ToInt32();
+                    if (size < 0)
+                    {
+                        int error = Marshal.GetLastWin32Error();
+                        if (error == 4) { continue; }
+                        if (error == 11) { break; }
+                        _failed = true;
+                        return;
+                    }
+
+                    if (address.Type == 3 || (address.Hardware == 772 && address.Type == 4)) { continue; }
+                    Observe(buffer, Math.Min(size, buffer.Length), size, address.Interface, address.Hardware, null, address.Type == 4);
+                }
+            }
+        }
+
+        private void RunWindows(Socket socket, IPAddress local)
+        {
+            var buffer = new byte[65536];
+            int index;
+            lock (_gate) { index = GetInterface(local); }
+            var bytes = local.GetAddressBytes();
+            var bound = new Address(bytes, 0, false);
+            while (!_stopped)
+            {
+                try
+                {
+                    int size = socket.Receive(buffer);
+                    Observe(buffer, size, size, index, 0, bound, false);
+                }
+                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut || ex.SocketErrorCode == SocketError.WouldBlock) { }
+                catch (SocketException) { if (!_stopped) { _failed = true; } return; }
+                catch (ObjectDisposedException) { return; }
+            }
+        }
+
+        private static int ReadPort(byte[] buffer, int offset)
+        {
+            return BinaryPrimitives.ReadUInt16BigEndian(new ReadOnlySpan<byte>(buffer, offset, 2));
+        }
+
+        private void Observe(byte[] buffer, int copied, int captured, int index, ushort hardware, Address? bound,
+            bool outgoing, int ipv6Index = 0)
+        {
+            int ip = 0;
+            string layer = "IP";
+            if (hardware == 1 || hardware == 772)
+            {
+                if (copied < 14) { return; }
+                ip = 14;
+                int type = ReadPort(buffer, 12);
+                while ((type == 0x8100 || type == 0x88a8) && ip + 4 <= copied)
+                {
+                    type = ReadPort(buffer, ip + 2);
+                    ip += 4;
+                }
+                if (type != 0x0800 && type != 0x86dd) { return; }
+                if (hardware == 1) { layer = "Link"; }
+            }
+
+            if (ip >= copied) { return; }
+            int version = buffer[ip] >> 4;
+            bool ipv6 = version == 6;
+            if (ipv6 && ipv6Index != 0) { index = ipv6Index; }
+            bool more = false;
+            uint fragmentId = 0;
+            int offset = 0, fragmentStart = 0, fragmentProtocol = 0;
+            int src, dst, transport, protocol, length;
+            if (version == 4)
+            {
+                if (copied < ip + 20) { return; }
+                int fragment = ReadPort(buffer, ip + 6);
+                offset = (fragment & 0x1fff) * 8;
+                more = (fragment & 0x2000) != 0;
+                fragmentId = (uint)ReadPort(buffer, ip + 4);
+                src = ip + 12; dst = ip + 16;
+                transport = ip + ((buffer[ip] & 0x0f) * 4);
+                if (transport < ip + 20) { return; }
+                protocol = buffer[ip + 9];
+                fragmentProtocol = protocol;
+                fragmentStart = transport;
+                length = ReadPort(buffer, ip + 2);
+            }
+            else if (ipv6)
+            {
+                if (copied < ip + 40) { return; }
+                src = ip + 8; dst = ip + 24;
+                transport = ip + 40;
+                protocol = buffer[ip + 6];
+                length = 40 + ReadPort(buffer, ip + 4);
+                while (protocol == 0 || protocol == 43 || protocol == 60 || protocol == 51 || protocol == 44)
+                {
+                    if (transport + 2 > copied) { return; }
+                    int size = (buffer[transport + 1] + 1) * 8;
+                    if (protocol == 51) { size = (buffer[transport + 1] + 2) * 4; }
+                    if (protocol == 44)
+                    {
+                        if (transport + 8 > copied) { return; }
+                        int fragment = ReadPort(buffer, transport + 2);
+                        offset = fragment & 0xfff8;
+                        more = (fragment & 1) != 0;
+                        fragmentId = BinaryPrimitives.ReadUInt32BigEndian(new ReadOnlySpan<byte>(buffer, transport + 4, 4));
+                        fragmentProtocol = buffer[transport];
+                        fragmentStart = transport + 8;
+                        size = 8;
+                    }
+                    protocol = buffer[transport];
+                    transport += size;
+                    if (offset != 0) break;
+                }
+            }
+            else { return; }
+
+            if (ip + length > captured || transport > ip + length) return;
+            var source = new Address(buffer, src, ipv6);
+            var destination = new Address(buffer, dst, ipv6);
+            if (bound.HasValue && !source.Equals(bound.Value) && !destination.Equals(bound.Value)) { return; }
+            int bytes = layer == "Link" ? captured : length;
+            if (offset != 0 || (more && protocol == 17))
+            {
+                if (fragmentProtocol == 6) return;
+                int size = ip + length - fragmentStart;
+                if (size <= 0 || offset + size > 65535 || (more && size % 8 != 0)) return;
+                var identity = new Flow(source, outgoing ? 1 : 0, destination, ipv6 ? 6 : 4, fragmentProtocol, index);
+                lock (_gate)
+                {
+                    if (!_udpPaths.ContainsKey((source, destination, index))) return;
+                    List<Binding> matches = null;
+                    if (offset == 0 && transport + 28 <= copied && transport + 28 <= ip + length &&
+                        ReadPort(buffer, transport + 4) >= Wire.HeaderSize + 8 &&
+                        BinaryPrimitives.ReadUInt32BigEndian(new ReadOnlySpan<byte>(buffer, transport + 8, 4)) == Wire.Magic)
+                    {
+                        var first = new Flow(source, ReadPort(buffer, transport), destination, ReadPort(buffer, transport + 2), 17, index);
+                        if (_flows.TryGetValue(first, out var candidates))
+                        {
+                            ulong firstToken = BinaryPrimitives.ReadUInt64BigEndian(new ReadOnlySpan<byte>(buffer, transport + 12, 8));
+                            ulong firstKey = BinaryPrimitives.ReadUInt64BigEndian(new ReadOnlySpan<byte>(buffer, transport + 20, 8));
+                            matches = candidates.FindAll(b => b.Token == firstToken && b.Key == firstKey && (!b.Multicast || b.Outgoing == outgoing));
+                        }
+                    }
+                    ObserveFragment((identity, fragmentId), offset, size, more, bytes, layer, matches);
+                }
+                return;
+            }
+            int minimum = protocol == 6 ? 20 : 28;
+            if ((protocol != 6 && protocol != 17) || transport + minimum > copied || transport + minimum > ip + length) return;
+            var flow = new Flow(source, ReadPort(buffer, transport), destination, ReadPort(buffer, transport + 2), protocol, index);
+            ulong token = 0, key = 0;
+            if (protocol == 17)
+            {
+                int payload = transport + 8;
+                int udpLength = ReadPort(buffer, transport + 4);
+                if (udpLength < Wire.HeaderSize + 8 || transport + udpLength > ip + length) { return; }
+                if (BinaryPrimitives.ReadUInt32BigEndian(new ReadOnlySpan<byte>(buffer, payload, 4)) != Wire.Magic) { return; }
+                token = BinaryPrimitives.ReadUInt64BigEndian(new ReadOnlySpan<byte>(buffer, payload + 4, 8));
+                key = BinaryPrimitives.ReadUInt64BigEndian(new ReadOnlySpan<byte>(buffer, payload + 12, 8));
+            }
+
+            lock (_gate)
+            {
+                if (!_flows.TryGetValue(flow, out var bindings)) { return; }
+                foreach (var binding in bindings)
+                {
+                    if (protocol == 17 && (binding.Token != token || binding.Key != key)) { continue; }
+                    if (binding.Multicast && binding.Outgoing != outgoing) { continue; }
+
+                    CountPackets(binding, layer, 1, bytes);
+                }
+            }
+        }
+
+        private static void CountPackets(Binding binding, string layer, long packets, long bytes)
+        {
+            if (binding.Removed) return;
+            var counts = binding.Owner.Counts;
+            if (counts.Layer == null) counts.Layer = layer;
+            else if (counts.Layer != layer) { binding.Owner.Failed = true; return; }
+            if (binding.Outgoing) { counts.OutPackets += packets; counts.OutBytes += bytes; }
+            else
+            {
+                counts.InPackets += packets;
+                counts.InBytes += bytes;
+                if (binding.TcpSinkIngress) counts.TcpSinkIngressBytes += bytes;
+            }
+        }
+
+        private void ObserveFragment((Flow, uint) key, int offset, int size, bool more, int bytes, string layer, List<Binding> matches)
+        {
+            long now = Environment.TickCount64;
+            while (_fragmentOrder.First != null && now - _fragments[_fragmentOrder.First.Value].Data.Created >= 30000)
+                ForgetFragment(_fragmentOrder.First);
+            bool found = _fragments.TryGetValue(key, out var entry);
+            if (found && offset == 0 && entry.Data.Matches != null)
+            {
+                ForgetFragment(entry.Order);
+                found = false;
+            }
+            if (!found)
+            {
+                if (_fragments.Count == 4096) ForgetFragment(_fragmentOrder.First);
+                entry = (new Fragments { Created = now }, _fragmentOrder.AddLast(key));
+                _fragments.Add(key, entry);
+            }
+            var data = entry.Data;
+            if (offset == 0) data.Matches = matches ?? new List<Binding>(0);
+            data.PendingBytes += bytes;
+            data.PendingPackets++;
+            if (data.Matches != null)
+            {
+                foreach (var binding in data.Matches) CountPackets(binding, layer, data.PendingPackets, data.PendingBytes);
+                data.PendingPackets = data.PendingBytes = 0;
+            }
+            if (data.Complete(offset, size, more)) ForgetFragment(entry.Order);
+        }
+
+        private void ForgetFragment(LinkedListNode<(Flow, uint)> node)
+        {
+            _fragments.Remove(node.Value);
+            _fragmentOrder.Remove(node);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposeStarted, 1) != 0) { return; }
+            _stopped = true;
+            lock (_gate)
+            {
+                foreach (var capture in _windows.Values) { capture.Socket.Dispose(); }
+            }
+            _linuxThread?.Join();
+            foreach (var capture in _windows.Values) { capture.Thread.Join(); }
+            CloseNpcap();
+            if (_fd >= 0) { Linux.close(_fd); _fd = -1; }
+        }
+    }
+
+    public sealed partial class PacketObservation
+    {
+        private readonly Dictionary<string, NpcapCapture> _npcapCaptures = new Dictionary<string, NpcapCapture>();
+        private readonly HashSet<string> _npcapAttempts = new HashSet<string>();
+        private readonly HashSet<(AddressFamily, int)> _npcapRoutes = new HashSet<(AddressFamily, int)>();
+        private NpcapApi _npcap;
+
+        private sealed class NpcapApi : IDisposable
+        {
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+            private static extern IntPtr LoadLibraryExW(string path, IntPtr reserved, uint flags);
+            [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
+            private static extern IntPtr GetProcAddress(IntPtr module, string name);
+            [DllImport("kernel32.dll", ExactSpelling = true)]
+            private static extern bool FreeLibrary(IntPtr module);
+
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate IntPtr CreateCapture(string device, [Out] byte[] error);
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate int ConfigureCapture(IntPtr capture, int value);
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate int CaptureOperation(IntPtr capture);
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate int ConfigureNonblock(IntPtr capture, int enabled, [Out] byte[] error);
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate int CompileFilter(IntPtr capture, ref FilterProgram program, string expression, int optimize, uint mask);
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate int SetFilter(IntPtr capture, ref FilterProgram program);
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate void FreeFilter(ref FilterProgram program);
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate int NextPacket(IntPtr capture, out IntPtr header, out IntPtr bytes);
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate int ReadStatistics(IntPtr capture, ref Statistics stats);
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate void CloseCapture(IntPtr capture);
+
+            [StructLayout(LayoutKind.Sequential)]
+            internal struct FilterProgram
+            {
+                public uint Length;
+                public IntPtr Instructions;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            internal struct Statistics
+            {
+                public uint Received, Dropped, InterfaceDropped, Captured, Sent, NetworkDropped;
+            }
+
+            private IntPtr _library;
+            internal readonly CreateCapture Create;
+            internal readonly ConfigureCapture SetSnaplen, SetBufferSize, SetTimeout;
+            internal readonly CaptureOperation Activate, Datalink;
+            internal readonly ConfigureNonblock SetNonblock;
+            internal readonly CompileFilter Compile;
+            internal readonly SetFilter Filter;
+            internal readonly FreeFilter Free;
+            internal readonly NextPacket Next;
+            internal readonly ReadStatistics Stats;
+            internal readonly CloseCapture Close;
+
+            private NpcapApi(IntPtr library)
+            {
+                _library = library;
+                Create = Resolve<CreateCapture>("pcap_create");
+                SetSnaplen = Resolve<ConfigureCapture>("pcap_set_snaplen");
+                SetBufferSize = Resolve<ConfigureCapture>("pcap_set_buffer_size");
+                SetTimeout = Resolve<ConfigureCapture>("pcap_set_timeout");
+                Activate = Resolve<CaptureOperation>("pcap_activate");
+                Datalink = Resolve<CaptureOperation>("pcap_datalink");
+                SetNonblock = Resolve<ConfigureNonblock>("pcap_setnonblock");
+                Compile = Resolve<CompileFilter>("pcap_compile");
+                Filter = Resolve<SetFilter>("pcap_setfilter");
+                Free = Resolve<FreeFilter>("pcap_freecode");
+                Next = Resolve<NextPacket>("pcap_next_ex");
+                Stats = Resolve<ReadStatistics>("pcap_stats");
+                Close = Resolve<CloseCapture>("pcap_close");
+            }
+
+            internal static NpcapApi TryLoad()
+            {
+                string path = System.IO.Path.Combine(Environment.SystemDirectory, "Npcap", "wpcap.dll");
+                if (!System.IO.File.Exists(path) || !CanOpenNpcap()) { return null; }
+
+                const uint LoadDirectoryAndSystem32 = 0x00000100 | 0x00000800;
+                IntPtr library = LoadLibraryExW(path, IntPtr.Zero, LoadDirectoryAndSystem32);
+                if (library == IntPtr.Zero) { return null; }
+                try { return new NpcapApi(library); }
+                catch (EntryPointNotFoundException) { FreeLibrary(library); return null; }
+            }
+
+            private static bool CanOpenNpcap()
+            {
+                try
+                {
+
+                    const string key = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\npcap";
+                    object setting = Microsoft.Win32.Registry.GetValue(key + @"\Parameters", "AdminOnly", null)
+                        ?? Microsoft.Win32.Registry.GetValue(key, "AdminOnly", 0);
+                    if (!(setting is int value) || value == 0) { return true; }
+                    using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+                    {
+                        return new System.Security.Principal.WindowsPrincipal(identity)
+                            .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+                    }
+                }
+                catch (UnauthorizedAccessException) { return false; }
+                catch (System.Security.SecurityException) { return false; }
+            }
+
+            private T Resolve<T>(string name) where T : Delegate
+            {
+                IntPtr address = GetProcAddress(_library, name);
+                if (address == IntPtr.Zero) { throw new EntryPointNotFoundException(name); }
+                return Marshal.GetDelegateForFunctionPointer<T>(address);
+            }
+
+            public void Dispose()
+            {
+                IntPtr library = Interlocked.Exchange(ref _library, IntPtr.Zero);
+                if (library != IntPtr.Zero) { FreeLibrary(library); }
+            }
+        }
+
+        private sealed class NpcapCapture
+        {
+            internal readonly IntPtr Handle;
+            internal readonly int IPv4Index, IPv6Index;
+            internal readonly object Gate = new object();
+            internal Thread Thread;
+            internal volatile bool Failed;
+            internal NpcapCapture(IntPtr handle, int ipv4Index, int ipv6Index)
+            {
+                Handle = handle; IPv4Index = ipv4Index; IPv6Index = ipv6Index;
+            }
+        }
+
+        private const int NpcapHeaderBytes = 256;
+        private bool _npcapLoadAttempted;
+
+        private bool OpenNpcap(IPAddress address, int index)
+        {
+            if (IPAddress.IsLoopback(address)) { return false; }
+            if (_npcapRoutes.Contains((address.AddressFamily, index))) { return true; }
+            if (!_npcapLoadAttempted)
+            {
+                _npcapLoadAttempted = true;
+                _npcap = NpcapApi.TryLoad();
+            }
+            if (_npcap == null) { return false; }
+            string adapter = FindNpcapAdapter(address, index, out int ipv4Index, out int ipv6Index);
+            if (adapter == null) { return false; }
+            if (_npcapCaptures.ContainsKey(adapter)) { return true; }
+            if (_npcapAttempts.Count >= 32 || !_npcapAttempts.Add(adapter)) { return false; }
+            var error = new byte[256];
+            IntPtr handle = _npcap.Create(adapter, error);
+            if (handle == IntPtr.Zero) { return false; }
+            bool started = false;
+            try
+            {
+                if (_npcap.SetSnaplen(handle, NpcapHeaderBytes) != 0 || _npcap.SetBufferSize(handle, 4 * 1024 * 1024) != 0 ||
+                    _npcap.SetTimeout(handle, 10) != 0 || _npcap.Activate(handle) < 0 ||
+                    _npcap.Datalink(handle) != 1 || _npcap.SetNonblock(handle, 1, error) != 0) { return false; }
+
+                const string filter = "ip proto 6 or ip proto 17 or ip6 or ether proto 0x8100 or ether proto 0x88a8";
+                var program = new NpcapApi.FilterProgram();
+                if (_npcap.Compile(handle, ref program, filter, 1, uint.MaxValue) != 0) { return false; }
+                try { if (_npcap.Filter(handle, ref program) != 0) { return false; } }
+                finally { _npcap.Free(ref program); }
+                var capture = new NpcapCapture(handle, ipv4Index, ipv6Index);
+                capture.Thread = new Thread(() => RunNpcap(capture)) { IsBackground = true, Name = "bwtest-npcap-observation" };
+                capture.Thread.Start();
+                _npcapCaptures.Add(adapter, capture);
+                if (ipv4Index > 0) { _npcapRoutes.Add((AddressFamily.InterNetwork, ipv4Index)); }
+                if (ipv6Index > 0) { _npcapRoutes.Add((AddressFamily.InterNetworkV6, ipv6Index)); }
+                started = true;
+                return true;
+            }
+            finally { if (!started) { _npcap.Close(handle); } }
+        }
+
+        private static string FindNpcapAdapter(IPAddress address, int index, out int ipv4Index, out int ipv6Index)
+        {
+            ipv4Index = ipv6Index = -1;
+            try
+            {
+                foreach (var adapter in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (!Guid.TryParse(adapter.Id, out var id) || adapter.OperationalStatus !=
+                        System.Net.NetworkInformation.OperationalStatus.Up) { continue; }
+                    var properties = adapter.GetIPProperties();
+                    int candidate4 = adapter.Supports(System.Net.NetworkInformation.NetworkInterfaceComponent.IPv4) ?
+                        properties.GetIPv4Properties()?.Index ?? -1 : -1;
+                    int candidate6 = adapter.Supports(System.Net.NetworkInformation.NetworkInterfaceComponent.IPv6) ?
+                        properties.GetIPv6Properties()?.Index ?? -1 : -1;
+                    if ((address.AddressFamily == AddressFamily.InterNetwork ? candidate4 : candidate6) != index) { continue; }
+                    ipv4Index = candidate4;
+                    ipv6Index = candidate6;
+                    return @"\Device\NPF_" + id.ToString("B");
+                }
+            }
+            catch (System.Net.NetworkInformation.NetworkInformationException) { }
+            return null;
+        }
+
+        private void RunNpcap(NpcapCapture capture)
+        {
+            var buffer = new byte[NpcapHeaderBytes];
+            while (!_stopped)
+            {
+                int result, copied = 0, frameLength = 0;
+                lock (capture.Gate)
+                {
+                    result = _npcap.Next(capture.Handle, out var header, out var bytes);
+                    if (result == 1 && !TryCopyNpcapHeader(header, bytes, buffer, out copied, out frameLength))
+                    {
+                        result = -1;
+                    }
+                }
+                if (result == 0) { Thread.Sleep(2); continue; }
+                if (result != 1) { capture.Failed = !_stopped; return; }
+                Observe(buffer, copied, frameLength, capture.IPv4Index, 1, null, false, capture.IPv6Index);
+            }
+        }
+
+        private static bool TryCopyNpcapHeader(IntPtr header, IntPtr bytes, byte[] buffer, out int copied, out int frameLength)
+        {
+            copied = frameLength = 0;
+            if (header == IntPtr.Zero || bytes == IntPtr.Zero) { return false; }
+
+            int capturedLength = Marshal.ReadInt32(header, 8);
+            frameLength = Marshal.ReadInt32(header, 12);
+            if (capturedLength <= 0 || frameLength < capturedLength) { return false; }
+            copied = Math.Min(capturedLength, buffer.Length);
+            Marshal.Copy(bytes, buffer, 0, copied);
+            return true;
+        }
+
+        private long NpcapDrops()
+        {
+            long dropped = 0;
+            foreach (var capture in _npcapCaptures.Values)
+            {
+                var stats = new NpcapApi.Statistics();
+                lock (capture.Gate)
+                {
+                    if (_npcap.Stats(capture.Handle, ref stats) != 0) { capture.Failed = true; }
+                }
+                if (capture.Failed) { _failed = true; }
+                dropped += (long)stats.Dropped + stats.InterfaceDropped;
+            }
+            _drops = Math.Max(_drops, dropped);
+            return _drops;
+        }
+
+        private void CloseNpcap()
+        {
+            foreach (var capture in _npcapCaptures.Values) { capture.Thread.Join(); }
+            lock (_gate)
+            {
+                foreach (var capture in _npcapCaptures.Values) { _npcap.Close(capture.Handle); }
+                _npcapCaptures.Clear();
+                _npcap?.Dispose();
+                _npcap = null;
+            }
+        }
+    }
+
+    public sealed class RateLimiter
+    {
+        private readonly object _gate = new object();
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
+        private double _rate;
+        private double _tokens;
+        private double _last;
+
+        public RateLimiter(double bytesPerSecond) { _rate = bytesPerSecond; }
+
+        public double BytesPerSecond
+        {
+            get { lock (_gate) { return _rate; } }
+            set { lock (_gate) { _rate = value; } }
+        }
+
+        public bool Take(int bytes, CancellationToken cancel)
+        {
+            while (!cancel.IsCancellationRequested)
+            {
+                double wait;
+                lock (_gate)
+                {
+                    if (_rate <= 0) { return true; }
+                    double now = _clock.Elapsed.TotalSeconds;
+
+                    double cap = Math.Max(bytes, _rate * 0.05);
+                    _tokens = Math.Min(cap, _tokens + (now - _last) * _rate);
+                    _last = now;
+                    if (_tokens >= bytes) { _tokens -= bytes; return true; }
+                    wait = (bytes - _tokens) / _rate;
+                }
+                cancel.WaitHandle.WaitOne(TimeSpan.FromSeconds(Math.Max(0.001, Math.Min(wait, 0.05))));
+            }
+            return false;
+        }
+    }
+
+    public sealed class TcpPathSample
+    {
+        public uint Mss { get; private set; }
+        public double RttSeconds { get; private set; }
+        public double MinimumRttSeconds { get; private set; }
+        public long CongestionBytes { get; private set; }
+        public long ReceiveWindowBytes { get; private set; }
+        public long RetransmittedBytes { get; private set; }
+        public bool InRecovery { get; private set; }
+        public bool Backlogged { get; private set; }
+
+        public long EffectiveWindowBytes
+        {
+            get
+            {
+                if (ReceiveWindowBytes == 0) { return CongestionBytes; }
+                return Math.Min(CongestionBytes, ReceiveWindowBytes);
+            }
+        }
+
+        private TcpPathSample(uint rtt, uint minimumRtt, long cwnd, uint receiveWindow, long retransmitted, bool recovery,
+            uint mss, bool backlogged = false)
+        {
+            Mss = mss;
+            RttSeconds = rtt / 1000000.0;
+            MinimumRttSeconds = minimumRtt / 1000000.0;
+            CongestionBytes = cwnd;
+            ReceiveWindowBytes = receiveWindow;
+            RetransmittedBytes = retransmitted;
+            InRecovery = recovery;
+            Backlogged = backlogged;
+        }
+
+        [DllImport("libc", EntryPoint = "getsockopt")]
+        private static extern int GetSocketOption(int socket, int level, int option, byte[] value, ref uint length);
+
+        private static uint Read(byte[] value, int offset) { return BitConverter.ToUInt32(value, offset); }
+
+        internal static TcpPathSample Read(Socket socket)
+        {
+            if (socket == null) { return null; }
+            try
+            {
+                var bytes = new byte[256];
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                {
+                    const int SioTcpInfo = unchecked((int)0xD8000027);
+                    int length = socket.IOControl(SioTcpInfo, new byte[4], bytes);
+                    if (length < 72) { return null; }
+                    return new TcpPathSample(Read(bytes, 20), Read(bytes, 24), Read(bytes, 32), Read(bytes, 36), Read(bytes, 68), false, Read(bytes, 4));
+                }
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+                {
+                    const int IpProtoTcp = 6, TcpInfo = 11;
+                    var handle = socket.SafeHandle;
+                    bool acquired = false;
+                    uint length = (uint)bytes.Length;
+                    try
+                    {
+                        handle.DangerousAddRef(ref acquired);
+                        if (GetSocketOption(handle.DangerousGetHandle().ToInt32(), IpProtoTcp, TcpInfo, bytes, ref length) != 0 ||
+                            length < 104) { return null; }
+                    }
+                    finally { if (acquired) { handle.DangerousRelease(); } }
+                    uint mss = Read(bytes, 16);
+                    long retrans = length >= 216 ? (long)BitConverter.ToUInt64(bytes, 208) : (long)mss * Read(bytes, 100);
+                    return new TcpPathSample(Read(bytes, 68), length >= 152 ? Read(bytes, 148) : 0, (long)mss * Read(bytes, 80),
+                        length >= 232 ? Read(bytes, 228) : 0, retrans, bytes[1] >= 3, mss,
+                        length >= 148 && Read(bytes, 144) != 0);
+                }
+            }
+            catch (SocketException) { }
+            catch (ObjectDisposedException) { }
+            catch (PlatformNotSupportedException) { }
+            return null;
+        }
+    }
+
+    public sealed class TransportSample
+    {
+        public long TxBytes { get; internal set; }
+        public long RxBytes { get; internal set; }
+        public string TxSource { get; internal set; }
+        public string RxSource { get; internal set; }
+    }
+
+    public sealed class TransportMeter
+    {
+        private readonly object _gate = new object();
+        private readonly HashSet<Flow> _active = new HashSet<Flow>();
+        private long _closedTx, _closedRx, _fallbackTx, _fallbackRx;
+        private bool _native, _fallback, _incomplete;
+        private static readonly bool IsWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        private static readonly bool IsLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
+        private static readonly byte[] WindowsInfoVersion = new byte[4];
+
+        [DllImport("libc", EntryPoint = "getsockopt")]
+        private static extern int GetSocketOption(int socket, int level, int option, byte[] value, ref uint length);
+
+        internal sealed class Flow : IDisposable
+        {
+            private readonly TransportMeter _meter;
+            private readonly Socket _socket;
+            private readonly byte[] _nativeInfo = new byte[216];
+            internal readonly bool Native;
+            internal long Tx, Rx;
+            private bool _closed;
+
+            internal Flow(TransportMeter meter, Socket socket)
+            {
+                _meter = meter;
+                _socket = socket;
+                Native = Refresh();
+            }
+
+            internal bool Refresh()
+            {
+                try
+                {
+                    int txOffset, rxOffset;
+                    if (IsWindows)
+                    {
+
+                        const int SioTcpInfo = unchecked((int)0xD8000027);
+                        txOffset = 48;
+                        rxOffset = 56;
+                        if (_socket.IOControl(SioTcpInfo, WindowsInfoVersion, _nativeInfo) < 64) { return false; }
+                    }
+                    else if (IsLinux)
+                    {
+
+                        const int IpProtoTcp = 6, TcpInfo = 11;
+                        txOffset = 200;
+                        rxOffset = 128;
+                        uint length = (uint)_nativeInfo.Length;
+                        var handle = _socket.SafeHandle;
+                        bool acquired = false;
+                        try
+                        {
+                            handle.DangerousAddRef(ref acquired);
+                            if (GetSocketOption(handle.DangerousGetHandle().ToInt32(), IpProtoTcp,
+                                TcpInfo, _nativeInfo, ref length) != 0 || length < 208) { return false; }
+                        }
+                        finally { if (acquired) { handle.DangerousRelease(); } }
+                    }
+                    else { return false; }
+                    long rx = (long)BitConverter.ToUInt64(_nativeInfo, rxOffset);
+
+                    if (IsLinux && rx > 0 && (_nativeInfo[0] == 6 || _nativeInfo[0] == 8 ||
+                        _nativeInfo[0] == 9 || _nativeInfo[0] == 11)) { rx--; }
+                    Tx = Math.Max(Tx, (long)BitConverter.ToUInt64(_nativeInfo, txOffset));
+                    Rx = Math.Max(Rx, rx);
+                    return true;
+                }
+                catch (SocketException) { return false; }
+                catch (ObjectDisposedException) { return false; }
+                catch (PlatformNotSupportedException) { return false; }
+            }
+
+            internal void AddTx(int bytes)
+            {
+                if (!Native) { Interlocked.Add(ref _meter._fallbackTx, bytes); }
+            }
+
+            internal void AddRx(int bytes)
+            {
+                if (!Native) { Interlocked.Add(ref _meter._fallbackRx, bytes); }
+            }
+
+            public void Dispose()
+            {
+                lock (_meter._gate)
+                {
+                    if (_closed) { return; }
+                    _closed = true;
+                    if (!Native) { return; }
+                    if (!Refresh()) { _meter._incomplete = true; }
+                    _meter._closedTx += Tx;
+                    _meter._closedRx += Rx;
+                    _meter._active.Remove(this);
+                }
+            }
+        }
+
+        internal Flow Attach(Socket socket)
+        {
+            var flow = new Flow(this, socket);
+            lock (_gate)
+            {
+                if (flow.Native)
+                {
+                    _native = true;
+                    _active.Add(flow);
+                }
+                else { _fallback = true; }
+            }
+            return flow;
+        }
+
+        public TransportSample Read()
+        {
+            lock (_gate)
+            {
+                long tx = _closedTx + Interlocked.Read(ref _fallbackTx);
+                long rx = _closedRx + Interlocked.Read(ref _fallbackRx);
+                bool incomplete = _incomplete;
+                foreach (var flow in _active)
+                {
+                    if (!flow.Refresh()) { incomplete = true; }
+                    tx += flow.Tx;
+                    rx += flow.Rx;
+                }
+                return new TransportSample
+                {
+                    TxBytes = tx, RxBytes = rx,
+                    TxSource = Source("TCP payload", incomplete),
+                    RxSource = Source(IsLinux ? "TCP unique payload" : "TCP payload", incomplete)
+                };
+            }
+        }
+
+        private string Source(string nativeSource, bool incomplete)
+        {
+            if (!_native) { return _fallback ? "Socket bytes (fallback)" : "None"; }
+            if (incomplete) { nativeSource += " (partial)"; }
+            return _fallback ? nativeSource + " + socket fallback" : nativeSource;
+        }
+    }
+
+    public sealed class TcpPump : IDisposable
+    {
+        private readonly IPEndPoint _target;
+        private readonly IPAddress _localAddress;
+        private readonly byte[] _hello;
+        private readonly Counter _sent;
+        private readonly RateLimiter _limiter;
+        private readonly TransportMeter _meter;
+        private readonly PacketObservation _observer;
+        private readonly string _owner;
+        private readonly object _socketGate = new object();
+        private readonly CancellationTokenSource _cancel = new CancellationTokenSource();
+        private volatile Socket _socket;
+        private volatile string _state = "Connecting";
+        private volatile string _error;
+        private Thread _thread;
+        private readonly RateLimiter _calibration = new RateLimiter(0);
+        public double CalibrationBytesPerSecond
+        {
+            get { return _calibration.BytesPerSecond; }
+            set { _calibration.BytesPerSecond = value; }
+        }
+        private TransportMeter.Flow _transportFlow;
+        private IDisposable _observation;
+
+        public TcpPump(IPEndPoint target, byte[] hello, Counter sent, RateLimiter limiter, IPAddress localAddress, int id,
+            TransportMeter meter = null, PacketObservation observer = null, string owner = null)
+        {
+            _target = target;
+            _localAddress = localAddress;
+            _hello = hello;
+            _sent = sent;
+            _limiter = limiter;
+            _meter = meter;
+            _observer = observer;
+            _owner = owner;
+            Id = id;
+        }
+
+        public int Id { get; private set; }
+        public int LocalPort
+        {
+            get
+            {
+                var socket = _socket;
+                try { return (socket?.LocalEndPoint as IPEndPoint)?.Port ?? 0; }
+                catch (SocketException) { return 0; }
+                catch (ObjectDisposedException) { return 0; }
+            }
+        }
+        public string State { get { return _state; } }
+        public string Error { get { return _error; } }
+        public TcpPathSample ReadPath() { return TcpPathSample.Read(_socket); }
+
+        public void Start()
+        {
+            _thread = new Thread(Run) { IsBackground = true, Name = "bwtest-tcp-send" };
+            _thread.Start();
+        }
+
+        private void Run()
+        {
+            try
+            {
+                var socket = Wire.NewTcpSocket(_target.AddressFamily, _localAddress);
+                lock (_socketGate)
+                {
+                    if (_cancel.IsCancellationRequested) { socket.Dispose(); return; }
+                    _socket = socket;
+                }
+                var connect = socket.ConnectAsync(_target);
+                if (!connect.Wait(5000, _cancel.Token)) { throw new TimeoutException("connect timed out"); }
+                lock (_socketGate)
+                {
+                    if (_cancel.IsCancellationRequested) { return; }
+                    _transportFlow = _meter?.Attach(socket);
+                    _observation = _observer?.RegisterTcp(_owner, socket);
+                }
+                for (int sent = 0; sent < _hello.Length;)
+                {
+                    int size = socket.Send(_hello, sent, _hello.Length - sent, SocketFlags.None);
+                    if (size <= 0) { throw new SocketException(); }
+                    _transportFlow?.AddTx(size);
+                    sent += size;
+                }
+                _state = "Up";
+                var buffer = new byte[131072];
+                while (!_cancel.IsCancellationRequested)
+                {
+                    double rate = _limiter.BytesPerSecond;
+
+                    int chunk = buffer.Length;
+                    if (rate > 0)
+                    {
+
+                        double pacedChunk = Math.Max(Math.Min(1024, rate), rate * 0.01);
+                        chunk = (int)Math.Max(1, Math.Min(buffer.Length, pacedChunk));
+                    }
+                    double calibration = CalibrationBytesPerSecond;
+                    if (calibration > 0)
+                    {
+                        chunk = Math.Min(chunk, (int)Math.Clamp(calibration * 0.05, 1, buffer.Length));
+                        if (!_calibration.Take(chunk, _cancel.Token)) { break; }
+                    }
+                    if (!_limiter.Take(chunk, _cancel.Token)) { break; }
+                    int sent = socket.Send(buffer, 0, chunk, SocketFlags.None);
+                    _transportFlow?.AddTx(sent);
+                    _sent.Add(sent);
+                }
+            }
+            catch (Exception e)
+            {
+                if (!_cancel.IsCancellationRequested)
+                {
+                    var inner = e is AggregateException && e.InnerException != null ? e.InnerException : e;
+                    _error = inner.Message;
+                }
+            }
+            finally
+            {
+                CloseSocket();
+                _state = _cancel.IsCancellationRequested ? "Stopped" : "Failed";
+            }
+        }
+
+        private void CloseSocket()
+        {
+            lock (_socketGate)
+            {
+                _transportFlow?.Dispose();
+                try { _socket?.Dispose(); } catch (Exception) { }
+                _observation?.Dispose();
+                _observation = null;
+            }
+        }
+
+        public void Dispose()
+        {
+            _cancel.Cancel();
+            CloseSocket();
+            if (_thread != null && _thread.IsAlive) { _thread.Join(2000); }
+        }
+    }
+
+    public sealed class TcpSink : IDisposable
+    {
+        private readonly Socket _socket;
+        private readonly Counter _received;
+        private readonly TransportMeter.Flow _transportFlow;
+        private readonly IDisposable _observation;
+        private long _flowBytes;
+        private volatile bool _alive = true;
+        private Thread _thread;
+
+        public TcpSink(Socket socket, Counter received, int idleMilliseconds, int id = 0,
+            TransportMeter meter = null, PacketObservation observer = null, string owner = null)
+        {
+            _socket = socket;
+            _socket.ReceiveTimeout = idleMilliseconds;
+            _received = received;
+            _transportFlow = meter?.Attach(socket);
+            _observation = observer?.RegisterTcp(owner, socket, true);
+            Id = id;
+        }
+
+        public int Id { get; private set; }
+        public long Bytes { get { return Interlocked.Read(ref _flowBytes); } }
+        public bool Alive { get { return _alive; } }
+
+        public void Start()
+        {
+            _thread = new Thread(Run) { IsBackground = true, Name = "bwtest-tcp-recv" };
+            _thread.Start();
+        }
+
+        private void Run()
+        {
+            var buffer = new byte[131072];
+            try
+            {
+                while (true)
+                {
+                    int n = _socket.Receive(buffer);
+                    if (n <= 0) { break; }
+                    _transportFlow?.AddRx(n);
+                    _received.Add(n);
+                    Interlocked.Add(ref _flowBytes, n);
+                }
+            }
+            catch (Exception) { }
+            finally
+            {
+                CloseSocket();
+                _alive = false;
+            }
+        }
+
+        private void CloseSocket()
+        {
+            _transportFlow?.Dispose();
+            try { _socket.Shutdown(SocketShutdown.Both); } catch (Exception) { }
+            try { _socket.Dispose(); } catch (Exception) { }
+            _observation?.Dispose();
+        }
+
+        public void Dispose()
+        {
+            CloseSocket();
+            if (_thread != null && _thread.IsAlive) { _thread.Join(2000); }
+        }
+    }
+
+    public sealed class ControlChannel : IDisposable
+    {
+        public const int IdleTimeoutSeconds = 30;
+        private const int MaxQueued = 16;
+        private readonly Socket _socket;
+        private readonly Queue<string> _lines = new Queue<string>(MaxQueued);
+        private readonly Queue<byte[]> _outbound = new Queue<byte[]>(MaxQueued);
+        private readonly object _receiveGate = new object();
+        private readonly object _sendGate = new object();
+        private readonly TransportMeter.Flow _transportFlow;
+        private readonly IDisposable _observation;
+        private volatile bool _closed;
+        private bool _started, _writing;
+        private byte[] _latestRefusal;
+        private Thread _thread;
+
+        public ControlChannel(Socket socket, TransportMeter meter = null, PacketObservation observer = null, string owner = null)
+        {
+            _socket = socket;
+            _socket.NoDelay = true;
+            _transportFlow = meter?.Attach(socket);
+            _observation = observer?.RegisterTcp(owner, socket);
+        }
+
+        public bool Closed { get { return _closed; } }
+
+        public void Start()
+        {
+            bool startWriter;
+            lock (_sendGate)
+            {
+                _started = true;
+                startWriter = TryStartWriter();
+            }
+            _thread = new Thread(Run) { IsBackground = true, Name = "bwtest-control" };
+            _thread.Start();
+            if (startWriter) { _ = WriteAsync(); }
+        }
+
+        private void Run()
+        {
+            var buffer = new byte[8192];
+            var line = new List<byte>(256);
+            try
+            {
+                while (!_closed)
+                {
+                    int n = _socket.Receive(buffer);
+                    if (n <= 0) { break; }
+                    _transportFlow?.AddRx(n);
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (buffer[i] == (byte)'\n')
+                        {
+                            lock (_receiveGate)
+                            {
+                                if (_lines.Count < MaxQueued) { _lines.Enqueue(Encoding.UTF8.GetString(line.ToArray())); }
+                            }
+                            line.Clear();
+                        }
+                        else if (line.Count < Wire.MaxControlLineBytes)
+                        {
+                            line.Add(buffer[i]);
+                        }
+                        else
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            catch (Exception) { }
+            finally { Close(); }
+        }
+
+        public string[] ReadLines()
+        {
+            lock (_receiveGate)
+            {
+                if (_lines.Count == 0) { return Array.Empty<string>(); }
+                var lines = _lines.ToArray();
+                _lines.Clear();
+                return lines;
+            }
+        }
+
+        public bool Send(string line)
+        {
+            bool startWriter;
+            lock (_sendGate)
+            {
+                if (_closed || _outbound.Count >= MaxQueued) { return false; }
+                _outbound.Enqueue(Encoding.UTF8.GetBytes(line + "\n"));
+                startWriter = TryStartWriter();
+            }
+            if (startWriter) { _ = WriteAsync(); }
+            return true;
+        }
+
+        public bool SendRefusal(string line)
+        {
+            bool startWriter;
+            lock (_sendGate)
+            {
+                if (_closed) { return false; }
+                _latestRefusal = Encoding.UTF8.GetBytes(line + "\n");
+                startWriter = TryStartWriter();
+            }
+            if (startWriter) { _ = WriteAsync(); }
+            return true;
+        }
+
+        private bool TryStartWriter()
+        {
+            if (!_started || _closed || _writing || (_outbound.Count == 0 && _latestRefusal == null)) { return false; }
+            _writing = true;
+            return true;
+        }
+
+        private async Task WriteAsync()
+        {
+            try
+            {
+                while (true)
+                {
+                    byte[] bytes;
+                    lock (_sendGate)
+                    {
+                        if (_closed || (_outbound.Count == 0 && _latestRefusal == null))
+                        {
+                            _writing = false;
+                            return;
+                        }
+                        if (_outbound.Count > 0) { bytes = _outbound.Dequeue(); }
+                        else
+                        {
+                            bytes = _latestRefusal;
+                            _latestRefusal = null;
+                        }
+                    }
+                    Task deadline = null;
+                    int offset = 0;
+                    while (offset < bytes.Length)
+                    {
+                        var pending = _socket.SendAsync(new ArraySegment<byte>(bytes, offset, bytes.Length - offset), SocketFlags.None);
+                        if (!pending.IsCompleted)
+                        {
+                            if (deadline == null) { deadline = Task.Delay(TimeSpan.FromSeconds(IdleTimeoutSeconds)); }
+                            if (await Task.WhenAny(pending, deadline).ConfigureAwait(false) != pending)
+                            {
+                                Close();
+                                await pending.ConfigureAwait(false);
+                                return;
+                            }
+                        }
+                        int sent = await pending.ConfigureAwait(false);
+                        if (sent == 0) { Close(); return; }
+                        _transportFlow?.AddTx(sent);
+                        offset += sent;
+                    }
+                }
+            }
+            catch (Exception) { Close(); }
+        }
+
+        public void Close()
+        {
+            lock (_sendGate)
+            {
+                if (_closed) { return; }
+                _closed = true;
+                _outbound.Clear();
+                _latestRefusal = null;
+            }
+            _transportFlow?.Dispose();
+            try { _socket.Shutdown(SocketShutdown.Both); } catch (Exception) { }
+            try { _socket.Dispose(); } catch (Exception) { }
+            _observation?.Dispose();
+        }
+
+        public void Dispose()
+        {
+            Close();
+            if (_thread != null && _thread.IsAlive && _thread != Thread.CurrentThread) { _thread.Join(1000); }
+        }
+    }
+
+    public sealed class UdpSendProgress
+    {
+        public long Sent;
+        public long InFlight;
+    }
+
+    public sealed class UdpSendWindow
+    {
+        private const long BucketUs = 10000;
+        private const long WindowUs = 100000;
+        private const int BucketCount = (int)(WindowUs / BucketUs) + 1;
+        private readonly long[] _tags = new long[BucketCount];
+        private readonly long[] _counts = new long[BucketCount];
+        private readonly object _gate = new object();
+        private long _nextSequence;
+
+        public UdpSendWindow(long firstSequence) { _nextSequence = firstSequence; }
+
+        public long NextSequence { get { return Interlocked.Read(ref _nextSequence); } }
+
+        public void RecordSent(long sentAt)
+        {
+            long bucket = sentAt / BucketUs;
+            int slot = (int)(bucket % BucketCount);
+            lock (_gate)
+            {
+                if (_tags[slot] != bucket)
+                {
+                    _tags[slot] = bucket;
+                    _counts[slot] = 0;
+                }
+                _counts[slot]++;
+                Interlocked.Increment(ref _nextSequence);
+            }
+        }
+
+        public UdpSendProgress Snapshot(long nowUs)
+        {
+            lock (_gate)
+            {
+                long oldest = Math.Max(0, nowUs - WindowUs) / BucketUs;
+                long recent = 0;
+                for (int i = 0; i < BucketCount; i++)
+                {
+                    if (_tags[i] >= oldest) { recent += _counts[i]; }
+                }
+                return new UdpSendProgress { Sent = _nextSequence, InFlight = recent };
+            }
+        }
+    }
+
+    public sealed class UdpSender : IDisposable
+    {
+        private readonly Socket _socket;
+        private readonly EndPoint _target;
+        private readonly ulong _token;
+        private readonly ulong _key;
+        private readonly int _size;
+        private readonly Counter _bytes;
+        private readonly RxStream _returnStream;
+        private readonly CancellationTokenSource _cancel = new CancellationTokenSource();
+        private readonly UdpSendWindow _sendWindow;
+        private long _dropped;
+        private double _rate;
+        private Thread _thread;
+
+        public UdpSender(Socket socket, EndPoint target, ulong token, ulong key, int size, double packetsPerSecond, long firstSequence, Counter bytes, RxStream returnStream)
+        {
+            _socket = socket;
+            _target = target;
+            _token = token;
+            _key = key;
+            _size = Math.Max(Wire.HeaderSize, size);
+            _rate = packetsPerSecond;
+            _sendWindow = new UdpSendWindow(firstSequence);
+            _bytes = bytes;
+            _returnStream = returnStream;
+        }
+
+        public double PacketsPerSecond
+        {
+            get { return Volatile.Read(ref _rate); }
+            set { Volatile.Write(ref _rate, value); }
+        }
+
+        public long NextSequence { get { return _sendWindow.NextSequence; } }
+        public UdpSendProgress GetSendProgress() { return _sendWindow.Snapshot(Wire.NowMicroseconds()); }
+        public long Dropped { get { return Interlocked.Read(ref _dropped); } }
+
+        public void Start(double echoTrackingRate = 0)
+        {
+            if (_returnStream != null) { _returnStream.EnableEchoTracking(Math.Max(echoTrackingRate, PacketsPerSecond)); }
+            _thread = new Thread(Run) { IsBackground = true, Name = "bwtest-udp-send" };
+            _thread.Start();
+        }
+
+        private void Run()
+        {
+            var packet = new byte[_size];
+            BinaryPrimitives.WriteUInt32BigEndian(new Span<byte>(packet, 0, 4), Wire.Magic);
+            BinaryPrimitives.WriteUInt64BigEndian(new Span<byte>(packet, 4, 8), _token);
+            BinaryPrimitives.WriteUInt64BigEndian(new Span<byte>(packet, 12, 8), _key);
+            var clock = Stopwatch.StartNew();
+            double last = 0;
+            double due = 1;
+            while (!_cancel.IsCancellationRequested)
+            {
+                double rate = PacketsPerSecond;
+                double now = clock.Elapsed.TotalSeconds;
+
+                due = Math.Min(due + (now - last) * rate, Math.Max(1.0, rate * 0.05));
+                last = now;
+                while (due >= 1 && !_cancel.IsCancellationRequested)
+                {
+                    long sequence = _sendWindow.NextSequence;
+                    BinaryPrimitives.WriteUInt64BigEndian(new Span<byte>(packet, 20, 8), (ulong)sequence);
+                    long echoTime = 0, echoReceived = 0;
+                    if (_returnStream != null) { _returnStream.GetEcho(out echoTime, out echoReceived); }
+                    long sentAt = Wire.NowMicroseconds();
+                    BinaryPrimitives.WriteInt64BigEndian(new Span<byte>(packet, 28, 8), sentAt);
+                    BinaryPrimitives.WriteInt64BigEndian(new Span<byte>(packet, 36, 8), echoTime);
+                    BinaryPrimitives.WriteInt64BigEndian(new Span<byte>(packet, 44, 8), echoTime == 0 ? 0 : sentAt - echoReceived);
+                    try
+                    {
+                        _socket.SendTo(packet, _target);
+                        if (_returnStream != null) { _returnStream.RecordSent(sentAt); }
+                        _bytes.Add(packet.Length);
+                        _sendWindow.RecordSent(Wire.NowMicroseconds());
+                    }
+                    catch (SocketException) { Interlocked.Increment(ref _dropped); }
+                    catch (ObjectDisposedException) { return; }
+                    due -= 1;
+                }
+                double gap = rate > 0 ? (1 - due) / rate : 0.05;
+
+                if (gap > 0.002 || rate < 20000)
+                {
+                    _cancel.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(Math.Max(0.001, Math.Min(gap, 0.05))));
+                }
+                else
+                {
+                    Thread.Yield();
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            _cancel.Cancel();
+            if (_thread != null) { _thread.Join(2000); }
+            if (_returnStream != null) { _returnStream.DisableEchoTracking(); }
+        }
+    }
+
+    public sealed class RxStream
+    {
+        private const int Window = 4096;
+        private const long DriftBucketUs = 10000000;
+        private const int DriftBuckets = 12;
+        private readonly ulong[] _seen = new ulong[Window / 64];
+        private readonly bool _fromZero;
+        private bool _started;
+        private ulong _first;
+        private ulong _max;
+
+        private long _lastTxTime, _lastReceive;
+        private double _lastTransit, _jitterUs;
+        private bool _haveJitter;
+        private readonly long[] _minimumAt = new long[DriftBuckets];
+        private readonly double[] _minimumTransit = new double[DriftBuckets];
+        private long[] _sentTimes;
+        private int _sentWrite, _sentCount;
+        private long _lastEcho;
+        private int _rttCount;
+        private double _rttSumMs, _rttMinMs, _rttMaxMs;
+
+        public RxStream(ulong key, string source) : this(key, source, false) { }
+
+        public RxStream(ulong key, string source, bool fromZero)
+        {
+            Key = key;
+            Source = source;
+            _fromZero = fromZero;
+        }
+
+        public ulong Key { get; private set; }
+        public string Source { get; private set; }
+        public long Received { get; private set; }
+        public long Bytes { get; private set; }
+        public long PayloadBytes { get; private set; }
+        public long Duplicates { get; private set; }
+        public long Late { get; private set; }
+        public long Expected { get { return _started ? (long)(_max - _first + 1) : 0; } }
+
+        public void Accept(ulong sequence, int length)
+        {
+            AcceptPacket(sequence, length);
+        }
+
+        private bool AcceptPacket(ulong sequence, int length)
+        {
+            if (_fromZero && sequence >= (ulong)long.MaxValue) { return false; }
+            Bytes += length;
+            if (!_fromZero && _started && sequence > _max && sequence - _max > (1UL << 32))
+            {
+
+                _started = false;
+            }
+            if (!_started)
+            {
+                _started = true;
+                _first = _fromZero ? 0 : sequence;
+                _max = sequence;
+                Array.Clear(_seen, 0, _seen.Length);
+                Mark(sequence);
+                Received++;
+                PayloadBytes += Math.Max(0, length - Wire.HeaderSize);
+                return true;
+            }
+            if (sequence > _max)
+            {
+                ulong advance = sequence - _max;
+                if (advance >= Window)
+                {
+                    Array.Clear(_seen, 0, _seen.Length);
+                }
+                else
+                {
+                    for (ulong offset = 1; offset <= advance; offset++) { Unmark(_max + offset); }
+                }
+                _max = sequence;
+                Mark(sequence);
+                Received++;
+                PayloadBytes += Math.Max(0, length - Wire.HeaderSize);
+                return true;
+            }
+            if (sequence < _first || _max - sequence >= Window)
+            {
+                Late++;
+                return false;
+            }
+            if (IsMarked(sequence))
+            {
+                Duplicates++;
+                return false;
+            }
+            Mark(sequence);
+            Received++;
+            PayloadBytes += Math.Max(0, length - Wire.HeaderSize);
+            return true;
+        }
+
+        public void EnableEchoTracking(double packetsPerSecond)
+        {
+
+            int capacity = (int)Math.Max(64, Math.Min(131072, Math.Ceiling(packetsPerSecond * 6)));
+            lock (this)
+            {
+                _sentTimes = new long[capacity];
+                _sentWrite = _sentCount = 0;
+                _lastEcho = 0;
+            }
+        }
+
+        public void DisableEchoTracking()
+        {
+            lock (this)
+            {
+                _sentTimes = null;
+                _sentWrite = _sentCount = 0;
+            }
+        }
+
+        public void GetEcho(out long txTime, out long receivedAt)
+        {
+            lock (this)
+            {
+                txTime = _lastTxTime;
+                receivedAt = _lastReceive;
+            }
+        }
+
+        public void RecordSent(long sentAt)
+        {
+            lock (this)
+            {
+                if (_sentTimes == null) { return; }
+                int length = _sentTimes.Length;
+                if (_sentCount > 0 && sentAt <= _sentTimes[(_sentWrite + length - 1) % length]) { return; }
+                _sentTimes[_sentWrite] = sentAt;
+                _sentWrite = (_sentWrite + 1) % length;
+                if (_sentCount < length) { _sentCount++; }
+            }
+        }
+
+        private bool WasSent(long echoTime)
+        {
+            if (_sentCount == 0) { return false; }
+            int length = _sentTimes.Length;
+            int first = (_sentWrite + length - _sentCount) % length;
+            int low = 0, high = _sentCount - 1;
+            while (low <= high)
+            {
+                int middle = low + (high - low) / 2;
+                long sentAt = _sentTimes[(first + middle) % length];
+                if (sentAt == echoTime) { return true; }
+                if (sentAt < echoTime) { low = middle + 1; }
+                else { high = middle - 1; }
+            }
+            return false;
+        }
+
+        public void AcceptTimed(ulong sequence, int length, long txTime, long echoTime, long echoHold, long receivedAt)
+        {
+            lock (this)
+            {
+                if (!AcceptPacket(sequence, length) || txTime <= 0) { return; }
+                double transit = receivedAt - (double)txTime;
+                if (_lastTxTime != 0)
+                {
+
+                    double variation = Math.Abs(transit - _lastTransit);
+                    if (variation <= Wire.MaxJitterMilliseconds * 1000.0)
+                    {
+                        _jitterUs += (variation - _jitterUs) / 16;
+                        _haveJitter = true;
+                    }
+                }
+                _lastTransit = transit;
+                _lastTxTime = txTime;
+                _lastReceive = receivedAt;
+                long bucket = receivedAt / DriftBucketUs;
+                int slot = (int)(bucket % DriftBuckets);
+                if (_minimumAt[slot] == 0 || _minimumAt[slot] / DriftBucketUs != bucket || transit < _minimumTransit[slot])
+                {
+                    _minimumAt[slot] = receivedAt;
+                    _minimumTransit[slot] = transit;
+                }
+
+                if (echoTime <= _lastEcho || echoTime > receivedAt || echoHold < 0 || echoHold > Wire.MaxRttMicroseconds) { return; }
+                long rtt = receivedAt - echoTime - echoHold;
+                if (rtt < 0 || rtt > Wire.MaxRttMicroseconds || !WasSent(echoTime)) { return; }
+                double ms = rtt / 1000.0;
+                _lastEcho = echoTime;
+                _rttSumMs += ms;
+                _rttMinMs = _rttCount == 0 ? ms : Math.Min(_rttMinMs, ms);
+                _rttMaxMs = _rttCount == 0 ? ms : Math.Max(_rttMaxMs, ms);
+                _rttCount++;
+            }
+        }
+
+        private double? GetDriftPpm()
+        {
+            int oldest = -1, newest = -1;
+            long currentBucket = _lastReceive / DriftBucketUs;
+            for (int i = 0; i < DriftBuckets; i++)
+            {
+                if (_minimumAt[i] == 0 || currentBucket - _minimumAt[i] / DriftBucketUs >= DriftBuckets) { continue; }
+                if (oldest < 0 || _minimumAt[i] < _minimumAt[oldest]) { oldest = i; }
+                if (newest < 0 || _minimumAt[i] > _minimumAt[newest]) { newest = i; }
+            }
+            if (oldest < 0 || _minimumAt[newest] - _minimumAt[oldest] < 60000000) { return null; }
+            return (_minimumTransit[newest] - _minimumTransit[oldest]) * 1000000.0 / (_minimumAt[newest] - _minimumAt[oldest]);
+        }
+
+        public RxSnapshot TakeSnapshot()
+        {
+            lock (this)
+            {
+                var snapshot = new RxSnapshot
+                {
+                    Key = Key, Source = Source, Received = Received, Expected = Expected, Bytes = Bytes,
+                    Datagrams = Received + Duplicates + Late,
+                    PayloadBytes = PayloadBytes,
+                    RttCount = _rttCount, RttSumMs = _rttSumMs,
+                    RttMsMin = _rttCount > 0 ? (double?)_rttMinMs : null,
+                    RttMsMax = _rttCount > 0 ? (double?)_rttMaxMs : null,
+                    JitterMs = _haveJitter ? (double?)(_jitterUs / 1000.0) : null,
+                    DriftPpm = GetDriftPpm(), LastReceive = _lastReceive
+                };
+                _rttCount = 0;
+                _rttSumMs = 0;
+                return snapshot;
+            }
+        }
+
+        private void Mark(ulong sequence) { int bit = (int)(sequence % Window); _seen[bit >> 6] |= 1UL << (bit & 63); }
+        private void Unmark(ulong sequence) { int bit = (int)(sequence % Window); _seen[bit >> 6] &= ~(1UL << (bit & 63)); }
+        private bool IsMarked(ulong sequence) { int bit = (int)(sequence % Window); return (_seen[bit >> 6] & (1UL << (bit & 63))) != 0; }
+    }
+
+    public sealed class RxSnapshot
+    {
+        public ulong Key;
+        public string Source;
+        public long Received;
+        public long Expected;
+        public long Datagrams;
+        public long Bytes;
+        public long PayloadBytes;
+        public int RttCount;
+        public double RttSumMs;
+        public double? RttMsMin;
+        public double? RttMsMax;
+        public double? JitterMs;
+        public double? DriftPpm;
+        public long LastReceive;
+    }
+
+    public sealed class UdpReceiver : IDisposable
+    {
+        private const int MaxStreams = 1024;
+        private const long MulticastIdleUs = 300000000;
+        private readonly Socket _socket;
+        private readonly HashSet<ulong> _tokens;
+        private readonly ulong _ignoreKey;
+        private readonly bool _multicast;
+        private IPAddress _multicastGroup;
+        private int _multicastInterface;
+        private readonly Dictionary<(ulong, IPAddress, int), RxStream> _peers = new Dictionary<(ulong, IPAddress, int), RxStream>();
+        private readonly Dictionary<(ulong, IPAddress), (RxStream Stream, long Seen)> _sources = new Dictionary<(ulong, IPAddress), (RxStream, long)>();
+        private readonly object _gate = new object();
+        private volatile bool _stop;
+        private long _rejected;
+        private Thread _thread;
+
+        public UdpReceiver(Socket socket, ulong[] tokens, ulong ignoreKey, bool multicast)
+        {
+            _socket = socket;
+            _tokens = new HashSet<ulong>(tokens);
+            _ignoreKey = ignoreKey;
+            _multicast = multicast;
+        }
+
+        public long Rejected { get { return Interlocked.Read(ref _rejected); } }
+
+        public void Start()
+        {
+            _thread = new Thread(Run) { IsBackground = true, Name = "bwtest-udp-recv" };
+            _thread.Start();
+        }
+
+        public void SetMulticastDestination(IPAddress group, int interfaceIndex)
+        {
+            _multicastGroup = new IPAddress(group.GetAddressBytes());
+            _multicastInterface = interfaceIndex;
+            var level = group.AddressFamily == AddressFamily.InterNetworkV6 ? SocketOptionLevel.IPv6 : SocketOptionLevel.IP;
+            _socket.SetSocketOption(level, SocketOptionName.PacketInformation, true);
+        }
+
+        public bool MatchesMulticastDestination(IPAddress address, int interfaceIndex)
+        {
+            return _multicastGroup != null && _multicastGroup.Equals(address)
+                && (_multicastInterface == 0 || _multicastInterface == interfaceIndex);
+        }
+
+        private IPAddress SocketAddress(IPAddress address)
+        {
+            return _socket.AddressFamily == AddressFamily.InterNetworkV6 && address.AddressFamily == AddressFamily.InterNetwork
+                ? address.MapToIPv6() : address;
+        }
+
+        private static string AddressText(IPAddress address)
+        {
+            return (address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).ToString();
+        }
+
+        public RxStream RegisterPeer(ulong key, IPAddress address, int port, RxStream previous)
+        {
+            var endpoint = (key, SocketAddress(address), port);
+            lock (_gate)
+            {
+                RxStream stream;
+                if (_peers.TryGetValue(endpoint, out stream)) { return stream; }
+                stream = previous ?? new RxStream(key, AddressText(address), true);
+                _peers[endpoint] = stream;
+                return stream;
+            }
+        }
+
+        public void UnregisterPeer(ulong key, IPAddress address, int port, RxStream stream)
+        {
+            var endpoint = (key, SocketAddress(address), port);
+            lock (_gate)
+            {
+                RxStream current;
+                if (_peers.TryGetValue(endpoint, out current) && current == stream) { _peers.Remove(endpoint); }
+            }
+        }
+
+        public RxStream FindPeerStream(ulong key, IPAddress address, int port)
+        {
+            var endpoint = (key, SocketAddress(address), port);
+            lock (_gate)
+            {
+                RxStream stream;
+                return _peers.TryGetValue(endpoint, out stream) ? stream : null;
+            }
+        }
+
+        public RxStream GetMulticastStream(ulong key, IPAddress address, long nowUs)
+        {
+            var source = (key, address);
+            lock (_gate)
+            {
+                (RxStream Stream, long Seen) entry;
+                if (!_sources.TryGetValue(source, out entry))
+                {
+                    if (_sources.Count >= MaxStreams) { return null; }
+                    entry.Stream = new RxStream(key, AddressText(address));
+                }
+                _sources[source] = (entry.Stream, nowUs);
+                return entry.Stream;
+            }
+        }
+
+        private void Run()
+        {
+            var buffer = new byte[65536];
+            var any = new IPEndPoint(_socket.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
+            while (!_stop)
+            {
+                EndPoint remote = any;
+                int length;
+                long receivedAt;
+                try
+                {
+                    if (_multicast)
+                    {
+                        SocketFlags flags = SocketFlags.None;
+                        IPPacketInformation packet;
+                        length = _socket.ReceiveMessageFrom(buffer, 0, buffer.Length, ref flags, ref remote, out packet);
+                        if (!MatchesMulticastDestination(packet.Address, packet.Interface)) { continue; }
+                    }
+                    else { length = _socket.ReceiveFrom(buffer, ref remote); }
+                    receivedAt = Wire.NowMicroseconds();
+                }
+                catch (SocketException e)
+                {
+                    if (e.SocketErrorCode != SocketError.TimedOut && e.SocketErrorCode != SocketError.ConnectionReset) { Thread.Sleep(1); }
+                    continue;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                if (length < Wire.HeaderSize || BinaryPrimitives.ReadUInt32BigEndian(new ReadOnlySpan<byte>(buffer, 0, 4)) != Wire.Magic)
+                {
+                    Interlocked.Increment(ref _rejected);
+                    continue;
+                }
+                ulong token = BinaryPrimitives.ReadUInt64BigEndian(new ReadOnlySpan<byte>(buffer, 4, 8));
+                ulong key = BinaryPrimitives.ReadUInt64BigEndian(new ReadOnlySpan<byte>(buffer, 12, 8));
+                ulong sequence = BinaryPrimitives.ReadUInt64BigEndian(new ReadOnlySpan<byte>(buffer, 20, 8));
+                if (!_tokens.Contains(token) || key == _ignoreKey)
+                {
+                    Interlocked.Increment(ref _rejected);
+                    continue;
+                }
+                var endpoint = (IPEndPoint)remote;
+                var stream = _multicast ? GetMulticastStream(key, endpoint.Address, receivedAt)
+                    : FindPeerStream(key, endpoint.Address, endpoint.Port);
+                if (stream == null) { Interlocked.Increment(ref _rejected); continue; }
+                long txTime = BinaryPrimitives.ReadInt64BigEndian(new ReadOnlySpan<byte>(buffer, 28, 8));
+                long echoTime = _multicast ? 0 : BinaryPrimitives.ReadInt64BigEndian(new ReadOnlySpan<byte>(buffer, 36, 8));
+                long echoHold = _multicast ? 0 : BinaryPrimitives.ReadInt64BigEndian(new ReadOnlySpan<byte>(buffer, 44, 8));
+                stream.AcceptTimed(sequence, length, txTime, echoTime, echoHold, receivedAt);
+            }
+        }
+
+        public RxSnapshot[] Snapshot(long nowUs)
+        {
+            var streams = new List<RxStream>();
+            lock (_gate)
+            {
+                var expired = new List<(ulong, IPAddress)>();
+                foreach (var source in _sources)
+                {
+                    if (nowUs - source.Value.Seen >= MulticastIdleUs) { expired.Add(source.Key); }
+                    else { streams.Add(source.Value.Stream); }
+                }
+                foreach (var source in expired) { _sources.Remove(source); }
+            }
+            var result = new RxSnapshot[streams.Count];
+            for (int i = 0; i < streams.Count; i++)
+            {
+                result[i] = streams[i].TakeSnapshot();
+            }
+            return result;
+        }
+
+        public void Dispose()
+        {
+            _stop = true;
+            if (_thread != null) { _thread.Join(2000); }
+        }
+    }
+
+    public sealed class PlotSegment
+    {
+        public double[] T;
+        public double[] Lo;
+        public double[] Mid;
+        public double[] Hi;
+    }
+
+    public struct StreamCountSpan
+    {
+        public double Start { get; set; }
+        public double End { get; set; }
+        public int Count { get; set; }
+        public string State { get; set; }
+    }
+
+    public static class OutputFile
+    {
+        [StructLayout(LayoutKind.Explicit, Size = 256)]
+        private struct LinuxStat
+        {
+            [FieldOffset(0)] public uint Mask;
+            [FieldOffset(16)] public uint Links;
+            [FieldOffset(28)] public ushort Mode;
+            [FieldOffset(32)] public ulong Inode;
+            [FieldOffset(136)] public uint DeviceMajor;
+            [FieldOffset(140)] public uint DeviceMinor;
+        }
+
+        [StructLayout(LayoutKind.Explicit, Size = 52)]
+        private struct WindowsFileInfo
+        {
+            [FieldOffset(0)] public uint Attributes;
+            [FieldOffset(40)] public uint Links;
+        }
+
+        [DllImport("libc", SetLastError = true)]
+        private static extern int open(string path, int flags, uint mode);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int statx(SafeFileHandle fd, string path, int flags, uint mask, out LinuxStat stat);
+        [DllImport("libc", SetLastError = true, EntryPoint = "statx")]
+        private static extern int statPath(int fd, string path, int flags, uint mask, out LinuxStat stat);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle file, out WindowsFileInfo info);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFileInformationByHandle(SafeFileHandle file, int kind, ref byte info, uint size);
+
+        private sealed class LinuxRecordingLock : FileStream
+        {
+            private string path;
+            private LinuxStat identity;
+
+            public LinuxRecordingLock(string descriptor, string path)
+                : base(descriptor, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1)
+            {
+                if (statx(SafeFileHandle, "", 0x1000, 0x104, out identity) != 0 ||
+                    (identity.Mask & 0x104) != 0x104 || identity.Links != 1)
+                {
+                    Dispose();
+                    throw new IOException("Recording lock was replaced: " + path);
+                }
+                this.path = path;
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                try
+                {
+                    string owned = Interlocked.Exchange(ref path, null);
+                    if (disposing && owned != null && statPath(-100, owned, 0x100, 0x100, out var current) == 0 &&
+                        current.Inode == identity.Inode && current.DeviceMajor == identity.DeviceMajor &&
+                        current.DeviceMinor == identity.DeviceMinor)
+                        File.Delete(owned);
+                }
+                finally { base.Dispose(disposing); }
+            }
+        }
+
+        private static IOException OpenError(string path)
+        {
+            return new IOException("Cannot open " + path, new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
+        }
+
+        public static FileStream Open(string path, bool write, bool exclusive, bool createNew = false)
+        {
+            bool windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+            SafeFileHandle handle;
+            if (windows)
+            {
+                const uint openReparsePoint = 0x00200000;
+                handle = CreateFileW(Path.GetFullPath(path), exclusive ? 0xc0010000u : write ? 0xc0000000u : 0x80000000u,
+                    exclusive ? 0u : 1u, IntPtr.Zero, createNew ? 1u : write ? 4u : 3u, openReparsePoint, IntPtr.Zero);
+            }
+            else
+            {
+                var arch = RuntimeInformation.ProcessArchitecture;
+                int noFollow = arch == Architecture.Arm || arch == Architecture.Arm64 ? 0x8000 : 0x20000;
+                const int closeOnExec = 0x80000, nonBlock = 0x800, createReadWrite = 0x42;
+                int fd = open(path, noFollow | closeOnExec | nonBlock | (write ? createReadWrite : 0) | (createNew ? 0x80 : 0), 438);
+                handle = new SafeFileHandle((IntPtr)fd, true);
+            }
+            try
+            {
+                if (handle.IsInvalid)
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (createNew && (windows ? error == 80 || error == 183 ||
+                        ((error == 5 || error == 32) && File.Exists(path)) : error == 17)) return null;
+                    if (!write && (error == 2 || (windows && error == 3))) { handle.Dispose(); return null; }
+                    throw OpenError(path);
+                }
+                bool regular;
+                if (windows)
+                {
+                    if (!GetFileInformationByHandle(handle, out var info)) throw OpenError(path);
+                    regular = (info.Attributes & (0x400 | 0x10 | 0x40)) == 0 && info.Links == 1;
+                }
+                else
+                {
+                    const uint typeAndLinks = 5;
+                    if (statx(handle, "", 0x1000, typeAndLinks, out var info) != 0) throw OpenError(path);
+                    regular = (info.Mask & typeAndLinks) == typeAndLinks && (info.Mode & 0xf000) == 0x8000 && info.Links == 1;
+                }
+                if (!regular) throw new IOException("Expected a regular file with a single link at " + path);
+                var access = write ? FileAccess.ReadWrite : FileAccess.Read;
+                if (windows)
+                {
+                    byte deleteOnClose = 1;
+                    if (exclusive && !SetFileInformationByHandle(handle, 4, ref deleteOnClose, 1)) throw OpenError(path);
+                    return new FileStream(handle, access);
+                }
+                string descriptor = "/proc/self/fd/" + handle.DangerousGetHandle();
+                var file = exclusive ? new LinuxRecordingLock(descriptor, path) :
+                    new FileStream(descriptor, FileMode.Open, access, FileShare.Read, 1);
+                handle.Dispose();
+                return file;
+            }
+            catch { handle.Dispose(); throw; }
+        }
+    }
+
+    public sealed class CsvFile : IDisposable
+    {
+        private readonly FileStream file;
+        private readonly FileStream writerLock;
+        private long committed;
+        private bool interrupted;
+
+        public string FilePath { get; }
+
+        public CsvFile(string path, string header) : this(path, header, null) { }
+
+        public CsvFile(string path, string header, FileStream reservation)
+        {
+            FilePath = path;
+            writerLock = reservation ?? OutputFile.Open(path + ".lock", true, true);
+            try
+            {
+                file = OutputFile.Open(path, true, false);
+                committed = file.Length;
+                if (committed == 0) { WriteLine(header); }
+                else
+                {
+                    using (var reader = new StreamReader(file, Encoding.UTF8, true, 4096, true))
+                    {
+                        var chars = new char[header.Length];
+                        int read = reader.ReadBlock(chars, 0, chars.Length);
+                        int terminator = reader.Read();
+                        if (read != chars.Length || (terminator != -1 && terminator != '\r' && terminator != '\n') ||
+                            !string.Equals(new string(chars), header, StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException(path + " already exists with different columns. The current columns include the inbound and outbound measurement layers. Move the file or choose another -OutputPath or -OutputPrefix.");
+                    }
+                    file.Position = committed - 1;
+                    if (file.ReadByte() != 10) { WriteLine(""); }
+                }
+            }
+            catch { Dispose(); throw; }
+        }
+
+        private void Rollback()
+        {
+            if (!interrupted) return;
+            file.SetLength(committed);
+            file.Position = committed;
+            interrupted = false;
+        }
+
+        public void WriteLine(string line)
+        {
+            Rollback();
+            byte[] bytes = Encoding.UTF8.GetBytes(line + "\n");
+            interrupted = true;
+            file.Write(bytes, 0, bytes.Length);
+            file.Flush();
+            committed += bytes.Length;
+            interrupted = false;
+        }
+
+        public void Dispose()
+        {
+            try { Rollback(); }
+            finally
+            {
+                try { file?.Dispose(); }
+                finally { writerLock?.Dispose(); }
+            }
+        }
+    }
+
+    public sealed class PlotSeries
+    {
+        public const int ColumnCount = 23;
+        private readonly List<double> _t = new List<double>();
+        private readonly List<double>[] _columns = new List<double>[ColumnCount];
+        private readonly bool[] _hasData = new bool[ColumnCount];
+        private readonly List<StreamCountSpan> _streams = new List<StreamCountSpan>();
+        private readonly object _gate = new object();
+
+        public PlotSeries(string name)
+        {
+            XmlConvert.VerifyXmlChars(name);
+            if (string.IsNullOrEmpty(name) || name.IndexOfAny(new[] { ',', '\r', '\n' }) >= 0 || name.Contains("]]>"))
+                throw new FormatException("Invalid plot series name");
+            Name = name;
+            for (int i = 0; i < ColumnCount; i++) { _columns[i] = new List<double>(); }
+        }
+
+        public string Name { get; private set; }
+        public int Count { get { return _t.Count; } }
+        public double FirstTime { get { return _t.Count > 0 ? _t[0] : double.NaN; } }
+        public double LastTime { get { return _t.Count > 0 ? _t[_t.Count - 1] : double.NaN; } }
+
+        public StreamCountSpan[] StreamCounts { get { lock (_gate) { return _streams.ToArray(); } } }
+        public bool HasStreamCounts { get { lock (_gate) { return _streams.Count > 0; } } }
+
+        public void RecordStreams(double start, double end, int count, string state)
+        {
+            TryRecordStreams(start, end, count, state, true);
+        }
+
+        public int TryRecordStreams(double start, double end, int count, string state, bool allowNew)
+        {
+            if (!double.IsFinite(start) || !double.IsFinite(end) || end <= start || count < 0 ||
+                (state != "adapting" && state != "steady"))
+                throw new ArgumentException("Invalid TCP stream interval");
+            lock (_gate)
+            {
+                if (_streams.Count > 0)
+                {
+                    int last = _streams.Count - 1;
+                    var previous = _streams[last];
+                    if (start < previous.End) throw new ArgumentException("Overlapping TCP stream intervals");
+                    if (start == previous.End && previous.Count == count && previous.State == state)
+                    {
+                        previous.End = end;
+                        _streams[last] = previous;
+                        return 0;
+                    }
+                }
+                if (!allowNew) return -1;
+                _streams.Add(new StreamCountSpan { Start = start, End = end, Count = count, State = state });
+                return 1;
+            }
+        }
+
+        public bool Add(double time, double[] values)
+        {
+            if (values == null || values.Length != ColumnCount) { throw new ArgumentException("expected " + ColumnCount + " values"); }
+            lock (_gate)
+            {
+                if (_t.Count > 0 && time <= _t[_t.Count - 1]) { return false; }
+                _t.Add(time);
+                for (int i = 0; i < ColumnCount; i++)
+                {
+                    _columns[i].Add(values[i]);
+                    if (!double.IsNaN(values[i])) { _hasData[i] = true; }
+                }
+                return true;
+            }
+        }
+
+        public PlotSeries Copy()
+        {
+            var copy = new PlotSeries(Name);
+            lock (_gate)
+            {
+                copy._t.AddRange(_t);
+                copy._streams.AddRange(_streams);
+                for (int i = 0; i < ColumnCount; i++) { copy._columns[i].AddRange(_columns[i]); }
+                Array.Copy(_hasData, copy._hasData, ColumnCount);
+            }
+            return copy;
+        }
+
+        public double Value(int row, int column) { return _columns[column][row]; }
+        public double Time(int row) { return _t[row]; }
+
+        public int FindExceptionalPeak(int column)
+        {
+            int count = 0, peak = -1;
+            double mean = 0, squaredDeviations = 0;
+            var values = _columns[column];
+            for (int i = 0; i < values.Count; i++)
+            {
+                double value = values[i];
+                if (!double.IsFinite(value)) continue;
+                if (peak < 0 || value > values[peak]) peak = i;
+                double delta = value - mean;
+                mean += delta / ++count;
+                squaredDeviations += delta * (value - mean);
+            }
+            return count > 1 && values[peak] - mean > 2 * Math.Sqrt(squaredDeviations / count) ? peak : -1;
+        }
+        public bool HasData(int column) { return _hasData[column]; }
+
+        public void WriteRows(StringBuilder builder)
+        {
+            for (int r = 0; r < _t.Count; r++)
+            {
+                if (r > 0 && r % 256 == 0) builder.Append("]]><![CDATA[");
+                builder.Append(Name).Append(',').Append(_t[r].ToString("R", CultureInfo.InvariantCulture));
+                for (int i = 0; i < ColumnCount; i++)
+                {
+                    builder.Append(',');
+                    double v = _columns[i][r];
+                    if (!double.IsNaN(v))
+                    {
+                        string format = i < 6 || i >= 17 ? "0" : i < 12 ? "R" : "0.####";
+                        builder.Append(v.ToString(format, CultureInfo.InvariantCulture));
+                    }
+                }
+                builder.Append('\n');
+            }
+        }
+
+        public sealed class History
+        {
+            public double Interval { get; internal set; }
+            public Dictionary<string, PlotSeries> Series { get; } = new Dictionary<string, PlotSeries>(StringComparer.Ordinal);
+            public string Layers { get; internal set; }
+            public string Streams { get; internal set; }
+        }
+
+        public static History ReadHistory(Stream input, string columns, double interval)
+        {
+            var result = new History();
+            long budget = Math.Max(1L << 20, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 8);
+            var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null,
+                MaxCharactersInDocument = budget };
+            using var xml = XmlReader.Create(input, settings);
+            if (xml.MoveToContent() != XmlNodeType.Element || xml.LocalName != "svg")
+                throw new InvalidDataException("This isn't a bandwidth test plot");
+            var seen = new HashSet<string>();
+            var chunk = new char[4096];
+            var value = new StringBuilder();
+            int lines = 0;
+            long remaining = budget;
+            void ReadRow(string line)
+            {
+                if (++lines == 1)
+                {
+                    if (line.StartsWith("bwtest-plot v1 ")) throw new InvalidDataException("v1 plot has no timing columns");
+                    if (line.StartsWith("bwtest-plot v2 ") || line.StartsWith("bwtest-plot v3 "))
+                        throw new InvalidDataException("v2/v3 plots store application rates");
+                    const string prefix = "bwtest-plot v4 interval=";
+                    if (!line.StartsWith(prefix, StringComparison.Ordinal) || !double.TryParse(line.Substring(prefix.Length),
+                        NumberStyles.Float, CultureInfo.InvariantCulture, out double saved))
+                        throw new InvalidDataException("Unknown bandwidth test plot format");
+                    if (!double.IsFinite(saved) || saved < 0.1 || saved > 86400) throw new InvalidDataException("Invalid saved plot interval");
+                    if (!double.IsNaN(interval) && saved != interval) throw new InvalidDataException("Saved interval is " + saved + "s, not " + interval + "s");
+                    result.Interval = saved;
+                    return;
+                }
+                if (lines == 2)
+                {
+                    if (line != columns) throw new InvalidDataException("Incompatible bandwidth test plot columns");
+                    return;
+                }
+                if (line.Length == 0) return;
+                remaining -= 512;
+                if (remaining < 0) throw new InvalidDataException("Plot history exceeds the resume memory budget");
+                var fields = line.Split(',');
+                if (fields.Length != ColumnCount + 2) throw new FormatException("Wrong number of fields in plot row " + lines);
+                double time = double.Parse(fields[1], NumberStyles.Float, CultureInfo.InvariantCulture);
+                var values = new double[ColumnCount];
+                for (int i = 0; i < ColumnCount; i++)
+                {
+                    var field = fields[i + 2];
+                    values[i] = field.Length == 0 ? double.NaN : double.Parse(field, NumberStyles.Float, CultureInfo.InvariantCulture);
+                }
+                PlotSeries series;
+                if (!result.Series.TryGetValue(fields[0], out series))
+                {
+                    remaining -= 2048 + 2L * fields[0].Length;
+                    series = new PlotSeries(fields[0]);
+                    result.Series.Add(fields[0], series);
+                }
+                if (!double.IsFinite(time) || !series.Add(time, values))
+                {
+                    throw new FormatException("invalid or out-of-order timestamp at data row " + lines);
+                }
+            }
+            while (xml.Read())
+            {
+                if (xml.NodeType != XmlNodeType.Element || xml.Depth != 1 || xml.LocalName != "metadata") continue;
+                string id = xml.GetAttribute("id");
+                if (id != "bwtest-data" && id != "bwtest-streams" && id != "bwtest-layers") continue;
+                if (!seen.Add(id) || xml.IsEmptyElement) throw new InvalidDataException("Invalid " + id + " metadata");
+                value.Clear();
+                bool rows = id == "bwtest-data";
+                while (xml.Read() && xml.NodeType != XmlNodeType.EndElement)
+                {
+                    if (xml.NodeType != XmlNodeType.CDATA && xml.NodeType != XmlNodeType.Text)
+                        throw new InvalidDataException("Unexpected markup in " + id);
+                    int count;
+                    while ((count = xml.ReadValueChunk(chunk, 0, chunk.Length)) > 0)
+                    {
+                        if (!rows)
+                        {
+                            remaining -= count * 16L;
+                            if (remaining < 0) throw new InvalidDataException("Plot metadata exceeds the resume memory budget");
+                            value.Append(chunk, 0, count);
+                            continue;
+                        }
+                        int start = 0;
+                        while (start < count)
+                        {
+                            int end = Array.IndexOf(chunk, '\n', start, count - start);
+                            value.Append(chunk, start, (end < 0 ? count : end) - start);
+                            if (value.Length > 16384) throw new InvalidDataException("Plot row too long");
+                            if (end < 0) break;
+                            ReadRow(value.ToString().TrimEnd('\r'));
+                            value.Clear();
+                            start = end + 1;
+                        }
+                    }
+                }
+                if (rows && value.Length > 0) ReadRow(value.ToString().TrimEnd('\r'));
+                else if (id == "bwtest-streams") result.Streams = value.ToString();
+                else if (id == "bwtest-layers") result.Layers = value.ToString();
+            }
+            if (!seen.Contains("bwtest-data")) throw new InvalidDataException("This isn't a bandwidth test plot");
+            if (lines < 2 || result.Streams == null || result.Layers == null)
+                throw new InvalidDataException("Missing bandwidth test plot metadata");
+            return result;
+        }
+
+        public PlotSegment[] Reduce(int lo, int mid, int hi, double gapSeconds, double t0, double t1, int columns)
+        {
+            var segments = new List<PlotSegment>();
+            var st = new List<double>();
+            var sl = new List<double>();
+            var sm = new List<double>();
+            var sh = new List<double>();
+            double span = Math.Max(t1 - t0, 1e-9);
+            int column = int.MinValue;
+            double sumT = 0, sumMid = 0, minLo = 0, maxHi = 0;
+            int count = 0;
+            double previous = double.NaN;
+
+            void FlushColumn()
+            {
+                if (count == 0) { return; }
+                st.Add(sumT / count);
+                sm.Add(sumMid / count);
+                sl.Add(minLo);
+                sh.Add(maxHi);
+                count = 0;
+                sumT = 0;
+                sumMid = 0;
+            }
+
+            void FlushSegment()
+            {
+                FlushColumn();
+                if (st.Count > 0)
+                {
+                    segments.Add(new PlotSegment { T = st.ToArray(), Lo = sl.ToArray(), Mid = sm.ToArray(), Hi = sh.ToArray() });
+                }
+                st.Clear();
+                sl.Clear();
+                sm.Clear();
+                sh.Clear();
+                column = int.MinValue;
+            }
+
+            var cl = _columns[lo];
+            var cm = _columns[mid];
+            var ch = _columns[hi];
+            for (int r = 0; r < _t.Count; r++)
+            {
+                double t = _t[r];
+                double m = cm[r];
+                if (double.IsNaN(m))
+                {
+                    FlushSegment();
+                    previous = double.NaN;
+                    continue;
+                }
+                if (!double.IsNaN(previous) && t - previous > gapSeconds) { FlushSegment(); }
+                previous = t;
+                int c = (int)Math.Floor((t - t0) / span * columns);
+                if (c != column)
+                {
+                    FlushColumn();
+                    column = c;
+                }
+                double l = double.IsNaN(cl[r]) ? m : cl[r];
+                double h = double.IsNaN(ch[r]) ? m : ch[r];
+                if (count == 0)
+                {
+                    minLo = l;
+                    maxHi = h;
+                }
+                else
+                {
+                    minLo = Math.Min(minLo, l);
+                    maxHi = Math.Max(maxHi, h);
+                }
+                sumT += t;
+                sumMid += m;
+                count++;
+            }
+            FlushSegment();
+            return segments.ToArray();
+        }
+    }
+}
+'@
+
+$script:BandwidthTestEngine = $null
+
+$script:BandwidthTestProtocolVersion = 2
+
+$script:BandwidthTestTickSeconds = 0.1
+
+$script:BandwidthTestProbeSize = 64
+
+$script:BandwidthTestMaximumProbeRate = 1000.0
+
+$script:BandwidthTestStatsInterval = 0.75
+
+$script:BandwidthTestStatsUrgentInterval = 0.2
+
+$script:BandwidthTestBackupStatsInterval = 2.2
+
+$script:BandwidthTestInFlightSeconds = 0.1
+
+$script:BandwidthTestJitterFreshUs = 5000000
+
+$script:BandwidthTestReportFreshSeconds = 5.0
+
+$script:BandwidthTestStabilitySeconds = 30.0
+
+$script:BandwidthTestDataIdleMilliseconds = 30000
+
+$script:BandwidthTestMaxControlChannels = 128
+
+$script:BandwidthTestMaxPendingConnections = 128
+
+$script:BandwidthTestTotalName = 'Total'
+
+$script:BandwidthTestMulticastToken = [uint64]0x4D43415354425754
+
+$script:BandwidthTestInvariant = [System.Globalization.CultureInfo]::InvariantCulture
+
+$script:BandwidthTestPlotColumns = @(
+    'InMin', 'InAvg', 'InMax', 'OutMin', 'OutAvg', 'OutMax',
+    'InLossMin', 'InLossAvg', 'InLossMax', 'OutLossMin', 'OutLossAvg', 'OutLossMax',
+    'RttMsMin', 'RttMsAvg', 'RttMsMax', 'InJitterMs', 'OutJitterMs',
+    'InGoodputMin', 'InGoodputAvg', 'InGoodputMax', 'OutGoodputMin', 'OutGoodputAvg', 'OutGoodputMax'
+)
+
+$script:BandwidthTestCsvHeader = 'Time,IntervalSeconds,Peer,InBpsMin,InBpsAvg,InBpsMax,OutBpsMin,OutBpsAvg,OutBpsMax,InLossPctMin,InLossPctAvg,InLossPctMax,OutLossPctMin,OutLossPctAvg,OutLossPctMax,InPackets,InLost,OutPackets,OutLost,Streams,RttMsMin,RttMsAvg,RttMsMax,InJitterMs,OutJitterMs,StreamState,InLayer,OutLayer'
+
+function Initialize-BandwidthTestEngine {
+
+    if ($script:BandwidthTestEngine) {
+        return $script:BandwidthTestEngine
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($script:BandwidthTestEngineSource))
+    } finally {
+        $sha.Dispose()
+    }
+    $namespace = 'NetworkTools.BandwidthTest.E' + ([BitConverter]::ToString($digest, 0, 6) -replace '-', '')
+    if (-not ("$namespace.Wire" -as [type])) {
+        $source = $script:BandwidthTestEngineSource.Replace('namespace NetworkTools.BandwidthTest', "namespace $namespace")
+        try {
+            $referenceDir = Join-Path $PSHOME 'ref'
+            $missingReferences = @(foreach ($assembly in 'Microsoft.Win32.Registry.dll', 'System.Security.Principal.Windows.dll') {
+                if (![IO.File]::Exists((Join-Path $referenceDir $assembly))) { Join-Path $PSHOME $assembly }
+            })
+            $compiler = @{}
+            if ($missingReferences.Count) {
+                $compiler.ReferencedAssemblies = [IO.Directory]::GetFiles($referenceDir, '*.dll') + $missingReferences
+            }
+            Add-Type -TypeDefinition $source -Language CSharp -ErrorAction Stop @compiler
+        } catch {
+
+            if (-not ("$namespace.Wire" -as [type])) {
+                throw
+            }
+        }
+    }
+    $engine = @{}
+    foreach ($name in 'Wire', 'LineReader', 'Counter', 'RateLimiter', 'TcpPump', 'TcpSink', 'ControlChannel', 'UdpSender', 'UdpSendWindow', 'RxStream', 'UdpReceiver', 'OutputFile', 'CsvFile', 'PlotSeries', 'TransportMeter', 'PacketObservation') {
+        $engine[$name] = "$namespace.$name" -as [type]
+    }
+    $script:BandwidthTestEngine = $engine
+    return $engine
+}
+
+function ConvertFrom-BandwidthTestRate {
+
+    param ([Parameter(Mandatory = $true)] $Value, [string]$Name = 'Bandwidth')
+
+    if ($Value -is [string]) {
+        $text = $Value.Trim()
+        if ($text -cmatch 'B') {
+            throw "$Name '$Value' looks like bytes. Rates are in bits per second: use 100M or 100Mbps."
+        }
+        if ($text -notmatch '^(?<n>[0-9]*\.?[0-9]+(?:e[+-]?[0-9]+)?)\s*(?<p>[kmgt]?)(?:b|bps|bit/s)?$') {
+            throw "$Name '$Value' isn't a rate. Use a number of bits per second, or 500k, 100M, 1.5G."
+        }
+        $multiplier = @{ '' = 1.0; 'k' = 1e3; 'm' = 1e6; 'g' = 1e9; 't' = 1e12 }[$Matches['p'].ToLowerInvariant()]
+        $bps = [double]::Parse($Matches['n'], $script:BandwidthTestInvariant) * $multiplier
+    } else {
+        $bps = [double]$Value
+    }
+    if (-not ($bps -gt 0) -or [double]::IsInfinity($bps)) {
+        throw "$Name must be greater than zero."
+    }
+    return $bps
+}
+
+function ConvertTo-BandwidthTestEndpoint {
+
+    param ([string]$Spec, [int]$DefaultPort)
+
+    $text = "$Spec".Trim()
+    $hostPart = $text
+    $portText = ''
+    if ($text -match '^\[(?<h>[^\]]+)\](?::(?<p>\d+))?$') {
+        $hostPart = $Matches['h']
+        $portText = $Matches['p']
+    } elseif ($text -match '^(?<h>[^:]+):(?<p>\d+)$') {
+        $hostPart = $Matches['h']
+        $portText = $Matches['p']
+    }
+    $portNumber = [long]$DefaultPort
+    if ($portText) {
+        $portNumber = if ($portText.Length -le 5) { [long]$portText } else { 0 }
+    }
+    if (-not $hostPart -or $portNumber -lt 1 -or $portNumber -gt 65535) {
+        throw "'$Spec' isn't a valid host, host:port or [IPv6]:port."
+    }
+    [PSCustomObject]@{ Spec = $text; Host = $hostPart; Port = [int]$portNumber }
+}
+
+function Get-BandwidthTestAddressText {
+    param ([System.Net.IPAddress]$Address)
+
+    if ($Address.IsIPv4MappedToIPv6) {
+        $Address = $Address.MapToIPv4()
+    }
+    return $Address.ToString()
+}
+
+function Resolve-BandwidthTestAddress {
+    param ([string]$HostName, [System.Net.IPAddress]$LocalAddress)
+
+    $parsed = $null
+    if ([System.Net.IPAddress]::TryParse($HostName, [ref]$parsed)) {
+        $addresses = @($parsed)
+    } else {
+        try {
+            $addresses = @([System.Net.Dns]::GetHostAddresses($HostName))
+        } catch {
+            $reason = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+            throw "Can't resolve '$HostName': $reason"
+        }
+    }
+    if ($LocalAddress) {
+        $addresses = @(foreach ($address in $addresses) {
+            if ($address.IsIPv4MappedToIPv6) { $address.MapToIPv4() } else { $address }
+        })
+        $addresses = @($addresses.Where({ $_.AddressFamily -eq $LocalAddress.AddressFamily }))
+        if ($addresses.Count -eq 0) { throw "'$HostName' has no address in the address family of -LocalAddress '$LocalAddress'." }
+    }
+    $addresses = @($addresses | Sort-Object { if ($_.AddressFamily -eq 'InterNetwork') { 0 } else { 1 } })
+    if ($addresses.Count -eq 0) {
+        throw "'$HostName' has no addresses."
+    }
+    return , $addresses
+}
+
+function Format-BandwidthTestInterval {
+    param ([double]$Seconds)
+
+    return $Seconds.ToString('R', $script:BandwidthTestInvariant) + 's'
+}
+
+function Format-BandwidthTestElapsed {
+    param ([TimeSpan]$Span)
+
+    if ($Span.TotalDays -ge 1) {
+        return ('{0}d {1:hh\:mm\:ss}' -f [int][Math]::Floor($Span.TotalDays), $Span)
+    }
+    return ('{0:hh\:mm\:ss}' -f $Span)
+}
+
+function New-BandwidthTestSample {
+    param (
+        [double]$Dt,
+        [double]$InBytes = 0,
+        $OutBytes = 0,
+        [decimal]$InExpected = 0,
+        [decimal]$InReceived = 0,
+        $OutExpected = $null,
+        $OutReceived = $null,
+        [int]$Streams = 0,
+        $Timing,
+        [string]$StreamState,
+        $InGoodput,
+        $OutGoodput
+    )
+
+    @{
+        Dt          = $Dt
+        InBytes     = $InBytes
+        OutBytes    = $OutBytes
+        InExpected  = $InExpected
+        InReceived  = $InReceived
+        OutExpected = $OutExpected
+        OutReceived = $OutReceived
+        Streams     = $Streams
+        StreamState = $StreamState
+        Timing      = $Timing
+        InGoodput   = $InGoodput
+        OutGoodput  = $OutGoodput
+    }
+}
+
+function Merge-BandwidthTestLayer {
+    param ([string]$Previous, [string]$Current)
+    if (-not $Previous) { return $Current }
+    if (-not $Current -or $Current -eq $Previous) { return $Previous }
+    return ((($Previous -split ' / ') + ($Current -split ' / ') | Sort-Object -Unique) -join ' / ')
+}
+
+function New-BandwidthTestAggregator {
+    param ([double]$Interval)
+
+    @{ Interval = $Interval; Buckets = @{} }
+}
+
+function Update-BandwidthTestRange {
+
+    param ($Bucket, [string]$Field, [double]$Value)
+
+    $minName = "${Field}Min"
+    $maxName = "${Field}Max"
+    if ($null -eq $Bucket[$minName]) {
+        $Bucket[$minName] = $Value
+        $Bucket[$maxName] = $Value
+        return
+    }
+    if ($Value -lt $Bucket[$minName]) { $Bucket[$minName] = $Value }
+    if ($Value -gt $Bucket[$maxName]) { $Bucket[$maxName] = $Value }
+}
+
+function Get-BandwidthTestLossPercent {
+    param ($Expected, $Received)
+
+    if ($null -eq $Expected -or $null -eq $Received -or $Expected -le 0) {
+        return $null
+    }
+    return [double]([Math]::Max([decimal]0, [decimal]$Expected - [decimal]$Received) / [decimal]$Expected * 100)
+}
+
+function ConvertTo-BandwidthTestSummaryCount {
+    param ([decimal]$Count)
+
+    if ($Count -le [long]::MaxValue) { return [long]$Count }
+    return $Count
+}
+
+function Add-BandwidthTestTiming {
+    param ($Target, $Timing, [double]$Seconds)
+
+    if (-not $Timing) { return }
+    if ($Timing.RttCount -gt 0) {
+        $Target.RttCount += $Timing.RttCount
+        $Target.RttSumMs += $Timing.RttSumMs
+        if ($null -eq $Target.RttMsMin -or $Timing.RttMsMin -lt $Target.RttMsMin) { $Target.RttMsMin = $Timing.RttMsMin }
+        if ($null -eq $Target.RttMsMax -or $Timing.RttMsMax -gt $Target.RttMsMax) { $Target.RttMsMax = $Timing.RttMsMax }
+    }
+    foreach ($direction in 'In', 'Out') {
+        $jitter = $Timing["${direction}JitterMs"]
+        if ($null -ne $jitter) {
+            $Target["${direction}JitterSum"] += $jitter * $Seconds
+            $Target["${direction}JitterSeconds"] += $Seconds
+        }
+    }
+    if ($null -ne $Timing.ClockDriftPpm) { $Target.ClockDriftPpm = $Timing.ClockDriftPpm }
+}
+
+function Get-BandwidthTestJitterAverage {
+    param ($Timing, [string]$Direction)
+
+    $seconds = $Timing["${Direction}JitterSeconds"]
+    if ($seconds -gt 0) { return $Timing["${Direction}JitterSum"] / $seconds }
+    return $null
+}
+
+function Complete-BandwidthTestBucket {
+    param ($Bucket, [double]$Interval, [string]$Entity)
+
+    $seconds = [double]$Bucket.Seconds
+    [PSCustomObject]@{
+        Time       = [Math]::Round($Bucket.Index * $Interval, 6)
+        SampleStart = $Bucket.SampleStart
+        Interval   = $Interval
+        Entity     = $Entity
+        Seconds    = $seconds
+        InLayer    = $Bucket.InLayer
+        OutLayer   = $Bucket.OutLayer
+        InMin      = $Bucket.InMin
+        InAvg      = $Bucket.InBytes * 8.0 / $seconds
+        InMax      = $Bucket.InMax
+        OutMin     = $Bucket.OutMin
+        OutAvg     = if ($Bucket.OutKnown) { $Bucket.OutBytes * 8.0 / $seconds } else { $null }
+        OutMax     = $Bucket.OutMax
+        InLossMin  = $Bucket.InLossMin
+        InLossAvg  = Get-BandwidthTestLossPercent $Bucket.InExpected $Bucket.InReceived
+        InLossMax  = $Bucket.InLossMax
+        OutLossMin = $Bucket.OutLossMin
+        OutLossAvg = if ($Bucket.OutLossKnown) { Get-BandwidthTestLossPercent $Bucket.OutExpected $Bucket.OutReceived } else { $null }
+        OutLossMax = $Bucket.OutLossMax
+        RttMsMin   = $Bucket.Timing.RttMsMin
+        RttMsAvg   = if ($Bucket.Timing.RttCount -gt 0) { $Bucket.Timing.RttSumMs / $Bucket.Timing.RttCount } else { $null }
+        RttMsMax   = $Bucket.Timing.RttMsMax
+        InJitterMs = Get-BandwidthTestJitterAverage $Bucket.Timing In
+        OutJitterMs = Get-BandwidthTestJitterAverage $Bucket.Timing Out
+        InPackets  = $Bucket.InExpected
+        InLost     = [Math]::Max([decimal]0, $Bucket.InExpected - $Bucket.InReceived)
+        OutPackets = if ($Bucket.OutLossKnown) { $Bucket.OutExpected } else { $null }
+        OutLost    = if ($Bucket.OutLossKnown) { [Math]::Max([decimal]0, $Bucket.OutExpected - $Bucket.OutReceived) } else { $null }
+        Streams    = $Bucket.Streams
+        StreamState = $Bucket.StreamState
+        InGoodputMin = $Bucket.InGoodputMin
+        InGoodputAvg = if ($Bucket.InGoodputSeconds -gt 0) { $Bucket.InGoodputBits / $Bucket.InGoodputSeconds } else { $null }
+        InGoodputMax = $Bucket.InGoodputMax
+        OutGoodputMin = $Bucket.OutGoodputMin
+        OutGoodputAvg = if ($Bucket.OutGoodputSeconds -gt 0) { $Bucket.OutGoodputBits / $Bucket.OutGoodputSeconds } else { $null }
+        OutGoodputMax = $Bucket.OutGoodputMax
+    }
+}
+
+function Add-BandwidthTestSample {
+
+    param ($Aggregator, [string]$Entity, [double]$Time, $Sample)
+
+    $rows = [System.Collections.Generic.List[object]]::new()
+    if (-not ($Sample.Dt -gt 0)) {
+        return , $rows.ToArray()
+    }
+    $index = [long][Math]::Floor($Time / $Aggregator.Interval + 1e-9)
+    $bucket = $Aggregator.Buckets[$Entity]
+    if ($bucket -and $bucket.Index -ne $index) {
+        $rows.Add((Complete-BandwidthTestBucket -Bucket $bucket -Interval $Aggregator.Interval -Entity $Entity))
+        $bucket = $null
+    }
+    if (-not $bucket) {
+        $bucket = @{
+            Index = $index; SampleStart = $Time; Seconds = 0.0; Streams = 0
+            InBytes = 0.0; OutBytes = 0.0; OutKnown = $false
+            InExpected = [decimal]0; InReceived = [decimal]0; OutExpected = [decimal]0; OutReceived = [decimal]0; OutLossKnown = $false
+            InMin = $null; InMax = $null; OutMin = $null; OutMax = $null
+            InLossMin = $null; InLossMax = $null; OutLossMin = $null; OutLossMax = $null
+            Timing = @{}
+        }
+        $Aggregator.Buckets[$Entity] = $bucket
+    }
+
+    $bucket.InLayer = Merge-BandwidthTestLayer $bucket.InLayer $Sample.InLayer
+    $bucket.OutLayer = Merge-BandwidthTestLayer $bucket.OutLayer $Sample.OutLayer
+    $bucket.Seconds += $Sample.Dt
+    foreach ($field in 'InGoodput', 'OutGoodput') {
+        $measurement = $Sample[$field]
+        if ($measurement) {
+            $bucket["${field}Seconds"] += $measurement.Seconds
+            $bucket["${field}Bits"] += $measurement.Rate * $measurement.Seconds
+            Update-BandwidthTestRange $bucket $field $measurement.Rate
+        }
+    }
+    Add-BandwidthTestTiming $bucket.Timing $Sample.Timing $Sample.Dt
+    $bucket.Streams = [Math]::Max($bucket.Streams, [int]$Sample.Streams)
+    if ($Sample.StreamState -and $bucket.StreamState -ne 'adapting') { $bucket.StreamState = $Sample.StreamState }
+    $bucket.InBytes += $Sample.InBytes
+    Update-BandwidthTestRange $bucket 'In' ($Sample.InBytes * 8.0 / $Sample.Dt)
+    if ($null -ne $Sample.OutBytes) {
+        $bucket.OutKnown = $true
+        $bucket.OutBytes += $Sample.OutBytes
+        Update-BandwidthTestRange $bucket 'Out' ($Sample.OutBytes * 8.0 / $Sample.Dt)
+    }
+    $bucket.InExpected += $Sample.InExpected
+    $bucket.InReceived += $Sample.InReceived
+    if ($Sample.InExpected -gt 0) {
+        Update-BandwidthTestRange $bucket 'InLoss' (Get-BandwidthTestLossPercent $Sample.InExpected $Sample.InReceived)
+    }
+    if ($null -ne $Sample.OutExpected) {
+        $bucket.OutLossKnown = $true
+        $bucket.OutExpected += $Sample.OutExpected
+        $bucket.OutReceived += $Sample.OutReceived
+        if ($Sample.OutExpected -gt 0) {
+            Update-BandwidthTestRange $bucket 'OutLoss' (Get-BandwidthTestLossPercent $Sample.OutExpected $Sample.OutReceived)
+        }
+    }
+    return , $rows.ToArray()
+}
+
+function Complete-BandwidthTestAggregator {
+
+    param ($Aggregator)
+
+    $rows = foreach ($entry in @($Aggregator.Buckets.GetEnumerator() | Sort-Object { $_.Value.Index })) {
+        Complete-BandwidthTestBucket -Bucket $entry.Value -Interval $Aggregator.Interval -Entity $entry.Key
+    }
+    $Aggregator.Buckets.Clear()
+    return , @($rows)
+}
+
+function New-BandwidthStreamPlan {
+    param ([int]$Maximum = 128, [int]$Fixed = 0, [long]$PreviousMark = 0, [bool]$Steering = $true)
+
+    $minimum = if ($Steering) { [Math]::Min(2, $Maximum) } else { 1 }
+    $count = if ($Fixed -gt 0) { [Math]::Min($Maximum, $Fixed) } else { $minimum }
+    $pinned = $Fixed -gt 0 -or -not $Steering -or $Maximum -lt 2
+    @{
+        Mode = if ($pinned) { 'Steady' } else { 'Adapt' }
+        Phase = if ($pinned) { 'Steady' } else { 'Reference' }
+        Count = $count; AcceptedCount = $count; Minimum = $minimum; Maximum = $Maximum; Fixed = $pinned
+        ConfiguredMaximum = $Maximum; StreamWant = $count
+        Mark = $PreviousMark + 1; Focus = 0; Ready = $false; PhaseStart = 0.0; MeasureAfter = 0.0
+        CaptureChanges = [System.Collections.Generic.Queue[double]]::new(); CaptureFallback = $false
+        ScoreMetric = 'Payload'; NetworkScored = $false; SteadyNetworkRate = 0.0; SteadyRate = 0.0
+        NextTrial = 0.0; Backoff = 20; VerifiedSteady = $false
+    }
+}
+
+function Get-BandwidthStreamTolerance {
+    param ([double]$Rate)
+
+    return [Math]::Min(5e6, 0.01 * $Rate)
+}
+
+function Get-BandwidthStreamPhaseRate {
+    param ($Windows)
+
+    $bytes = 0.0
+    $elapsed = 0.0
+    $flow = 0.0
+    $networkBytes = 0.0
+    $sinkBytes = 0.0
+    $recovery = 0.0
+    foreach ($window in $Windows) {
+        $bytes += $window.Bytes
+        $flow += $window.FlowBytes
+        $elapsed += $window.Elapsed
+        $networkBytes += $window.NetworkBytes
+        $sinkBytes += $window.SinkBytes
+        $recovery += $window.ScoreRecovery
+    }
+    return @{ Rate = 8 * $bytes / $elapsed; Flow = 8 * $flow / $elapsed; Elapsed = $elapsed
+        NetworkRate = 8 * $networkBytes / $elapsed; SinkRate = 8 * $sinkBytes / $elapsed; Recovery = $recovery / $elapsed }
+}
+
+function Get-BandwidthStreamLossRange {
+    param ([double]$Lost, [double]$Packets)
+
+    $z = 1.96
+    $p = $Lost / $Packets
+    $center = $Lost + $z * $z / 2
+    $spread = $z * [Math]::Sqrt($Lost * (1 - $p) + $z * $z / 4)
+    $denominator = $Packets + $z * $z
+    return @{ Low = [Math]::Max(0.0, ($center - $spread) / $denominator)
+        High = [Math]::Min(1.0, ($center + $spread) / $denominator) }
+}
+
+function Update-BandwidthEstimatePaths {
+    param ($Peer, [double]$Now)
+
+    $plan = $Peer.Plan
+    if ($plan.Fixed -or $Now -lt $plan.EstimateNextPath) { return }
+    $plan.EstimateNextPath = $Now + 0.18
+
+    $flows = @($Peer.Pumps | Where-Object State -EQ 'Up')
+    if ($flows.Count -ne $plan.Count -or $flows.Count -lt 2) {
+        $plan.EstimatePaths = @{}
+        $plan.EstimatePathCursor = 0
+        return
+    }
+    if ($null -eq $plan.EstimatePaths) { $plan.EstimatePaths = @{} }
+    $paths = $plan.EstimatePaths
+    if ($paths.Count) {
+        $active = @{}
+        foreach ($flow in $flows) { $active[$flow.Id] = $true }
+        foreach ($id in @($paths.Keys)) {
+            if (-not $active.ContainsKey($id)) { $paths.Remove($id) }
+        }
+    }
+
+    $start = [int]$plan.EstimatePathCursor % $flows.Count
+    $budget = [Math]::Min($flows.Count, [Math]::Max(8, [int][Math]::Ceiling($flows.Count / 8.0)))
+    for ($i = 0; $i -lt $budget; $i++) {
+        $flow = $flows[($start + $i) % $flows.Count]
+        $sample = $flow.ReadPath()
+        if (-not $sample -or $sample.RttSeconds -le 0 -or $sample.ReceiveWindowBytes -le 0 -or
+            $sample.CongestionBytes -le 0 -or $sample.Mss -le 0) {
+            $paths.Remove($flow.Id)
+            continue
+        }
+        $prior = $paths[$flow.Id]
+        $window = $sample.EffectiveWindowBytes
+        $rtt = $sample.RttSeconds
+        $windowLimit = $window
+        $loadedRtt = $rtt
+        $measured = $prior -and $Now - $prior.Time -le 2.5 -and $sample.RetransmittedBytes -ge $prior.Counter
+        if ($measured) {
+            $windowLimit = [Math]::Min($window, $prior.LatestWindow)
+            $loadedRtt = [Math]::Max($rtt, $prior.LatestRtt)
+        }
+        $paths[$flow.Id] = @{
+            Time = $Now; Rtt = $loadedRtt; BaseRtt = $sample.MinimumRttSeconds; Window = $windowLimit; Mss = $sample.Mss
+            Recovery = $sample.InRecovery -or $prior.LatestRecovery
+            Retransmitted = if ($measured) { $sample.RetransmittedBytes - $prior.Counter }
+            LatestWindow = $window; LatestRtt = $rtt; LatestRecovery = $sample.InRecovery
+            Counter = $sample.RetransmittedBytes; Pump = $flow
+        }
+    }
+    $plan.EstimatePathCursor = ($start + $budget) % $flows.Count
+}
+
+function Update-BandwidthEstimateLoss {
+    param ($Plan, [double]$Now, $ProbeReport)
+
+    $reportTime = $ProbeReport.Time
+    if ($null -eq $reportTime -or $reportTime -lt 0 -or $reportTime -gt $Now -or $Now - $reportTime -gt 2.5 -or
+        $null -eq $ProbeReport.Expected -or $null -eq $ProbeReport.Received -or
+        $ProbeReport.Expected -lt 0 -or $ProbeReport.Received -lt 0) {
+        $Plan.EstimateLoss = $null
+        return
+    }
+    if ($null -eq $Plan.EstimateLoss) {
+        $Plan.EstimateLoss = [System.Collections.Generic.List[object]]::new()
+    }
+    $history = $Plan.EstimateLoss
+    if ($history.Count) {
+        $last = $history[-1]
+        $age = $reportTime - $last.Time
+        if ($age -lt 0 -or $age -gt 2.5 -or
+            $ProbeReport.Expected -lt $last.Expected -or $ProbeReport.Received -lt $last.Received) {
+            $history.Clear()
+        } elseif ($age -lt 0.5) { return }
+    }
+    $history.Add(@{ Time = $reportTime; Expected = $ProbeReport.Expected; Received = $ProbeReport.Received })
+    while ($reportTime - $history[0].Time -gt 12) { $history.RemoveAt(0) }
+}
+
+function Get-BandwidthEstimateHeadroom {
+    param ($Plan, [double]$Now, [double]$Target, $Observed, [int]$ShedFlow)
+
+    $estimate = @{
+        Ready = $false; RecommendedCount = $null
+        CanShed = $false; Reason = 'RateUnavailable'; ShedFlow = $ShedFlow
+        TargetPayload = $null; Capacity = $null; WindowRate = $null; LossRate = $null
+        AggregateCapacity = $null; ForecastCapacity = $null; WeakestFlowRate = $null
+        Packets = $null; Lost = $null; LossUpper = $null; TcpLoss = $false; UncreditedFlows = 0
+    }
+    $payload = [double]$Observed.Rate
+    $reference = if ($Observed.NetworkRate -gt 0) { [double]$Observed.NetworkRate }
+        elseif ($Observed.SinkRate -gt 0) { [double]$Observed.SinkRate } else { $payload }
+    if ($Target -le 0 -or $payload -le 0 -or $reference -lt $payload -or
+        -not [double]::IsFinite($Target) -or -not [double]::IsFinite($reference)) { return $estimate }
+    $estimate.TargetPayload = [Math]::Max($payload, $Target * ($payload / $reference))
+
+    $estimate.Reason = 'ProbeSampleUnavailable'
+    $history = $Plan.EstimateLoss
+    if ($history.Count -lt 3 -or $history[-1].Time -gt $Now -or $Now - $history[-1].Time -gt 2.5 -or
+        $history[-1].Time - $history[0].Time -lt 4) { return $estimate }
+    $packets = $history[-1].Expected - $history[0].Expected
+    $lost = $packets - ($history[-1].Received - $history[0].Received)
+    if ($packets -lt 128 -or $lost -lt 0 -or $lost -gt $packets) { return $estimate }
+    $estimate.Packets = $packets
+    $estimate.Lost = $lost
+    $lossRange = Get-BandwidthStreamLossRange $lost $packets
+    $estimate.LossLower = $lossRange.Low
+    $lossUpper = $lossRange.High
+    $estimate.LossUpper = $lossUpper
+
+    $estimate.Reason = 'PathSampleUnavailable'
+    $paths = $Plan.EstimatePaths
+    if ($Plan.Count -lt 2 -or $paths.Count -ne $Plan.Count -or -not $paths.ContainsKey($ShedFlow)) { return $estimate }
+    $capacity = $windowCapacity = $lossCapacity = $aggregateCapacity = 0.0
+    $weakestFlowRate = [double]::PositiveInfinity
+    $renoSegments = 1.22 / [Math]::Sqrt($lossUpper)
+    foreach ($id in $paths.Keys) {
+        $flow = $paths[$id]
+        if ($flow.Time -gt $Now -or $Now - $flow.Time -gt 2.5 -or $flow.Rtt -le 0 -or
+            $flow.Window -le 0 -or $flow.Mss -le 0 -or $null -eq $flow.Retransmitted -or
+            $flow.Retransmitted -lt 0 -or ($flow.Pump -and $flow.Pump.State -ne 'Up')) { return $estimate }
+        if ($flow.Recovery -or $flow.Retransmitted -gt 0) { $estimate.TcpLoss = $true }
+        $windowRate = 8.0 * $flow.Window / $flow.Rtt
+        $cubicSegments = 1.05 * [Math]::Pow($flow.Rtt / $lossUpper, 0.75)
+        $lossRate = 8.0 * $flow.Mss * [Math]::Max($renoSegments, $cubicSegments) / $flow.Rtt
+        $flowCapacity = [Math]::Min($windowRate, $lossRate)
+        $aggregateCapacity += $flowCapacity
+        $weakestFlowRate = [Math]::Min($weakestFlowRate, $flowCapacity)
+        if ($id -eq $ShedFlow) { continue }
+
+        if ($flow.Recovery -or $flow.Retransmitted -gt 0) {
+            $estimate.UncreditedFlows++
+            continue
+        }
+        $windowCapacity += $windowRate
+        $lossCapacity += $lossRate
+        $capacity += $flowCapacity
+    }
+    $estimate.WindowRate = $windowCapacity
+    $estimate.LossRate = $lossCapacity
+    $estimate.Capacity = $capacity
+    $estimate.AggregateCapacity = $aggregateCapacity
+    $estimate.WeakestFlowRate = $weakestFlowRate
+
+    $forecast = [Math]::Max($payload, $aggregateCapacity)
+    $estimate.ForecastCapacity = $forecast
+    $estimate.Ready = $true
+    $estimate.RecommendedCount = $Plan.Count
+
+    $required = $estimate.TargetPayload + $estimate.TargetPayload / 10.0
+    $estimate.CanShed = $Plan.Count -gt 2 -and $capacity -ge $required
+    if ($estimate.CanShed) {
+        $estimate.RecommendedCount = $Plan.Count - 1
+        $estimate.Reason = 'ShedTrialWarranted'
+    } elseif ($estimate.TargetPayload - $forecast -gt (Get-BandwidthStreamTolerance $estimate.TargetPayload) -and
+        $Plan.Count -lt ($Plan.ConfiguredMaximum ?? $Plan.Maximum)) {
+
+        $additional = [Math]::Ceiling(($estimate.TargetPayload - $forecast) / $weakestFlowRate)
+        $estimate.RecommendedCount = [int][Math]::Min([double]($Plan.ConfiguredMaximum ?? $Plan.Maximum), $Plan.Count + $additional)
+        $estimate.Reason = 'LargerTrialWarranted'
+    } elseif ($estimate.UncreditedFlows -gt 0 -and $Plan.Count -gt 2) {
+        $estimate.Reason = 'RecentTcpLoss'
+    } else {
+        $estimate.Reason = 'KeepCurrentCount'
+    }
+    return $estimate
+}
+
+function Set-BandwidthEstimatePhase {
+    param ($Plan, [double]$Now, [string]$Phase, [int]$Count)
+
+    $Plan.Count = $Count
+    $Plan.Mode = if ($Phase -in 'Steady', 'EstimateShed', 'EstimateRestore') { 'Steady' } else { 'Adapt' }
+    $Plan.VerifiedSteady = $false
+    $Plan.Estimate.Blocks.Clear()
+    $Plan.Estimate.Sample = $Plan.Estimate.Origin = $null
+    $Plan.Estimate.WarmBlocks = if ($Phase -in 'EstimateObserve', 'EstimateAdd') { 2 } else { 0 }
+    $Plan.CalibrationRate = 0.0
+    $Plan.Estimate.CalibrationSettle = $false
+    $Plan.Estimate.Restricted = $null
+    $Plan.Estimate.WarmFirst = 0.0
+    $Plan.Estimate.DeficitGroups = 0
+    $Plan.Estimate.LastSampleAt = $Now
+    $Plan.Phase = $Phase
+    $Plan.Mark++
+    $Plan.PhaseStart = $Now
+    $Plan.Ready = $false
+    $Plan.MeasureAfter = $Now + 2.0
+}
+
+function Get-BandwidthEstimateBlock {
+    param ($Plan, [double]$Now, $Measurement, $RttMs)
+
+    $estimate = $Plan.Estimate
+    if (-not $Measurement -or $Measurement.Mark -ne $Plan.Mark) { return }
+
+    $initialPayload = $Plan.Phase -eq 'EstimateObserve' -and -not $Measurement.NetworkMetric -and
+        (-not $estimate.Metric -or $estimate.Metric -eq 'Payload')
+    $captured = -not ($Plan.CaptureFallback -or $initialPayload)
+    if ($Measurement.Streams -ne $Plan.Count -or $Measurement.Focus -ne $Plan.Focus -or
+        ($captured -and $Measurement.NetworkMetric -cnotmatch '^(IP|Link)/[1-9][0-9]*$') -or $null -eq $Measurement.Epoch) {
+        $estimate.Interrupted = [bool]$estimate.Sample
+        return
+    }
+    $metric = if ($captured) { $Measurement.NetworkMetric } else { 'Payload' }
+    if (-not [double]::IsFinite($Measurement.Time) -or $Measurement.Time -lt 0 -or
+        $Measurement.Bytes -lt 0 -or $Measurement.Flow -lt 0 -or
+        ($captured -and ($Measurement.SinkBytes -lt 0 -or $Measurement.NetworkBytes -lt $Measurement.SinkBytes))) {
+        $estimate.Interrupted = $true
+        return
+    }
+    if ($estimate.Metric -and $metric -cne $estimate.Metric) {
+        $estimate.Interrupted = $true
+        return
+    }
+    $estimate.Metric = $Plan.ScoreMetric = $metric
+    $previous = $estimate.Sample
+    if ($previous) {
+        if ($Measurement.Epoch -ne $previous.Epoch -or $Measurement.Time -lt $previous.Time -or
+            $Measurement.Time - $previous.Time -gt 5.0 -or
+            $Measurement.Bytes -lt $previous.Bytes -or $Measurement.Flow -lt $previous.Flow -or
+            ($captured -and ($Measurement.SinkBytes -lt $previous.SinkBytes -or $Measurement.NetworkBytes -lt $previous.NetworkBytes))) {
+            $estimate.Interrupted = $true
+            return
+        }
+        if ($Measurement.Time -eq $previous.Time) { return }
+    }
+    $estimate.Sample = $Measurement
+    $estimate.LastSampleAt = $Now
+    if (-not $estimate.Origin) { $estimate.Origin = $Measurement; return }
+    $origin = $estimate.Origin
+    $elapsed = $Measurement.Time - $origin.Time
+    $duration = if ($estimate.WarmBlocks -gt 0) { 1.0 } else { 4.0 }
+    if ($elapsed -lt $duration) { return }
+    $estimate.Origin = $Measurement
+    $bytes = $Measurement.Bytes - $origin.Bytes
+    $network = if ($captured) { $Measurement.NetworkBytes - $origin.NetworkBytes }
+    $sink = if ($captured) { $Measurement.SinkBytes - $origin.SinkBytes }
+    $flow = $Measurement.Flow - $origin.Flow
+    $scoreBytes = if ($captured) { $network } else { $bytes }
+    if ($bytes -le 0 -or ($captured -and ($sink -lt 0.90 * $bytes -or $network -lt $sink)) -or
+        $scoreBytes -gt 1e12 * $elapsed) {
+        $estimate.Interrupted = $true
+        return
+    }
+    if ($flow -eq 0 -and $estimate.WarmBlocks -eq 0) {
+        $estimate.FocusStalled = $true
+        return
+    }
+    if ($estimate.WarmBlocks -gt 0) {
+        $rate = 8.0 * $scoreBytes / $elapsed
+        if ($Plan.CalibrationRate -gt 0) {
+            if ($estimate.CalibrationSettle) {
+                $estimate.CalibrationSettle = $false
+                return
+            }
+            $restricted = $estimate.Restricted
+            $observedFlow = $flow / $elapsed
+            if ($observedFlow - $Plan.CalibrationRate -gt $restricted.BeforeFlow - $observedFlow) { return }
+            $restricted.High = [Math]::Max($restricted.High, 8.0 * $bytes / $elapsed)
+            $restricted.FlowBytes += $flow
+            $restricted.Seconds += $elapsed
+            $restricted.Blocks++
+            if ($restricted.Blocks -lt 4) { return }
+            $Plan.CalibrationRate = 0.0
+            $estimate.WarmBlocks = 0
+            return
+        }
+        if ($estimate.WarmBlocks -eq 2) {
+            $estimate.WarmFirst = $rate
+        } else {
+            $hint = [Math]::Min($rate, $estimate.WarmFirst)
+            if ($hint -ge $estimate.StartupHint -or $Now - $estimate.HintTime -gt 90.0) {
+                $estimate.StartupHint = $hint
+                $estimate.HintTime = $Now
+            }
+        }
+        if ($estimate.WarmBlocks -eq 1 -and $Plan.Phase -eq 'EstimateObserve' -and $Plan.Count -lt $Plan.ConfiguredMaximum -and $flow -gt 0) {
+            $path = if ($Plan.EstimatePaths) { $Plan.EstimatePaths[$Plan.Focus] }
+            $drained = Get-BandwidthEstimateDrainedRate $Plan $Now @{ ScoreRate = $rate; RttMs = $RttMs }
+            $mss = if ($path.Mss -gt 0) { $path.Mss } else { 1460 }
+            $resolvable = 4 * (Get-BandwidthStreamTolerance $rate) / 8 -ge $mss
+            if ($resolvable -and $drained -lt $rate * (1 + 2.0 / $Plan.Count)) {
+                $estimate.Restricted = @{ High = 0.0; FlowBytes = 0.0; Seconds = 0.0; Blocks = 0
+                    Before = 8.0 * $bytes / $elapsed; BeforeFlow = $flow / $elapsed; Focus = $Plan.Focus }
+                $Plan.CalibrationRate = 0.5 * $flow / $elapsed
+                $estimate.CalibrationUntil = $Now + 12.0
+                $estimate.CalibrationSettle = $true
+                return
+            }
+        }
+        $estimate.WarmBlocks--
+        return
+    }
+    return @{
+        ReceiverStart = $origin.Time; Metric = $metric; ScoreRate = 8.0 * $scoreBytes / $elapsed
+        Bytes = $bytes; NetworkBytes = $network; SinkBytes = $sink; FlowBytes = $flow
+        Elapsed = $elapsed; Time = $Now; RttMs = $RttMs; Rate = 8.0 * $bytes / $elapsed
+        Flow = 8.0 * $flow / $elapsed; ScoreRecovery = 0.0
+    }
+}
+
+function Get-BandwidthEstimateRating {
+    param ($Blocks)
+
+    $result = Get-BandwidthStreamPhaseRate $Blocks
+    $result.Metric = $Blocks[0].Metric
+    $result.ScoreRate = if ($result.Metric -eq 'Payload') { $result.Rate } else { $result.NetworkRate }
+    $rtts = @($Blocks | ForEach-Object RttMs | Where-Object { $_ -gt 0 } | Sort-Object)
+    if ($rtts.Count) {
+        $result.RttMs = $rtts[[int][Math]::Floor($rtts.Count / 2)]
+        $result.HighRttMs = $rtts[-1]
+        $result.LowRttMs = $rtts[0]
+    }
+    $result.Blocks = @(foreach ($block in $Blocks) {
+        @{ ReceiverStart = $block.ReceiverStart; Elapsed = $block.Elapsed; ScoreRate = $block.ScoreRate }
+    })
+    $rates = @($Blocks | ForEach-Object ScoreRate | Sort-Object)
+    $result.Low = $rates[0]
+    $result.High = $rates[-1]
+    $result.Repeatable = $rates[-2]
+    $result.Variation = $result.High - $result.Low
+    return $result
+}
+
+function Get-BandwidthEstimateGain {
+    param ($Candidate, $Reference, [switch]$Directed)
+
+    $tolerance = Get-BandwidthStreamTolerance $Reference.ScoreRate
+    $repeatableReference = if ($Directed) { $Reference.ScoreRate } else { $Reference.Repeatable }
+    $payloadMargin = Get-BandwidthStreamTolerance $Reference.Rate
+    $sinkMargin = if ($Candidate.Metric -ne 'Payload') { Get-BandwidthStreamTolerance $Reference.SinkRate }
+    $failed = @(
+        if (-not ($Candidate.ScoreRate - $Reference.ScoreRate -gt $tolerance)) { 'Mean' }
+        if (-not ($Candidate.Repeatable -gt $repeatableReference + $tolerance)) { 'Repeatable' }
+        if (-not ($Candidate.Rate -gt $Reference.Rate + $payloadMargin)) { 'Payload' }
+        if ($null -ne $sinkMargin -and -not ($Candidate.SinkRate -gt $Reference.SinkRate + $sinkMargin)) { 'Sink' }
+    )
+    return @{
+        Passed = $failed.Count -eq 0; Failed = $failed; Directed = [bool]$Directed
+        Reference = $Reference; Candidate = $Candidate; RepeatableReference = $repeatableReference
+        Tolerance = $tolerance; Margin = $tolerance; PayloadMargin = $payloadMargin; SinkMargin = $sinkMargin
+    }
+}
+
+function Start-BandwidthEstimateShed {
+    param ($Plan, [double]$Now, $Reference, [double]$Target, [bool]$RetestSmaller = $false)
+
+    $count = $Plan.AcceptedCount - 1
+    $Plan.Estimate.Trial = @{ Kind = 'Shed'; Count = $count; Base = $Reference; Target = $Target
+        RetestSmaller = $RetestSmaller; Model = $Plan.Estimate.Model; Start = $Now; Deadline = $Now + 45.0 }
+    Set-BandwidthEstimatePhase $Plan $Now 'EstimateShed' $count
+}
+
+function Complete-BandwidthEstimateTrial {
+    param ($Plan, [double]$Now, [string]$Result, [string]$Reason, $Observed)
+
+    $estimate = $Plan.Estimate
+    $trial = $estimate.Trial
+    $estimate.Trial = $null
+    if ($Result -eq 'Rejected' -and $trial.Kind -ne 'Shed' -and $trial.Base.HighRttMs -gt 0 -and
+        $Observed.LowRttMs -gt $trial.Base.HighRttMs) {
+        $estimate.Drain = @{ Base = $trial.Base; Until = $Now + ($Now - $trial.Start) }
+    }
+    $fromCount = $Plan.AcceptedCount
+    $Plan.StreamWant = $Plan.AcceptedCount
+    if ($Result -eq 'Accepted') {
+        $estimate.Anchor = $trial.Candidate
+        $estimate.SmallerReference = if ($trial.Kind -ne 'Shed') {
+            @{ Count = $Plan.AcceptedCount; Low = $trial.Base.Low; Metric = $trial.Base.Metric }
+        }
+        if ($trial.RetestSmaller) {
+            $estimate.Yielded = $Observed
+            $estimate.History.Clear()
+            $estimate.StartupHint = 0.0
+        }
+        $estimate.MarginalRate = 0.0
+        $estimate.ShedSlope = $null
+        if ($trial.Kind -ne 'Shed') {
+            $added = $trial.Count - $Plan.AcceptedCount
+            $perFlow = $trial.Base.ScoreRate / $Plan.AcceptedCount
+            $estimate.PeakPerFlow = [Math]::Max($estimate.PeakPerFlow, $trial.Base.High / $Plan.AcceptedCount)
+            $gain = [Math]::Min($trial.Candidate.ScoreRate - $trial.Base.ScoreRate,
+                $trial.Candidate.Repeatable - $trial.Base.Repeatable)
+            $margin = Get-BandwidthStreamTolerance $trial.Base.ScoreRate
+            $estimate.MarginalRate = [Math]::Max(0.0, $gain / $added)
+            $earned = [Math]::Floor(($gain + $margin) / $perFlow)
+            $estimate.AddStep = [int][Math]::Clamp(2.0 * [Math]::Min($added, $earned), 2.0, 8.0)
+            $estimate.Refine = $trial.Count -ge $Plan.Maximum
+            $estimate.ShedTarget = 0.0
+            $estimate.ShedBlocked = $false
+        }
+        $Plan.AcceptedCount = $Plan.StreamWant = $trial.Count
+        $Plan.Backoff = 20
+        $Plan.NextTrial = $Now
+    } else {
+        $estimate.Anchor = $trial.Base
+        $estimate.AddStep = 2
+        $estimate.MarginalRate = 0.0
+        $Plan.NextTrial = $Now + $Plan.Backoff
+        $Plan.Backoff = [Math]::Min(150, 2 * $Plan.Backoff)
+        if ($Result -eq 'Rejected') {
+            $estimate.RejectedPath = $trial.Model
+            $estimate.PathShift = $null
+            if ($trial.Kind -eq 'Shed') {
+                $estimate.ShedBlocked = $true
+                $estimate.Refine = $false
+            } else {
+                $estimate.AddBlocked = $true
+                if ($trial.Count -gt $fromCount -and $Observed) {
+                    $estimate.ShedSlope = [Math]::Max(0.0, ($Observed.ScoreRate - $trial.Base.ScoreRate) / ($trial.Count - $fromCount))
+                    $estimate.TrimAfter = $Now + 60
+                }
+                $estimate.Refine = $Plan.AcceptedCount -gt $Plan.Minimum
+                if ($estimate.Refine) {
+                    $Plan.NextTrial = $Now
+                }
+                if ($Observed.High -le $trial.Base.High + (Get-BandwidthStreamTolerance $trial.Base.ScoreRate)) {
+                    $estimate.StartupHint = 0.0
+                }
+            }
+        }
+    }
+    $Plan.LastDecision = @{
+        Result = $Result; Reason = $Reason; From = $fromCount; Target = $trial.Count; Kind = $trial.Kind
+        Metric = $estimate.Metric; Baseline = $trial.Base.ScoreRate; Candidate = $trial.Candidate.ScoreRate
+        TargetRate = $trial.Target; Observed = $Observed.ScoreRate; CompareSeconds = $Now - $trial.Start
+        Model = $trial.Model
+        PredictionError = if ($Observed -and $null -ne $trial.Model.PredictedRate) { $Observed.ScoreRate - $trial.Model.PredictedRate }
+    }
+    if ($trial.GainChecks) { $Plan.LastDecision.GainChecks = $trial.GainChecks }
+    if ($Result -eq 'Accepted' -and $trial.Kind -ne 'Shed') {
+        $Plan.Phase = 'Steady'
+        $Plan.Mode = 'Adapt'
+        $Plan.VerifiedSteady = $false
+        $Plan.NetworkScored = $Observed.Metric -ne 'Payload'
+        $Plan.SteadyRate = $Observed.Rate
+        $Plan.SteadyNetworkRate = $Observed.NetworkRate
+        $estimate.Sustained = $Observed.ScoreRate
+        $estimate.Target = [Math]::Max($estimate.Target, $Observed.Repeatable)
+        $Observed.Time = $Now
+        $estimate.History.Add($Observed)
+        $estimate.Blocks.Clear()
+        $estimate.DeficitGroups = 0
+    } elseif ($trial.Kind -eq 'Shed' -and $Result -eq 'Accepted' -and $Plan.AcceptedCount -gt $Plan.Minimum) {
+        $estimate.Model = @{ Ready = $true; Count = $Plan.AcceptedCount; Recommended = $Plan.AcceptedCount - 1
+            Basis = 'TargetPreserved'; Observed = $Observed.ScoreRate; Target = $trial.Target
+            PredictedRate = $Observed.High; LowRttMs = $Observed.LowRttMs; HighRttMs = $Observed.HighRttMs }
+        Start-BandwidthEstimateShed $Plan $Now $Observed $trial.Target
+    } elseif ($trial.Kind -eq 'Shed' -and $Result -eq 'Rejected') {
+        Set-BandwidthEstimatePhase $Plan $Now 'EstimateRestore' $Plan.AcceptedCount
+    } else {
+        Set-BandwidthEstimatePhase $Plan $Now 'Steady' $Plan.AcceptedCount
+    }
+}
+
+function Update-BandwidthEstimateTrial {
+    param ($Plan, [double]$Now, $Result)
+
+    $estimate = $Plan.Estimate
+    $trial = $estimate.Trial
+    switch ($Plan.Phase) {
+        'EstimateAdd' {
+            $trial.Candidate = $result
+            $directed = $trial.Kind -in 'InitialModel', 'ModelFeedback'
+            $reference = if ($trial.Remeasured -and $trial.PreviousBase) { $trial.PreviousBase } else { $trial.Base }
+            $gain = Get-BandwidthEstimateGain $result $reference -Directed:$directed
+            if (-not $trial.GainChecks) { $trial.GainChecks = @() }
+            $trial.GainChecks += $gain
+            if ($gain.Passed -and -not $directed -and -not $trial.Remeasured -and
+                $result.Low -le $trial.Base.High + $gain.Tolerance) {
+                $trial.Remeasured = $true
+                $estimate.Blocks.Clear()
+                return
+            }
+            if ($gain.Passed) {
+                $reason = if ($directed) { 'ModelGain' } else { 'AddGain' }
+                Complete-BandwidthEstimateTrial $Plan $Now 'Accepted' $reason $result
+            } elseif ($directed -and -not $trial.Remeasured -and
+                $result.High -gt $trial.Base.ScoreRate + (Get-BandwidthStreamTolerance $trial.Base.ScoreRate)) {
+                $trial.Remeasured = $true
+                $estimate.Blocks.Clear()
+            } else {
+                Complete-BandwidthEstimateTrial $Plan $Now 'Rejected' 'AddGain' $result
+            }
+        }
+        'EstimateShed' {
+            $trial.Candidate = $result
+            $trial.GainChecks = @(@{ Reference = $trial.Base; Candidate = $result; Target = $trial.Target
+                Tolerance = Get-BandwidthStreamTolerance $trial.Target })
+            if ($result.High -ge $trial.Target - $trial.GainChecks[0].Tolerance) {
+                Complete-BandwidthEstimateTrial $Plan $Now 'Accepted' 'TargetPreserved' $result
+            } else {
+                Complete-BandwidthEstimateTrial $Plan $Now 'Rejected' 'ShedDeficit' $result
+            }
+        }
+    }
+}
+
+function Get-BandwidthEstimateDrainedRate {
+    param ($Plan, [double]$Now, $Result)
+
+    if ($Plan.Count -lt 1 -or $Plan.EstimatePaths.Count -ne $Plan.Count -or $Result.RttMs -le 0) { return }
+    $factor = [double]::PositiveInfinity
+    foreach ($path in $Plan.EstimatePaths.Values) {
+        if ($path.BaseRtt -le 0 -or $path.Rtt -lt $path.BaseRtt -or $Now - $path.Time -gt 2.5) { return }
+        $sharedDelay = [Math]::Clamp($Result.RttMs / 1000.0 - $path.BaseRtt, 0.0, $path.Rtt - $path.BaseRtt)
+        $factor = [Math]::Min($factor, $path.Rtt / ($path.Rtt - $sharedDelay))
+    }
+    return $Result.ScoreRate * $factor
+}
+
+function Update-BandwidthEstimateSteady {
+    param ($Plan, [double]$Now, $Result, [int]$ShedFlow)
+
+    $estimate = $Plan.Estimate
+    $estimate.Blocks.Clear()
+    $restoreMiss = $false
+    if ($Plan.Phase -eq 'EstimateRestore') {
+        $restoreMiss = $result.High -lt $estimate.ShedTarget - (Get-BandwidthStreamTolerance $estimate.ShedTarget)
+        $Plan.Phase = 'Steady'
+    }
+    if ($Plan.Phase -eq 'EstimateObserve') {
+        $Plan.Phase = $Plan.Mode = 'Steady'
+    }
+    $Plan.Mode = 'Steady'
+    $Plan.VerifiedSteady = $true
+    $Plan.SteadyRate = $result.Rate
+    $Plan.SteadyNetworkRate = $result.NetworkRate
+    $Plan.NetworkScored = $result.Metric -ne 'Payload'
+    $history = $estimate.History
+    while ($history.Count -and $Now - $history[0].Time -gt 120.0) { $history.RemoveAt(0) }
+    $result.Time = $Now
+    $history.Add($result)
+    $target = 0.0
+    $targetVariation = 0.0
+    foreach ($rating in $history) {
+        if ($rating.Repeatable -ge $target) {
+            $target = $rating.Repeatable
+            $targetVariation = $rating.Variation
+        }
+    }
+    $estimate.Target = $target
+    $estimate.Sustained = $result.ScoreRate
+    $tolerance = Get-BandwidthStreamTolerance $target
+    $margin = [Math]::Max($tolerance, [Math]::Max($targetVariation, $result.Variation))
+    $modelTarget = $target
+    if ($estimate.StartupHint -gt 0 -and $Now - $estimate.HintTime -le 90.0) {
+        $modelTarget = [Math]::Max($modelTarget, $estimate.StartupHint)
+    }
+    $model = Get-BandwidthEstimateHeadroom -Plan $Plan -Now $Now -Target $target -Observed $result -ShedFlow $ShedFlow
+    $targetModel = $model
+    if ($modelTarget -gt $target + $tolerance) {
+        $targetModel = Get-BandwidthEstimateHeadroom -Plan $Plan -Now $Now -Target $modelTarget -Observed $result -ShedFlow $ShedFlow
+    }
+    $rejected = $estimate.RejectedPath
+    if ($rejected -and ($estimate.AddBlocked -or $estimate.ShedBlocked)) {
+        $lossShift = $null -ne $model.LossUpper -and $null -ne $rejected.LossUpper -and
+            ($model.LossLower -gt $rejected.LossUpper -or $model.LossUpper -lt $rejected.LossLower)
+        $rttShift = $model.RecommendedCount -ne $rejected.TransportCount -and
+            $rejected.LowRttMs -gt 0 -and $result.LowRttMs -gt 0 -and
+            ($result.LowRttMs -gt $rejected.HighRttMs -or $result.HighRttMs -lt $rejected.LowRttMs)
+        $shift = if ($lossShift) {
+            if ($model.LossLower -gt $rejected.LossUpper) { 'MoreLoss' } else { 'LessLoss' }
+        } elseif ($rttShift) {
+            if ($result.LowRttMs -gt $rejected.HighRttMs) { 'LongerRtt' } else { 'ShorterRtt' }
+        }
+        if ($shift -and $shift -eq $estimate.PathShift) {
+            $estimate.RejectedPath = $null
+            $estimate.AddBlocked = $estimate.ShedBlocked = $false
+        }
+        $estimate.PathShift = $shift
+    }
+    $yielded = $estimate.Yielded
+    $deferAdd = $yielded -and $Plan.BudgetInUse -and $yielded.Metric -ceq $result.Metric -and
+        $result.Low -le $yielded.High + $tolerance -and $result.High -ge $yielded.Low - $tolerance
+    if ($yielded -and -not $deferAdd) {
+        $estimate.Yielded = $null
+        $estimate.AddBlocked = $false
+        $estimate.AddStep = 2
+    }
+    $anchor = $estimate.Anchor
+    $wake = $restoreMiss -or ($anchor -and $anchor.Metric -ceq $result.Metric -and
+        ($result.Low -gt $anchor.High + $margin -or $result.High -lt $anchor.Low - $margin))
+    if ($wake) {
+        $estimate.RiseReference = if ($anchor -and $result.Low -gt $anchor.High + $margin) { $anchor.High + $margin }
+        $estimate.InitialModelUsed = $true
+        $estimate.AddStep = 2
+        $estimate.MarginalRate = 0.0
+        $estimate.AddBlocked = $estimate.ShedBlocked = $false
+        $estimate.Refine = $false
+        $estimate.ShedSlope = $null
+        $estimate.ShedTarget = 0.0
+        $estimate.PeakPerFlow = 0.0
+        $history.Clear()
+        $history.Add($result)
+        $estimate.Target = $target = $result.Repeatable
+        $estimate.StartupHint = 0.0
+        $Plan.NextTrial = $Now
+        $Plan.Backoff = 20
+    }
+    if ($wake -or -not $anchor) { $estimate.Anchor = $result }
+    if ($restoreMiss) {
+        Set-BandwidthEstimatePhase $Plan $Now 'EstimateObserve' $Plan.AcceptedCount
+        return
+    }
+    $tolerance = Get-BandwidthStreamTolerance $result.ScoreRate
+    $restricted = $estimate.Restricted
+    if ($restricted.Blocks -eq 4 -and $restricted.Focus -eq $Plan.Focus -and $result.Rate -gt 0) {
+        $released = $result.Flow - 8.0 * $restricted.FlowBytes / $restricted.Seconds
+        $lowPayload = [Math]::Min($restricted.Before, $result.Low * $result.Rate / $result.ScoreRate)
+        $unfilled = [Math]::Min($released, $lowPayload - $restricted.High)
+        if ($released -gt $tolerance -and $unfilled -gt $tolerance) {
+            $estimate.MarginalRate = ($result.ScoreRate / $Plan.Count) * ($unfilled / $released)
+        }
+    }
+    $estimate.Restricted = $null
+    $deficit = $modelTarget - $result.ScoreRate -gt (Get-BandwidthStreamTolerance $modelTarget)
+    $estimate.DeficitGroups = if ($deficit) { $estimate.DeficitGroups + 1 } else { 0 }
+    $directed = $targetModel.Ready -and $targetModel.RecommendedCount -gt $Plan.Count -and
+        ($estimate.DeficitGroups -ge 2 -or ($wake -and $deficit))
+    $perFlow = $result.ScoreRate / $Plan.Count
+    $slope = [double]$estimate.MarginalRate
+    $basis = if ($slope -gt 0) { 'ObservedMarginalGain' } else { 'AtTarget' }
+    if ($directed -or (-not $estimate.InitialModelUsed -and $targetModel.Ready -and $targetModel.RecommendedCount -gt $Plan.Count)) {
+        $basis = 'TransportDeficit'
+        $slope = $targetModel.WeakestFlowRate * $result.ScoreRate / $result.Rate
+    } elseif ($slope -le 0 -and $targetModel.Ready -and $targetModel.Lost -gt 0 -and $targetModel.TcpLoss) {
+        $basis = 'LossLimitedFlow'
+        $slope = [Math]::Min($perFlow, $targetModel.WeakestFlowRate * $result.ScoreRate / $result.Rate)
+    } elseif ($slope -le 0 -and $deficit -and ($modelTarget -gt $result.High + $tolerance) -and
+        (-not $targetModel.Ready -and ($wake -or $estimate.DeficitGroups -ge 2 -or $estimate.StartupHint -ge $modelTarget))) {
+        $basis = 'PriorDelivery'
+        $slope = [Math]::Min($perFlow, ($modelTarget - $result.ScoreRate) / 2.0)
+    } elseif ($restricted -and $slope -gt 0) { $basis = 'FlowPickup' }
+
+    $queueReference = $estimate.QueueReference
+    if ($queueReference -and ($Now - $queueReference.Time -gt 120 -or $queueReference.Streams -ne $Plan.Count -or
+        $queueReference.Metric -cne $result.Metric)) { $queueReference = $estimate.QueueReference = $null }
+    $queued = $queueReference -and $result.RttMs -gt $queueReference.RttMs -and
+        $result.ScoreRate -lt $queueReference.ScoreRate - $tolerance -and
+        $result.ScoreRate + $tolerance -ge $queueReference.ScoreRate * $queueReference.RttMs / $result.RttMs
+    if ($result.RttMs -gt 0 -and (-not $queueReference -or ($result.ScoreRate -ge $queueReference.ScoreRate - $tolerance -and
+        $result.RttMs -le $queueReference.RttMs))) { $estimate.QueueReference = $result }
+    if ($estimate.Drain) {
+        $before = $estimate.Drain.Base
+        if ($Now -ge $estimate.Drain.Until -or $result.Metric -cne $before.Metric -or
+            $result.LowRttMs -le $before.HighRttMs -or $result.ScoreRate -ge $before.ScoreRate - $tolerance) {
+            $estimate.Drain = $null
+        } else { $queued = $true }
+    }
+    if ($queued) { $basis = 'QueueDelay'; $slope = 0.0 }
+    $drainedRate = Get-BandwidthEstimateDrainedRate $Plan $Now $result
+    if ($slope -gt 0 -and $drainedRate -gt $result.ScoreRate + $tolerance -and
+        $drainedRate -ge [Math]::Max($modelTarget, $result.ScoreRate + $estimate.AddStep * $slope)) {
+        $basis = 'QueueDelay'
+        $slope = 0.0
+        $estimate.MarginalRate = 0.0
+    }
+    $survivors = if ($model.Ready -and $result.Rate -gt 0 -and $drainedRate -gt $result.ScoreRate + $tolerance) {
+        $model.Capacity * $drainedRate / $result.Rate
+    }
+    $queueShed = $Plan.Count -gt 2 * $Plan.Minimum -and $survivors -ge $target - $tolerance -and $survivors -gt 0
+    $estimate.Model = @{
+        Count = $Plan.Count; Observed = $result.ScoreRate; Target = $target; StartupHint = $estimate.StartupHint
+        ModelTarget = $modelTarget; Ready = $true; Recommended = $Plan.Count
+        TransportCount = $targetModel.RecommendedCount; TransportReason = $targetModel.Reason; CanShed = $model.CanShed
+        DeficitGroups = $estimate.DeficitGroups; Basis = $basis; PredictedRate = $result.ScoreRate
+        SurvivingRateAfterDrain = $survivors; LossLower = $model.LossLower; LossUpper = $model.LossUpper
+        LowRttMs = $result.LowRttMs; HighRttMs = $result.HighRttMs
+        RttMs = $result.RttMs; ReferenceRttMs = $queueReference.RttMs; DrainedRate = $drainedRate
+    }
+    if ($targetModel.Ready -and $targetModel.RecommendedCount -le $Plan.Count) { $estimate.InitialModelUsed = $true }
+    if (-not $wake -and $null -ne $estimate.RiseReference) {
+        $previousRate = $estimate.RiseReference
+        $estimate.RiseReference = $null
+        if (-not $queued -and $slope -le 0 -and $result.Low -gt $previousRate -and
+            $Plan.Count -lt $Plan.ConfiguredMaximum -and $Plan.Count -ge 2) {
+            Set-BandwidthEstimatePhase $Plan $Now 'EstimateObserve' $Plan.Count
+            return
+        }
+    }
+    if ($Now -lt $Plan.NextTrial) { return }
+    $phase = $null
+    $firstModel = -not $estimate.InitialModelUsed -and $Plan.Count -eq $Plan.Minimum -and $targetModel.Ready
+    $configured = $Plan.ConfiguredMaximum ?? $Plan.Maximum
+    $smaller = $estimate.SmallerReference
+    $perFlow = [Math]::Max($estimate.PeakPerFlow, $result.High / $Plan.Count)
+    $plateau = $null -ne $estimate.ShedSlope -and $estimate.ShedSlope -le $tolerance -and
+        $Plan.Count -gt 2 * $Plan.Minimum -and $Now -ge $estimate.TrimAfter
+    $canRefine = $estimate.Refine -and (($Plan.Count - 1) * $perFlow -ge $target - $tolerance -or $plateau)
+    $retestSmaller = $Plan.PeerWaiting -and $Plan.Count -gt 2 -and $smaller -and
+        $smaller.Count -lt $Plan.Count -and $smaller.Metric -ceq $result.Metric -and
+        $result.High + (Get-BandwidthStreamTolerance $smaller.Low) -lt $smaller.Low
+    $Plan.StreamWant = $Plan.Count
+    if ($retestSmaller) {
+        $phase = 'EstimateShed'
+        $kind = 'Shed'
+        $count = $Plan.Count - 1
+        $target = $result.Repeatable
+    } elseif ((-not $queued -or $queueShed) -and -not $wake -and -not $estimate.ShedBlocked -and -not $deficit -and $Plan.Count -gt $Plan.Minimum -and
+        $result.Repeatable -ge $target - $tolerance -and ($canRefine -or (($model.CanShed -or $queueShed) -and ($slope -le 0 -or $Plan.Count -ge $configured)))) {
+        $phase = 'EstimateShed'
+        $kind = 'Shed'
+        $count = $Plan.Count - 1
+    } elseif (-not $deferAdd -and -not $estimate.AddBlocked -and $Plan.Count -lt $configured -and $slope -gt 0) {
+        $kind = 'Add'
+        $step = $estimate.AddStep
+        if ($basis -eq 'TransportDeficit') {
+            $kind = if ($firstModel) { 'InitialModel' } else { 'ModelFeedback' }
+            $step = [Math]::Min($(if ($firstModel) { 8 } else { $step }), [Math]::Max(2, $targetModel.RecommendedCount - $Plan.Count))
+        }
+        $count = [Math]::Min([long]$configured, [long]$Plan.Count + $step)
+        $gain = ($count - $Plan.Count) * $slope
+        if ($basis -in 'TransportDeficit','PriorDelivery') { $gain = [Math]::Min($gain, $modelTarget - $result.ScoreRate) }
+        if ($gain -le $tolerance) { return }
+        $estimate.Model.Recommended = $Plan.StreamWant = $count
+        $estimate.Model.PredictedRate = $result.ScoreRate + $gain
+        $count = [Math]::Min($count, $Plan.Maximum)
+        if ($count -le $Plan.Count) { return }
+        $phase = 'EstimateAdd'
+        $estimate.Model.PredictedRate = $result.ScoreRate + $gain * ($count - $Plan.Count) / ($Plan.StreamWant - $Plan.Count)
+    }
+    if ($firstModel) { $estimate.InitialModelUsed = $true }
+    if ($phase) {
+        $estimate.Model.Recommended = $count
+        if ($kind -eq 'Shed') {
+            $estimate.ShedTarget = if ($retestSmaller) { $target } else { [Math]::Max($estimate.ShedTarget, $target) }
+            $target = $estimate.ShedTarget
+            $estimate.Model.Basis = if ($retestSmaller) { 'MeasuredSmallerCount' } elseif ($plateau) { 'MeasuredPlateau' } elseif ($canRefine) { 'MeasuredPerFlowRate' } elseif ($queueShed -and -not $model.CanShed) { 'SurvivingWindowsAfterDrain' } else { 'SurvivingWindows' }
+            $estimate.Model.PredictedRate = if ($plateau) { $result.ScoreRate - $estimate.ShedSlope } else { [Math]::Min($result.ScoreRate, $target) }
+            Start-BandwidthEstimateShed $Plan $Now $result $target $retestSmaller
+            return
+        }
+        $estimate.InitialModelUsed = $true
+        $estimate.Trial = @{ Kind = $kind; Count = $count; Base = $result; Target = $target
+            Model = $estimate.Model; Start = $Now; Deadline = $Now + 45.0 }
+        if ($kind -eq 'Add' -and $history.Count -ge 2) {
+            $previous = $history[$history.Count - 2]
+            if ($previous.Streams -eq $Plan.AcceptedCount -and $previous.Metric -ceq $result.Metric) {
+                $estimate.Trial.PreviousBase = $previous
+            }
+        }
+        Set-BandwidthEstimatePhase $Plan $Now $phase $count
+    }
+}
+
+function Update-BandwidthEstimatePlan {
+    param ($Plan, [double]$Now, $Measurement, $RttMs, [bool]$Ready = $true, [int[]]$FlowIds = @(),
+        $ProbeReport)
+
+    if ($Plan.Fixed) { return $Plan.Count }
+    if (-not $Plan.Estimate) {
+        $Plan.Estimate = @{
+            Blocks = [System.Collections.Generic.List[object]]::new()
+            History = [System.Collections.Generic.List[object]]::new()
+            MarginalRate = 0.0; StartupHint = 0.0; AddStep = 2
+            ShedTarget = 0.0; PeakPerFlow = 0.0
+        }
+        Set-BandwidthEstimatePhase $Plan $Now 'EstimateObserve' $Plan.AcceptedCount
+    }
+    $estimate = $Plan.Estimate
+    Update-BandwidthEstimateLoss -Plan $Plan -Now $Now -ProbeReport $ProbeReport
+    if ($Plan.CalibrationRate -gt 0 -and $Now -ge $estimate.CalibrationUntil) {
+        $Plan.CalibrationRate = 0.0
+        $estimate.WarmBlocks = 0
+        $estimate.Sample = $estimate.Origin = $null
+    }
+    $trial = $estimate.Trial
+    $estimate.Interrupted = $estimate.FocusStalled = $false
+    $block = $null
+    if ($Plan.Focus -notin $FlowIds -and $FlowIds.Count) {
+        $estimate.Interrupted = $Plan.Ready
+        $Plan.Focus = $FlowIds[0]
+    }
+
+    $healthy = $Ready -and $FlowIds.Count -eq $Plan.Count -and $Plan.Focus -in $FlowIds
+    if (-not $healthy) {
+        if ($Plan.Ready -and -not $Ready) { $estimate.Interrupted = $true }
+        $estimate.Sample = $estimate.Origin = $null
+        $estimate.Blocks.Clear()
+    } elseif (-not $estimate.Interrupted) {
+        if (-not $Plan.Ready) {
+            $Plan.Ready = $true
+            $Plan.MeasureAfter = [Math]::Max($Plan.MeasureAfter, $Now + 2.0)
+        }
+        if ($Now -ge $Plan.MeasureAfter) {
+            $block = Get-BandwidthEstimateBlock $Plan $Now $Measurement $RttMs
+            if ($Now - $estimate.LastSampleAt -gt 5.0 -and ($estimate.Sample -or $Plan.VerifiedSteady)) {
+                $estimate.Interrupted = $true
+            }
+        }
+    }
+    if ($estimate.FocusStalled -and $FlowIds.Count -gt 1) {
+        $next = ([array]::IndexOf($FlowIds, $Plan.Focus) + 1) % $FlowIds.Count
+        $Plan.Focus = $FlowIds[$next]
+        Set-BandwidthEstimatePhase $Plan $Now $Plan.Phase $Plan.Count
+        return $Plan.Count
+    }
+    $abandon = $estimate.Interrupted -or ($trial -and $Now -ge $trial.Deadline)
+    if ($abandon -or (-not $healthy -and $Now - $estimate.LastSampleAt -gt 5.0)) {
+        $Plan.VerifiedSteady = $false
+        $estimate.History.Clear()
+        $Plan.CalibrationRate = 0.0
+        $estimate.Restricted = $null
+        $estimate.MarginalRate = 0.0
+        $estimate.RiseReference = $estimate.QueueReference = $estimate.Drain = $null
+        $estimate.StartupHint = 0.0
+        $estimate.Target = $estimate.Sustained = $null
+        $estimate.AddStep = 2
+        $estimate.ShedTarget = 0.0
+        $estimate.PeakPerFlow = 0.0
+        $estimate.Model = @{ Count = $Plan.AcceptedCount; Ready = $false; Reason = 'ReceiverTelemetryUnavailable' }
+        if ($abandon) {
+            $estimate.Metric = $null
+            if ($trial) {
+                Complete-BandwidthEstimateTrial $Plan $Now 'Inconclusive' 'Telemetry' $null
+            } elseif ($Plan.Phase -eq 'EstimateObserve') {
+                Set-BandwidthEstimatePhase $Plan $Now 'EstimateObserve' $Plan.AcceptedCount
+            } else {
+                Set-BandwidthEstimatePhase $Plan $Now 'Steady' $Plan.AcceptedCount
+            }
+            $estimate.Anchor = $null
+        }
+        return $Plan.Count
+    }
+    if (-not $block) { return $Plan.Count }
+    $Plan.LastWindow = $block
+    $estimate.Blocks.Add($block)
+    if ($estimate.Blocks.Count -lt 3) {
+        if ($Plan.Phase -ne 'EstimateShed' -or $block.ScoreRate -lt $trial.Target - (Get-BandwidthStreamTolerance $trial.Target)) {
+            return $Plan.Count
+        }
+    }
+    $result = Get-BandwidthEstimateRating $estimate.Blocks
+    $result.Streams = $Plan.Count
+    if ($trial) {
+        Update-BandwidthEstimateTrial $Plan $Now $result
+    } else {
+        Update-BandwidthEstimateSteady $Plan $Now $result $FlowIds[-1]
+    }
+    return $Plan.Count
+}
+
+function Test-BandwidthStreamCaptureChurn {
+    param ($Plan, [double]$Now)
+
+    $changes = $Plan.CaptureChanges
+    while ($changes.Count -and $Now - $changes.Peek() -gt 60) { [void]$changes.Dequeue() }
+    $changes.Enqueue($Now)
+    return $changes.Count -ge 4
+}
+
+function Update-BandwidthStreamPlan {
+    param ($Plan, [double]$Now, $Measurement, $RttMs, [bool]$Ready = $true, [int[]]$FlowIds = @(),
+        $ProbeReport)
+
+    if ($Plan.Fixed) { return $Plan.Count }
+    if ($Plan.CaptureFallback) { return Update-BandwidthEstimatePlan @PSBoundParameters }
+
+    if ($Measurement -and $Ready -and $Plan.Ready -and $Measurement.Mark -eq $Plan.Mark -and
+        $Measurement.Focus -eq $Plan.Focus -and $Measurement.Streams -eq $Plan.Count -and $Measurement.Flow -gt 0) {
+        $metric = $Measurement.NetworkMetric
+        if ($metric -cne $Plan.ReportedMetric) {
+            $Plan.CaptureFallback = Test-BandwidthStreamCaptureChurn $Plan $Now
+            $Plan.ReportedMetric = $metric
+        }
+        if ($metric) {
+            $Plan.PayloadOnlySince = $null
+        } elseif ($null -eq $Plan.PayloadOnlySince -or $Measurement.Time -lt $Plan.PayloadOnlySince) {
+            $Plan.PayloadOnlySince = $Measurement.Time
+        } elseif ($Measurement.Time - $Plan.PayloadOnlySince -ge 1.25) {
+            $Plan.CaptureFallback = $true
+        }
+        if ($Plan.CaptureFallback -and $Plan.Estimate.Metric -ne 'Payload') {
+
+            $Plan.Estimate = $null
+            $Plan.Count = $Plan.AcceptedCount
+            $Plan.VerifiedSteady = $false
+            $Plan.ScoreMetric = 'Payload'
+            $Plan.NetworkScored = $false
+            $Plan.SteadyRate = $Plan.SteadyNetworkRate = 0.0
+            $Plan.Backoff = 20
+            $Plan.NextTrial = 0.0
+        }
+    }
+    return Update-BandwidthEstimatePlan @PSBoundParameters
+}
+
+function ConvertTo-BandwidthTestSeriesName {
+
+    param ([string]$Name)
+
+    return ($Name -replace '[,\r\n]', '_').Replace(']]>', ']]_')
+}
+
+function New-BandwidthTestPlotStore {
+    param ([double]$Interval, [string]$Path)
+
+    @{ Interval = $Interval; Path = $Path; Series = [ordered]@{}; Layers = @{} }
+}
+
+function New-BandwidthTestRecordings {
+    param ([string]$Directory, [string]$Prefix, [string[]]$Suffixes, [DateTimeOffset]$Start)
+
+    $engine = Initialize-BandwidthTestEngine
+    while ($true) {
+        $stamp = $Start.UtcDateTime.ToString("yyyyMMdd'T'HHmmss.fff'Z'", $script:BandwidthTestInvariant)
+        $files = @{}
+        try {
+            foreach ($suffix in $Suffixes) {
+                $path = Join-Path $Directory "$Prefix-$stamp-$suffix"
+                if ([IO.File]::Exists($path)) { break }
+                $lock = $engine.OutputFile::Open("$path.lock", $true, $true, $true)
+                if (!$lock) { break }
+                $files[$suffix] = @{ Path = $path; Lock = $lock }
+                if ([IO.File]::Exists($path)) {
+                    $lock.Dispose()
+                    $files.Remove($suffix)
+                    break
+                }
+            }
+            if ($files.Count -eq $Suffixes.Count) { return $files }
+        } finally {
+            if ($files.Count -ne $Suffixes.Count) {
+                foreach ($file in $files.Values) { $file.Lock.Dispose() }
+            }
+        }
+        $Start = $Start.AddMilliseconds(1)
+    }
+}
+
+function Open-BandwidthTestPlot {
+    param ([double]$Interval, [string]$Path, [double]$Start = [double]::PositiveInfinity)
+
+    $store = New-BandwidthTestPlotStore $Interval $Path
+    try {
+
+        $engine = Initialize-BandwidthTestEngine
+        $store.Lock = $engine.OutputFile::Open("$Path.lock", $true, $true)
+    } catch [System.IO.IOException] {
+        throw "$Path is already in use or its lock could not be opened. Choose another -OutputPrefix or -OutputPath. $($_.Exception.Message)"
+    }
+    try {
+        Import-BandwidthTestPlot $store
+        if ([double]::IsNaN($store.Interval)) { $store.Interval = 1.0 }
+        foreach ($series in $store.Series.Values) {
+            $streamCounts = $series.StreamCounts
+            if ($series.LastTime -gt $Start -or ($streamCounts.Count -and $streamCounts[-1].End -gt $Start)) {
+                throw "$Path contains measurements dated after the start of this run. Choose another -OutputPrefix or -OutputPath."
+            }
+        }
+        return $store
+    } catch {
+        $store.Lock.Dispose()
+        throw
+    }
+}
+
+function Import-BandwidthTestPlot {
+
+    param ($Store)
+
+    $engine = Initialize-BandwidthTestEngine
+    $file = $engine.OutputFile::Open($Store.Path, $false, $false)
+    if (!$file) { return }
+    try {
+        $columns = 'entity,time,' + ($script:BandwidthTestPlotColumns -join ',')
+        $history = $engine.PlotSeries::ReadHistory($file, $columns, $Store.Interval)
+    } catch {
+        throw "Can't read the data in $($Store.Path): $($_.Exception.GetBaseException().Message)"
+    } finally {
+        $file.Dispose()
+    }
+    $loaded = $history.Series.Values
+    $Store.Interval = $history.Interval
+    foreach ($series in $loaded) {
+        $Store.Series[$series.Name] = $series
+        if ($series.HasData(18) -or $series.HasData(21)) { $Store.Goodput = $true }
+    }
+    $Store.Layers = ConvertFrom-Json -AsHashtable -InputObject $history.Layers -ErrorAction Stop
+    foreach ($series in $loaded) {
+        $layers = $Store.Layers[$series.Name]
+        if (-not $layers) { continue }
+        $changes = [Collections.Generic.List[object]]::new()
+        if ($layers.Changes) {
+            $changes.AddRange([object[]]$layers.Changes)
+        } elseif ($layers.In -or $layers.Out) {
+            $changes.Add(@{ Time = $series.FirstTime; In = $layers.In; Out = $layers.Out })
+        }
+        $layers.Changes = $changes
+    }
+    $spans = ConvertFrom-Json -AsHashtable -InputObject $history.Streams -ErrorAction Stop
+    foreach ($name in $spans.Keys) {
+        foreach ($span in $spans[$name]) {
+            $Store.Series[$name].RecordStreams($span.Start, $span.End, $span['Count'], $span.State)
+        }
+    }
+}
+
+function Get-BandwidthTestPlotSeries {
+    param ($Store, [string]$Entity)
+    $name = ConvertTo-BandwidthTestSeriesName $Entity
+    $series = $Store.Series[$name]
+    if (-not $series) {
+        $seriesType = $script:BandwidthTestEngine.PlotSeries
+        $series = $seriesType::new($name)
+        $Store.Series[$name] = $series
+    }
+    return $series
+}
+
+function Add-BandwidthTestPlotRow {
+    param ($Store, $Row)
+
+    $series = Get-BandwidthTestPlotSeries $Store $Row.Entity
+    $values = [double[]]::new($script:BandwidthTestPlotColumns.Count)
+    for ($i = 0; $i -lt $values.Length; $i++) {
+        $value = $Row.($script:BandwidthTestPlotColumns[$i])
+        $values[$i] = if ($null -eq $value) { [double]::NaN } else { [double]$value }
+    }
+    $time = [double]$Row.Time
+    if ($time -le $series.LastTime -and $null -ne $Row.SampleStart) {
+        $time = [double]$Row.SampleStart
+    }
+    if (-not $series.Add($time, $values)) {
+        throw "Can't append a measurement at $time to $($Store.Path) because it overlaps existing data. Choose another -OutputPrefix."
+    }
+    if ($Row.InLayer -or $Row.OutLayer) {
+        $layers = $Store.Layers[$series.Name]
+        if (-not $layers) {
+            $layers = @{ Changes = [Collections.Generic.List[object]]::new() }
+            $Store.Layers[$series.Name] = $layers
+        }
+        $previous = $layers.Changes[-1]
+        if (-not $previous -or $previous.In -cne $Row.InLayer -or $previous.Out -cne $Row.OutLayer) {
+            $layers.Changes.Add(@{ Time = $time; In = $Row.InLayer; Out = $Row.OutLayer })
+            $layers.In = Merge-BandwidthTestLayer $layers.In $Row.InLayer
+            $layers.Out = Merge-BandwidthTestLayer $layers.Out $Row.OutLayer
+        }
+    }
+}
+
+function Get-BandwidthTestNiceStep {
+    param ([double]$Raw)
+
+    if (-not ($Raw -gt 0)) {
+        return 1.0
+    }
+    $base = [Math]::Pow(10, [Math]::Floor([Math]::Log10($Raw)))
+    $fraction = $Raw / $base
+    $nice = if ($fraction -le 1) { 1 } elseif ($fraction -le 2) { 2 } elseif ($fraction -le 5) { 5 } else { 10 }
+    return $nice * $base
+}
+
+function Get-BandwidthTestTimeStep {
+    param ([double]$Span, [int]$MaxTicks = 8)
+
+    foreach ($step in 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800) {
+        if ($Span / $step -le $MaxTicks) {
+            return [double]$step
+        }
+    }
+    return 604800.0 * [Math]::Ceiling($Span / 604800 / $MaxTicks)
+}
+
+function ConvertTo-BandwidthTestLocalTime {
+    param ([double]$UnixSeconds)
+
+    return [DateTimeOffset]::FromUnixTimeMilliseconds([long][Math]::Round($UnixSeconds * 1000)).ToLocalTime()
+}
+
+function Format-BandwidthTestSvgNumber {
+    param ([double]$Value)
+
+    return $Value.ToString('0.#', $script:BandwidthTestInvariant)
+}
+
+function Format-BandwidthTestLayerLabel {
+    param ($Layers)
+
+    $names = foreach ($value in $Layers.In, $Layers.Out) {
+        switch ($value) {
+            'Link' { 'Link-layer capture' }
+            'IP' { 'IP-layer capture' }
+            default { [string]$value }
+        }
+    }
+    if ($names[0] -and $names[0] -ceq $names[1]) { return $names[0] }
+    $labels = @(
+        if ($names[0]) { "Inbound: $($names[0])" }
+        if ($names[1]) { "Outbound: $($names[1])" }
+    )
+    return $labels -join ' · '
+}
+
+function Add-BandwidthTestSvgPanel {
+
+    param (
+        [System.Text.StringBuilder]$Builder,
+        $Series,
+        [string]$Title,
+        [ValidateSet('Rate', 'Goodput', 'Loss', 'Timing')]
+        [string]$Kind,
+        [double]$Top,
+        [double]$Height,
+        [double]$Left,
+        [double]$Width,
+        [double]$T0,
+        [double]$T1,
+        [double]$Interval,
+        $Layers
+    )
+
+    $inv = $script:BandwidthTestInvariant
+    $directions = @(switch ($Kind) {
+            'Timing' {
+                if ($Series.HasData(13)) {
+                    @{ Name = 'RTT'; Column = @(12, 13, 14); Color = 'var(--rtt)' }
+                }
+                if ($Series.HasData(15)) {
+                    @{ Name = 'Inbound jitter'; Column = @(15, 15, 15); Color = 'var(--in-jitter)'; Secondary = $Series.HasData(13) }
+                }
+                if ($Series.HasData(16)) {
+                    @{ Name = 'Outbound jitter'; Column = @(16, 16, 16); Color = 'var(--out-jitter)'; Secondary = $Series.HasData(13) }
+                }
+            }
+            'Goodput' {
+                if ($Series.HasData(18)) {
+                    @{ Name = 'in'; Column = @(17, 18, 19); Color = 'var(--in)' }
+                }
+                if ($Series.HasData(21)) {
+                    @{ Name = 'out'; Column = @(20, 21, 22); Color = 'var(--out)' }
+                }
+            }
+            default {
+                $first = if ($Kind -eq 'Rate') { 0 } else { 6 }
+                @{ Name = 'in'; Column = @($first, ($first + 1), ($first + 2)); Color = 'var(--in)' }
+                @{ Name = 'out'; Column = @(($first + 3), ($first + 4), ($first + 5)); Color = 'var(--out)' }
+            }
+        })
+    $columns = [int][Math]::Max(1, [Math]::Floor($Width))
+    $maxValue = 0.0
+    $secondaryPeak = 0.0
+    foreach ($direction in $directions) {
+        $direction.PeakRow = $Series.FindExceptionalPeak($direction.Column[2])
+        $direction.Segments = $Series.Reduce($direction.Column[0], $direction.Column[1], $direction.Column[2], $Interval * 1.5, $T0, $T1, $columns)
+        foreach ($segment in $direction.Segments) {
+            foreach ($value in $segment.Hi) {
+                if ($direction.Secondary) {
+                    $secondaryPeak = [Math]::Max($secondaryPeak, $value)
+                } else {
+                    $maxValue = [Math]::Max($maxValue, $value)
+                }
+            }
+        }
+    }
+    $logLoss = $Kind -eq 'Loss' -and $maxValue -gt 1.0
+    if ($Kind -eq 'Loss') {
+        $yMax = if ($maxValue -gt 0) { [Math]::Min(100.0, 1.1 * $maxValue) } else { 0.01 }
+        if ($logLoss) {
+
+            $lossKnee = 0.0001
+            $logMax = [Math]::Log10(1.0 + $yMax / $lossKnee)
+            $candidates = 0.001, 0.01, 0.1, 1.0, 10.0, 30.0
+        } else {
+            $step = Get-BandwidthTestNiceStep ($yMax / 5.0)
+            $candidates = for ($i = 1; $i * $step -lt $yMax; $i++) { $i * $step }
+        }
+        $lastPixel = 0.0
+        $ticks = @(
+            0.0
+            foreach ($candidate in $candidates) {
+                if ($candidate -ge $yMax) { break }
+                $fraction = if ($logLoss) { [Math]::Log10(1.0 + $candidate / $lossKnee) / $logMax } else { $candidate / $yMax }
+                $pixel = $fraction * $Height
+                if ($pixel - $lastPixel -ge 14 -and $Height - $pixel -ge 14) {
+                    $candidate
+                    $lastPixel = $pixel
+                }
+            }
+            $yMax
+        )
+    } else {
+        $minimumMax = if ($Kind -in 'Rate', 'Goodput') { 1000.0 } else { 0.01 }
+        $maxValue = [Math]::Max($maxValue, $minimumMax)
+        $step = Get-BandwidthTestNiceStep ($maxValue / 4)
+        $tickCount = [int][Math]::Clamp([Math]::Ceiling($maxValue / $step - 1e-9), 1.0, 8.0)
+        $yMax = $tickCount * $step
+        if (-not [double]::IsFinite($yMax)) { $yMax = $maxValue }
+        $ticks = for ($i = 0; $i -le $tickCount; $i++) { ($i / $tickCount) * $yMax }
+    }
+    $dualTiming = $directions.Secondary -contains $true
+    if ($dualTiming) {
+        $secondaryStep = Get-BandwidthTestNiceStep ([Math]::Max(0.01, $secondaryPeak) / $tickCount)
+        $secondaryMax = $secondaryStep * $tickCount
+    }
+    $span = [Math]::Max($T1 - $T0, 1e-9)
+    $xScale = $Width / $span
+    $bottom = $Top + $Height
+
+    $overlay = $Kind -eq 'Rate' -and $Series.HasStreamCounts
+    $legendRow = $overlay -or $Kind -eq 'Timing'
+    $titleY = if ($legendRow) { $Top - 32 } else { $Top - 9 }
+    [void]$Builder.Append("<g data-panel=`"$Kind`">")
+    $title = [System.Security.SecurityElement]::Escape($Title)
+    if ($logLoss) { $title += ' (log scale)' }
+    if ($Layers) {
+        $source = [Security.SecurityElement]::Escape((Format-BandwidthTestLayerLabel $Layers))
+        [void]$Builder.Append("<title>$source</title>")
+    }
+    [void]$Builder.Append("<text x=`"$(Format-BandwidthTestSvgNumber $Left)`" y=`"$(Format-BandwidthTestSvgNumber $titleY)`" font-weight=`"600`">$title</text>")
+    $legendX = if ($legendRow) { $Left } else { $Left + $Width - 420 }
+    $swatchWidth = if ($Kind -eq 'Timing') { 28 } else { 15 }
+    foreach ($direction in $directions) {
+        $label = switch ($direction.Name) { 'in' { 'Inbound' } 'out' { 'Outbound' } default { $direction.Name } }
+        if ($dualTiming) {
+            $label += if ($direction.Secondary) { ' (right)' } else { ' (left)' }
+        }
+        if ($direction.PeakRow -ge 0) {
+            $peak = $Series.Value($direction.PeakRow, $direction.Column[2])
+            $valueText = switch ($Kind) {
+                'Timing' { $peak.ToString('0.###', $inv) + ' ms' }
+                'Loss' { $peak.ToString('G3', $inv) + '%' }
+                default { Format-SnmpBitRateShort $peak }
+            }
+            $label += ", peak $valueText"
+        }
+        [void]$Builder.Append("<path d=`"M $(Format-BandwidthTestSvgNumber $legendX) $(Format-BandwidthTestSvgNumber ($Top - 14)) h $swatchWidth`" stroke=`"$($direction.Color)`" stroke-width=`"2`"/>")
+        [void]$Builder.Append("<text x=`"$(Format-BandwidthTestSvgNumber ($legendX + $swatchWidth + 4))`" y=`"$(Format-BandwidthTestSvgNumber ($Top - 9))`">$label</text>")
+        $legendX += $swatchWidth + 17 + 8 * $label.Length
+    }
+    [void]$Builder.Append("<rect x=`"$(Format-BandwidthTestSvgNumber $Left)`" y=`"$(Format-BandwidthTestSvgNumber $Top)`" width=`"$(Format-BandwidthTestSvgNumber $Width)`" height=`"$(Format-BandwidthTestSvgNumber $Height)`" fill=`"var(--panel)`" stroke=`"var(--edge)`"/>")
+
+    foreach ($value in $ticks) {
+        $fraction = if ($logLoss) { [Math]::Log10(1.0 + $value / $lossKnee) / $logMax } else { $value / $yMax }
+        $y = $bottom - $fraction * $Height
+        $label = switch ($Kind) {
+            'Rate' { Format-SnmpBitRateShort $value }
+            'Goodput' { Format-SnmpBitRateShort $value }
+            'Loss' { $value.ToString('G3', $inv) + '%' }
+            default { $value.ToString('0.###', $inv) + ' ms' }
+        }
+        [void]$Builder.Append("<line x1=`"$(Format-BandwidthTestSvgNumber $Left)`" x2=`"$(Format-BandwidthTestSvgNumber ($Left + $Width))`" y1=`"$(Format-BandwidthTestSvgNumber $y)`" y2=`"$(Format-BandwidthTestSvgNumber $y)`" stroke=`"var(--grid)`"/>")
+        [void]$Builder.Append("<text x=`"$(Format-BandwidthTestSvgNumber ($Left - 6))`" y=`"$(Format-BandwidthTestSvgNumber ($y + 4))`" text-anchor=`"end`" fill=`"var(--muted)`">$label</text>")
+        if ($dualTiming) {
+            $rightLabel = ($fraction * $secondaryMax).ToString('0.###', $inv) + ' ms'
+            [void]$Builder.Append("<text x=`"$($Left + $Width + 9)`" y=`"$(Format-BandwidthTestSvgNumber ($y + 4))`" fill=`"var(--muted)`">$rightLabel</text>")
+        }
+    }
+
+    $timeStep = Get-BandwidthTestTimeStep $span
+    $offset = (ConvertTo-BandwidthTestLocalTime $T0).Offset.TotalSeconds
+    $format = if ($span -gt 86400) { 'MM-dd HH:mm' } elseif ($timeStep -lt 60) { 'HH:mm:ss' } else { 'HH:mm' }
+    for ($tick = [Math]::Ceiling(($T0 + $offset) / $timeStep) * $timeStep - $offset; $tick -le $T1; $tick += $timeStep) {
+        $x = $Left + ($tick - $T0) * $xScale
+        $label = (ConvertTo-BandwidthTestLocalTime $tick).ToString($format, $inv)
+        [void]$Builder.Append("<line x1=`"$(Format-BandwidthTestSvgNumber $x)`" x2=`"$(Format-BandwidthTestSvgNumber $x)`" y1=`"$(Format-BandwidthTestSvgNumber $Top)`" y2=`"$(Format-BandwidthTestSvgNumber $bottom)`" stroke=`"var(--grid)`"/>")
+
+        $anchor = if ($x -gt $Left + $Width - 30) { 'end' } elseif ($x -lt $Left + 30) { 'start' } else { 'middle' }
+        [void]$Builder.Append("<text x=`"$(Format-BandwidthTestSvgNumber $x)`" y=`"$(Format-BandwidthTestSvgNumber ($bottom + 15))`" text-anchor=`"$anchor`" fill=`"var(--muted)`">$label</text>")
+    }
+
+    foreach ($direction in $directions) {
+        $axisMax = if ($direction.Secondary) { $secondaryMax } elseif ($logLoss) { $logMax } else { $yMax }
+        foreach ($segment in $direction.Segments) {
+            $count = $segment.T.Length
+
+            $times = if ($count -eq 1) { @($segment.T[0], ($segment.T[0] + $Interval)) } else { @($segment.T | ForEach-Object { $_ + $Interval / 2 }) }
+            $indexes = if ($count -eq 1) { @(0, 0) } else { 0..($count - 1) }
+            $line = [System.Text.StringBuilder]::new()
+            $upper = [System.Text.StringBuilder]::new()
+            $lower = [System.Collections.Generic.List[string]]::new()
+            $band = $false
+            for ($i = 0; $i -lt $times.Count; $i++) {
+                $row = $indexes[$i]
+                $x = Format-BandwidthTestSvgNumber ($Left + ($times[$i] - $T0) * $xScale)
+                $mid = $segment.Mid[$row]
+                $hi = $segment.Hi[$row]
+                $lo = $segment.Lo[$row]
+                if ($logLoss) {
+                    $mid = [Math]::Log10(1.0 + $mid / $lossKnee)
+                    $hi = [Math]::Log10(1.0 + $hi / $lossKnee)
+                    $lo = [Math]::Log10(1.0 + $lo / $lossKnee)
+                }
+                $yMid = Format-BandwidthTestSvgNumber ($bottom - [Math]::Min(1.0, $mid / $axisMax) * $Height)
+                $yHi = Format-BandwidthTestSvgNumber ($bottom - [Math]::Min(1.0, $hi / $axisMax) * $Height)
+                $yLo = Format-BandwidthTestSvgNumber ($bottom - [Math]::Min(1.0, $lo / $axisMax) * $Height)
+                if ($segment.Hi[$row] -ne $segment.Lo[$row]) { $band = $true }
+                [void]$line.Append("$x,$yMid ")
+                [void]$upper.Append("$x,$yHi ")
+                $lower.Add("$x,$yLo")
+            }
+            if ($band) {
+                $lower.Reverse()
+                [void]$Builder.Append("<polygon points=`"$($upper.ToString())$($lower -join ' ')`" fill=`"$($direction.Color)`" fill-opacity=`"0.18`" stroke=`"none`"/>")
+            }
+            [void]$Builder.Append("<polyline points=`"$($line.ToString().TrimEnd())`" fill=`"none`" stroke=`"$($direction.Color)`" stroke-width=`"2`" stroke-linejoin=`"round`"/>")
+        }
+    }
+    foreach ($direction in $directions) {
+        if ($direction.PeakRow -lt 0) { continue }
+        $time = $Series.Time($direction.PeakRow)
+        $peak = $Series.Value($direction.PeakRow, $direction.Column[2])
+        $fraction = if ($logLoss) { [Math]::Log10(1.0 + $peak / $lossKnee) / $logMax }
+                    elseif ($direction.Secondary) { $peak / $secondaryMax } else { $peak / $yMax }
+        $x = Format-BandwidthTestSvgNumber ($Left + ($time + $Interval / 2 - $T0) * $xScale)
+        $y = Format-BandwidthTestSvgNumber ($bottom - $fraction * $Height)
+        $when = (ConvertTo-BandwidthTestLocalTime $time).ToString('yyyy-MM-dd HH:mm:ss', $inv)
+        [void]$Builder.Append("<circle cx=`"$x`" cy=`"$y`" r=`"4`" fill=`"$($direction.Color)`" stroke=`"var(--panel)`"><title>$($direction.Name) peak, $when</title></circle>")
+    }
+    if ($Layers.Changes.Count -gt 1) {
+        for ($i = 0; $i -lt $Layers.Changes.Count; $i++) {
+            $change = $Layers.Changes[$i]
+            $position = $Left + ($change.Time - $T0) * $xScale
+            $x = Format-BandwidthTestSvgNumber $position
+            $when = (ConvertTo-BandwidthTestLocalTime $change.Time).ToString('yyyy-MM-dd HH:mm:ss', $inv)
+            $label = Format-BandwidthTestLayerLabel $change
+            $caption = [Security.SecurityElement]::Escape("$when · $label")
+            [void]$Builder.Append("<g data-source-change=`"$i`"><title>$caption</title><path d=`"M $x $(Format-BandwidthTestSvgNumber $Top) l 4 0 -4 7 -4 -7 Z`" fill=`"var(--muted)`"/><rect x=`"$(Format-BandwidthTestSvgNumber ($position - 5))`" y=`"$(Format-BandwidthTestSvgNumber $Top)`" width=`"10`" height=`"12`" fill=`"transparent`"/></g>")
+        }
+    }
+    if ($overlay) {
+        Add-BandwidthTestStreamOverlay $Builder $Series.StreamCounts $Top $Height $Left $Width $T0 $T1
+    }
+    [void]$Builder.Append('</g>')
+}
+
+function Add-BandwidthTestStreamOverlay {
+    param ($Builder, $Spans, [double]$Top, [double]$Height, [double]$Left, [double]$Width, [double]$T0, [double]$T1)
+
+    $bottom = $Top + $Height
+    $maximum = 1
+    foreach ($span in $Spans) { $maximum = [Math]::Max($maximum, $span.Count) }
+    $xScale = $Width / ($T1 - $T0)
+    $step = [int](Get-BandwidthTestNiceStep ([Math]::Max(1.0, $maximum / 5.0)))
+    $axisMax = [Math]::Ceiling($maximum / $step) * $step
+    $yScale = $Height / ($axisMax + 0.25 * $step)
+    $right = $Left + $Width
+    [void]$Builder.Append('<g aria-label="Outbound TCP stream count">')
+    [void]$Builder.Append("<text x=`"$($right - 217)`" y=`"$($Top - 9)`" text-anchor=`"end`">Outbound TCP streams</text>")
+    [void]$Builder.Append("<text x=`"$($right + 9)`" y=`"$($Top - 9)`" fill=`"var(--muted)`">Streams</text>")
+    $styles = @{
+        adapting = 'stroke="var(--adapting)" stroke-dasharray="1 4" stroke-linecap="round"'
+        steady = 'stroke="var(--steady)" stroke-dasharray="12 4"'
+    }
+    $legendX = $right - 204
+    foreach ($state in 'adapting', 'steady') {
+        [void]$Builder.Append("<path d=`"M $legendX $($Top - 13) h 28`" $($styles[$state]) stroke-width=`"2`"/>")
+        [void]$Builder.Append("<text x=`"$($legendX + 33)`" y=`"$($Top - 9)`">$state</text>")
+        $legendX += 102
+    }
+    for ($tick = 0; $tick -le $axisMax; $tick += $step) {
+        $y = $bottom - $tick * $yScale
+        [void]$Builder.Append("<path d=`"M $right $(Format-BandwidthTestSvgNumber $y) h 5`" stroke=`"var(--edge)`"/>")
+        [void]$Builder.Append("<text x=`"$($right + 9)`" y=`"$(Format-BandwidthTestSvgNumber ($y + 4))`" fill=`"var(--muted)`">$tick</text>")
+    }
+    $previous = $null
+    foreach ($span in $Spans) {
+        if ($span.Start -ge $T1) { break }
+        $x = Format-BandwidthTestSvgNumber ($Left + ($span.Start - $T0) * $xScale)
+        $end = Format-BandwidthTestSvgNumber ($Left + ([Math]::Min($span.End, $T1) - $T0) * $xScale)
+        $y = Format-BandwidthTestSvgNumber ($bottom - $span.Count * $yScale)
+        $path = "M $x $y"
+        if ($null -ne $previous -and $previous.End -eq $span.Start -and $previous.Count -ne $span.Count) {
+            $lastY = Format-BandwidthTestSvgNumber ($bottom - $previous.Count * $yScale)
+            $path = "M $x $lastY V $y"
+        }
+        [void]$Builder.Append("<path d=`"$path H $end`" fill=`"none`" $($styles[$span.State]) stroke-width=`"2`"><title>$($span.Count) streams, $($span.State)</title></path>")
+        $previous = $span
+    }
+    [void]$Builder.Append('</g>')
+}
+
+function ConvertTo-BandwidthTestSvg {
+
+    param ($Store, [string]$Title = 'Bandwidth test')
+
+    $inv = $script:BandwidthTestInvariant
+    $all = @($Store.Series.Values | Where-Object { $_.Count -gt 0 })
+    $ordered = @($all | Where-Object { $_.Name -ne $script:BandwidthTestTotalName }) + @($all | Where-Object { $_.Name -eq $script:BandwidthTestTotalName })
+    $width = 1600.0
+    $left = 80.0
+    $plotWidth = $width - $left - 80.0
+    $rateHeight = 180.0
+    $lossHeight = 180.0
+    $timingHeight = 145.0
+    $titleGap = 30.0
+    $axisGap = 30.0
+    $block = $titleGap + $rateHeight + $axisGap + $titleGap + $lossHeight + $axisGap + 10
+    $goodputBlock = $titleGap + $rateHeight + $axisGap
+    $legendHeight = 23.0
+    $timingBlock = $legendHeight + $titleGap + $timingHeight + $axisGap
+    $top = 70.0
+    $height = $top + $ordered.Count * $block
+    $panelCount = 2 * $ordered.Count
+    if ($Store.Goodput) {
+        $height += $ordered.Count * $goodputBlock
+        $panelCount += $ordered.Count
+    }
+    foreach ($series in $ordered) {
+        if ($series.HasStreamCounts) { $height += $legendHeight }
+        if ($series.HasData(13) -or $series.HasData(15) -or $series.HasData(16)) {
+            $height += $timingBlock
+            $panelCount++
+        }
+    }
+    if ($height -lt 900) {
+        $extra = (900.0 - $height) / [Math]::Max(1, $panelCount)
+        $rateHeight += $extra
+        $lossHeight += $extra
+        $timingHeight += $extra
+        $block += 2 * $extra
+        $goodputBlock += $extra
+        $timingBlock += $extra
+        $height = 900.0
+    }
+
+    $builder = [System.Text.StringBuilder]::new()
+    [void]$builder.Append('<?xml version="1.0" encoding="UTF-8"?>' + "`n")
+    [void]$builder.Append("<svg class=`"bwtest-plot`" xmlns=`"http://www.w3.org/2000/svg`" width=`"$(Format-BandwidthTestSvgNumber $width)`" height=`"$(Format-BandwidthTestSvgNumber $height)`" viewBox=`"0 0 $(Format-BandwidthTestSvgNumber $width) $(Format-BandwidthTestSvgNumber $height)`" font-family=`"system-ui, -apple-system, 'Segoe UI', sans-serif`" font-size=`"13`" fill=`"var(--ink)`">`n")
+    [void]$builder.Append(@'
+<style>
+.bwtest-plot {
+  color-scheme: light dark;
+  --canvas: #f5f7fa; --panel: #ffffff; --ink: #202c38; --muted: #485b70;
+  --edge: #91a1b1; --grid: #dbe2e9;
+  --blue: #4128db; --orange: #a24d00; --red: #d10202; --green: #008329;
+  --in: var(--blue); --out: var(--orange); --rtt: var(--blue);
+  --in-jitter: var(--green); --out-jitter: var(--red);
+  --adapting: var(--red); --steady: var(--green);
+}
+@media (prefers-color-scheme: dark) {
+  .bwtest-plot {
+    --canvas: #121820; --panel: #19222d; --ink: #e3ebf4; --muted: #acbacb;
+    --edge: #66778b; --grid: #303e4d;
+    --blue: #8070ff; --orange: #ffb34f; --red: #f14040; --green: #00ff3c;
+  }
+}
+</style>
+'@)
+    [void]$builder.Append("<rect width=`"100%`" height=`"100%`" fill=`"var(--canvas)`"/>`n")
+    [void]$builder.Append("<text x=`"$left`" y=`"28`" font-size=`"17`" font-weight=`"600`">$([System.Security.SecurityElement]::Escape($Title))</text>`n")
+
+    if ($ordered.Count -eq 0) {
+        [void]$builder.Append("<text x=`"$left`" y=`"52`" fill=`"var(--muted)`">No data yet.</text>`n")
+    } else {
+        $t0 = [double]::MaxValue
+        $t1 = [double]::MinValue
+        foreach ($series in $ordered) {
+            $t0 = [Math]::Min($t0, $series.FirstTime)
+            $t1 = [Math]::Max($t1, $series.LastTime + $Store.Interval)
+        }
+        $from = (ConvertTo-BandwidthTestLocalTime $t0).ToString('yyyy-MM-dd HH:mm:ss', $inv)
+        $to = (ConvertTo-BandwidthTestLocalTime $t1).ToString('yyyy-MM-dd HH:mm:ss zzz', $inv)
+        $subtitle = "$(Format-BandwidthTestInterval $Store.Interval) buckets, line = average, band = min to max.  $from to $to"
+        [void]$builder.Append("<text x=`"$left`" y=`"48`" fill=`"var(--muted)`">$([System.Security.SecurityElement]::Escape($subtitle))</text>`n")
+        $blockTop = $top
+        foreach ($series in $ordered) {
+            $name = if ($series.Name -eq $script:BandwidthTestTotalName) { 'All peers' } else { $series.Name }
+            if ($series.HasStreamCounts) { $blockTop += $legendHeight }
+            $layers = $Store.Layers[$series.Name]
+            Add-BandwidthTestSvgPanel -Builder $builder -Series $series -Title "$name, Throughput" -Layers $layers -Kind Rate -Top ($blockTop + $titleGap) -Height $rateHeight -Left $left -Width $plotWidth -T0 $t0 -T1 $t1 -Interval $Store.Interval
+            [void]$builder.Append("`n")
+            if ($Store.Goodput) {
+                Add-BandwidthTestSvgPanel -Builder $builder -Series $series -Title "$name, Goodput" -Kind Goodput -Top ($blockTop + $titleGap + $goodputBlock) -Height $rateHeight -Left $left -Width $plotWidth -T0 $t0 -T1 $t1 -Interval $Store.Interval
+                [void]$builder.Append("`n")
+                $blockTop += $goodputBlock
+            }
+            Add-BandwidthTestSvgPanel -Builder $builder -Series $series -Title "$name, packet loss" -Kind Loss -Top ($blockTop + $titleGap + $rateHeight + $axisGap + $titleGap) -Height $lossHeight -Left $left -Width $plotWidth -T0 $t0 -T1 $t1 -Interval $Store.Interval
+            [void]$builder.Append("`n")
+            $blockTop += $block - 10
+            $hasRtt = $series.HasData(13)
+            $hasJitter = $series.HasData(15) -or $series.HasData(16)
+            if ($hasRtt -or $hasJitter) {
+                $metric = if ($hasRtt -and $hasJitter) { 'RTT and jitter' } elseif ($hasRtt) { 'RTT' } else { 'jitter' }
+                Add-BandwidthTestSvgPanel -Builder $builder -Series $series -Title "$name, $metric" -Kind Timing -Top ($blockTop + $titleGap + $legendHeight) -Height $timingHeight -Left $left -Width $plotWidth -T0 $t0 -T1 $t1 -Interval $Store.Interval
+                [void]$builder.Append("`n")
+                $blockTop += $timingBlock
+            }
+            $blockTop += 10
+        }
+    }
+
+    $layerJson = ConvertTo-Json -InputObject $Store.Layers -Depth 5 -Compress -EscapeHandling EscapeHtml
+    [void]$builder.Append('<metadata id="bwtest-layers"><![CDATA[').Append($layerJson).AppendLine(']]></metadata>')
+    [void]$builder.Append('<metadata id="bwtest-data"><![CDATA[')
+    [void]$builder.Append("bwtest-plot v4 interval=$($Store.Interval.ToString('R', $inv))`n")
+    [void]$builder.Append('entity,time,' + ($script:BandwidthTestPlotColumns -join ',') + "`n")
+    foreach ($series in $Store.Series.Values) {
+        $series.WriteRows($builder)
+    }
+    [void]$builder.Append("]]></metadata>`n")
+    $history = [ordered]@{}
+    foreach ($series in $ordered) {
+        if ($series.HasStreamCounts) { $history[$series.Name] = $series.StreamCounts }
+    }
+    $json = ConvertTo-Json -InputObject $history -Depth 4 -Compress -EscapeHandling EscapeHtml
+    [void]$builder.Append("<metadata id=`"bwtest-streams`"><![CDATA[$json]]></metadata>`n</svg>`n")
+    return $builder.ToString()
+}
+
+function Save-BandwidthTestPlot {
+
+    param ($Store, [string]$Title)
+
+    $svg = ConvertTo-BandwidthTestSvg -Store $Store -Title $Title
+    $temp = "$($Store.Path).$([guid]::NewGuid().ToString('N')).tmp"
+    $file = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+    try {
+        try {
+            $writer = [IO.StreamWriter]::new($file, [Text.UTF8Encoding]::new($false))
+            try { $writer.Write($svg) } finally { $writer.Dispose() }
+        } finally { $file.Dispose() }
+        [System.IO.File]::Move($temp, $Store.Path, $true)
+    } finally {
+        [System.IO.File]::Delete($temp)
+    }
+}
+
+function Open-BandwidthTestCsv {
+
+    param ([string]$Path)
+
+    $engine = Initialize-BandwidthTestEngine
+    return $engine.CsvFile::new($Path, $script:BandwidthTestCsvHeader)
+}
+
+function ConvertTo-BandwidthTestCsvLine {
+    param ($Row)
+
+    $inv = $script:BandwidthTestInvariant
+    $number = {
+        param ($Value, [string]$Format)
+        if ($null -eq $Value) { '' } else { ([double]$Value).ToString($Format, $inv) }
+    }
+    $name = [string]$Row.Entity
+    if ($name -match '[",\r\n]') {
+        $name = '"' + $name.Replace('"', '""') + '"'
+    }
+    $fields = @(
+        (ConvertTo-BandwidthTestLocalTime $Row.Time).ToString('yyyy-MM-ddTHH:mm:ss.fffzzz', $inv)
+        ([double]$Row.Seconds).ToString('R', $inv)
+        $name
+    )
+    foreach ($field in 'InMin', 'InAvg', 'InMax', 'OutMin', 'OutAvg', 'OutMax') {
+        $fields += & $number $Row.$field '0'
+    }
+    foreach ($field in 'InLossMin', 'InLossAvg', 'InLossMax', 'OutLossMin', 'OutLossAvg', 'OutLossMax') {
+        $fields += & $number $Row.$field '0.####'
+    }
+    foreach ($field in 'InPackets', 'InLost', 'OutPackets', 'OutLost', 'Streams') {
+        $fields += if ($null -ne $Row.$field) { ([decimal]$Row.$field).ToString('0', $inv) } else { '' }
+    }
+    foreach ($field in 'RttMsMin', 'RttMsAvg', 'RttMsMax', 'InJitterMs', 'OutJitterMs') {
+        $fields += & $number $Row.$field '0.######'
+    }
+    $fields += [string]$Row.StreamState, [string]$Row.InLayer, [string]$Row.OutLayer
+    return $fields -join ','
+}
+
+function New-BandwidthTestView {
+
+    param ([string]$Name, [string]$Kind = 'Peer', $Peer = $null)
+
+    @{
+        Name        = $Name
+        Kind        = $Kind
+        Peer        = $Peer
+        Recent      = [System.Collections.Generic.Queue[object]]::new()
+        RecentSpan  = 0.0
+        Seconds     = 0.0
+        InBytes     = 0.0
+        OutBytes    = 0.0
+        OutKnown    = $false
+        InExpected  = [decimal]0
+        InReceived  = [decimal]0
+        OutExpected = [decimal]0
+        OutReceived = [decimal]0
+        OutLossKnown = $false
+        PeakIn1s    = 0.0
+        PeakOut1s   = 0.0
+        Streams     = 0
+        Timing      = @{}
+    }
+}
+
+function Add-BandwidthTestViewSample {
+    param ($View, $Sample, [switch]$Count)
+
+    $View.CurrentLayer = if ($Sample.InLayer -eq $Sample.OutLayer) { $Sample.InLayer }
+        elseif ($Sample.InLayer -and $Sample.OutLayer) { "in $($Sample.InLayer) / out $($Sample.OutLayer)" }
+        else { $Sample.InLayer + $Sample.OutLayer }
+    $View.Recent.Enqueue($Sample)
+    $View.RecentSpan += $Sample.Dt
+    while ($View.Recent.Count -gt 1 -and $View.RecentSpan - $View.Recent.Peek().Dt -ge 5.0) {
+        $View.RecentSpan -= $View.Recent.Dequeue().Dt
+    }
+    $View.Streams = $Sample.Streams
+    $View.StreamState = $Sample.StreamState
+    if (-not $Count) {
+        return
+    }
+    Add-BandwidthTestViewTotals $View $Sample
+}
+
+function Add-BandwidthTestViewTotals {
+    param ($View, $Sample)
+
+    $View.InLayer = Merge-BandwidthTestLayer $View.InLayer $Sample.InLayer
+    $View.OutLayer = Merge-BandwidthTestLayer $View.OutLayer $Sample.OutLayer
+    $View.Seconds += $Sample.Dt
+    Add-BandwidthTestTiming $View.Timing $Sample.Timing $Sample.Dt
+    $View.InBytes += $Sample.InBytes
+    $View.InExpected += $Sample.InExpected
+    $View.InReceived += $Sample.InReceived
+    if ($null -ne $Sample.OutBytes) {
+        $View.OutKnown = $true
+        $View.OutBytes += $Sample.OutBytes
+    }
+    if ($null -ne $Sample.OutExpected) {
+        $View.OutLossKnown = $true
+        $View.OutExpected += $Sample.OutExpected
+        $View.OutReceived += $Sample.OutReceived
+    }
+}
+
+function Get-BandwidthTestViewRates {
+
+    param ($View, [double]$Seconds = 1.0)
+
+    $items = $View.Recent.ToArray()
+    $time = 0.0
+    $in = 0.0
+    $out = 0.0
+    $outKnown = $false
+    for ($i = $items.Count - 1; $i -ge 0 -and $time -lt $Seconds - 1e-6; $i--) {
+        $time += $items[$i].Dt
+        $in += $items[$i].InBytes
+        if ($null -ne $items[$i].OutBytes) {
+            $out += $items[$i].OutBytes
+            $outKnown = $true
+        }
+    }
+    if ($time -le 0) {
+        return @{ In = 0.0; Out = 0.0 }
+    }
+    return @{ In = $in * 8.0 / $time; Out = $(if ($outKnown) { $out * 8.0 / $time } else { 0.0 }) }
+}
+
+function Get-BandwidthTestViewTiming {
+    param ($View)
+
+    $timing = @{}
+    foreach ($sample in $View.Recent) {
+        Add-BandwidthTestTiming $timing $sample.Timing $sample.Dt
+    }
+    return $timing
+}
+
+function Get-BandwidthTestViewLoss {
+
+    param ($View)
+
+    $inExpected = [decimal]0
+    $inReceived = [decimal]0
+    $outExpected = [decimal]0
+    $outReceived = [decimal]0
+    $outKnown = $false
+    foreach ($item in $View.Recent) {
+        $inExpected += $item.InExpected
+        $inReceived += $item.InReceived
+        if ($null -ne $item.OutExpected) {
+            $outKnown = $true
+            $outExpected += $item.OutExpected
+            $outReceived += $item.OutReceived
+        }
+    }
+    @{
+        In  = Get-BandwidthTestLossPercent $inExpected $inReceived
+        Out = if ($outKnown) { Get-BandwidthTestLossPercent $outExpected $outReceived } else { $null }
+    }
+}
+
+function Format-BandwidthTestLoss {
+    param ($Percent)
+
+    if ($null -eq $Percent) { return '-' }
+    if ($Percent -le 0) { return '0%' }
+    if ($Percent -lt 0.01) { return '<0.01%' }
+    if ($Percent -lt 10) { return ('{0:0.00}%' -f $Percent) }
+    return ('{0:0.#}%' -f $Percent)
+}
+
+function Get-BandwidthTestLossCode {
+    param ($Percent)
+
+    if ($null -eq $Percent) { return '2' }
+    if ($Percent -le 0) { return '32' }
+    if ($Percent -lt 1) { return '33' }
+    return '1;31'
+}
+
+function Get-BandwidthTestPeerStatus {
+    param ($View, [double]$Now)
+
+    if (-not $View.Peer) { return 'Up' }
+    if ($View.Peer.DuplicateOf) { return 'Duplicate' }
+    if ($View.Peer.Up) { return 'Up' }
+    if ($View.Peer.EverUp) { return 'Lost' }
+    return 'Connecting'
+}
+
+function Format-BandwidthTestRow {
+    param ($State, $View, [int]$Width, [int]$LabelWidth, [int]$BarWidth, $Columns, [string]$Gap, [switch]$NoColor)
+
+    if ($Width -lt 12) { return (Get-SnmpFitText -Text $View.Name -Width $Width) }
+    $escape = [char]27
+    $status = Get-BandwidthTestPeerStatus -View $View
+    $rates = Get-BandwidthTestViewRates $View
+    $loss = Get-BandwidthTestViewLoss $View
+    $label = (Format-SnmpInterfaceLabel -Name $View.Name -Width $LabelWidth).PadRight($LabelWidth)
+    $inText = ''
+    $outText = ''
+    if ($status -eq 'Up') {
+        $inText = Format-SnmpBitRateShort $rates.In
+        if ($View.Kind -ne 'Source') {
+            $outText = Format-SnmpBitRateShort $rates.Out
+        }
+    }
+    if ($BarWidth -le 0) {
+        return (Get-SnmpFitText "$label $inText $outText" ($Width - 1))
+    }
+    $bar = ' ' * $BarWidth
+    $combined = $rates.In + $rates.Out
+    if ($status -eq 'Up' -and $combined -gt 0) {
+        $inWidth = [int][Math]::Round($BarWidth * $rates.In / $combined)
+        $inGlyph, $outGlyph = if ($State.BarStyle -eq 'Ascii') { '#', ':' } else { '█', '░' }
+        $inBar = $inGlyph * $inWidth
+        $outBar = $outGlyph * ($BarWidth - $inWidth)
+        $bar = if ($NoColor) { $inBar + $outBar } else { "$escape[96m${inBar}$escape[93m${outBar}$escape[0m" }
+    }
+
+    $worst = @($loss.In, $loss.Out) | Where-Object { $null -ne $_ } | Measure-Object -Maximum
+    $bracketCode = switch ($status) {
+        'Duplicate' { '1;31' }
+        'Lost' { '1;31' }
+        'Connecting' { '2' }
+        default { if ($worst.Count -gt 0 -and $worst.Maximum -ge 1) { '1;31' } elseif ($worst.Count -gt 0 -and $worst.Maximum -gt 0) { '33' } else { '' } }
+    }
+    $open = if ($NoColor -or -not $bracketCode) { '[' } else { "$escape[0;${bracketCode}m[$escape[0m" }
+    $close = if ($NoColor -or -not $bracketCode) { ']' } else { "$escape[0;${bracketCode}m]$escape[0m" }
+    $line = "$label $($inText.PadLeft(5)) $open$bar$close $($outText.PadRight(5))"
+    if (-not $Columns.Count) {
+        return $line
+    }
+
+    if ($status -ne 'Up') {
+        $message = switch ($status) {
+            'Duplicate' { 'duplicate peer' }
+            'Lost' { 'lost ' + (Format-BandwidthAge ($State.Clock.Elapsed.TotalSeconds - $View.Peer.DownSince)) }
+            default { 'connecting' }
+        }
+        return $line + $Gap + $(if ($NoColor) { $message } else { "$escape[0;${bracketCode}m$message$escape[0m" })
+    }
+    $timing = Get-BandwidthTestViewTiming $View
+    $values = @{
+        'In loss' = Format-BandwidthTestLoss $loss.In
+        'Out loss' = Format-BandwidthTestLoss $loss.Out
+        'RTT (ms)' = if ($timing.RttCount -gt 0) { $timing.RttSumMs / $timing.RttCount }
+        'In jitter (ms)' = Get-BandwidthTestJitterAverage $timing In
+        'Out jitter (ms)' = Get-BandwidthTestJitterAverage $timing Out
+        Streams = if ($View.Streams -gt 0) { [string]$View.Streams }
+        State = [string]$View.StreamState
+    }
+    $codes = @{
+        'In loss' = Get-BandwidthTestLossCode $loss.In
+        'Out loss' = Get-BandwidthTestLossCode $loss.Out
+        State = switch ($View.StreamState) { 'adapting' { '1;33' } 'steady' { '36' } }
+    }
+    foreach ($name in $Columns.Keys) {
+        $value = $values[$name]
+        $fieldWidth = $Columns[$name]
+        $text = if ($null -eq $value) { '' } elseif ($name.EndsWith('(ms)')) {
+            $number = $value.ToString('0.###', $script:BandwidthTestInvariant)
+            if ($number.Length -gt $fieldWidth) { $value.ToString('0.0e+0', $script:BandwidthTestInvariant) } else { $number }
+        } else { [string]$value }
+        $line += $Gap
+        if ($name -ne 'State') { $text = $text.PadLeft($fieldWidth) }
+        $code = $codes[$name]
+        $line += if ($NoColor -or !$code) { $text } else { "$escape[0;${code}m$text$escape[0m" }
+    }
+    return $line
+}
+
+function Format-BandwidthTestFrame {
+
+    param ($State, [int]$Width, [int]$Height, [switch]$NoColor)
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $total = $State.Views[$script:BandwidthTestTotalName]
+    $rates = Get-BandwidthTestViewRates $total
+    $loss = Get-BandwidthTestViewLoss $total
+    $now = $State.Clock.Elapsed.TotalSeconds
+
+    $outputs = @()
+    if ($State.PlotIntervals.Count) { $outputs += 'svg ' + (($State.PlotIntervals | ForEach-Object { Format-BandwidthTestInterval $_ }) -join ',') }
+    if ($State.CsvIntervals.Count) { $outputs += 'csv ' + (($State.CsvIntervals | ForEach-Object { Format-BandwidthTestInterval $_ }) -join ',') }
+    $right1 = @()
+    if ($outputs.Count) {
+        $right1 += New-BandwidthSegment -Parts @((New-BandwidthPart ($outputs -join '  '))) -Priority 5
+        if ($State.PlotIntervals.Count) {
+            $saved = if ($null -ne $State.LastSave) { 'saved ' + (Format-BandwidthAge ($now - $State.LastSave)) + ' ago' } else { 'not saved yet' }
+            $right1 += New-BandwidthSegment -Parts @((New-BandwidthPart $saved '2')) -Priority 7
+        }
+    }
+    $right1 += New-BandwidthSegment -Parts @((New-BandwidthPart 'q quit' '2')) -Priority 8
+    $left1 = @(
+        (New-BandwidthSegment -Parts @((New-BandwidthPart 'bwtest' '1')) -Priority 0)
+        (New-BandwidthSegment -Parts @((New-BandwidthPart $State.LocalName)) -Priority 4)
+        (New-BandwidthSegment -Parts @((New-BandwidthPart $State.ModeText '36')) -Priority 1)
+        (New-BandwidthSegment -Parts @((New-BandwidthPart $State.ListenText '2')) -Priority 6)
+        (New-BandwidthSegment -Parts @((New-BandwidthPart (Format-BandwidthTestElapsed $State.Clock.Elapsed))) -Priority 2)
+    )
+    $lines.Add((Join-BandwidthHeader -Left $left1 -Right $right1 -Width $Width -NoColor:$NoColor))
+
+    $left2 = @(
+        (New-BandwidthSegment -Parts @(
+                (New-BandwidthPart 'total ' '1')
+                (New-BandwidthPart 'in ')
+                (New-BandwidthPart (Format-SnmpBitRateShort $rates.In) '96')
+                (New-BandwidthPart ' out ')
+                (New-BandwidthPart (Format-SnmpBitRateShort $rates.Out) '93')
+            ) -Priority 0)
+        (New-BandwidthSegment -Parts @(
+                (New-BandwidthPart 'loss 5s in ')
+                (New-BandwidthPart (Format-BandwidthTestLoss $loss.In) (Get-BandwidthTestLossCode $loss.In))
+                (New-BandwidthPart ' out ')
+                (New-BandwidthPart (Format-BandwidthTestLoss $loss.Out) (Get-BandwidthTestLossCode $loss.Out))
+            ) -Priority 1)
+    )
+    if ($total.Recent.Count) {
+        $last = $total.CurrentLayer
+        if ($last) { $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart $last '2')) -Priority 2 }
+    }
+    if ($State.Mode -eq 'Multicast') {
+        $sources = @($State.Views.Values | Where-Object { $_.Kind -eq 'Source' }).Count
+        $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart "senders $sources")) -Priority 3
+    } else {
+        $up = @($State.Peers | Where-Object { $_.Up }).Count
+        $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart "peers up $up/$($State.Peers.Count)" $(if ($up -lt $State.Peers.Count) { '33' } else { '' }))) -Priority 2
+    }
+    $right2 = @()
+    $recent = @($State.Events | Where-Object { $now - $_.Time -lt 30 })
+    if ($recent.Count) {
+        $latest = $recent[-1]
+        $right2 += New-BandwidthSegment -Parts @((New-BandwidthPart $latest.Text $latest.Code)) -Priority 0.5
+    }
+    $lines.Add((Join-BandwidthHeader -Left $left2 -Right $right2 -Width $Width -NoColor:$NoColor))
+
+    $rows = @($State.Views.Values | Where-Object { $_.Kind -ne 'Total' })
+    $labelWidth = 4
+    foreach ($view in $rows) {
+        $labelWidth = [Math]::Max($labelWidth, $view.Name.Length)
+    }
+    $labelWidth = [Math]::Min($labelWidth, 32)
+    $columns = [ordered]@{}
+    $gap = if ($Width -ge 105) { '  ' } else { ' ' }
+    if ($Width -ge 60) {
+        $columns['In loss'] = 7
+        $columns['Out loss'] = 8
+        if ($Width -ge 76 -and $State.Mode -ne 'Multicast' -and $State.Direction -ne 'Receive') { $columns['RTT (ms)'] = 8 }
+        if ($Width -ge 120) {
+            $columns['In jitter (ms)'] = 14
+            $columns['Out jitter (ms)'] = 15
+        }
+        if ($Width -ge 76) { $columns['Streams'] = 7 }
+        $columns['State'] = 8
+    }
+    $metricsWidth = ($columns.Values | Measure-Object -Sum).Sum + $gap.Length * $columns.Count
+    $available = $Width - 1 - $metricsWidth
+    $labelWidth = [Math]::Min($labelWidth, [Math]::Max(4, $available - 23))
+    $barWidth = [Math]::Min(48, $available - $labelWidth - 15)
+    if ($barWidth -gt 0) {
+        $heading = 'Peer'.PadRight($labelWidth) + '    In ' + (' ' * ($barWidth + 2)) + ' Out  '
+        foreach ($name in $columns.Keys) {
+            $heading += $gap + $(if ($name -eq 'State') { $name } else { $name.PadLeft($columns[$name]) })
+        }
+        $lines.Add($heading)
+    } else { $lines.Add('') }
+    $layout = @{ Width = $Width; LabelWidth = $labelWidth; BarWidth = $barWidth; Columns = $columns; Gap = $gap; NoColor = $NoColor }
+    if ($rows.Count -eq 0) {
+        $waiting = if ($State.Mode -eq 'Multicast') { ' Waiting for packets from other senders...' } else { ' Waiting for peers...' }
+        $lines.Add((Get-SnmpFitText -Text $waiting -Width $Width))
+    }
+    $room = [Math]::Max(1, $Height - $lines.Count - $(if ($State.ShowTotal) { 2 } else { 0 }) - 1)
+    foreach ($view in ($rows | Select-Object -First $room)) {
+        $lines.Add((Format-BandwidthTestRow -State $State -View $view @layout))
+    }
+    if ($rows.Count -gt $room) {
+        $lines.Add((Get-SnmpFitText -Text " ... $($rows.Count - $room) more (make the terminal taller)" -Width $Width))
+    }
+    if ($State.ShowTotal -and $total) {
+        $lines.Add('')
+        $totalView = $total.Clone()
+        $totalView.Name = 'total'
+        $lines.Add((Format-BandwidthTestRow -State $State -View $totalView @layout))
+    }
+    $status = @(Get-BandwidthTestOutputStatus $State)
+    if ($State.ConfirmQuit -and -not $status.Count) { $State.ConfirmQuit = $false }
+    $alerts = @(
+        if ($State.ConfirmQuit) { 'Quit? [Y] discard unsaved data   [N] keep retrying (default)' }
+        if ($State.Omitted) { "$($State.Omitted) output records omitted" }
+        if ($status.Count) {
+            "Retrying output | $([Math]::Ceiling($State.BufferedBytes / 1KB)) KiB buffered"
+            $status
+        }
+        if ($State.LastError) { $State.LastError }
+    )
+    for ($i = $alerts.Count - 1; $i -ge 0; $i--) {
+        $message = Get-SnmpFitText -Text $alerts[$i] -Width $Width
+        $lines.Insert(0, $(if ($NoColor) { $message } else { "$([char]27)[1;31m$message$([char]27)[0m" }))
+    }
+    return , @($lines | Select-Object -First ([Math]::Max(0, $Height)))
+}
+
+function Invoke-BandwidthTestKey {
+
+    param ($State, [System.ConsoleKeyInfo]$Key)
+
+    $quit = $Key.Key -in [ConsoleKey]::Escape, [ConsoleKey]::Q -or
+        ($Key.Key -eq [ConsoleKey]::C -and ($Key.Modifiers -band [ConsoleModifiers]::Control))
+    if ($State.ConfirmQuit -or $quit) {
+        $atRisk = @(Get-BandwidthTestOutputStatus $State).Count -gt 0
+        if ($State.ConfirmQuit -and $atRisk) {
+            if ($Key.Key -eq [ConsoleKey]::Y) {
+                $State.DiscardConfirmed = $true
+                return $false
+            }
+            if ($Key.Key -in [ConsoleKey]::N, [ConsoleKey]::Enter, [ConsoleKey]::Escape) { $State.ConfirmQuit = $false }
+            return $true
+        }
+        $State.ConfirmQuit = $quit -and $atRisk
+        if ($quit) { return $atRisk }
+    }
+    return $true
+}
+
+function Add-BandwidthTestEvent {
+    param ($State, [string]$Text, [string]$Code = '')
+
+    $State.Events.Add(@{ Time = $State.Clock.Elapsed.TotalSeconds; Text = $Text; Code = $Code })
+    while ($State.Events.Count -gt 50) {
+        $State.Events.RemoveAt(0)
+    }
+    Write-Verbose $Text
+}
+
+function ConvertFrom-BandwidthTestMessage {
+    param ([string]$Line)
+
+    try {
+        $message = ConvertFrom-Json -InputObject $Line -NoEnumerate -Depth 8 -ErrorAction Stop
+    } catch {
+        return $null
+    }
+    if ($message -isnot [PSCustomObject] -or $message.type -isnot [string] -or
+        $message.type -cnotmatch '\A(?:hello|data|stats|stream_reject|peer_busy|bye)\z') {
+        return $null
+    }
+    return $message
+}
+
+function ConvertFrom-BandwidthTestHex {
+    param ($Text)
+
+    $value = [uint64]0
+    if ($Text -is [string] -and $Text -cmatch '\A[0-9a-fA-F]{16}\z' -and
+        [uint64]::TryParse($Text, [System.Globalization.NumberStyles]::HexNumber, $script:BandwidthTestInvariant, [ref]$value)) {
+        return $value
+    }
+    return $null
+}
+
+function New-BandwidthTestHello {
+    param ($State)
+
+    $limit = [Math]::Min([int]$State.MaxStreams, [int]$State.MaxPerPeer)
+    [ordered]@{
+        type      = 'hello'
+        v         = $script:BandwidthTestProtocolVersion
+        id        = $State.InstanceId
+        token     = $State.Token.ToString('x16')
+        key       = $State.Key.ToString('x16')
+        port      = $State.Port
+        name      = [Environment]::MachineName
+        direction = $State.Direction ?? 'Both'
+        transport = if ($State.Mode -eq 'Udp') { 'udp' } else { 'tcp' }
+        steer     = 1
+        stream_limit = $limit
+        stream_want = if ($State.Direction -eq 'Receive' -or $State.Mode -eq 'Udp') { 0 } elseif ($State.Streams) {
+            [Math]::Min($State.Streams, $limit)
+        } elseif ($State.Mode -eq 'Saturate') { [Math]::Min(2, $limit) } else { 1 }
+    } | ConvertTo-Json -Compress
+}
+
+function Test-BandwidthTestHello {
+    param ($State, $Peer, $Hello)
+
+    if ((Test-BandwidthTestInteger $Hello.v) -and $Hello.v -ne $script:BandwidthTestProtocolVersion) {
+        Add-BandwidthTestEvent $State "$($Peer.Name) speaks protocol version $($Hello.v), expected $script:BandwidthTestProtocolVersion" '1;31'
+        return $false
+    }
+    if (-not (Test-BandwidthTestHelloHeader $Hello 'hello' $Peer.Port) -or
+        $Hello.id -isnot [string] -or $Hello.id -cnotmatch '\A[0-9a-fA-F]{32}\z' -or
+        $Hello.name -isnot [string] -or $Hello.name.Length -lt 1 -or $Hello.name.Length -gt 255 -or
+        $Hello.name -match '\p{Cc}' -or
+        ($null -ne $Hello.direction -and ($Hello.direction -isnot [string] -or $Hello.direction -notin 'Both', 'Send', 'Receive'))) {
+        return $false
+    }
+    if ($Hello.id -eq $State.InstanceId) {
+        Add-BandwidthTestEvent $State "$($Peer.Name) is this instance; give the other end's address" '1;31'
+        return $false
+    }
+    if ($null -eq (ConvertFrom-BandwidthTestHex $Hello.token) -or $null -eq (ConvertFrom-BandwidthTestHex $Hello.key)) {
+        return $false
+    }
+    return $true
+}
+
+function Test-BandwidthTestInteger {
+    param ($Value)
+
+    return ($Value -is [int] -or $Value -is [long])
+}
+
+function Test-BandwidthTestNonnegativeNumber {
+    param ($Value)
+
+    return (($Value -is [double] -or (Test-BandwidthTestInteger $Value)) -and
+        [double]::IsFinite([double]$Value) -and $Value -ge 0)
+}
+
+function Test-BandwidthTestHelloHeader {
+    param ($Message, [string]$Type, [int]$PeerPort)
+
+    return ($Message.type -is [string] -and $Message.type -ceq $Type -and
+        (Test-BandwidthTestInteger $Message.v) -and $Message.v -eq $script:BandwidthTestProtocolVersion -and
+        (Test-BandwidthTestInteger $Message.port) -and $Message.port -eq $PeerPort)
+}
+
+function Get-BandwidthTestLiveChannel {
+    param ($Peer)
+
+    $fallback = $null
+    foreach ($wrapper in $Peer.Channels) {
+        if (-not $wrapper.Hello -or $wrapper.Channel.Closed) { continue }
+        if (-not $fallback) { $fallback = $wrapper }
+        if ($wrapper.Preferred -and $wrapper.Hello.id -eq $fallback.Hello.id -and
+            $wrapper.Key -eq $fallback.Key -and $wrapper.Token -eq $fallback.Token) { return $wrapper }
+    }
+    return $fallback
+}
+
+function Set-BandwidthTestBudgetShares {
+    param ($State, $Requests, [string]$DemandField, [string]$ShareField)
+
+    $remaining = [long]$State.MaxStreams
+    $waiting = $Requests.Count
+    foreach ($request in ($Requests | Sort-Object $DemandField, @{ Expression = "Bidirectional"; Descending = $true }, Name)) {
+        $share = [Math]::Min($request.$DemandField, [long][Math]::Ceiling($remaining / $waiting))
+        $request.Peer[$ShareField] = [int]$share
+        $remaining -= $share
+        $waiting--
+    }
+    if ($remaining -gt 0) {
+        foreach ($request in $Requests) {
+            $request.Peer[$ShareField] = [int][Math]::Min([long]$State.MaxPerPeer, $request.Peer[$ShareField] + $remaining)
+        }
+    }
+}
+
+function Update-BandwidthTestBudgetShares {
+    param ($State)
+
+    $requests = @(foreach ($peer in $State.Peers) {
+        if (-not $peer.Up) { $peer.PairBudget = $peer.PairOffer = $null; continue }
+        $outgoing = [int]$peer.Plan.StreamWant
+        $incoming = $peer.RemoteStats.StreamWant ?? $peer.RemoteStreamWant
+        if ($null -eq $incoming -and $State.Direction -ne 'Send' -and $peer.Direction -ne 'Receive' -and $peer.RemoteDataTransport -ne 'udp') {
+            $incoming = [Math]::Max(2, $peer.Sinks.Count)
+        }
+        $demand = [Math]::Min([long]$State.MaxPerPeer, [long]$outgoing + [long]$incoming)
+        if ($null -ne $peer.RemoteStreamLimit) { $demand = [Math]::Min($demand, [long]$peer.RemoteStreamLimit) }
+        $feasible = if ($null -ne $peer.RemoteStats.PairBudget) {
+            [Math]::Min($demand, [long]$peer.RemoteStats.PairBudget)
+        } else { $demand }
+        [pscustomobject]@{ Peer = $peer; Demand = $demand; Feasible = $feasible
+            Bidirectional = $outgoing -gt 0 -and $incoming -gt 0; Name = $peer.Name }
+    })
+    if (-not $requests.Count) { return }
+    Set-BandwidthTestBudgetShares $State $requests Demand PairOffer
+    if (@($requests | Where-Object { $_.Feasible -lt $_.Demand }).Count) {
+        Set-BandwidthTestBudgetShares $State $requests Feasible PairBudget
+        foreach ($request in $requests) {
+            $peer = $request.Peer
+            $peer.PairOffer = [Math]::Max([int]$peer.PairOffer, [int]$peer.PairBudget)
+        }
+    } else {
+        foreach ($request in $requests) { $request.Peer.PairBudget = $request.Peer.PairOffer }
+    }
+}
+
+function Get-BandwidthTestStreamRoom {
+    param ($State, $Peer)
+
+    $used = 0L
+    foreach ($other in $State.Peers) {
+        $used += $other.Pumps.Count + $other.Sinks.Count
+    }
+    $pairRoom = [long]($Peer.PairBudget ?? $State.MaxPerPeer) - $Peer.Pumps.Count - $Peer.Sinks.Count
+    return [int][Math]::Max(0L, [Math]::Min(([long]$State.MaxStreams - $used), $pairRoom))
+}
+
+function Get-BandwidthTestPumpLimit {
+    param ($State, $Peer)
+
+    $room = Get-BandwidthTestStreamRoom $State $Peer
+    $sending = $Peer.Pumps.Count
+    $receiving = $Peer.Sinks.Count
+    $capacity = [long]($Peer.PairBudget ?? ($sending + $receiving + $room))
+    if ($null -ne $Peer.RemoteStreamLimit) { $capacity = [Math]::Min($capacity, [long]$Peer.RemoteStreamLimit) }
+    $stats = $Peer.RemoteStats
+    if ($null -ne $stats.PairBudget) { $capacity = [Math]::Min($capacity, [long]$stats.PairBudget) }
+    elseif ($null -ne $stats.StreamLimit) {
+        $capacity = [Math]::Min($capacity, [long]$receiving + [Math]::Max($sending, [int]$stats.StreamLimit))
+    }
+
+    $share = $capacity
+    $want = $stats.StreamWant ?? $Peer.RemoteStreamWant
+    if ($Peer.Plan) {
+        $bidirectional = $State.Direction -eq 'Both' -and $Peer.Direction -eq 'Both'
+        $Peer.Plan.PeerWaiting = $bidirectional -and $want -gt $receiving -and [long]$sending + $want -gt $capacity
+        $Peer.Plan.BudgetInUse = $bidirectional -and [long]$sending + [Math]::Max($receiving, [int]$want) -ge $capacity
+    }
+    if ($State.Direction -eq 'Both' -and $Peer.Direction -eq 'Both' -and $want -gt 0) {
+        $half = [long][Math]::Floor($capacity / 2)
+        if ($capacity % 2 -and [string]::CompareOrdinal($State.InstanceId, $Peer.PeerId) -lt 0) { $half++ }
+        $share = [Math]::Max($half, $capacity - $want)
+    }
+    $available = $sending + $room
+    if ($null -ne $Peer.RejectedAtUs -and
+        ($null -eq $stats.StreamLimit -or $stats.GoodputTime -le $Peer.RejectedAtUs)) {
+        $available = $sending
+    } elseif ($null -ne $stats.StreamLimit) {
+        $available = [Math]::Min($available, [Math]::Max($sending, [int]$stats.StreamLimit))
+    }
+    if ($null -ne $Peer.LegacyStreamLimit) { $available = [Math]::Min($available, [int]$Peer.LegacyStreamLimit) }
+    return [int][Math]::Min($share, [long]$available)
+}
+
+function Test-BandwidthTestDataHello {
+    param ($State, $Peer, $Message)
+
+    if ($State.Direction -eq 'Send' -or -not (Test-BandwidthTestHelloHeader $Message 'data' $Peer.Port)) {
+        return $false
+    }
+    if ($null -ne $Message.flow) {
+        if (-not (Test-BandwidthTestInteger $Message.flow) -or $Message.flow -le 0 -or $Message.flow -gt [int]::MaxValue) {
+            return $false
+        }
+        foreach ($entry in $Peer.Sinks) {
+            if ($entry.Sink.Alive -and $entry.Sink.Id -eq $Message.flow) { return $false }
+        }
+    }
+    $live = Get-BandwidthTestLiveChannel $Peer
+    $key = ConvertFrom-BandwidthTestHex $Message.key
+    if (-not $live -or $live.Hello.direction -eq 'Receive' -or $null -eq $key -or $key -ne $live.Key) {
+        return $false
+    }
+    $token = ConvertFrom-BandwidthTestHex $Message.token
+    return ($null -ne $token -and $State.Engine.Wire::TokensEqual($State.Token, $token))
+}
+
+function Find-BandwidthTestPeer {
+    param ($State, [System.Net.IPAddress]$Address, $PeerPort)
+
+    $address = [ipaddress](Get-BandwidthTestAddressText $Address)
+    $unconnected = $null
+    foreach ($candidate in $State.Peers) {
+        if ($candidate.DuplicateOf) { continue }
+        if ($null -ne $PeerPort -and $candidate.Port -ne $PeerPort) { continue }
+        if ($candidate.Up) {
+            if ($candidate.Endpoint.Address.Equals($address)) { return $candidate }
+            continue
+        }
+        if ($candidate.Channels.Count) {
+            $live = Get-BandwidthTestLiveChannel $candidate
+            if ($live.RemoteAddress) {
+                if ($live.RemoteAddress.Equals($address)) { return $candidate }
+                continue
+            }
+        }
+        if (!$unconnected -and ($candidate.Endpoint.Address.Equals($address) -or $candidate.Addresses -contains $address)) {
+            $unconnected = $candidate
+        }
+    }
+    return $unconnected
+}
+
+function Test-BandwidthTestControlCapacity {
+    param ($State, $Peer)
+
+    if ($Peer.Channels.Count + [int]($null -ne $Peer.Connect) -ge 2) {
+        return $false
+    }
+    $count = 0
+    foreach ($candidate in $State.Peers) {
+        $count += $candidate.Channels.Count + [int]($null -ne $candidate.Connect)
+        if ($count -ge $script:BandwidthTestMaxControlChannels) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Add-BandwidthTestControlChannel {
+    param ($State, $Peer, [System.Net.Sockets.Socket]$Socket, $Hello, [double]$Now)
+
+    $remoteAddress = [ipaddress](Get-BandwidthTestAddressText $Socket.RemoteEndPoint.Address)
+    if ($Peer.Up -and !$remoteAddress.Equals($Peer.Endpoint.Address)) { return $false }
+    if (-not (Test-BandwidthTestControlCapacity $State $Peer)) {
+        if ($Hello -and $Peer.Up -and $Hello.id -ceq $Peer.PeerId -and
+            (ConvertFrom-BandwidthTestHex $Hello.key) -eq $Peer.PeerKey -and
+            (ConvertFrom-BandwidthTestHex $Hello.token) -eq $Peer.PeerToken) {
+            $notice = @{ type = 'peer_busy'; id = $State.InstanceId } | ConvertTo-Json -Compress
+            $Socket.Blocking = $false
+            try { [void]$Socket.Send([Text.Encoding]::UTF8.GetBytes($notice + "`n")) }
+            catch [Net.Sockets.SocketException] { }
+        }
+        return $false
+    }
+    $channel = $State.Engine.ControlChannel::new($Socket, $Peer.Transport, $State.PacketObserver, $Peer.Name)
+    if (-not $channel.Send((New-BandwidthTestHello $State))) {
+        $channel.Dispose()
+        return $false
+    }
+    $wrapper = @{
+        LocalAddress     = $Socket.LocalEndPoint.Address
+        RemoteAddress    = $remoteAddress
+        Channel          = $channel
+        Hello            = $Hello
+        Token            = ConvertFrom-BandwidthTestHex $Hello.token
+        Key              = ConvertFrom-BandwidthTestHex $Hello.key
+
+        Preferred        = $Hello -and [string]::CompareOrdinal($State.InstanceId, $Hello.id) -gt 0
+        LastValidMessage = $Now
+        RemoteStats      = $null
+    }
+    try { $channel.Start() } catch { $channel.Dispose(); throw }
+    $Peer.Channels.Add($wrapper)
+    return $true
+}
+
+function Update-BandwidthTestAccepts {
+
+    param ($State, [double]$Now)
+
+    $accepted = 0
+    $byAddress = @{}
+    foreach ($pending in $State.Pending) { $byAddress[$pending.Address]++ }
+    $perAddress = [Math]::Max(1, [Math]::Min(16, [int][Math]::Floor($script:BandwidthTestMaxPendingConnections / [Math]::Max(1, $State.Peers.Count))))
+    while ($accepted -lt 16 -and $State.Listener.Pending()) {
+        $accepted++
+        $socket = $null
+        try {
+            $socket = $State.Listener.AcceptSocket()
+            $address = $socket.RemoteEndPoint.Address
+            $addressKey = Get-BandwidthTestAddressText $address
+            if ($State.Pending.Count -lt $script:BandwidthTestMaxPendingConnections -and $byAddress[$addressKey] -lt $perAddress -and
+                (Find-BandwidthTestPeer -State $State -Address $address -PeerPort $null)) {
+                $readerType = $State.Engine.LineReader
+                $State.Pending.Add(@{ Socket = $socket; Reader = $readerType::new($State.Engine.Wire::MaxControlLineBytes); Since = $Now; Address = $addressKey })
+                $byAddress[$addressKey]++
+                $socket = $null
+            }
+        } catch {
+            if (-not (Test-BandwidthTestConnectionReset $_.Exception)) { throw }
+        } finally {
+            if ($socket) { $socket.Dispose() }
+        }
+    }
+    foreach ($pending in @($State.Pending)) {
+        if ($Now - $pending.Since -gt 3 -or $pending.Reader.Failed) {
+            [void]$State.Pending.Remove($pending)
+            $pending.Socket.Dispose()
+        } elseif ($pending.Reader.Poll($pending.Socket)) {
+            [void]$State.Pending.Remove($pending)
+            try { Receive-BandwidthTestConnection -State $State -Socket $pending.Socket -Line $pending.Reader.Line -Now $Now }
+            catch { if (-not (Test-BandwidthTestConnectionReset $_.Exception)) { throw } }
+        }
+    }
+}
+
+function Test-BandwidthTestConnectionReset {
+    param ([Exception]$Exception)
+    $cause = $Exception.GetBaseException()
+    return ($cause -is [Net.Sockets.SocketException] -and $cause.SocketErrorCode -in 'ConnectionAborted', 'ConnectionReset')
+}
+
+function Receive-BandwidthTestConnection {
+
+    param ($State, [System.Net.Sockets.Socket]$Socket, [string]$Line, [double]$Now)
+
+    $keep = $false
+    try {
+        $remote = $Socket.RemoteEndPoint
+        $message = if ($Line) { ConvertFrom-BandwidthTestMessage $Line } else { $null }
+        if (-not $message -or -not (Test-BandwidthTestInteger $message.port)) {
+            return
+        }
+        $target = Find-BandwidthTestPeer -State $State -Address $remote.Address -PeerPort $message.port
+        if (-not $target) {
+            return
+        }
+        if ($message.type -ceq 'hello' -and (Test-BandwidthTestHello $State $target $message)) {
+            $keep = Add-BandwidthTestControlChannel $State $target $Socket $message $Now
+        } elseif ($message.type -ceq 'data' -and (Test-BandwidthTestDataHello $State $target $message)) {
+            if ((Get-BandwidthTestStreamRoom $State $target) -eq 0) {
+                $live = Get-BandwidthTestLiveChannel $target
+                if ($message.flow -and (Test-BandwidthTestInteger $live.Hello.stream_limit) -and $live.Hello.stream_limit -gt 0) {
+                    $notice = @{ type = 'stream_reject'; flow = $message.flow; at_us = $State.Engine.Wire::NowMicroseconds()
+                        key = $State.Key.ToString('x16'); id = $State.InstanceId }
+                    [void]$live.Channel.SendRefusal(($notice | ConvertTo-Json -Compress))
+                }
+                return
+            }
+            $sink = $State.Engine.TcpSink::new($Socket, $target.RxCounter, $script:BandwidthTestDataIdleMilliseconds, [int]$message.flow, $target.Transport, $State.PacketObserver, $target.Name)
+            try { $sink.Start() } catch {
+                $sink.Dispose()
+                throw
+            }
+            $target.Sinks.Add(@{ Sink = $sink; Key = (ConvertFrom-BandwidthTestHex $message.key) })
+            $keep = $true
+        }
+    } finally {
+        if (-not $keep) {
+            $Socket.Dispose()
+        }
+    }
+}
+
+function Update-BandwidthTestConnect {
+
+    param ($State, $Peer, [double]$Now)
+
+    $attempt = $Peer.Connect
+    if ($attempt) {
+        if (-not $attempt.Task.IsCompleted) {
+            if ($Now - $attempt.Started -gt 10) {
+                $attempt.Socket.Dispose()
+                $Peer.Connect = $null
+                $Peer.NextConnect = $Now + 1
+            }
+            return
+        }
+        $Peer.Connect = $null
+        $transferred = $false
+        try {
+            $transferred = $attempt.Task.IsCompletedSuccessfully -and (Add-BandwidthTestControlChannel $State $Peer $attempt.Socket $null $Now)
+        } catch {
+            if (-not (Test-BandwidthTestConnectionReset $_.Exception)) { throw }
+        } finally {
+            if (-not $transferred) {
+                $attempt.Socket.Dispose()
+                $Peer.NextConnect = $Now + 1
+            }
+        }
+        return
+    }
+    if ($Peer.Channels.Count -eq 0 -and $Now -ge $Peer.NextConnect -and
+        (Test-BandwidthTestControlCapacity $State $Peer)) {
+        $address = $Peer.Addresses[$Peer.NextAddress]
+        $Peer.NextAddress = ($Peer.NextAddress + 1) % $Peer.Addresses.Count
+        $target = [net.IPEndPoint]::new($address, $Peer.Port)
+        $socket = $null
+        try {
+            $socket = $State.Engine.Wire::NewTcpSocket($target.AddressFamily, $State.LocalAddress)
+            $Peer.Connect = @{ Socket = $socket; Task = [Net.Sockets.SocketTaskExtensions]::ConnectAsync($socket, $target); Started = $Now }
+        } catch [net.sockets.SocketException] {
+            if ($socket) { $socket.Dispose() }
+            $Peer.NextConnect = $Now + 1
+        }
+    }
+}
+
+function New-BandwidthTestTcpPump {
+    param ($State, $Peer, [int]$Id, [byte[]]$Hello)
+
+    $pumpType = $State.Engine.TcpPump
+    return $pumpType::new($Peer.Endpoint, $Hello, $Peer.TcpTxCounter, $Peer.Limiter, $State.LocalAddress, $Id, $Peer.Transport, $State.PacketObserver, $Peer.Name)
+}
+
+function Set-BandwidthTestPumpCount {
+    param ($State, $Peer, [int]$Count, [double]$Now)
+
+    if ($null -ne $Peer.LegacyStreamLimit -and $Now -ge $Peer.LegacyRetryAt) { $Peer.LegacyStreamLimit = $null }
+    $failed = $false
+    foreach ($pump in @($Peer.Pumps)) {
+        if ($pump.State -eq 'Failed' -or $pump.State -eq 'Stopped') {
+            if ($pump.Error) {
+                $Peer.PumpError = $pump.Error
+            }
+            $pump.Dispose()
+            [void]$Peer.Pumps.Remove($pump)
+            $Peer.NextPump = $Now + 1
+            $failed = $true
+        }
+    }
+    if ($failed -and $Peer.Up -and $null -eq $Peer.RemoteStreamLimit) {
+        $Peer.LegacyStreamLimit = $Peer.Pumps.Count
+        $Peer.LegacyDelay = [Math]::Clamp(2.0 * $Peer.LegacyDelay, 5.0, 60.0)
+        $Peer.LegacyRetryAt = $Now + $Peer.LegacyDelay
+    } elseif ($Peer.LegacyDelay -and $Now -gt $Peer.LegacyRetryAt + 60) {
+        $Peer.LegacyDelay = 0
+    }
+    $available = Get-BandwidthTestPumpLimit $State $Peer
+    $target = [Math]::Min($available, $Count)
+    $blocked = $available -eq 0 -and $Peer.Plan.StreamWant -gt 0
+    if ($blocked -and -not $Peer.BudgetBlocked) {
+        Add-BandwidthTestEvent $State "$($Peer.Name) waiting for an outbound stream slot"
+    }
+    $Peer.BudgetBlocked = $blocked
+    $Peer.RampPending = $false
+    if ($Peer.Pumps.Count -gt $available) {
+        if ($Now -lt $Peer.NextBudgetRelease) { return }
+        $Peer.NextBudgetRelease = $Now + $script:BandwidthTestStatsInterval
+        $target = [Math]::Max($target, $Peer.Pumps.Count - 1)
+    }
+    while ($Peer.Pumps.Count -gt $target) {
+        $index = $Peer.Pumps.Count - 1
+        $Peer.Pumps[$index].Dispose()
+        $Peer.Pumps.RemoveAt($index)
+    }
+    if ($Peer.Pumps.Count -ge $target -or $Now -lt $Peer.NextPump) { return }
+    $Peer.RampPending = $Peer.Plan.Fixed -and $target - $Peer.Pumps.Count -gt 16
+    $batch = [Math]::Min(16, $target - $Peer.Pumps.Count)
+    for ($i = 0; $i -lt $batch; $i++) {
+        if ($Peer.NextFlowId -ge [int]::MaxValue) { $Peer.NextFlowId = 0 }
+        $id = ++$Peer.NextFlowId
+        $Peer.DataHello.flow = $id
+        $hello = [System.Text.Encoding]::UTF8.GetBytes(($Peer.DataHello | ConvertTo-Json -Compress) + "`n")
+        $pump = New-BandwidthTestTcpPump $State $Peer $id $hello
+        try { $pump.Start() } catch {
+            $pump.Dispose()
+            throw
+        }
+        $Peer.Pumps.Add($pump)
+    }
+}
+
+function Set-BandwidthTestPlanLimit {
+    param ($Plan, [int]$Limit, [double]$Now)
+
+    $Plan.Maximum = $Limit
+    $Plan.Minimum = [Math]::Min(2, $Limit)
+    if ($Plan.Count -ge $Plan.Minimum -and $Plan.Count -le $Limit) { return }
+    if ($Plan.Estimate.Trial) {
+        Complete-BandwidthEstimateTrial $Plan $Now 'Interrupted' 'StreamBudget' $null
+    }
+    $count = [Math]::Clamp([int]$Plan.AcceptedCount, [int]$Plan.Minimum, $Limit)
+    $Plan.StreamWant = [Math]::Max($Plan.StreamWant, [Math]::Min(2, $Plan.ConfiguredMaximum))
+    $Plan.Count = $Plan.AcceptedCount = $count
+    if ($Plan.Estimate) {
+        $Plan.Estimate.AddStep = 2
+        $Plan.Estimate.Anchor = $null
+        $Plan.Estimate.MarginalRate = 0.0
+        $Plan.Estimate.Refine = $false
+        $Plan.Estimate.AddBlocked = $Plan.Estimate.ShedBlocked = $false
+        $Plan.Estimate.ShedTarget = 0.0
+        $Plan.Estimate.PeakPerFlow = 0.0
+        Set-BandwidthEstimatePhase $Plan $Now 'EstimateObserve' $count
+    }
+}
+
+function Start-BandwidthTestPeerTraffic {
+    param ($State, $Peer, [double]$Now)
+
+    if ($State.Direction -eq 'Receive' -or $Peer.Direction -eq 'Send') {
+        return
+    }
+    if ($State.Mode -ne 'Udp') {
+        $Peer.DataHello = [ordered]@{ type = 'data'; v = $script:BandwidthTestProtocolVersion
+            token = $Peer.PeerToken.ToString('x16'); key = $State.Key.ToString('x16'); port = $State.Port; flow = 0 }
+        $live = Get-BandwidthTestLiveChannel $Peer
+        $steering = $State.Mode -eq 'Saturate' -and (Test-BandwidthTestInteger $live.Hello.steer) -and $live.Hello.steer -eq 1
+        $maximum = [Math]::Min($State.MaxStreams, $State.MaxPerPeer)
+        $Peer.Plan = New-BandwidthStreamPlan -Maximum $maximum -Fixed $State.Streams -PreviousMark $Peer.Plan.Mark `
+            -Steering $steering
+        $Peer.NextPump = 0
+        Set-BandwidthTestPumpCount -State $State -Peer $Peer -Count $Peer.Plan.Count -Now $Now
+    }
+}
+
+function Start-BandwidthTestUdpTraffic {
+    param ($State, $Peer)
+
+    $senderType = $State.Engine.UdpSender
+    $Peer.UdpSender = $senderType::new($State.Udp, $Peer.Endpoint, $Peer.PeerToken, $State.Key, $State.UdpSize, $State.UdpRate, $Peer.UdpSequence, $Peer.UdpTxCounter, $Peer.RxStream)
+    $Peer.UdpSender.Start($(if ($State.AutoProbeRate) { $script:BandwidthTestMaximumProbeRate } else { 0.0 }))
+}
+
+function Update-BandwidthTestDeliveryRate {
+    param ($Tracker, $Report, [double]$Now)
+
+    if ($null -eq $Report.GoodputTime -or $null -eq $Report.GoodputTcpBytes -or $Now - $Report.Time -gt 2.5) {
+        $Tracker.Clear()
+        return
+    }
+    $time = $Report.GoodputTime
+    $bytes = $Report.GoodputTcpBytes
+    if ($null -eq $Tracker.Time -or $time -lt $Tracker.Time -or $bytes -lt $Tracker.Bytes) { $Tracker.Clear() }
+    $seconds = ($time - $Tracker.Time) / 1e6
+    if ($null -eq $Tracker.Time -or $seconds -gt 2.5) {
+        $Tracker.Clear()
+    } elseif ($seconds -lt 0.5) {
+        return
+    } else {
+        $Tracker.BytesPerSecond = ($bytes - $Tracker.Bytes) / $seconds
+        if ($Tracker.BytesPerSecond -ge $Tracker.PeakBytesPerSecond -or $time - $Tracker.PeakTime -gt 5e6) {
+            $Tracker.PeakBytesPerSecond = $Tracker.BytesPerSecond
+            $Tracker.PeakTime = $time
+        }
+    }
+    $Tracker.Time = $time
+    $Tracker.Bytes = $bytes
+}
+
+function Get-BandwidthTestProbeRate {
+    param ($Tracker)
+
+    $bytesPerSecond = [Math]::Min(0.01 * $Tracker.PeakBytesPerSecond, 0.03 * $Tracker.BytesPerSecond)
+    $rate = $bytesPerSecond / ($script:BandwidthTestProbeSize + 64)
+    return [Math]::Clamp([Math]::Floor($rate), 1.0, $script:BandwidthTestMaximumProbeRate)
+}
+
+function Get-BandwidthTestStatsInterval {
+    param ($Tracker, [bool]$Active, [bool]$UdpData)
+
+    if ($UdpData) { return 0.0 }
+    if ($Active -and $Tracker.BytesPerSecond -ge 250000) { return 0.0 }
+    if ($Tracker.BytesPerSecond -ge 62500) { return 0.25 }
+    return $script:BandwidthTestStatsInterval
+}
+
+function Stop-BandwidthTestPeerTraffic {
+    param ($Peer)
+
+    if ($Peer.UdpObservation) {
+        $Peer.UdpObservation.Dispose()
+        $Peer.UdpObservation = $null
+    }
+
+    foreach ($pump in $Peer.Pumps) {
+        $pump.Dispose()
+    }
+    $Peer.Pumps.Clear()
+    if ($Peer.UdpSender) {
+        $Peer.UdpSender.Dispose()
+        $Peer.UdpSequence = $Peer.UdpSender.NextSequence
+        $Peer.UdpSender = $null
+    }
+    if ($Peer.DeliveryTracker) { $Peer.DeliveryTracker.Clear() }
+}
+
+function Set-BandwidthTestMeasurementEpoch {
+    param ($Measurement, $Previous)
+
+    $Measurement.Epoch = if ($Previous -and $Measurement.Time -gt $Previous.Time -and
+        $Measurement.Time - $Previous.Time -le 1.25 -and $Measurement.Mark -eq $Previous.Mark -and
+        $Measurement.Streams -eq $Previous.Streams -and $Measurement.Focus -eq $Previous.Focus -and
+        $Measurement.Bytes -ge $Previous.Bytes -and $Measurement.Flow -ge $Previous.Flow) {
+        $Previous.Epoch
+    } else { $Measurement.Time }
+}
+
+function Update-BandwidthTestControlChannel {
+    param ($State, $Peer, $Wrapper, [double]$Now, $ReadReports)
+
+    if ($Wrapper.Channel.Closed -and $Wrapper.Hello) {
+        return
+    }
+    foreach ($line in $Wrapper.Channel.ReadLines()) {
+        $message = ConvertFrom-BandwidthTestMessage $line
+        if ($message.type -ceq 'peer_busy' -and !$Wrapper.Hello -and $message.id -is [string] -and
+            $message.id -cmatch '\A[0-9a-fA-F]{32}\z') {
+            $Wrapper.BusyId = $message.id
+            $Wrapper.Channel.Close()
+            return
+        } elseif ($message.type -ceq 'hello' -and -not $Wrapper.Hello) {
+            if (-not (Test-BandwidthTestHello $State $Peer $message)) {
+                $Wrapper.Channel.Close()
+                return
+            }
+            $Wrapper.Hello = $message
+            $Wrapper.Token = ConvertFrom-BandwidthTestHex $message.token
+            $Wrapper.Key = ConvertFrom-BandwidthTestHex $message.key
+            $Wrapper.Preferred = [string]::CompareOrdinal($State.InstanceId, $message.id) -lt 0
+            $Wrapper.LastValidMessage = $Now
+        } elseif ($message.type -ceq 'stream_reject' -and $Peer.Up -and $Wrapper.Hello -and
+            $message.id -ceq $Peer.PeerId -and $Wrapper.Hello.id -ceq $Peer.PeerId -and
+            $Wrapper.Key -eq $Peer.PeerKey -and (ConvertFrom-BandwidthTestHex $message.key) -eq $Peer.PeerKey -and
+            (Test-BandwidthTestInteger $message.at_us) -and $message.at_us -gt 0 -and
+            (Test-BandwidthTestInteger $message.flow) -and $message.flow -gt 0 -and $message.flow -le $Peer.NextFlowId) {
+            foreach ($pump in @($Peer.Pumps)) {
+                if ($pump.Id -eq $message.flow) {
+                    $pump.Dispose()
+                    [void]$Peer.Pumps.Remove($pump)
+                    break
+                }
+            }
+            $Peer.RejectedAtUs = [Math]::Max([long]$Peer.RejectedAtUs, [long]$message.at_us)
+            $Wrapper.LastValidMessage = $Now
+        } elseif ($message.type -ceq 'stats' -and $Wrapper.Hello -and
+            (Test-BandwidthTestInteger $message.exp) -and $message.exp -ge 0 -and
+            (Test-BandwidthTestInteger $message.rcv) -and $message.rcv -ge 0 -and $message.rcv -le $message.exp -and
+            (Test-BandwidthTestInteger $message.sent) -and $message.sent -ge 0 -and
+            (Test-BandwidthTestNonnegativeNumber $message.pps) -and $message.pps -le 1e7 -and
+            ($null -eq $message.jitter -or (Test-BandwidthTestNonnegativeNumber $message.jitter)) -and
+            ($null -eq $message.flight -or ((Test-BandwidthTestInteger $message.flight) -and $message.flight -ge 0 -and $message.flight -le $message.sent))) {
+            $tcpMeasurement = if ((Test-BandwidthTestInteger $message.tcp_rx) -and $message.tcp_rx -ge 0 -and
+                (Test-BandwidthTestInteger $message.tcp_us) -and $message.tcp_us -gt 0 -and
+                (Test-BandwidthTestInteger $message.tcp_echo) -and $message.tcp_echo -ge 0 -and
+                (Test-BandwidthTestInteger $message.tcp_streams) -and $message.tcp_streams -ge 0 -and $message.tcp_streams -le [int]::MaxValue -and
+                (Test-BandwidthTestInteger $message.tcp_id) -and $message.tcp_id -ge 0 -and $message.tcp_id -le [int]::MaxValue -and
+                (Test-BandwidthTestInteger $message.tcp_bytes) -and $message.tcp_bytes -ge 0 -and $message.tcp_bytes -le $message.tcp_rx) {
+                @{ Bytes = $message.tcp_rx; Time = $message.tcp_us / 1e6; Mark = $message.tcp_echo
+                    Streams = $message.tcp_streams; Focus = [int]$message.tcp_id; Flow = $message.tcp_bytes }
+            }
+            if ($tcpMeasurement -and $message.tcp_layer -is [string] -and $message.tcp_layer -cin 'Link', 'IP' -and
+                (Test-BandwidthTestInteger $message.tcp_net_epoch) -and $message.tcp_net_epoch -gt 0 -and
+                (Test-BandwidthTestInteger $message.tcp_net_rx) -and $message.tcp_net_rx -gt 0 -and
+                (Test-BandwidthTestInteger $message.tcp_sink_rx) -and $message.tcp_sink_rx -gt 0 -and
+                $message.tcp_sink_rx -le $message.tcp_net_rx) {
+                $tcpMeasurement.NetworkMetric = "$($message.tcp_layer)/$($message.tcp_net_epoch)"
+                $tcpMeasurement.NetworkBytes = $message.tcp_net_rx
+                $tcpMeasurement.SinkBytes = $message.tcp_sink_rx
+            }
+            $Wrapper.RemoteStats = @{
+                Expected = $message.exp; Received = $message.rcv; Sent = $message.sent; Rate = $message.pps
+                InFlight = $message.flight
+                TcpMeasurement = $tcpMeasurement
+                StreamLimit = if ($tcpMeasurement -and (Test-BandwidthTestInteger $message.stream_room) -and
+                    $message.stream_room -ge 0 -and $message.stream_room -le [int]::MaxValue - $tcpMeasurement.Streams) {
+                    $message.stream_room + $tcpMeasurement.Streams
+                }
+                PairBudget = if ((Test-BandwidthTestInteger $message.stream_pair) -and
+                    $message.stream_pair -ge 0 -and $message.stream_pair -le [int]::MaxValue) { $message.stream_pair }
+                StreamWant = if ((Test-BandwidthTestInteger $message.stream_want) -and
+                    $message.stream_want -ge 0 -and $message.stream_want -le [int]::MaxValue) { $message.stream_want }
+                GoodputTime = if ((Test-BandwidthTestInteger $message.tcp_us) -and $message.tcp_us -gt 0) { $message.tcp_us } else { $null }
+                GoodputTcpBytes = if ((Test-BandwidthTestInteger $message.tcp_rx) -and $message.tcp_rx -ge 0) { $message.tcp_rx } else { $null }
+                GoodputUdpBytes = if ((Test-BandwidthTestInteger $message.udp_payload) -and $message.udp_payload -ge 0) { $message.udp_payload } else { $null }
+                TcpActive = $message.tcp_active -is [bool] -and $message.tcp_active
+                TcpProbe = if ((Test-BandwidthTestInteger $message.tcp_probe) -and $message.tcp_probe -ge 0) { $message.tcp_probe } else { 0 }
+                TcpFocus = if ((Test-BandwidthTestInteger $message.tcp_focus) -and $message.tcp_focus -gt 0 -and
+                    $message.tcp_focus -le [int]::MaxValue) { [int]$message.tcp_focus } else { 0 }
+                TcpWaitUs = if ((Test-BandwidthTestInteger $message.tcp_wait) -and $message.tcp_wait -ge 0 -and
+                    $message.tcp_wait -le 2e6 * $script:BandwidthTestStabilitySeconds) { $message.tcp_wait } else { 0 }
+                JitterMs = if ($null -ne $message.jitter -and $message.jitter -le $script:BandwidthTestEngine.Wire::MaxJitterMilliseconds) { $message.jitter } else { $null }
+                Time = $Now
+            }
+            if ($null -ne $ReadReports) {
+                $ReadReports.Add(@{ Wrapper = $Wrapper; Report = $Wrapper.RemoteStats })
+            }
+            $Wrapper.LastValidMessage = $Now
+        } elseif ($message.type -ceq 'bye') {
+            $Wrapper.Channel.Close()
+            return
+        }
+    }
+    $idleLimit = if ($Wrapper.Hello) { $script:BandwidthTestEngine.ControlChannel::IdleTimeoutSeconds } else { 5.0 }
+    if ($Now - $Wrapper.LastValidMessage -gt $idleLimit) {
+        $Wrapper.Channel.Close()
+    }
+}
+
+function Get-BandwidthTestLatestReport {
+    param ($Peer, $Live)
+
+    $report = $Live.RemoteStats
+    foreach ($wrapper in $Peer.Channels) {
+        if ($wrapper -eq $Live -or $wrapper.Channel.Closed -or $wrapper.Hello.id -ne $Peer.PeerId -or
+            $wrapper.Key -ne $Peer.PeerKey -or $wrapper.Token -ne $Peer.PeerToken) { continue }
+        $candidate = $wrapper.RemoteStats
+        if (-not $candidate) { continue }
+        if (-not $report -or $(if ($candidate.GoodputTime -and $report.GoodputTime) {
+                    $candidate.GoodputTime -gt $report.GoodputTime
+                } else { $candidate.Time -gt $report.Time })) {
+            $report = $candidate
+        }
+    }
+    return $report
+}
+
+function Set-BandwidthTestRemoteReport {
+    param ($Peer, $Report)
+
+    $previous = $Peer.RemoteStats
+    $since = if ($previous) { $previous.Time } else { $Peer.ReportStart }
+    $advance = 1e7 * (1.0 + [Math]::Max(0.0, $Report.Time - $since))
+    $sessionLimit = 1e7 * (1.0 + [Math]::Max(0.0, $Report.Time - $Peer.ReportStart))
+    foreach ($field in 'Sent', 'Expected', 'Received') {
+        if ($Report[$field] -gt $sessionLimit -or [decimal]$Report[$field] - [decimal]$previous.$field -gt $advance) { return }
+    }
+    if ($previous) {
+        $older = if ($Report.GoodputTime -and $previous.GoodputTime) {
+            $Report.GoodputTime -le $previous.GoodputTime
+        } else { $Report.Time -lt $previous.Time }
+        if ($older -or $Report.Sent -lt $previous.Sent -or $Report.Expected -lt $previous.Expected -or
+            $Report.Received -lt $previous.Received) { return }
+    }
+    if ($Report.TcpMeasurement) { Set-BandwidthTestMeasurementEpoch $Report.TcpMeasurement $previous.TcpMeasurement }
+    $Peer.RemoteStats = $Report
+}
+
+function Update-BandwidthTestPeer {
+
+    param ($State, $Peer, [double]$Now)
+
+    if ($Peer.DuplicateOf) { return }
+    Update-BandwidthTestConnect -State $State -Peer $Peer -Now $Now
+    if ($null -eq $Peer.ReadReports) { $Peer.ReadReports = [Collections.Generic.List[object]]::new() }
+    $readReports = $Peer.ReadReports
+    $readReports.Clear()
+    $busy = $null
+    foreach ($wrapper in @($Peer.Channels)) {
+        Update-BandwidthTestControlChannel $State $Peer $wrapper $Now $readReports
+        if ($wrapper.BusyId) { $busy = $wrapper }
+        if ($wrapper.Channel.Closed) {
+            $wrapper.Channel.Dispose()
+            [void]$Peer.Channels.Remove($wrapper)
+        }
+    }
+    $live = Get-BandwidthTestLiveChannel $Peer
+    $claim = $live ?? $busy
+    $remoteId = $live.Hello.id ?? $busy.BusyId
+    if ($claim.RemoteAddress -and $remoteId -and (!$Peer.Up -or $Peer.PeerId -cne $remoteId)) {
+        foreach ($owner in $State.Peers) {
+            if (!$owner.Up -or $owner.PeerId -cne $remoteId -or $owner.Port -ne $Peer.Port -or
+                !$owner.Endpoint.Address.Equals($claim.RemoteAddress)) { continue }
+            $Peer.DuplicateOf = $owner.Name
+            foreach ($channel in $Peer.Channels) { $channel.Channel.Dispose() }
+            $Peer.Channels.Clear()
+            if ($Peer.Connect) { $Peer.Connect.Socket.Dispose(); $Peer.Connect = $null }
+            $live = $null
+            $message = "Skipping peer '$($Peer.Name)': '$($owner.Name)' is already testing the same instance at $($owner.Endpoint)."
+            Add-BandwidthTestEvent $State $message '1;31'
+            if ($State.Interactive) { $State.LastError = $message }
+            Write-Error -Message $message -ErrorId DuplicateBandwidthTestPeer -Category ResourceExists -TargetObject $Peer.Name
+            break
+        }
+    }
+    foreach ($entry in @($Peer.Sinks)) {
+        if (-not $entry.Sink.Alive -or -not $live -or $entry.Key -ne $live.Key) {
+            $entry.Sink.Dispose()
+            [void]$Peer.Sinks.Remove($entry)
+        }
+    }
+
+    if ($live) {
+        $hello = $live.Hello
+        $newSession = $Peer.PeerId -ne $hello.id -or $Peer.PeerToken -ne $live.Token -or $Peer.PeerKey -ne $live.Key
+        if (-not $Peer.Up -or $newSession) {
+            if ($Peer.Up) {
+                Stop-BandwidthTestPeerTraffic -Peer $Peer
+                if ($Peer.RxStream) { $State.Receiver.UnregisterPeer($Peer.PeerKey, $Peer.Endpoint.Address, $Peer.Port, $Peer.RxStream) }
+            }
+            if ($newSession) {
+
+                $Peer.Plan = $null
+                $Peer.RampPending = $false
+                $Peer.UdpSequence = [long]0
+                $Peer.InExpected = [long]0
+                $Peer.RemoteStats = $null
+                $Peer.ReportStart = $Now
+                $Peer.RxStream = $null
+                if ($Peer.Last) {
+                    foreach ($field in 'InUdpBytes', 'InExpected', 'InReceived', 'OutExpected', 'OutReceived') { $Peer.Last[$field] = $null }
+                }
+            }
+            if ($live.RemoteAddress) {
+                $Peer.Endpoint = [net.IPEndPoint]::new($live.RemoteAddress, $Peer.Port)
+                $Peer.NextAddress = [array]::IndexOf($Peer.Addresses, $live.RemoteAddress)
+                foreach ($other in $Peer.Channels) {
+                    if (!$other.RemoteAddress.Equals($live.RemoteAddress)) { $other.Channel.Close() }
+                }
+            }
+            if ($State.PacketObserver) {
+                $local = [System.Net.IPEndPoint]::new($live.LocalAddress, $State.Port)
+                $Peer.UdpObservation = $State.PacketObserver.RegisterUdp($Peer.Name, $local, $Peer.Endpoint, $State.Token, $live.Token, $State.Key, $live.Key)
+            }
+            $Peer.PeerId = $hello.id
+            $Peer.PeerToken = $live.Token
+            $Peer.PeerKey = $live.Key
+            $Peer.RejectedAtUs = $null
+            $Peer.PairBudget = $Peer.PairOffer = $null
+            $Peer.LegacyStreamLimit = $null
+            $Peer.LegacyDelay = 0
+            $Peer.NextBudgetRelease = 0
+            $Peer.BudgetBlocked = $false
+            $Peer.RemoteStreamLimit = if ((Test-BandwidthTestInteger $hello.stream_limit) -and
+                $hello.stream_limit -gt 0 -and $hello.stream_limit -le [int]::MaxValue) { $hello.stream_limit }
+            $Peer.RemoteStreamWant = if ((Test-BandwidthTestInteger $hello.stream_want) -and
+                $hello.stream_want -ge 0 -and $hello.stream_want -le [int]::MaxValue) { $hello.stream_want }
+            $Peer.PeerName = [string]$hello.name
+            $Peer.Direction = $hello.direction ?? 'Both'
+            $Peer.RemoteDataTransport = if ($hello.transport -is [string] -and $hello.transport -cin 'tcp', 'udp') { $hello.transport }
+            $Peer.Goodput = @{}
+            if ($State.Direction -ne 'Send' -and $Peer.Direction -ne 'Receive') {
+                $Peer.RxStream = $State.Receiver.RegisterPeer($Peer.PeerKey, $Peer.Endpoint.Address, $Peer.Port, $Peer.RxStream)
+            }
+            $Peer.Up = $true
+            $Peer.EverUp = $true
+            Add-BandwidthTestEvent $State "$($Peer.Name) up" '32'
+            Start-BandwidthTestPeerTraffic -State $State -Peer $Peer -Now $Now
+        }
+        $report = Get-BandwidthTestLatestReport $Peer $live
+
+        if ($report -and -not $Peer.UdpSender -and $State.Direction -ne 'Receive' -and $Peer.Direction -ne 'Send') {
+            Start-BandwidthTestUdpTraffic $State $Peer
+        }
+        if ($readReports.Count -gt 1) {
+            foreach ($item in ($readReports | Sort-Object { $_.Report.GoodputTime }, { $_.Report.Time })) {
+                $wrapper = $item.Wrapper
+                if (-not $wrapper.Channel.Closed -and $wrapper.Hello.id -eq $Peer.PeerId -and
+                    $wrapper.Key -eq $Peer.PeerKey -and $wrapper.Token -eq $Peer.PeerToken) {
+                    Set-BandwidthTestRemoteReport $Peer $item.Report
+                }
+            }
+        }
+        if ($report -and $report -ne $Peer.RemoteStats) { Set-BandwidthTestRemoteReport $Peer $report }
+        if ($Peer.RampPending) {
+            Set-BandwidthTestPumpCount $State $Peer $Peer.Plan.Count $Now
+        }
+    } elseif ($Peer.Up) {
+        Stop-BandwidthTestPeerTraffic -Peer $Peer
+        if ($Peer.RxStream) { $State.Receiver.UnregisterPeer($Peer.PeerKey, $Peer.Endpoint.Address, $Peer.Port, $Peer.RxStream) }
+        $Peer.Up = $false
+        $Peer.DownSince = $Now
+        Add-BandwidthTestEvent $State "$($Peer.Name) lost" '1;31'
+    }
+}
+
+function Get-BandwidthTestDelta {
+
+    param ($Previous, $Current, [string]$Field)
+
+    $now = $Current[$Field]
+    if ($null -eq $now) { return $null }
+    $before = if ($Previous) { $Previous[$Field] } else { $null }
+    if ($null -eq $before) { return $now }
+    if ($now -ge $before) { return ($now - $before) }
+    return $now
+}
+
+function Test-BandwidthTestPacketInterval {
+    param ($Previous, $Current)
+    if (-not $Current.Valid) { return $false }
+    if (-not $Previous) { return $Current.Drops -le 0 }
+    return $Previous.Valid -and $Previous.Drops -eq $Current.Drops
+}
+
+function Get-BandwidthTestReceivedBytesDelta {
+    param ($Previous, $Current)
+
+    return (Get-BandwidthTestDelta $Previous $Current 'InTcpBytes') + (Get-BandwidthTestDelta $Previous $Current 'InUdpBytes')
+}
+
+function Measure-BandwidthTestGoodput {
+
+    param ($Tracker, [string]$Direction, $Bytes, $TimeUs, [double]$Now, $ReportTime = $Now)
+
+    $previous = $Tracker[$Direction]
+    if ($null -eq $Bytes -or $null -eq $TimeUs -or $Now - $ReportTime -gt $script:BandwidthTestReportFreshSeconds) {
+        $Tracker.Remove($Direction)
+        return
+    }
+    if ($previous -and $TimeUs -le $previous.TimeUs) { return }
+    $current = @{ Bytes = $Bytes; TimeUs = $TimeUs; ReportTime = $ReportTime }
+    $Tracker[$Direction] = $current
+    if ($previous -and $Bytes -ge $previous.Bytes -and $ReportTime - $previous.ReportTime -le $script:BandwidthTestReportFreshSeconds) {
+        $seconds = ($TimeUs - $previous.TimeUs) / 1e6
+        if ($seconds -le $script:BandwidthTestReportFreshSeconds) {
+            $current.Measurement = @{ Rate = ($Bytes - $previous.Bytes) * 8.0 / $seconds; Seconds = $seconds }
+            return $current.Measurement
+        }
+    }
+}
+
+function Get-BandwidthTestExpectedCount {
+    param ([long]$Observed, [long]$Sent, [double]$Rate, $InFlight)
+
+    $allowance = if ($null -ne $InFlight) { [long]$InFlight } else { [long][Math]::Ceiling($Rate * $script:BandwidthTestInFlightSeconds) }
+    return [Math]::Max($Observed, $Sent - $allowance)
+}
+
+function Get-BandwidthTestTimingSample {
+    param ($Snapshot, [long]$NowUs, $OutJitterMs)
+
+    return @{
+        RttCount      = $Snapshot.RttCount
+        RttSumMs      = $Snapshot.RttSumMs
+        RttMsMin      = $Snapshot.RttMsMin
+        RttMsMax      = $Snapshot.RttMsMax
+        InJitterMs    = if ($Snapshot.LastReceive -gt 0 -and $NowUs - $Snapshot.LastReceive -le $script:BandwidthTestJitterFreshUs) { $Snapshot.JitterMs } else { $null }
+        OutJitterMs   = $OutJitterMs
+        ClockDriftPpm = $Snapshot.DriftPpm
+    }
+}
+
+function Test-BandwidthTestStatsDue {
+    param ($Last, [double]$Now, [string]$Marker, [bool]$Primary, [double]$Interval = $script:BandwidthTestStatsInterval)
+
+    if (-not $Last) { return $true }
+    $elapsed = $Now - $Last.Time
+    if (-not $Primary) { return $elapsed -ge $script:BandwidthTestBackupStatsInterval }
+    return $elapsed -ge $Interval -or
+        ($elapsed -ge $script:BandwidthTestStatsUrgentInterval -and $Marker -cne $Last.Marker)
+}
+
+function Send-BandwidthTestStats {
+    param ($Peer, [long]$Received, $InJitterMs, [long]$NowUs, [long]$Probe = 0, [int]$Focus = 0, [long]$WaitUs = 0,
+        [long]$UdpPayloadBytes = 0, [double]$Now, $Packets, [long]$PacketEpoch = 0,
+        [double]$Interval = $script:BandwidthTestStatsInterval, [switch]$Active, [int]$StreamRoom = 0)
+
+    $tcpStreams = 0
+    $flowId = 0
+    $flowBytes = 0L
+    foreach ($entry in $Peer.Sinks) {
+        if (-not $entry.Sink.Alive) { continue }
+        $tcpStreams++
+        if ($Peer.RemoteStats.TcpFocus -and $entry.Sink.Id -eq $Peer.RemoteStats.TcpFocus) {
+            $flowId = $entry.Sink.Id
+            $flowBytes = $entry.Sink.Bytes
+        }
+    }
+    $tcpBytes = $Peer.RxCounter.Value
+    $echo = [long]$Peer.RemoteStats.TcpProbe
+    $want = [int]($Peer.Plan.StreamWant ?? $Peer.Plan.Count)
+    $marker = "$Probe/$Focus/$echo/$flowId/$tcpStreams/$($WaitUs -gt 0)/$Active/$($StreamRoom -gt 0)/$want/$($Peer.PairOffer)"
+    $primary = Get-BandwidthTestLiveChannel $Peer
+    $targets = @(foreach ($wrapper in $Peer.Channels) {
+        if ($wrapper.Hello.id -eq $Peer.PeerId -and $wrapper.Key -eq $Peer.PeerKey -and -not $wrapper.Channel.Closed -and
+            (Test-BandwidthTestStatsDue $wrapper.LastStatsSent $Now $marker ($wrapper -eq $primary) $Interval)) {
+            $wrapper
+        }
+    })
+    if ($targets.Count -eq 0) { return }
+
+    $progress = if ($Peer.UdpSender) { $Peer.UdpSender.GetSendProgress() } else { $null }
+    $sent = if ($progress) { $progress.Sent } else { $Peer.UdpSequence }
+    $flight = [long]$progress.InFlight
+    $rate = [Math]::Min(1e7, $flight / $script:BandwidthTestInFlightSeconds).ToString('R', $script:BandwidthTestInvariant)
+    $jitter = if ($null -ne $InJitterMs) { $InJitterMs.ToString('R', $script:BandwidthTestInvariant) } else { 'null' }
+    $report = "{`"type`":`"stats`",`"exp`":$($Peer.InExpected),`"rcv`":$Received,`"sent`":$sent,`"pps`":$rate,`"flight`":$flight,`"jitter`":$jitter,`"tcp_rx`":$tcpBytes,`"tcp_us`":$NowUs,`"tcp_echo`":$echo,`"tcp_streams`":$tcpStreams,`"tcp_probe`":$Probe,`"tcp_focus`":$Focus,`"tcp_id`":$flowId,`"tcp_bytes`":$flowBytes,`"udp_payload`":$UdpPayloadBytes,`"stream_room`":$StreamRoom,`"stream_want`":$want}"
+    if ($null -ne $Peer.PairOffer) { $report = $report.Substring(0, $report.Length - 1) + ',"stream_pair":' + $Peer.PairOffer + '}' }
+    if ($WaitUs -gt 0) { $report = $report.Substring(0, $report.Length - 1) + ",`"tcp_wait`":$WaitUs}" }
+    if ($Active) { $report = $report.Substring(0, $report.Length - 1) + ',"tcp_active":true}' }
+    if ($PacketEpoch -gt 0) {
+        $report = $report.Substring(0, $report.Length - 1) +
+            ",`"tcp_net_rx`":$($Packets.InBytes),`"tcp_sink_rx`":$($Packets.TcpSinkIngressBytes),`"tcp_layer`":`"$($Packets.Layer)`",`"tcp_net_epoch`":$PacketEpoch}"
+    }
+    foreach ($wrapper in $targets) {
+        if ($wrapper.Channel.Send($report)) {
+            $wrapper.LastStatsSent = @{ Time = $Now; Marker = $marker }
+        }
+    }
+}
+
+function Invoke-BandwidthTestTick {
+
+    param ($State)
+
+    $now = $State.StartUnix + $State.Clock.Elapsed.TotalSeconds
+    $monotonic = $State.Clock.Elapsed.TotalSeconds
+    $start = $State.LastTick
+    $dt = $now - $start
+    $State.LastTick = $now
+    if ($dt -le 0) {
+        return
+    }
+    $nowUs = $State.Engine.Wire::NowMicroseconds()
+    $waitUs = if ($State.RunWindow) { Get-BandwidthTestRunWaitUs $State.RunWindow $monotonic } else { 0L }
+
+    $samples = [ordered]@{}
+    $counted = @{}
+    if ($State.Mode -eq 'Multicast') {
+        $active = @{}
+        foreach ($snapshot in $State.Receiver.Snapshot($nowUs)) {
+            $active["$($snapshot.Source)|$($snapshot.Key)"] = $snapshot
+        }
+        foreach ($key in @($State.Sources.Keys)) {
+            if ($active.ContainsKey($key)) { continue }
+            $name = $State.Sources[$key].Name
+            foreach ($output in $State.Outputs) {
+                $bucket = $output.Aggregator.Buckets[$name]
+                if ($bucket) {
+                    Write-BandwidthTestRow $State $output (Complete-BandwidthTestBucket $bucket $output.Interval $name)
+                    $output.Aggregator.Buckets.Remove($name)
+                }
+            }
+            if ($State.Sources[$key].Observation) { $State.Sources[$key].Observation.Dispose() }
+            $State.Views.Remove($name)
+            $State.Sources.Remove($key)
+        }
+        foreach ($key in $active.Keys) {
+            $snapshot = $active[$key]
+            $source = $State.Sources[$key]
+            if (-not $source) {
+                $name = $snapshot.Source
+                $suffix = 2
+                while ($State.Views.Contains($name)) {
+                    $name = "$($snapshot.Source) #$suffix"
+                    $suffix++
+                }
+                $source = @{ Name = $name; Last = $null; Goodput = @{} }
+                if ($State.PacketObserver) {
+                    $source.Observation = $State.PacketObserver.RegisterMulticast($name, [ipaddress]$snapshot.Source, $State.Group, $State.GroupPort, $State.LocalAddress, $State.GroupInterface, $script:BandwidthTestMulticastToken, $snapshot.Key, $false)
+                }
+                $State.Sources[$key] = $source
+                $State.Views[$name] = New-BandwidthTestView -Name $name -Kind Source
+                $State.Views.Remove($script:BandwidthTestTotalName)
+                $State.Views[$script:BandwidthTestTotalName] = $State.TotalView
+                Add-BandwidthTestEvent $State "sender $name joined" '32'
+            }
+            $current = @{ Bytes = $snapshot.Bytes + 8L * $snapshot.Datagrams; Expected = $snapshot.Expected; Received = $snapshot.Received }
+            $samples[$source.Name] = New-BandwidthTestSample -Dt $dt `
+                -InBytes (Get-BandwidthTestDelta $source.Last $current 'Bytes') -OutBytes $null `
+                -InExpected (Get-BandwidthTestDelta $source.Last $current 'Expected') `
+                -InReceived (Get-BandwidthTestDelta $source.Last $current 'Received') `
+                -Timing (Get-BandwidthTestTimingSample $snapshot $nowUs)
+            if ($State.Goodput) {
+                $sample = $samples[$source.Name]
+                $sample.InGoodput = Measure-BandwidthTestGoodput $source.Goodput In $snapshot.PayloadBytes $nowUs $monotonic
+                $sample.InGoodputExpected = $true
+                $sample.InGoodputLatest = $source.Goodput.In.Measurement
+            }
+            $samples[$source.Name].InLayer = 'UDP datagram'
+            if ($source.Observation) {
+                $observed = $State.PacketObserver.Snapshot($source.Name)
+                if ($source.LastPackets -and (Test-BandwidthTestPacketInterval $source.LastPackets $observed)) {
+                    $samples[$source.Name].InBytes = $observed.InBytes - $source.LastPackets.InBytes
+                    $samples[$source.Name].InLayer = $observed.Layer
+                }
+                $source.LastPackets = $observed
+            }
+            $counted[$source.Name] = $true
+            $source.Last = $current
+        }
+    } else {
+        Update-BandwidthTestBudgetShares $State
+        foreach ($entry in $State.Peers) {
+            $snapshot = if ($entry.RxStream) { $entry.RxStream.TakeSnapshot() } else { $null }
+            $stats = $entry.RemoteStats
+            $timing = if ($entry.Up) {
+                $outJitter = if ($stats -and $monotonic - $stats.Time -le $script:BandwidthTestReportFreshSeconds) { $stats.JitterMs }
+                Get-BandwidthTestTimingSample $snapshot $nowUs $outJitter
+            }
+            $expected = if ($State.Direction -ne 'Send') {
+                Get-BandwidthTestExpectedCount -Observed $snapshot.Expected -Sent $stats.Sent -Rate $stats.Rate -InFlight $stats.InFlight
+            } else { [long]0 }
+            $entry.InExpected = [Math]::Max([long]$entry.InExpected, $expected)
+            $packets = if ($entry.EverUp -and $State.PacketObserver) { $State.PacketObserver.Snapshot($entry.Name) }
+            $packetEpoch = 0L
+            if ($entry.Up -and $entry.RemoteDataTransport -ne 'udp' -and $packets.Valid -and
+                $packets.Layer -cin 'Link', 'IP' -and $packets.TcpSinkIngressBytes -gt 0) {
+                $previousPackets = $entry.Last.Capture
+                if (-not $entry.PacketEpoch -or -not $entry.PacketCaptureUsable -or
+                    -not (Test-BandwidthTestPacketInterval $previousPackets $packets) -or
+                    $previousPackets.Layer -cne $packets.Layer -or
+                    $previousPackets.InBytes -gt $packets.InBytes -or $previousPackets.TcpSinkIngressBytes -gt $packets.TcpSinkIngressBytes) {
+                    $entry.PacketEpoch = [long]$entry.PacketEpoch + 1
+                }
+                $packetEpoch = $entry.PacketEpoch
+            }
+            $entry.PacketCaptureUsable = $packetEpoch -gt 0
+
+            $streams = @($entry.Pumps | Where-Object { $_.State -eq 'Up' }).Count
+            $streamState = if ($entry.Up -and $entry.Plan -and $State.Direction -ne 'Receive' -and $entry.Direction -ne 'Send') {
+                if ($entry.Plan.Mode -eq 'Adapt') { 'adapting' } else { 'steady' }
+            }
+            if ($entry.Up) {
+                Update-BandwidthTestDeliveryRate $entry.DeliveryTracker $stats $monotonic
+                if ($State.AutoProbeRate -and $entry.UdpSender) {
+                    $entry.UdpSender.PacketsPerSecond = Get-BandwidthTestProbeRate $entry.DeliveryTracker
+                }
+                $probe = 0
+                $focus = 0
+                if ($entry.Plan -and $State.Direction -ne 'Receive' -and $entry.Direction -ne 'Send') {
+                    $count = $entry.Plan.Count
+                    if (-not $entry.Plan.Fixed) {
+                        $limit = Get-BandwidthTestPumpLimit $State $entry
+                        Set-BandwidthTestPlanLimit $entry.Plan $limit $monotonic
+                        $count = $entry.Plan.Count
+                        $flowIds = @($entry.Pumps | Where-Object State -EQ 'Up' | ForEach-Object Id)
+                        $ready = $flowIds.Count -eq $count
+                        $measurement = if ($stats -and $monotonic - $stats.Time -le 1) { $stats.TcpMeasurement }
+                        Update-BandwidthEstimatePaths $entry $monotonic
+                        $count = Update-BandwidthStreamPlan -Plan $entry.Plan -Now $monotonic -Measurement $measurement `
+                            -RttMs $timing.RttMsMin -Ready $ready -FlowIds $flowIds -ProbeReport $stats
+                        $calibration = $entry.Plan.CalibrationRate
+                        if ($entry.CalibrationPump -and ($calibration -le 0 -or $entry.CalibrationPump.Id -ne $entry.Plan.Focus)) {
+                            $entry.CalibrationPump.CalibrationBytesPerSecond = 0.0
+                            $entry.CalibrationPump = $null
+                        }
+                        if ($calibration -gt 0 -and -not $entry.CalibrationPump) {
+                            $entry.CalibrationPump = $entry.Pumps | Where-Object Id -eq $entry.Plan.Focus | Select-Object -First 1
+                            if ($entry.CalibrationPump) { $entry.CalibrationPump.CalibrationBytesPerSecond = $calibration }
+                        }
+                        if ($entry.Plan.Ready -and $monotonic -ge $entry.Plan.MeasureAfter) {
+                            $probe = $entry.Plan.Mark
+                            $focus = $entry.Plan.Focus
+                        }
+                    }
+                    Set-BandwidthTestPumpCount -State $State -Peer $entry -Count $count -Now $monotonic
+                }
+
+                $active = $entry.Plan.Mode -eq 'Adapt' -or $entry.Plan.Phase -in 'EstimateShed', 'EstimateRestore'
+                $udpData = $State.Mode -eq 'Udp' -or $entry.RemoteDataTransport -ceq 'udp'
+                $statsInterval = Get-BandwidthTestStatsInterval $entry.DeliveryTracker ($active -or $stats.TcpActive) $udpData
+                Send-BandwidthTestStats $entry $snapshot.Received $timing.InJitterMs $nowUs $probe $focus $waitUs $snapshot.PayloadBytes `
+                    -Now $monotonic -Packets $packets -PacketEpoch $packetEpoch -Interval $statsInterval -Active:$active -StreamRoom (Get-BandwidthTestStreamRoom $State $entry)
+            }
+            if (-not $entry.EverUp) {
+                continue
+            }
+            $transport = $entry.Transport.Read()
+            $current = @{
+                InTcpBytes  = $transport.RxBytes
+                InUdpBytes  = if ($snapshot) { $snapshot.Bytes + 8L * $snapshot.Datagrams } else { 0L }
+                OutBytes    = $transport.TxBytes + $entry.UdpTxCounter.Value * (1.0 + 8.0 / $State.UdpSize)
+                Capture     = $packets
+                InExpected  = $entry.InExpected
+                InReceived  = if ($snapshot) { $snapshot.Received } else { [long]0 }
+                OutExpected = if ($entry.RemoteStats) { $entry.RemoteStats.Expected } else { $null }
+                OutReceived = if ($entry.RemoteStats) { $entry.RemoteStats.Received } else { $null }
+            }
+            $samples[$entry.Name] = New-BandwidthTestSample -Dt $dt `
+                -InBytes (Get-BandwidthTestReceivedBytesDelta $entry.Last $current) `
+                -OutBytes (Get-BandwidthTestDelta $entry.Last $current 'OutBytes') `
+                -InExpected (Get-BandwidthTestDelta $entry.Last $current 'InExpected') `
+                -InReceived (Get-BandwidthTestDelta $entry.Last $current 'InReceived') `
+                -OutExpected (Get-BandwidthTestDelta $entry.Last $current 'OutExpected') `
+                -OutReceived (Get-BandwidthTestDelta $entry.Last $current 'OutReceived') `
+                -Streams $streams -Timing $timing -StreamState $streamState
+            $sample = $samples[$entry.Name]
+            if (Test-BandwidthTestPacketInterval $entry.Last.Capture $packets) {
+                $sample.InBytes = $packets.InBytes - $entry.Last.Capture.InBytes
+                $sample.OutBytes = $packets.OutBytes - $entry.Last.Capture.OutBytes
+                $sample.InLayer = $sample.OutLayer = $packets.Layer
+            } else {
+                $sample.InLayer = "$($transport.RxSource) + UDP"
+                $sample.OutLayer = "$($transport.TxSource) + UDP"
+            }
+            if ($State.Goodput -and $entry.Up) {
+                $sample = $samples[$entry.Name]
+                if ($State.Direction -ne 'Send' -and $entry.Direction -ne 'Receive') {
+
+                    if (-not $entry.RemoteDataTransport -and $entry.Sinks.Count -gt 0) {
+                        $entry.RemoteDataTransport = 'tcp'
+                    }
+                    $inBytes = if ($entry.RemoteDataTransport -eq 'udp') {
+                        $snapshot.PayloadBytes ?? 0L
+                    } elseif ($entry.RemoteDataTransport -eq 'tcp') {
+                        $entry.RxCounter.Value
+                    }
+                    $sample.InGoodput = Measure-BandwidthTestGoodput $entry.Goodput In $inBytes $nowUs $monotonic
+                    $sample.InGoodputExpected = $true
+                    $sample.InGoodputLatest = $entry.Goodput.In.Measurement
+                }
+                if ($State.Direction -ne 'Receive' -and $entry.Direction -ne 'Send') {
+                    $outBytes = if ($State.Mode -eq 'Udp') { $stats.GoodputUdpBytes } else { $stats.GoodputTcpBytes }
+                    $sample.OutGoodput = Measure-BandwidthTestGoodput $entry.Goodput Out $outBytes $stats.GoodputTime $monotonic $stats.Time
+                    $sample.OutGoodputExpected = $true
+                    if ($monotonic - $entry.Goodput.Out.ReportTime -le 1.0) {
+                        $sample.OutGoodputLatest = $entry.Goodput.Out.Measurement
+                    }
+                }
+            }
+            $counted[$entry.Name] = [bool]$entry.Up
+            $entry.Last = $current
+        }
+    }
+
+    $total = New-BandwidthTestSample -Dt $dt -OutBytes $null -Timing @{}
+    $goodputTotals = @{}
+    foreach ($sample in @($samples.GetEnumerator() | Where-Object { $counted[$_.Key] } | ForEach-Object { $_.Value })) {
+        $total.InLayer = Merge-BandwidthTestLayer $total.InLayer $sample.InLayer
+        $total.OutLayer = Merge-BandwidthTestLayer $total.OutLayer $sample.OutLayer
+        $total.InBytes += $sample.InBytes
+        $total.InExpected += $sample.InExpected
+        $total.InReceived += $sample.InReceived
+        $total.Streams += $sample.Streams
+        if ($sample.StreamState -and $total.StreamState -ne 'adapting') { $total.StreamState = $sample.StreamState }
+        Add-BandwidthTestTiming $total.Timing $sample.Timing 1.0
+        if ($null -ne $sample.OutBytes) {
+            $total.OutBytes = [double]$total.OutBytes + $sample.OutBytes
+        }
+        if ($null -ne $sample.OutExpected) {
+            $total.OutExpected = [decimal]$total.OutExpected + $sample.OutExpected
+            $total.OutReceived = [decimal]$total.OutReceived + $sample.OutReceived
+        }
+        if ($State.Goodput) {
+            foreach ($field in 'InGoodput', 'OutGoodput') {
+                if (-not $sample["${field}Expected"]) { continue }
+                if (-not $goodputTotals[$field]) { $goodputTotals[$field] = @{ Rate = 0.0; Complete = $true } }
+                $measurement = $sample["${field}Latest"]
+                if ($measurement) {
+                    $goodputTotals[$field].Rate += $measurement.Rate
+                } else {
+                    $goodputTotals[$field].Complete = $false
+                }
+            }
+        }
+    }
+    foreach ($field in $goodputTotals.Keys) {
+        if ($goodputTotals[$field].Complete) {
+            $total[$field] = @{ Rate = $goodputTotals[$field].Rate; Seconds = $dt }
+        }
+    }
+    $total.Timing.InJitterMs = Get-BandwidthTestJitterAverage $total.Timing In
+    $total.Timing.OutJitterMs = Get-BandwidthTestJitterAverage $total.Timing Out
+    $total.Timing.Remove('ClockDriftPpm')
+    if ($State.Mode -eq 'Multicast') {
+        $sent = [double]$State.MulticastTx.Value
+        $total.OutBytes = ($sent - $State.MulticastTxLast) * (1.0 + 8.0 / $State.UdpSize)
+        $total.OutLayer = 'UDP datagram'
+        if ($State.OutObservation) {
+            $observed = $State.PacketObserver.Snapshot($script:BandwidthTestTotalName)
+            if ($State.LastOutPackets -and (Test-BandwidthTestPacketInterval $State.LastOutPackets $observed)) {
+                $total.OutBytes = $observed.OutBytes - $State.LastOutPackets.OutBytes
+                $total.OutLayer = $observed.Layer
+            }
+            $State.LastOutPackets = $observed
+        }
+        $State.MulticastTxLast = $sent
+    }
+
+    foreach ($entry in $samples.GetEnumerator()) {
+        Add-BandwidthTestViewSample -View $State.Views[$entry.Key] -Sample $entry.Value -Count:$counted[$entry.Key]
+    }
+    $anyCounted = @($counted.Values | Where-Object { $_ }).Count -gt 0
+    Add-BandwidthTestViewSample -View $State.TotalView -Sample $total -Count:($anyCounted -or $State.Mode -eq 'Multicast')
+    if ($State.ShowTotal -and ($samples.Count -gt 0 -or $State.Mode -eq 'Multicast')) {
+        $samples[$script:BandwidthTestTotalName] = $total
+    }
+    if ($State.RunWindow) {
+        Add-BandwidthTestRunSample $State ($start - $State.StartUnix) $monotonic $samples $counted
+    }
+
+    foreach ($output in $State.Outputs) {
+        foreach ($entry in $samples.GetEnumerator()) {
+            if ($output.Plot -and $entry.Value.StreamState) {
+                $allow = -not $output.PlotError -or $State.BufferedBytes + 128 -le $State.OutputLimit
+                $series = if ($allow) { Get-BandwidthTestPlotSeries $output.Plot $entry.Key }
+                    else { $output.Plot.Series[(ConvertTo-BandwidthTestSeriesName $entry.Key)] }
+                $added = -1
+                if ($series) {
+                    try { $added = $series.TryRecordStreams($start, $now, $entry.Value.Streams, $entry.Value.StreamState, $allow) }
+                    catch { $State.LastError = "$($output.Plot.Path): $($_.Exception.GetBaseException().Message)" }
+                }
+                if ($added -lt 0) { Add-BandwidthTestOmission $State $output.Plot.Path }
+                elseif ($output.PlotError -and $added) {
+                    $output.PlotBufferedBytes += 128L
+                    $State.BufferedBytes += 128L
+                }
+            }
+            $rows = Add-BandwidthTestSample -Aggregator $output.Aggregator -Entity $entry.Key -Time $start -Sample $entry.Value
+            foreach ($row in $rows) {
+                Write-BandwidthTestRow -State $State -Output $output -Row $row
+            }
+        }
+    }
+}
+
+function Add-BandwidthTestOmission {
+    param ($State, $Path)
+
+    $State.Omitted++
+    if ($State.Omitted -eq 1 -and $State.Interactive -eq $false) {
+        Write-Warning "Output records are being omitted. First affected file: $Path"
+    }
+}
+
+function Restore-BandwidthTestCsv {
+    param ($State, $Output, [switch]$Final)
+
+    $now = $State.Clock.Elapsed.TotalSeconds
+    if (-not $Output.CsvError -or (-not $Final -and $now -lt $Output.CsvRetry)) { return }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        while ($Output.PendingCsv.Count) {
+            $line = $Output.PendingCsv.Peek()
+            $Output.Csv.WriteLine($line)
+            [void]$Output.PendingCsv.Dequeue()
+            $State.BufferedBytes -= 64L + 2L * $line.Length
+            if (-not $Final -and $timer.ElapsedMilliseconds -ge 8 -and $Output.PendingCsv.Count) { return }
+        }
+        $Output.PendingCsv = $null
+        $Output.CsvError = $null
+    } catch {
+        $Output.CsvError = $_.Exception.GetBaseException().Message
+        $Output.CsvRetry = $now + 2
+    }
+}
+
+function Write-BandwidthTestCsvRow {
+    param ($State, $Output, [string]$Line)
+
+    if (-not $Output.CsvError) {
+        try {
+            $Output.Csv.WriteLine($Line)
+            return
+        } catch {
+            $Output.CsvError = $_.Exception.GetBaseException().Message
+            $Output.CsvRetry = $State.Clock.Elapsed.TotalSeconds + 2
+            if ($State.Interactive -eq $false) { Write-Warning "$($Output.CsvPath): $($Output.CsvError). Buffering and retrying." }
+        }
+    }
+    $bytes = 64L + 2L * $Line.Length
+    if ($State.BufferedBytes + $bytes -gt $State.OutputLimit) {
+        Add-BandwidthTestOmission $State $Output.CsvPath
+        return
+    }
+    if ($null -eq $Output.PendingCsv) { $Output.PendingCsv = [Collections.Generic.Queue[string]]::new() }
+    $Output.PendingCsv.Enqueue($Line)
+    $State.BufferedBytes += $bytes
+}
+
+function Get-BandwidthTestOutputStatus {
+    param ($State)
+
+    if ($State.FinalError) { $State.FinalError }
+    foreach ($output in $State.Outputs) {
+        if ($output.CsvError) { "$($output.CsvPath): $($output.CsvError) ($($output.PendingCsv.Count) rows queued)" }
+        if ($output.PlotError) { "$($output.Plot.Path): $($output.PlotError)" }
+    }
+}
+
+function Write-BandwidthTestRow {
+    param ($State, $Output, $Row)
+
+    if ($Output.Plot) {
+        $bytes = 512L + 2L * $Row.Entity.Length
+        if ($Output.PlotError -and $State.BufferedBytes + $bytes -gt $State.OutputLimit) {
+            Add-BandwidthTestOmission $State $Output.Plot.Path
+        } else {
+            try {
+                Add-BandwidthTestPlotRow -Store $Output.Plot -Row $Row
+                if ($Output.PlotError) {
+                    $Output.PlotBufferedBytes += $bytes
+                    $State.BufferedBytes += $bytes
+                }
+            } catch {
+                $State.LastError = "$($Output.Plot.Path): $($_.Exception.GetBaseException().Message)"
+                Add-BandwidthTestOmission $State $Output.Plot.Path
+            }
+        }
+    }
+    if ($Output.Csv) {
+        Write-BandwidthTestCsvRow $State $Output (ConvertTo-BandwidthTestCsvLine $Row)
+    }
+    if ($Output.Summary) {
+        $view = if ($Row.Entity -eq $script:BandwidthTestTotalName) { $State.TotalView } else { $State.Views[$Row.Entity] }
+        if ($view -and $Row.Seconds -ge 0.5) {
+            $view.PeakIn1s = [Math]::Max($view.PeakIn1s, [double]$Row.InAvg)
+            if ($null -ne $Row.OutAvg) {
+                $view.PeakOut1s = [Math]::Max($view.PeakOut1s, [double]$Row.OutAvg)
+            }
+        }
+    }
+}
+
+function Set-BandwidthTestPlotError {
+    param ($State, $Output, [string]$Message)
+
+    if ($Message) {
+        if (-not $Output.PlotError -and $State.Interactive -eq $false) {
+            Write-Warning "$($Output.Plot.Path): $Message. Retrying."
+        }
+        $Output.PlotError = $Message
+        $Output.PlotRetry = $State.Clock.Elapsed.TotalSeconds + 2
+    } else {
+        $State.BufferedBytes -= [long]$Output.PlotBufferedBytes
+        $Output.PlotBufferedBytes = 0L
+        $Output.PlotError = $null
+    }
+}
+
+function Start-BandwidthTestPlotCheckpoint {
+    param ($State, [switch]$FailedOnly)
+
+    if ($State.PlotJob) { return }
+    $targets = @{}
+    $plots = @(foreach ($output in $State.Outputs) {
+            if ($FailedOnly -and (-not $output.PlotError -or $State.Clock.Elapsed.TotalSeconds -lt $output.PlotRetry)) { continue }
+            if ($output.Plot -and $output.Plot.Series.Count -gt 0) {
+                $checkpoint = New-BandwidthTestPlotStore $output.Interval $output.Plot.Path
+                foreach ($name in $output.Plot.Layers.Keys) {
+                    $layers = $output.Plot.Layers[$name]
+                    $checkpoint.Layers[$name] = @{ In = $layers.In; Out = $layers.Out; Changes = $layers.Changes.ToArray() }
+                }
+                $targets[$output.Plot.Path] = $output
+                $checkpoint.Goodput = $output.Plot.Goodput
+                foreach ($name in $output.Plot.Series.Keys) {
+                    $checkpoint.Series[$name] = $output.Plot.Series[$name]
+                }
+                $checkpoint
+            }
+        })
+    if ($plots.Count -eq 0) { return }
+
+    $shell = [powershell]::Create()
+    try {
+        [void]$shell.AddScript({
+                param ($ModulePath, $Plots, $Title)
+
+                $module = Import-Module $ModulePath -PassThru -ErrorAction Stop
+                & $module {
+                    param ($Plots, $Title)
+                    foreach ($plot in $Plots) {
+                        try {
+                            foreach ($name in @($plot.Series.Keys)) {
+                                $plot.Series[$name] = $plot.Series[$name].Copy()
+                            }
+                            Save-BandwidthTestPlot $plot $Title
+                            @{ Path = $plot.Path; Error = $null }
+                        } catch {
+                            @{ Path = $plot.Path; Error = $_.Exception.GetBaseException().Message }
+                        }
+                    }
+                } $Plots $Title
+            }).AddArgument($ExecutionContext.SessionState.Module.Path).AddArgument($plots).AddArgument($State.PlotTitle)
+        $State.PlotJob = @{ Shell = $shell; Handle = $shell.BeginInvoke(); Targets = $targets }
+    } catch {
+        $shell.Dispose()
+        foreach ($output in $targets.Values) { Set-BandwidthTestPlotError $State $output $_.Exception.Message }
+    }
+}
+
+function Complete-BandwidthTestPlotCheckpoint {
+    param ($State, [switch]$Wait)
+
+    $job = $State.PlotJob
+    if (-not $job -or (-not $Wait -and -not $job.Handle.IsCompleted)) { return }
+    try {
+        $results = $job.Shell.EndInvoke($job.Handle)
+        if ($job.Shell.Streams.Error.Count) { throw $job.Shell.Streams.Error[0] }
+        foreach ($result in $results) {
+            Set-BandwidthTestPlotError $State $job.Targets[$result.Path] $result.Error
+        }
+        if (-not @($job.Targets.Values | Where-Object PlotError).Count) { $State.LastSave = $State.Clock.Elapsed.TotalSeconds }
+    } catch {
+        foreach ($output in $job.Targets.Values) { Set-BandwidthTestPlotError $State $output $_.Exception.Message }
+    } finally {
+        $job.Shell.Dispose()
+        $State.PlotJob = $null
+    }
+}
+
+function Save-BandwidthTestOutputs {
+    param ($State, [switch]$Final)
+
+    if (-not $Final) {
+        Start-BandwidthTestPlotCheckpoint $State
+        return
+    }
+    Complete-BandwidthTestPlotCheckpoint $State -Wait
+    $failures = @()
+    foreach ($output in $State.Outputs) {
+        foreach ($row in (Complete-BandwidthTestAggregator -Aggregator $output.Aggregator)) {
+            try {
+                Write-BandwidthTestRow -State $State -Output $output -Row $row
+            } catch {
+                $failures += "Couldn't write the final $(Format-BandwidthTestInterval $output.Interval) bucket: $($_.Exception.Message)"
+            }
+        }
+    }
+    foreach ($output in $State.Outputs) {
+        if ($output.CsvError) {
+            Restore-BandwidthTestCsv $State $output -Final
+            if ($output.CsvError) { $failures += "$($output.CsvPath): $($output.CsvError) ($($output.PendingCsv.Count) unsaved rows)" }
+        }
+        if ($output.Plot -and $output.Plot.Series.Count -gt 0) {
+            try {
+                Save-BandwidthTestPlot -Store $output.Plot -Title $State.PlotTitle
+                Set-BandwidthTestPlotError $State $output $null
+            } catch {
+                Set-BandwidthTestPlotError $State $output $_.Exception.GetBaseException().Message
+                $failures += "Couldn't save $($output.Plot.Path): $($output.PlotError)"
+            }
+        }
+    }
+    if ($failures.Count) { throw ($failures -join [Environment]::NewLine) }
+    $State.LastSave = $State.Clock.Elapsed.TotalSeconds
+}
+
+function Complete-BandwidthTestOutputSave {
+    param ($State, [bool]$CanPrompt)
+
+    $first = $true
+    while ($true) {
+        try {
+            Save-BandwidthTestOutputs $State -Final
+            break
+        } catch {
+            $State.FinalError = $_.Exception.Message
+            if (-not $CanPrompt -or $State.DiscardConfirmed) {
+                "Measurement finished with unsaved output. $($State.FinalError)"
+                break
+            }
+        }
+        if ($first) { $State.ConfirmQuit = $true; $first = $false }
+        $until = $State.Clock.Elapsed.TotalSeconds + 2
+        do {
+            $width = [Math]::Max(1, [Console]::WindowWidth)
+            $choice = if ($State.ConfirmQuit) { 'Quit? [Y] discard unsaved data   [N] keep retrying (default)' }
+                else { 'Ctrl+C to quit' }
+            $messages = @($choice, 'Measurement finished. Retrying the final save.', $State.FinalError)
+            $display = @($messages | ForEach-Object { Get-SnmpFitText -Text $_ -Width $width }) -join [Environment]::NewLine
+            [Console]::Write("$([char]27)[H$display$([char]27)[J")
+            while ([Console]::KeyAvailable) {
+                if (-not (Invoke-BandwidthTestKey $State ([Console]::ReadKey($true)))) { break }
+            }
+            if (-not $State.DiscardConfirmed) { Start-Sleep -Milliseconds 100 }
+        } while (-not $State.DiscardConfirmed -and $State.Clock.Elapsed.TotalSeconds -lt $until)
+    }
+    if ($State.Omitted) { "$($State.Omitted) output records were omitted during this run." }
+}
+
+function Close-BandwidthTestOutputs {
+    param ($Outputs)
+
+    foreach ($output in $Outputs) {
+        foreach ($handle in $output.Csv, $output.Plot.Lock) {
+            if (-not $handle) { continue }
+            try {
+                $handle.Dispose()
+            } catch {
+                "Couldn't close a $(Format-BandwidthTestInterval $output.Interval) output: $($_.Exception.Message)"
+            }
+        }
+    }
+}
+
+function New-BandwidthTestRunWindow {
+    param ([double]$Duration)
+
+    if ($Duration -le 0 -or $Duration -gt $script:BandwidthTestStabilitySeconds) { return $null }
+    @{
+        Duration = $Duration; UsableAt = $null; ConnectedThrough = $null; Begin = $null; End = $null
+        Fallback = $false; NoticeSent = $false; RecordedThrough = 0.0
+        Pending = [System.Collections.Generic.Queue[object]]::new()
+        Views = [ordered]@{}; Peaks = @{}
+    }
+}
+
+function Update-BandwidthTestRunWindow {
+    param ($Window, [double]$Now, [bool]$Usable, [bool]$Steady)
+
+    if ($null -eq $Window.UsableAt -and $Usable) { $Window.UsableAt = $Now }
+    if ($null -eq $Window.UsableAt -or $null -ne $Window.Begin) { return }
+
+    $deadline = $Window.UsableAt + $script:BandwidthTestStabilitySeconds
+    if ($Steady -and $Now -le $deadline) {
+        $Window.Begin = $Now
+    } elseif ($Now -ge $deadline) {
+        $Window.Fallback = $true
+        $Window.Begin = $deadline - $Window.Duration
+    }
+    if ($null -ne $Window.Begin) { $Window.End = $Window.Begin + $Window.Duration }
+}
+
+function Write-BandwidthTestRunNotice {
+    param ($Window)
+
+    if ($Window.Fallback -and -not $Window.NoticeSent) {
+        $Window.NoticeSent = $true
+        Write-Warning 'Failed to stabilize, consider a longer test.'
+    }
+}
+
+function Get-BandwidthTestRunWaitUs {
+    param ($Window, [double]$Now)
+
+    if ($null -eq $Window.UsableAt) { return 0L }
+
+    $end = $Window.End ?? ($Window.UsableAt + $script:BandwidthTestStabilitySeconds + 1.0)
+    return [long](1e6 * [Math]::Max(0.0, $end - $Now))
+}
+
+function Get-BandwidthTestRunStop {
+    param ($Window, [double]$Now, $Peers)
+
+    $end = $Window.End
+    if ($null -eq $end -or $Now -lt $end) { return $end }
+    $limit = $Window.UsableAt + $script:BandwidthTestStabilitySeconds + $Window.Duration
+    foreach ($peer in $Peers) {
+        $stats = $peer.RemoteStats
+        if ($peer.Up -and $stats.TcpWaitUs -gt 0 -and $Now - $stats.Time -le 1.0) {
+            $end = [Math]::Max($end, [Math]::Min($limit, $stats.Time + $stats.TcpWaitUs / 1e6))
+        }
+    }
+    return $end
+}
+
+function Get-BandwidthTestRunView {
+    param ($Window, [string]$Name)
+
+    if (-not $Window.Views[$Name]) {
+        $kind = if ($Name -eq $script:BandwidthTestTotalName) { 'Total' } else { 'Peer' }
+        $Window.Views[$Name] = New-BandwidthTestView -Name $Name -Kind $kind
+    }
+    return $Window.Views[$Name]
+}
+
+function Add-BandwidthTestRunPeak {
+    param ($Window, [string]$Name, [double]$Start, [double]$End, $InBytes, $OutBytes)
+
+    $duration = $End - $Start
+    $index = [long][Math]::Floor($Start - $Window.Begin + 1e-9)
+    while ($Start -lt $End - 1e-9) {
+        $limit = [Math]::Min($End, $Window.Begin + $index + 1)
+        $fraction = ($limit - $Start) / $duration
+        if (-not $Window.Peaks.ContainsKey($index)) { $Window.Peaks[$index] = @{} }
+        $byName = $Window.Peaks[$index]
+        if (-not $byName[$Name]) { $byName[$Name] = @{ In = 0.0; Out = 0.0; Seconds = 0.0 } }
+        $bucket = $byName[$Name]
+        $bucket.Seconds += $limit - $Start
+        if ($null -ne $InBytes) { $bucket.In += $InBytes * $fraction }
+        if ($null -ne $OutBytes) { $bucket.Out += $OutBytes * $fraction }
+        $Start = $limit
+        $index++
+    }
+}
+
+function Complete-BandwidthTestRunPeaks {
+    param ($Window, [double]$Through)
+
+    foreach ($index in @($Window.Peaks.Keys)) {
+        $start = $Window.Begin + $index
+        $end = [Math]::Min($Window.End, $start + 1)
+        if ($end -gt $Through) { continue }
+        foreach ($name in $Window.Peaks[$index].Keys) {
+            $view = $Window.Views[$name]
+            $bucket = $Window.Peaks[$index][$name]
+            $view.PeakIn1s = [Math]::Max($view.PeakIn1s, $bucket.In * 8 / $bucket.Seconds)
+            $view.PeakOut1s = [Math]::Max($view.PeakOut1s, $bucket.Out * 8 / $bucket.Seconds)
+        }
+        $Window.Peaks.Remove($index)
+    }
+}
+
+function Add-BandwidthTestRunFrame {
+    param ($Window, $Frame)
+
+    $start = [Math]::Max($Window.Begin, $Frame.Start)
+    $end = [Math]::Min($Window.End, $Frame.End)
+    if ($end -gt $start) {
+        $fraction = ($end - $start) / ($Frame.End - $Frame.Start)
+        foreach ($name in $Frame.Samples.Keys) {
+            $view = Get-BandwidthTestRunView $Window $name
+            $sample = $Frame.Samples[$name].Clone()
+            $sample.Dt = $end - $start
+            foreach ($field in 'InBytes', 'OutBytes', 'InExpected', 'InReceived', 'OutExpected', 'OutReceived') {
+                if ($null -ne $sample[$field]) { $sample[$field] *= $fraction }
+            }
+            if ($sample.Timing -and $fraction -lt 1.0) {
+                $sample.Timing = $sample.Timing.Clone()
+                $sample.Timing.RttCount *= $fraction
+                $sample.Timing.RttSumMs *= $fraction
+            }
+            Add-BandwidthTestViewTotals $view $sample
+            Add-BandwidthTestRunPeak $Window $name $start $end $sample.InBytes $sample.OutBytes
+        }
+    }
+
+}
+
+function Add-BandwidthTestRunSample {
+    param ($State, [double]$Start, [double]$Now, $Samples, $Counted)
+
+    $window = $State.RunWindow
+    if (-not $window) { return }
+    $active = @($State.Peers | Where-Object { $_.Up -and $_.Plan -and $_.Plan.Count -gt 0 -and -not $_.Plan.Fixed -and $_.TcpTxCounter.Value -gt 0 })
+    $steady = $active.Count -gt 0
+    foreach ($peer in $active) {
+        if (-not $peer.Plan.VerifiedSteady -or -not $peer.RemoteStats.TcpMeasurement -or
+            $Now - $peer.RemoteStats.Time -gt 1.0 -or $peer.RemoteStats.TcpMeasurement.Streams -ne $peer.Plan.Count) {
+            $steady = $false
+            break
+        }
+    }
+    $selecting = $null -eq $window.Begin
+    if ($active.Count) { $window.ConnectedThrough = $Now }
+    Update-BandwidthTestRunWindow $window $Now ($active.Count -gt 0) $steady
+    if ($null -eq $window.UsableAt) { return }
+    if ($selecting -and $window.Fallback -and $window.ConnectedThrough -lt $window.End) {
+        $window.End = $window.ConnectedThrough
+        $window.Begin = [Math]::Max($window.UsableAt, $window.End - $window.Duration)
+    }
+
+    if ($null -ne $Counted) {
+        $liveSamples = @{}
+        foreach ($name in $Samples.Keys) {
+            if ($Counted[$name] -or ($name -eq $script:BandwidthTestTotalName -and $Counted.ContainsValue($true))) {
+                $liveSamples[$name] = $Samples[$name]
+            }
+        }
+        $Samples = $liveSamples
+    }
+    $frame = @{ Start = $Start; End = $Now; Samples = $Samples }
+    if ($null -eq $window.Begin) {
+        $window.Pending.Enqueue($frame)
+        return
+    }
+    while ($window.Pending.Count) {
+        Add-BandwidthTestRunFrame $window ($window.Pending.Dequeue())
+    }
+    Add-BandwidthTestRunFrame $window $frame
+    Complete-BandwidthTestRunPeaks $window ($Now - 2)
+    $window.RecordedThrough = $Now
+}
+
+function Get-BandwidthTestSummary {
+    param ($State)
+
+    if ($State.RunWindow -and $null -ne $State.RunWindow.Begin) {
+        Complete-BandwidthTestRunPeaks $State.RunWindow ([double]::PositiveInfinity)
+        $views = @($State.RunWindow.Views.Values)
+    } else {
+        $views = @($State.Views.Values | Where-Object { $_.Kind -ne 'Total' })
+        if ($State.ShowTotal) { $views += $State.TotalView }
+    }
+    foreach ($view in $views) {
+        if ($view.Seconds -le 0) {
+            continue
+        }
+        $inPeak = if ($view.Seconds -lt 0.5) { $view.InBytes * 8 / $view.Seconds } else { $view.PeakIn1s }
+        $outPeak = if ($view.Seconds -lt 0.5) { $view.OutBytes * 8 / $view.Seconds } else { $view.PeakOut1s }
+        [PSCustomObject]@{
+            PSTypeName = 'NetworkTools.BandwidthTestResult'
+            Peer       = if ($view.Kind -eq 'Total') { $script:BandwidthTestTotalName } else { $view.Name }
+            Seconds    = [Math]::Round($view.Seconds, 1)
+            InLayer    = $view.InLayer
+            OutLayer   = $view.OutLayer
+            InAvgBps   = [Math]::Round($view.InBytes * 8 / $view.Seconds)
+            OutAvgBps  = if ($view.OutKnown) { [Math]::Round($view.OutBytes * 8 / $view.Seconds) } else { $null }
+            InPeakBps  = [Math]::Round($inPeak)
+            OutPeakBps = if ($view.OutKnown) { [Math]::Round($outPeak) } else { $null }
+            InLossPct  = Get-BandwidthTestLossPercent $view.InExpected $view.InReceived
+            OutLossPct = if ($view.OutLossKnown) { Get-BandwidthTestLossPercent $view.OutExpected $view.OutReceived } else { $null }
+            RttMsMin   = $view.Timing.RttMsMin
+            RttMsAvg   = if ($view.Timing.RttCount -gt 0) { $view.Timing.RttSumMs / $view.Timing.RttCount } else { $null }
+            RttMsMax   = $view.Timing.RttMsMax
+            InJitterMs = Get-BandwidthTestJitterAverage $view.Timing In
+            OutJitterMs = Get-BandwidthTestJitterAverage $view.Timing Out
+            ClockDriftPpm = $view.Timing.ClockDriftPpm
+            InPackets  = ConvertTo-BandwidthTestSummaryCount $view.InExpected
+            InLost     = ConvertTo-BandwidthTestSummaryCount ([Math]::Max([decimal]0, $view.InExpected - $view.InReceived))
+            OutPackets = if ($view.OutLossKnown) { ConvertTo-BandwidthTestSummaryCount $view.OutExpected } else { $null }
+            OutLost    = if ($view.OutLossKnown) { ConvertTo-BandwidthTestSummaryCount ([Math]::Max([decimal]0, $view.OutExpected - $view.OutReceived)) } else { $null }
+        }
+    }
+}
+
+function Open-BandwidthTestPacketObserver {
+    param ($Engine, [int]$Port, [int[]]$PeerPorts)
+
+    if ($PeerPorts) { return $Engine.PacketObservation::TryOpen($Port, $PeerPorts) }
+    return $Engine.PacketObservation::TryOpen($Port)
+}
+
+function New-BandwidthTestUdpSocket {
+    param ([System.Net.IPAddress]$LocalAddress, [System.Net.Sockets.AddressFamily]$Family = [System.Net.Sockets.AddressFamily]::Unspecified, [int]$Port, [switch]$Reuse)
+
+    $dualMode = $false
+    if ($LocalAddress) {
+        $Family = $LocalAddress.AddressFamily
+        $bind = $LocalAddress
+    } elseif ($Family -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6 -or ($Family -eq [System.Net.Sockets.AddressFamily]::Unspecified -and [System.Net.Sockets.Socket]::OSSupportsIPv6)) {
+        $Family = [System.Net.Sockets.AddressFamily]::InterNetworkV6
+        $bind = [System.Net.IPAddress]::IPv6Any
+        $dualMode = $true
+    } else {
+        $Family = [System.Net.Sockets.AddressFamily]::InterNetwork
+        $bind = [System.Net.IPAddress]::Any
+    }
+    $socket = [System.Net.Sockets.Socket]::new($Family, [System.Net.Sockets.SocketType]::Dgram, [System.Net.Sockets.ProtocolType]::Udp)
+    try {
+        if ($dualMode) {
+            $socket.DualMode = $true
+        }
+        if ($Reuse) {
+            $socket.SetSocketOption([System.Net.Sockets.SocketOptionLevel]::Socket, [System.Net.Sockets.SocketOptionName]::ReuseAddress, $true)
+        }
+        $socket.ReceiveBufferSize = 4MB
+        $socket.SendBufferSize = 1MB
+        $socket.ReceiveTimeout = 250
+        $socket.Bind([System.Net.IPEndPoint]::new($bind, $Port))
+        $wire = $script:BandwidthTestEngine.Wire
+        $wire::DisableUdpConnectionReset($socket)
+    } catch {
+        $socket.Dispose()
+        throw
+    }
+    return $socket
+}
+
+function Get-BandwidthTestMulticastInterface {
+    param ([System.Net.IPAddress]$Group, [System.Net.IPAddress]$LocalAddress)
+
+    $ipv6 = $Group.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6
+    $scope = if ($ipv6) { [int]$Group.ScopeId } else { 0 }
+    if (-not $LocalAddress) { return $scope }
+    if ($LocalAddress.AddressFamily -ne $Group.AddressFamily) {
+        throw 'The multicast group and -LocalAddress must have the same address family.'
+    }
+    if ($LocalAddress.Equals([System.Net.IPAddress]::Any) -or $LocalAddress.Equals([System.Net.IPAddress]::IPv6Any)) { return $scope }
+
+    $unscoped = [System.Net.IPAddress]::new($LocalAddress.GetAddressBytes())
+    $component = if ($ipv6) { 'IPv6' } else { 'IPv4' }
+    foreach ($adapter in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if (-not $adapter.Supports($component)) { continue }
+        $properties = $adapter.GetIPProperties()
+        $index = if ($ipv6) { $properties.GetIPv6Properties().Index } else { $properties.GetIPv4Properties().Index }
+        if ($ipv6 -and $LocalAddress.ScopeId -and $LocalAddress.ScopeId -ne $index) { continue }
+        foreach ($address in $properties.UnicastAddresses) {
+            $ip = $address.Address
+            if ($ip.AddressFamily -ne $LocalAddress.AddressFamily -or
+                -not ([System.Net.IPAddress]::new($ip.GetAddressBytes())).Equals($unscoped)) { continue }
+            if ($scope -and $scope -ne $index) {
+                throw 'The IPv6 multicast group scope and -LocalAddress select different interfaces.'
+            }
+            return $index
+        }
+    }
+    throw "No multicast interface has the local address '$LocalAddress'."
+}
+
+function Invoke-BandwidthTest {
+    <#
+    .SYNOPSIS
+    Measures throughput, packet loss, and timing between network peers.
+    .DESCRIPTION
+    Run the command on both endpoints, giving each the other's address. By default
+    both send TCP traffic, adjust their own stream counts, and exchange UDP timing
+    probes. Press Ctrl+C to finish, or set a duration for an unattended test.
+    .PARAMETER Peer
+    Up to 32 peer names or addresses, optionally with ports. Use [address]:port for IPv6.
+    .PARAMETER Multicast
+    UDP multicast group address and optional port. Each participant sends to the
+    group and records the traffic it receives from other senders.
+    .PARAMETER Port
+    Local listening port and default destination port. Defaults to 5301.
+    .PARAMETER LocalAddress
+    Local IP address to bind. In multicast mode it selects the interface.
+    .PARAMETER Bandwidth
+    Outbound test rate in bits per second per peer, for example 10M. Selects paced
+    TCP by default. With UDP, it limits the rate at the configured packet size.
+    .PARAMETER PacketRate
+    Sends UDP test datagrams at the requested packets per second.
+    .PARAMETER PacketSize
+    UDP test datagram payload size in bytes, including the test header. Defaults to 1200.
+    .PARAMETER ProbeRate
+    UDP timing probes per second during a TCP test. Omit to adjust the rate automatically.
+    .PARAMETER Streams
+    Fixed number of outbound TCP streams per peer, subject to both stream limits.
+    .PARAMETER MaxStreams
+    Maximum combined inbound and outbound TCP data streams across all peers. Defaults to 128.
+    .PARAMETER MaxPerPeer
+    Maximum combined inbound and outbound TCP data streams for one peer. Defaults to 128.
+    .PARAMETER Direction
+    Direction of unicast test traffic from this host. Accepts Both (default), Send, or Receive.
+    .PARAMETER MulticastTtl
+    Multicast hop limit. Defaults to 16.
+    .PARAMETER Duration
+    Measurement duration in seconds. For durations up to 30 seconds, unpaced TCP
+    senders using automatic stream selection with both limits above one can spend
+    up to 30 additional seconds settling. Omit for an open-ended test.
+    .PARAMETER PlotInterval
+    SVG bucket duration in seconds. Supply multiple intervals for separate plots.
+    New recordings default to one second.
+    .PARAMETER PlotFile
+    Filename for a single SVG interval. Resumes the history if the named plot exists.
+    .PARAMETER NoPlot
+    Disables SVG recording.
+    .PARAMETER Goodput
+    Adds an SVG graph of delivered test payload in each measured direction.
+    .PARAMETER CsvInterval
+    Enables CSV recording at the specified bucket durations in seconds.
+    .PARAMETER Csv
+    Writes CSV measurements. Defaults to five-second buckets.
+    .PARAMETER CsvFile
+    Filename for a single CSV interval. Appends to an existing compatible recording.
+    .PARAMETER OutputPath
+    Directory for recordings. Defaults to the current directory.
+    .PARAMETER OutputPrefix
+    Prefix for timestamped recording filenames. Defaults to bwtest.
+    .PARAMETER CheckpointSeconds
+    Seconds between SVG saves during a run. Defaults to 60.
+    .PARAMETER BarStyle
+    Directional meter glyphs. Select Block (default) or Ascii.
+    .PARAMETER NoColor
+    Displays the terminal dashboard without color.
+    .PARAMETER NoDisplay
+    Runs without the terminal dashboard. Use with Duration for scripted measurements.
+    .EXAMPLE
+    PS> Invoke-BWTest -Peer 192.0.2.20
+
+    Run this on 192.0.2.10. On 192.0.2.20, run Invoke-BWTest -Peer 192.0.2.10.
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'Peer')]
+    param (
+        [Parameter(Mandatory = $true, Position = 0, ParameterSetName = 'Peer')]
+        [ValidateNotNullOrEmpty()]
+        [string[]]$Peer,
+
+        [Parameter(Mandatory = $true, ParameterSetName = 'Multicast')]
+        [ValidateNotNullOrEmpty()]
+        [string]$Multicast,
+
+        [ValidateRange(1, 65535)]
+        [int]$Port = 5301,
+
+        [string]$LocalAddress,
+
+        [object]$Bandwidth,
+
+        [ValidateRange(1, 10000000)]
+        [int]$PacketRate,
+
+        [ValidateRange(52, 65000)]
+        [int]$PacketSize = 1200,
+
+        [Parameter(ParameterSetName = 'Peer')]
+        [ValidateRange(1, 100000)]
+        [int]$ProbeRate,
+
+        [Parameter(ParameterSetName = 'Peer')]
+        [ValidateRange('Positive')]
+        [int]$Streams,
+
+        [Parameter(ParameterSetName = 'Peer')]
+        [ValidateRange('Positive')]
+        [int]$MaxStreams = 128,
+
+        [Parameter(ParameterSetName = 'Peer')]
+        [ValidateRange('Positive')]
+        [int]$MaxPerPeer = 128,
+
+        [Parameter(ParameterSetName = 'Peer')]
+        [ValidateSet('Both', 'Send', 'Receive')]
+        [string]$Direction = 'Both',
+
+        [Parameter(ParameterSetName = 'Multicast')]
+        [ValidateRange(0, 255)]
+        [int]$MulticastTtl = 16,
+
+        [ValidateRange(0.1, 31536000)]
+        [double]$Duration,
+
+        [ValidateRange(0.1, 86400)]
+        [double[]]$PlotInterval = @(1),
+
+        [ValidateNotNullOrEmpty()]
+        [string]$PlotFile,
+
+        [switch]$NoPlot,
+
+        [switch]$Goodput,
+
+        [ValidateRange(0.1, 86400)]
+        [double[]]$CsvInterval,
+
+        [switch]$Csv,
+
+        [ValidateNotNullOrEmpty()]
+        [string]$CsvFile,
+
+        [string]$OutputPath = '.',
+
+        [ValidatePattern('^[^\\/:*?"<>|]+$')]
+        [string]$OutputPrefix = 'bwtest',
+
+        [ValidateRange(1, 86400)]
+        [double]$CheckpointSeconds = 60,
+
+        [ValidateSet('Block', 'Ascii')]
+        [string]$BarStyle = 'Block',
+
+        [switch]$NoColor,
+        [switch]$NoDisplay
+    )
+
+    $bandwidthBps = $null
+    if ($PSBoundParameters.ContainsKey('Bandwidth')) {
+        $bandwidthBps = ConvertFrom-BandwidthTestRate -Value $Bandwidth -Name 'Bandwidth'
+    }
+    $localIp = $null
+    if ($LocalAddress -and -not [System.Net.IPAddress]::TryParse($LocalAddress, [ref]$localIp)) {
+        throw "-LocalAddress '$LocalAddress' isn't an IP address."
+    }
+
+    $udpSize = $PacketSize
+    $udpRate = 0.0
+    $autoProbeRate = $false
+    $group = $null
+    if ($PSCmdlet.ParameterSetName -eq 'Multicast') {
+        $mode = 'Multicast'
+        $groupSpec = ConvertTo-BandwidthTestEndpoint -Spec $Multicast -DefaultPort $Port
+        if (-not [System.Net.IPAddress]::TryParse($groupSpec.Host, [ref]$group) -or
+            -not ($group.IsIPv6Multicast -or ($group.AddressFamily -eq 'InterNetwork' -and ($group.GetAddressBytes()[0] -band 0xF0) -eq 0xE0))) {
+            throw "-Multicast '$Multicast' isn't a multicast group address (224.0.0.0/4 or ff00::/8)."
+        }
+        $udpRate = if ($PSBoundParameters.ContainsKey('PacketRate')) { [double]$PacketRate } else { 1e6 / ($udpSize * 8) }
+        if ($bandwidthBps) {
+            $byBandwidth = $bandwidthBps / ($udpSize * 8)
+            $udpRate = if ($PSBoundParameters.ContainsKey('PacketRate')) { [Math]::Min($udpRate, $byBandwidth) } else { $byBandwidth }
+        }
+        $modeText = "multicast $($group) $(Format-SnmpBitRateShort ($udpRate * $udpSize * 8))"
+    } elseif ($PSBoundParameters.ContainsKey('PacketRate')) {
+        $mode = 'Udp'
+        $udpRate = [double]$PacketRate
+        if ($bandwidthBps) {
+            $udpRate = [Math]::Min($udpRate, $bandwidthBps / ($udpSize * 8))
+        }
+        $modeText = "UDP $([Math]::Round($udpRate))pps x $($udpSize)B"
+    } else {
+        $mode = if ($bandwidthBps) { 'Paced' } else { 'Saturate' }
+        $udpSize = $script:BandwidthTestProbeSize
+        $autoProbeRate = -not $PSBoundParameters.ContainsKey('ProbeRate')
+        $udpRate = if ($autoProbeRate) { 1.0 } else { [double]$ProbeRate }
+        $modeText = if ($bandwidthBps) { "TCP paced $(Format-SnmpBitRateShort $bandwidthBps)" } else { 'TCP saturate' }
+        $modeText += if ($Streams) { ", $Streams streams" } else { ', auto streams' }
+    }
+    if ($Direction -eq 'Receive') {
+        $modeText = 'receive only'
+    } elseif ($Direction -eq 'Send') {
+        $modeText = "send only $modeText"
+    }
+
+    $peerSpecs = @()
+    if ($mode -ne 'Multicast') {
+        $seen = @{}
+        foreach ($spec in $Peer) {
+            foreach ($item in ($spec -split ',')) {
+                if (-not $item.Trim()) { continue }
+                $endpointSpec = ConvertTo-BandwidthTestEndpoint -Spec $item -DefaultPort $Port
+                $literal = $null
+                $hostKey = if ([ipaddress]::TryParse($endpointSpec.Host, [ref]$literal)) { Get-BandwidthTestAddressText $literal } else { $endpointSpec.Host }
+                $key = "${hostKey}:$($endpointSpec.Port)"
+                if ($seen.ContainsKey($key)) { continue }
+                if ($peerSpecs.Count -ge 32) { throw '-Peer accepts at most 32 distinct peers per instance.' }
+                $seen[$key] = $true
+                $peerSpecs += $endpointSpec
+            }
+        }
+        if ($peerSpecs.Count -eq 0) {
+            throw '-Peer needs at least one host.'
+        }
+    }
+
+    $outputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+    if ($PlotFile -and ($NoPlot -or $PlotInterval.Count -ne 1 -or [IO.Path]::GetExtension($PlotFile) -ne '.svg')) {
+        throw '-PlotFile requires an SVG filename and a single plot interval with plotting enabled.'
+    }
+    $plotIntervals = if ($NoPlot) { @() } else { @($PlotInterval | Sort-Object -Unique) }
+    $csvIntervals = if ($PSBoundParameters.ContainsKey('CsvInterval')) { @($CsvInterval | Sort-Object -Unique) } elseif ($Csv -or $CsvFile) { @(5.0) } else { @() }
+    if ($CsvFile -and ($csvIntervals.Count -ne 1 -or [IO.Path]::GetExtension($CsvFile) -ne '.csv')) {
+        throw '-CsvFile requires a CSV filename and a single CSV interval.'
+    }
+    $interactive = -not $NoDisplay -and (Test-BandwidthMonitorTerminal)
+
+    $engine = Initialize-BandwidthTestEngine
+    $peers = [System.Collections.Generic.List[object]]::new()
+    foreach ($endpointSpec in $peerSpecs) {
+        $seenAddresses = [System.Collections.Generic.HashSet[ipaddress]]::new()
+        $addresses = [ipaddress[]]@(foreach ($address in (Resolve-BandwidthTestAddress $endpointSpec.Host -LocalAddress $localIp)) {
+            if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
+            if ($seenAddresses.Add($address)) { $address }
+        })
+        $endpoint = [System.Net.IPEndPoint]::new($addresses[0], $endpointSpec.Port)
+        $name = if ($endpointSpec.Host -eq $script:BandwidthTestTotalName) { "$($endpointSpec.Host):$($endpointSpec.Port)" }
+                elseif ($endpointSpec.Port -eq $Port) { $endpointSpec.Host } else { $endpointSpec.Spec }
+        $peers.Add(@{
+                Name         = $name
+                Port         = $endpointSpec.Port
+                Endpoint     = $endpoint
+                Addresses    = $addresses
+                NextAddress  = 0
+                Channels     = [System.Collections.Generic.List[object]]::new()
+                Connect      = $null
+                NextConnect  = 0.0
+                Up           = $false
+                EverUp       = $false
+                DownSince    = 0.0
+                PeerId       = $null
+                PeerToken    = $null
+                PeerKey      = $null
+                PeerName     = $null
+                Direction    = 'Both'
+                RemoteStats  = $null
+                Transport    = $engine.TransportMeter::new()
+                TcpTxCounter = $engine.Counter::new()
+                UdpTxCounter = $engine.Counter::new()
+                RxCounter    = $engine.Counter::new()
+                RxStream     = $null
+                Limiter      = $engine.RateLimiter::new($(if ($mode -eq 'Paced') { $bandwidthBps / 8 } else { 0.0 }))
+                Pumps        = [System.Collections.Generic.List[object]]::new()
+                Sinks        = [System.Collections.Generic.List[object]]::new()
+                NextPump     = 0.0
+                NextFlowId   = 0
+                PumpError    = $null
+                Plan         = $null
+                DataHello    = $null
+                UdpSender    = $null
+                DeliveryTracker = @{}
+                UdpSequence  = [long]0
+                InExpected   = [long]0
+                Last         = $null
+            })
+    }
+    if ($mode -eq 'Saturate' -and @($peers | Where-Object { $_.Addresses.Where({ [System.Net.IPAddress]::IsLoopback($_) }).Count }).Count) {
+        Write-Warning 'Saturating a loopback peer only measures how fast this machine can copy data, and keeps its CPUs busy. Use -Bandwidth or -PacketRate for local tests.'
+    }
+
+    $outputs = [System.Collections.Generic.List[object]]::new()
+    if ($plotIntervals.Count -or $csvIntervals.Count) {
+        [void](New-Item -ItemType Directory -Path $outputDirectory -Force)
+    }
+    try {
+        $recordingStart = [DateTimeOffset]::UtcNow
+        $recordings = @{}
+        $namedPlot = $null
+        if ($PlotFile) {
+            $plotPath = [IO.Path]::GetFullPath($PlotFile, $outputDirectory)
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($plotPath))
+            $requested = if ($PSBoundParameters.ContainsKey('PlotInterval')) { $PlotInterval[0] } else { [double]::NaN }
+            $namedPlot = Open-BandwidthTestPlot $requested $plotPath ($recordingStart.ToUnixTimeMilliseconds() / 1000.0)
+            $plotIntervals = @($namedPlot.Interval)
+        }
+        $suffixes = @(
+            if (!$PlotFile) { foreach ($i in $plotIntervals) { "$(Format-BandwidthTestInterval $i).svg" } }
+            if (!$CsvFile) { foreach ($i in $csvIntervals) { "$(Format-BandwidthTestInterval $i).csv" } }
+        )
+        $recordings = New-BandwidthTestRecordings $outputDirectory $OutputPrefix $suffixes $recordingStart
+        $intervals = @($plotIntervals) + @($csvIntervals) + @(1.0) | Sort-Object -Unique
+        foreach ($interval in $intervals) {
+            $label = Format-BandwidthTestInterval $interval
+            $output = @{ Interval = $interval; Aggregator = (New-BandwidthTestAggregator $interval); Plot = $null; Csv = $null; Summary = ($interval -eq 1.0) }
+            $outputs.Add($output)
+            if ($plotIntervals -contains $interval) {
+                if ($namedPlot) { $output.Plot = $namedPlot; $namedPlot = $null }
+                else {
+                    $file = $recordings["$label.svg"]
+                    $output.Plot = New-BandwidthTestPlotStore $interval $file.Path
+                    $output.Plot.Lock = $file.Lock
+                    $recordings.Remove("$label.svg")
+                }
+                $output.Plot.Goodput = $output.Plot.Goodput -or $Goodput
+            }
+            if ($csvIntervals -contains $interval) {
+                if ($CsvFile) {
+                    $csvPath = [IO.Path]::GetFullPath($CsvFile, $outputDirectory)
+                    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($csvPath))
+                    $output.Csv = Open-BandwidthTestCsv $csvPath
+                } else {
+                    $file = $recordings["$label.csv"]
+                    $output.Csv = $engine.CsvFile::new($file.Path, $script:BandwidthTestCsvHeader, $file.Lock)
+                    $recordings.Remove("$label.csv")
+                }
+                $output.CsvPath = $output.Csv.FilePath
+            }
+        }
+    } catch {
+        if ($namedPlot) { $namedPlot.Lock.Dispose() }
+        [void](Close-BandwidthTestOutputs $outputs)
+        throw
+    } finally {
+        foreach ($file in $recordings.Values) { $file.Lock.Dispose() }
+    }
+
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $startUnix = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0
+    $totalView = New-BandwidthTestView -Name $script:BandwidthTestTotalName -Kind Total
+    $views = [ordered]@{}
+    foreach ($entry in $peers) {
+        $views[$entry.Name] = New-BandwidthTestView -Name $entry.Name -Kind Peer -Peer $entry
+    }
+    $views[$script:BandwidthTestTotalName] = $totalView
+    $localName = [Environment]::MachineName
+    $state = @{
+        Mode            = $mode
+        ModeText        = $modeText
+        LocalName       = $localName
+        ListenText      = if ($mode -eq 'Multicast') { "group port $($groupSpec.Port)" } else { "listening on $Port" }
+        Clock           = $clock
+        StartUnix       = $startUnix
+        LastTick        = $startUnix
+        Engine          = $engine
+        InstanceId      = ([guid]::NewGuid()).ToString('N')
+        Token           = $engine.Wire::NewId()
+        Key             = $engine.Wire::NewId()
+        Port            = $Port
+        LocalAddress    = $localIp
+        Direction       = $Direction
+        Goodput         = $Goodput -and -not $NoPlot
+        Streams         = $Streams
+        MaxStreams      = $MaxStreams
+        MaxPerPeer      = $MaxPerPeer
+        RunWindow       = if ($mode -eq 'Saturate' -and $Direction -ne 'Receive' -and
+            $Streams -eq 0 -and $MaxStreams -gt 1 -and $MaxPerPeer -gt 1) { New-BandwidthTestRunWindow $Duration }
+        UdpSize         = $udpSize
+        UdpRate         = $udpRate
+        AutoProbeRate   = $autoProbeRate
+        Peers           = $peers
+        Pending         = [System.Collections.Generic.List[object]]::new()
+        Sources         = @{}
+        Views           = $views
+        TotalView       = $totalView
+        ShowTotal       = ($mode -eq 'Multicast' -or $peers.Count -gt 1)
+        Events          = [System.Collections.Generic.List[object]]::new()
+        Outputs         = $outputs
+        PlotIntervals   = $plotIntervals
+        CsvIntervals    = $csvIntervals
+        PlotTitle       = "Bandwidth test from $localName"
+        PlotJob         = $null
+        LastSave        = $null
+        OutputLimit     = [long]([GC]::GetGCMemoryInfo().TotalAvailableMemoryBytes / 50)
+        BufferedBytes   = 0L
+        Omitted         = 0L
+        Interactive     = $interactive
+        LastError       = $null
+        BarStyle        = $BarStyle
+        Listener        = $null
+        Udp             = $null
+        Receiver        = $null
+        MulticastSender = $null
+        MulticastTx     = $engine.Counter::new()
+        MulticastTxLast = 0.0
+    }
+
+    $escape = [char]27
+    $screenActive = $false
+    $savedTreatControlC = $false
+    $savedEncoding = $null
+    $completed = $false
+    try {
+        if ($mode -eq 'Multicast') {
+            $family = $group.AddressFamily
+            $interfaceIndex = Get-BandwidthTestMulticastInterface $group $localIp
+            try {
+                $state.Udp = New-BandwidthTestUdpSocket -Family $family -Port $groupSpec.Port -Reuse
+            } catch {
+                throw "Can't listen on UDP port $($groupSpec.Port): $($_.Exception.Message)"
+            }
+            if ($family -eq 'InterNetwork') {
+                $membership = if ($localIp) { [System.Net.Sockets.MulticastOption]::new($group, $localIp) } else { [System.Net.Sockets.MulticastOption]::new($group) }
+                $state.Udp.SetSocketOption([System.Net.Sockets.SocketOptionLevel]::IP, [System.Net.Sockets.SocketOptionName]::AddMembership, $membership)
+                $state.Udp.SetSocketOption([System.Net.Sockets.SocketOptionLevel]::IP, [System.Net.Sockets.SocketOptionName]::MulticastTimeToLive, $MulticastTtl)
+                if ($localIp) {
+                    $state.Udp.SetSocketOption([System.Net.Sockets.SocketOptionLevel]::IP, [System.Net.Sockets.SocketOptionName]::MulticastInterface, $localIp.GetAddressBytes())
+                }
+            } else {
+                $membership = [System.Net.Sockets.IPv6MulticastOption]::new($group, [long]$interfaceIndex)
+                $state.Udp.SetSocketOption([System.Net.Sockets.SocketOptionLevel]::IPv6, [System.Net.Sockets.SocketOptionName]::AddMembership, $membership)
+                if ($interfaceIndex) {
+                    $state.Udp.SetSocketOption([System.Net.Sockets.SocketOptionLevel]::IPv6, [System.Net.Sockets.SocketOptionName]::MulticastInterface, $interfaceIndex)
+                    $group = [System.Net.IPAddress]::new($group.GetAddressBytes(), [long]$interfaceIndex)
+                }
+                $state.Udp.SetSocketOption([System.Net.Sockets.SocketOptionLevel]::IPv6, [System.Net.Sockets.SocketOptionName]::MulticastTimeToLive, $MulticastTtl)
+            }
+            $state.Receiver = $engine.UdpReceiver::new($state.Udp, [uint64[]]@($script:BandwidthTestMulticastToken), $state.Key, $true)
+            $state.Group = $group
+            $state.GroupPort = $groupSpec.Port
+            $state.GroupInterface = $interfaceIndex
+            $state.PacketObserver = Open-BandwidthTestPacketObserver $engine $groupSpec.Port
+            if ($state.PacketObserver) {
+                $state.OutObservation = $state.PacketObserver.RegisterMulticast($script:BandwidthTestTotalName, $null, $group, $groupSpec.Port, $localIp, $interfaceIndex, $script:BandwidthTestMulticastToken, $state.Key, $true)
+            }
+            $state.Receiver.SetMulticastDestination($group, $interfaceIndex)
+            $state.Receiver.Start()
+            $state.MulticastSender = $engine.UdpSender::new($state.Udp, [System.Net.IPEndPoint]::new($group, $groupSpec.Port), $script:BandwidthTestMulticastToken, $state.Key, $udpSize, $udpRate, [long]0, $state.MulticastTx, $null)
+            $state.MulticastSender.Start()
+        } else {
+            try {
+                $state.PacketObserver = Open-BandwidthTestPacketObserver $engine $Port @($peers | ForEach-Object Port)
+                $state.Listener = if ($localIp) { [System.Net.Sockets.TcpListener]::new($localIp, $Port) } else { [System.Net.Sockets.TcpListener]::Create($Port) }
+                $state.Listener.Start()
+                $state.Udp = New-BandwidthTestUdpSocket -LocalAddress $localIp -Port $Port
+            } catch {
+                throw "Can't listen on port ${Port}: $($_.Exception.Message). Choose another -Port."
+            }
+            $state.Receiver = $engine.UdpReceiver::new($state.Udp, [uint64[]]@($state.Token), [uint64]0, $false)
+            $state.Receiver.Start()
+        }
+
+        if ($interactive) {
+            $savedTreatControlC = [Console]::TreatControlCAsInput
+            $savedEncoding = [Console]::OutputEncoding
+            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+            [Console]::TreatControlCAsInput = $true
+            [Console]::Write("$escape[?1049h$escape[?25l$escape[2J")
+            $screenActive = $true
+        }
+
+        $tick = $script:BandwidthTestTickSeconds
+        $nextTick = $tick
+        $nextOutputRetry = 0.0
+        $nextCheckpoint = $CheckpointSeconds
+        $nextRender = 0.0
+        $lastSize = ''
+        $running = $true
+        while ($running) {
+            if ($interactive) {
+                while ([Console]::KeyAvailable) {
+                    $running = Invoke-BandwidthTestKey -State $state -Key ([Console]::ReadKey($true))
+                    $nextRender = 0.0
+                    if (-not $running) { break }
+                }
+                if (-not $running) { break }
+            }
+
+            $now = $clock.Elapsed.TotalSeconds
+            foreach ($entry in $peers) {
+                Update-BandwidthTestPeer -State $state -Peer $entry -Now $now
+            }
+            if ($state.Listener) {
+                Update-BandwidthTestAccepts -State $state -Now $now
+            }
+
+            $runWindow = $state.RunWindow
+            $windowDeadline = if ($runWindow -and $null -ne $runWindow.UsableAt) {
+                (Get-BandwidthTestRunStop $runWindow $now $peers) ?? ($runWindow.UsableAt + $script:BandwidthTestStabilitySeconds)
+            }
+            if ($now -ge $nextTick -or ($null -ne $windowDeadline -and $now -ge $windowDeadline)) {
+                Invoke-BandwidthTestTick -State $state
+                $nextTick = [Math]::Max($nextTick + $tick, $clock.Elapsed.TotalSeconds + 0.01)
+            }
+            if ($state.PlotJob) { Complete-BandwidthTestPlotCheckpoint $state }
+            if ($now -ge $nextOutputRetry) {
+                $retryPlot = $false
+                foreach ($output in $outputs) {
+                    if ($output.CsvError) { Restore-BandwidthTestCsv $state $output }
+                    if ($output.PlotError -and $now -ge $output.PlotRetry) { $retryPlot = $true }
+                }
+                if ($retryPlot -and $now -lt $nextCheckpoint) { Start-BandwidthTestPlotCheckpoint $state -FailedOnly }
+                $nextOutputRetry = $now + 0.1
+            }
+            if ($plotIntervals.Count -and $now -ge $nextCheckpoint) {
+                Save-BandwidthTestOutputs -State $state
+                $nextCheckpoint = $clock.Elapsed.TotalSeconds + $CheckpointSeconds
+            }
+            if ($PSBoundParameters.ContainsKey('Duration')) {
+                if ($runWindow -and $null -ne $runWindow.UsableAt) {
+                    $stop = Get-BandwidthTestRunStop $runWindow $now $peers
+                    if ($null -ne $stop -and $now -ge $stop -and $runWindow.RecordedThrough -ge $runWindow.End) { break }
+                } elseif ($now -ge $Duration) { break }
+            }
+
+            if ($interactive -and $now -ge $nextRender) {
+                $width = [Console]::WindowWidth
+                $height = [Console]::WindowHeight
+                if ("$width x $height" -ne $lastSize) {
+                    [Console]::Write("$escape[2J")
+                    $lastSize = "$width x $height"
+                }
+                $lines = Format-BandwidthTestFrame -State $state -Width $width -Height $height -NoColor:$NoColor
+                $frame = [System.Text.StringBuilder]::new()
+                for ($i = 0; $i -lt [Math]::Min($lines.Count, $height); $i++) {
+                    [void]$frame.Append("$escape[$($i + 1);1H").Append($lines[$i]).Append("$escape[0m$escape[K")
+                }
+                [void]$frame.Append("$escape[J")
+                [Console]::Write($frame.ToString())
+                $nextRender = $now + 0.25
+            }
+            Start-Sleep -Milliseconds 10
+        }
+        $completed = $true
+    } finally {
+        foreach ($entry in $peers) {
+            Stop-BandwidthTestPeerTraffic -Peer $entry
+            if ($entry.Connect) {
+                $entry.Connect.Socket.Dispose()
+            }
+            foreach ($wrapper in $entry.Channels) {
+                $wrapper.Channel.Dispose()
+            }
+            foreach ($sink in $entry.Sinks) {
+                $sink.Sink.Dispose()
+            }
+        }
+        foreach ($pending in $state.Pending) {
+            $pending.Socket.Dispose()
+        }
+        if ($state.PacketObserver) { $state.PacketObserver.Dispose() }
+        if ($state.MulticastSender) { $state.MulticastSender.Dispose() }
+        if ($state.Listener) { $state.Listener.Stop() }
+        if ($state.Udp) { $state.Udp.Dispose() }
+        if ($state.Receiver) { $state.Receiver.Dispose() }
+        $outputFailures = @()
+        try {
+            $outputFailures += @(Complete-BandwidthTestOutputSave $state ($screenActive -and $completed))
+        } catch {
+            $outputFailures += $_.Exception.Message
+        } finally {
+            try {
+                $outputFailures += @(Close-BandwidthTestOutputs $outputs)
+            } finally {
+                if ($screenActive) {
+                    [Console]::Write("$escape[0m$escape[?25h$escape[?1049l")
+                    [Console]::TreatControlCAsInput = $savedTreatControlC
+                    [Console]::OutputEncoding = $savedEncoding
+                }
+            }
+        }
+        if ($outputFailures.Count) { Write-Warning ($outputFailures -join [Environment]::NewLine) }
+    }
+
+    if ($completed) {
+        if ($state.RunWindow) { Write-BandwidthTestRunNotice $state.RunWindow }
+        foreach ($path in @($outputs | Where-Object { $_.Plot } | ForEach-Object { $_.Plot.Path })) {
+            Write-Verbose "Plot: $path"
+        }
+        Get-BandwidthTestSummary -State $state
+    }
+}
 
 Set-Alias -Name Send-InterfaceStimulus -Value Send-Stimulus
 Set-Alias -Name Invoke-BwMon -Value Invoke-BandwidthMonitor
+Set-Alias -Name Invoke-BWTest -Value Invoke-BandwidthTest
 
-Export-ModuleMember -Function Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor -Alias Send-InterfaceStimulus, Invoke-BwMon
+Export-ModuleMember -Function Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest

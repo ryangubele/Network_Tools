@@ -1,5 +1,5 @@
 BeforeAll {
-    $modulePath = Join-Path $PSScriptRoot '../Network-Tools.psm1'
+    $modulePath = Join-Path $PSScriptRoot '../Network-Tools.psd1'
     $testAgentPath = Join-Path $PSScriptRoot 'SnmpTestAgent.ps1'
     Remove-Module Network-Tools -ErrorAction SilentlyContinue
     Import-Module $modulePath -Force
@@ -770,6 +770,14 @@ Describe 'Bandwidth monitor state' {
             (Format-BandwidthMonitorFrame -State $state -Width 200 -Height 8 -NoColor)[1] | Should -Match 'agent restarted'
             $state.Now = 30.0
             (Format-BandwidthMonitorFrame -State $state -Width 200 -Height 8 -NoColor)[0] | Should -Match 'STALE 19s'
+        }
+    }
+
+    It 'fits header padding into zero, one, or two columns' {
+        InModuleScope Network-Tools {
+            (Join-BandwidthHeader -Width 0 -NoColor) | Should -BeExactly ''
+            (Join-BandwidthHeader -Width 1 -NoColor) | Should -BeExactly ' '
+            (Join-BandwidthHeader -Width 2 -NoColor) | Should -BeExactly '  '
         }
     }
 
@@ -2435,6 +2443,3907 @@ Describe 'SNMP security loopback agent bulk limit' {
                 [void]$process.WaitForExit(1000)
             }
             $process.Dispose()
+        }
+    }
+}
+
+Describe 'Receiver report batching on slow links' {
+    It 'verifies two streams from batched reports while a focus flow is idle during warmup' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan
+            $previous = $null
+            for ($i = 0; $i -le 36; $i++) {
+                $time = 0.75 * $i
+                $report = @{
+                    Time = 100 + $time; Mark = $plan.Mark; Focus = 1; Streams = 2
+                    Bytes = 6000L * $i; Flow = 3000L * [Math]::Max(0, $i - 12)
+                    NetworkMetric = 'Link/1'; NetworkBytes = 6000L * $i; SinkBytes = 6000L * $i
+                }
+                Set-BandwidthTestMeasurementEpoch $report $previous
+                $previous = $report
+                if ($i % 2 -eq 0) {
+                    $count = Update-BandwidthStreamPlan $plan $time $report -Ready $true -FlowIds @(1, 2)
+                    $count | Should -Be 2
+                }
+            }
+            $plan.VerifiedSteady | Should -BeTrue
+            $plan.SteadyNetworkRate | Should -Be 64000
+            $report = $previous.Clone()
+            $report.Time += 3
+            Set-BandwidthTestMeasurementEpoch $report $previous
+            $null = Update-BandwidthStreamPlan $plan 30 $report -Ready $true -FlowIds @(1, 2)
+            $plan.VerifiedSteady | Should -BeFalse
+        }
+    }
+}
+Describe 'Stream count predictions' {
+    It 'walks down on the first receiver block within tolerance and restores the last passing count' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan -Maximum 30
+            $plan.Count = $plan.AcceptedCount = 30
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $baseline = @{ Metric = 'Link/1'; ScoreRate = 1e9; Rate = 950e6; SinkRate = 980e6 }
+            $plan.Estimate.ShedTarget = 1e9
+            Start-BandwidthEstimateShed $plan 0 $baseline 1e9
+
+            $now = 0
+            $bytes = 0L
+            foreach ($case in @(
+                @{ Count = 29; Blocks = @(978575373, 999997967); Accepted = 29; Next = 28 }
+                @{ Count = 28; Blocks = @(995000000); Accepted = 28; Next = 27 }
+                @{ Count = 27; Blocks = @(994999992, 992000000, 994999992); Accepted = 28; Next = 28 }
+            )) {
+                $plan.Estimate.Trial.Target | Should -Be 1e9
+                $mark = $plan.Mark
+                $flows = @(1..$case.Count)
+                for ($tick = 0; $tick -le 2 + 4 * $case.Blocks.Count; $tick++) {
+                    $blockIndex = [Math]::Max(0, [int][Math]::Floor(($tick - 3) / 4.0))
+                    $bytes += [long]($case.Blocks[$blockIndex] / 8)
+                    $report = @{ Time = $now; Epoch = 1; Mark = $mark; Focus = 1; Streams = $case.Count
+                        NetworkMetric = 'Link/1'; NetworkBytes = $bytes; SinkBytes = [long]($bytes * 0.85)
+                        Bytes = [long]($bytes * 0.80); Flow = [long]($bytes * 0.03) }
+                    $null = Update-BandwidthEstimatePlan $plan $now $report 20 -FlowIds $flows
+                    if ($tick -lt 2 + 4 * $case.Blocks.Count) { $plan.Count | Should -Be $case.Count }
+                    $now++
+                }
+                $plan.AcceptedCount | Should -Be $case.Accepted
+                $plan.Count | Should -Be $case.Next
+            }
+            $plan.LastDecision.Reason | Should -Be 'ShedDeficit'
+            $plan.Phase | Should -Be 'EstimateRestore'
+        }
+    }
+
+    It 'holds at two when a previous rate and RTT explain the current deficit' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $base = @{ Metric = 'Link/1'; Streams = 2; ScoreRate = 998e6; Rate = 950e6; Repeatable = 998e6
+                Low = 996e6; High = 1000e6; RttMs = 62; Variation = 4e6 }
+            Update-BandwidthEstimateSteady $plan 20 $base 2
+            $observed = $base.Clone()
+            $observed.ScoreRate = $observed.Low = $observed.High = $observed.Repeatable = 537e6
+            $observed.Rate = 510e6
+            $observed.RttMs = 118
+            Update-BandwidthEstimateSteady $plan 40 $observed 2
+            $plan.Estimate.Model.Basis | Should -Be 'QueueDelay'
+            $plan.Estimate.Model.ReferenceRttMs | Should -Be 62
+            $plan.Estimate.Model.Recommended | Should -Be 2
+            $plan.Estimate.Trial | Should -BeNullOrEmpty
+            $plan.VerifiedSteady | Should -BeTrue
+        }
+    }
+
+    It 'stays at its count without a predicted gain even after the startup timer would have elapsed' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $rate = @{ Metric = 'Payload'; Streams = 2; ScoreRate = 24e6; Rate = 24e6; Repeatable = 24e6
+                Low = 24e6; High = 24e6; Variation = 0; RttMs = 20 }
+            foreach ($at in 15,30,90,180) { Update-BandwidthEstimateSteady $plan $at $rate 2 }
+            $plan.Estimate.Model.PredictedRate | Should -Be 24e6
+            $plan.Estimate.Model.Recommended | Should -Be 2
+            $plan.StreamWant | Should -Be 2
+            $plan.Estimate.Trial | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'retests a rejected reduction after sustained loss clears at unchanged throughput' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan -Maximum 4
+            $plan.Count = $plan.AcceptedCount = 4
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $plan.Estimate.ShedBlocked = $true
+            $plan.Estimate.RejectedPath = @{ LossLower = 0.08; LossUpper = 0.12; TransportCount = 4 }
+            $rate = @{ Metric = 'Payload'; Streams = 4; ScoreRate = 20e6; Rate = 20e6
+                Repeatable = 20e6; Low = 20e6; High = 20e6; Variation = 0 }
+            foreach ($now in 20,34) {
+                $plan.EstimatePaths = @{}
+                foreach ($id in 1..4) {
+                    $plan.EstimatePaths[$id] = @{ Time = $now; Rtt = 0.005; Window = 250KB; Mss = 1440; Retransmitted = 0 }
+                }
+                foreach ($at in ($now - 12)..$now) {
+                    Update-BandwidthEstimateLoss $plan $at @{ Time = $at; Expected = $at * 500; Received = $at * 500 }
+                }
+                Update-BandwidthEstimateSteady $plan $now $rate 4
+                if ($now -eq 20) { $plan.Count | Should -Be 4 }
+            }
+            $plan.Count | Should -Be 3
+            $plan.Estimate.Trial.Model.Basis | Should -Be 'SurvivingWindows'
+            $plan.Estimate.Trial.Model.PredictedRate | Should -Be 20e6
+            Update-BandwidthEstimateTrial $plan 50 $rate
+            $plan.AcceptedCount | Should -Be 3
+            $plan.LastDecision.PredictionError | Should -Be 0
+        }
+    }
+
+    It 'remeasures pickup after a sustained rate increase at the allocated stream limit' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan -Maximum 5
+            $plan.Maximum = 2
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $base = @{ Metric = 'Payload'; Streams = 2; Rate = 8e6; ScoreRate = 8e6; Repeatable = 8e6;
+                Low = 8e6; High = 8e6; Variation = 0 }
+            Update-BandwidthEstimateSteady $plan 20 $base 2
+            $higher = $base.Clone()
+            foreach ($key in 'Rate','ScoreRate','Repeatable','Low','High') { $higher[$key] = 24e6 }
+            Update-BandwidthEstimateSteady $plan 40 $higher 2
+            $plan.Phase | Should -Be 'Steady'
+            Update-BandwidthEstimateSteady $plan 55 $higher 2
+            $plan.Phase | Should -Be 'EstimateObserve'
+            $plan.Count | Should -Be 2
+            $plan.StreamWant | Should -Be 2
+            $plan.Estimate.Restricted = @{ Focus = $plan.Focus; High = 18e6; Before = 24e6
+                FlowBytes = 3e6; Seconds = 4; Blocks = 4 }
+            $higher.Flow = 12e6
+            Update-BandwidthEstimateSteady $plan 80 $higher 2
+            $plan.Count | Should -Be 2
+            $plan.StreamWant | Should -Be 4
+            $plan.Estimate.Model.PredictedRate | Should -Be 48e6
+        }
+    }
+
+    It 'tests whether draining a shared queue lets five remaining windows sustain delivery' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan -Maximum 10
+            $plan.Count = $plan.AcceptedCount = 6
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $plan.EstimatePaths = @{}
+            foreach ($id in 1..6) {
+                $plan.EstimatePaths[$id] = @{ Time = 20; Rtt = 0.1; BaseRtt = 0.05; Window = 25000; Mss = 1440; Retransmitted = 0 }
+            }
+            foreach ($at in 8..20) {
+                Update-BandwidthEstimateLoss $plan $at @{ Time = $at; Expected = $at * 500; Received = $at * 500 }
+            }
+            $rate = @{ Metric = 'Payload'; Streams = 6; Rate = 12e6; ScoreRate = 12e6; Repeatable = 12e6
+                Low = 11.8e6; High = 12.2e6; Variation = 0.4e6; RttMs = 100 }
+            Update-BandwidthEstimateSteady $plan 20 $rate 6
+            $plan.Estimate.Trial.Model.Basis | Should -Be 'SurvivingWindowsAfterDrain'
+            $plan.Estimate.Trial.Model.PredictedRate | Should -Be 12e6
+            $plan.Count | Should -Be 5
+            Update-BandwidthEstimateTrial $plan 38 $rate
+            $plan.AcceptedCount | Should -Be 5
+        }
+    }
+
+    It 'turns missing pickup into a quantitative forecast for the actual capped step' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan -Maximum 3
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $plan.Focus = 1
+            $plan.Estimate.Restricted = @{ Focus = 1; High = 18e6; Before = 24e6; FlowBytes = 3e6; Seconds = 4; Blocks = 4 }
+            $base = @{ Metric = 'Payload'; ScoreRate = 24e6; Rate = 24e6; Flow = 12e6; Repeatable = 24e6
+                Low = 24e6; High = 24e6; Variation = 0; RttMs = 20 }
+            Update-BandwidthEstimateSteady $plan 20 $base 1
+            $plan.Count | Should -Be 3
+            $plan.Estimate.Trial.Model.Basis | Should -Be 'FlowPickup'
+            $plan.Estimate.Trial.Model.PredictedRate | Should -Be 36e6
+        }
+    }
+}
+Describe 'Upward stream decision trace' {
+    It 'accepts six streams when the gain repeats despite a wide spread at four' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan -Maximum 8
+            $plan.AcceptedCount = 4
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $ratings = foreach ($rates in (3.35e6, 4.60e6, 4.97e6), (5.87e6, 5.98e6, 6.18e6)) {
+                $blocks = for ($i = 0; $i -lt 3; $i++) {
+                    $bytes = $rates[$i] / 2
+                    @{ Metric = 'Link/1'; ScoreRate = $rates[$i]; ReceiverStart = 4 * $i; Elapsed = 4
+                        NetworkBytes = $bytes; SinkBytes = 0.98 * $bytes; Bytes = 0.95 * $bytes }
+                }
+                Get-BandwidthEstimateRating $blocks
+            }
+            $plan.Estimate.Trial = @{ Kind = 'Add'; Count = 6; Base = $ratings[0]; Start = 12 }
+            Set-BandwidthEstimatePhase $plan 12 EstimateAdd 6
+            Update-BandwidthEstimateTrial $plan 30 $ratings[1]
+            $record = @{ Decision = $plan.LastDecision } | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+            $record.Decision.Result | Should -Be 'Accepted'
+            $plan.AcceptedCount | Should -Be 6
+            $record.Decision.From | Should -Be 4
+            $record.Decision.Target | Should -Be 6
+            $record.Decision.GainChecks.Count | Should -Be 1
+            $check = $record.Decision.GainChecks[0]
+            $check.Failed.Count | Should -Be 0
+            $check.Reference.Variation | Should -Be 1.62e6
+            $check.Margin | Should -Be (0.01 * $check.Reference.ScoreRate)
+            $check.Reference.Blocks[2].ScoreRate | Should -Be 4.97e6
+            $check.Candidate.Blocks[0].ScoreRate | Should -Be 5.87e6
+            $check.Candidate.Blocks[1].Elapsed | Should -Be 4
+        }
+    }
+
+    It 'rejects an ordinary add when only one candidate block lifts the mean' {
+        InModuleScope Network-Tools {
+            $reference = @{ Metric = 'Link/1'; ScoreRate = 4e6; Repeatable = 4e6; Rate = 3.8e6; SinkRate = 3.9e6 }
+            $blocks = foreach ($rate in 4e6, 7e6, 4e6) {
+                @{ Metric = 'Link/1'; Elapsed = 4; ScoreRate = $rate; NetworkBytes = $rate / 2
+                    Bytes = 0.95 * $rate / 2; SinkBytes = 0.975 * $rate / 2 }
+            }
+            $candidate = Get-BandwidthEstimateRating $blocks
+            $check = Get-BandwidthEstimateGain $candidate $reference
+            $check.Passed | Should -BeFalse
+            $check.Failed | Should -Be @('Repeatable')
+            $check.Margin | Should -Be 40000
+        }
+    }
+
+    It 'keeps six live through an overlapping trial and <Outcome> after a second observation' -ForEach @(
+        @{ Later = 4e6; Outcome = 'rejects' }, @{ Later = 5.2e6; Outcome = 'accepts' }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Later = $Later; Outcome = $Outcome } {
+            param ($Later, $Outcome)
+            $plan = New-BandwidthStreamPlan -Maximum 8
+            $plan.AcceptedCount = 4
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $base = @{ Metric = 'Payload'; Rate = 3.8e6; ScoreRate = 3.8e6; Repeatable = 3.8e6; Low = 3.5e6; High = 4.1e6 }
+            $previous = $base.Clone()
+            $previous.ScoreRate = $previous.Rate = $previous.Repeatable = 4e6
+            $plan.Estimate.Trial = @{ Kind = 'Add'; Count = 6; Base = $base; PreviousBase = $previous; Start = 12 }
+            Set-BandwidthEstimatePhase $plan 12 EstimateAdd 6
+            $candidate = $base.Clone()
+            $candidate.ScoreRate = $candidate.Rate = $candidate.Repeatable = 5e6
+            $candidate.High = 6e6
+            Update-BandwidthEstimateTrial $plan 28 $candidate
+            $plan.Count | Should -Be 6
+            $plan.AcceptedCount | Should -Be 4
+            $plan.Estimate.Trial.Remeasured | Should -BeTrue
+            $next = $candidate.Clone()
+            $next.Rate = $next.ScoreRate = $next.Repeatable = $Later
+            Update-BandwidthEstimateTrial $plan 40 $next
+            $plan.LastDecision.GainChecks.Count | Should -Be 2
+            $plan.LastDecision.GainChecks[1].Reference.ScoreRate | Should -Be 4e6
+            $plan.AcceptedCount | Should -Be $(if ($Outcome -eq 'accepts') { 6 } else { 4 })
+        }
+    }
+
+    It 'retains both model-directed checks and skips the sink comparison for payload measurements' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan -Maximum 8
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $base = @{ Metric = 'Payload'; Rate = 1e6; ScoreRate = 1e6; Repeatable = 0.9e6; High = 1.3e6; Low = 0.8e6 }
+            $candidate = $base.Clone()
+            $plan.Estimate.Trial = @{ Kind = 'ModelFeedback'; Count = 4; Base = $base; Start = 0 }
+            Set-BandwidthEstimatePhase $plan 0 EstimateAdd 4
+            Update-BandwidthEstimateTrial $plan 15 $candidate
+            $plan.Estimate.Trial.Remeasured | Should -BeTrue
+            $better = $candidate.Clone()
+            foreach ($key in 'Rate','ScoreRate','Repeatable') { $better[$key] = 1.2e6 }
+            Update-BandwidthEstimateTrial $plan 28 $better
+            $plan.LastDecision.Result | Should -Be 'Accepted'
+            $checks = $plan.LastDecision.GainChecks
+            $checks.Count | Should -Be 2
+            $checks[0].Failed | Should -Be @('Mean','Repeatable','Payload')
+            $checks[0].SinkMargin | Should -BeNullOrEmpty
+            $checks[0].RepeatableReference | Should -Be 1e6
+            $checks[1].Failed.Count | Should -Be 0
+        }
+    }
+}
+Describe 'Stream budget regressions' {
+    It 'transfers slots when the other direction needs more, including an odd remaining budget' {
+        InModuleScope Network-Tools {
+            $peer = @{ Pumps = @(1..6); Sinks = @(1,2); PeerId = 'b'; Direction = 'Both'; RemoteStreamLimit = 128
+                RemoteStats = @{ StreamLimit = 6; StreamWant = 2 }; Plan = (New-BandwidthStreamPlan) }
+            $state = @{ MaxStreams = 128; MaxPerPeer = 128; Direction = 'Both'; InstanceId = 'a'; Peers = @($peer) }
+            Get-BandwidthTestPumpLimit $state $peer | Should -Be 6
+            $peer.RemoteStats.StreamWant = 6
+            Get-BandwidthTestPumpLimit $state $peer | Should -Be 4
+            $peer.Pumps = @(1..4)
+            $peer.Sinks = @(1..3)
+            $peer.RemoteStats.StreamLimit = 4
+            Get-BandwidthTestPumpLimit $state $peer | Should -Be 4
+            $state.InstanceId = 'c'
+            Get-BandwidthTestPumpLimit $state $peer | Should -Be 3
+        }
+    }
+
+    It 'retests one slot for a waiting sender and keeps <Expected> streams at <Delivery> bit/s' -ForEach @(
+        @{ Delivery = 8e6; Expected = 2 }, @{ Delivery = 5e6; Expected = 3 }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Delivery = $Delivery; Expected = $Expected } {
+            param ($Delivery, $Expected)
+            $plan = New-BandwidthStreamPlan -Maximum 5
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $rate = @{ Metric = 'Payload'; Rate = 8e6; ScoreRate = 8e6; Repeatable = 8e6; Low = 8e6; High = 8e6; Variation = 0 }
+            $prior = $rate.Clone()
+            foreach ($field in 'Rate','ScoreRate','Repeatable','Low','High') { $prior[$field] = 24e6 }
+            $plan.Estimate.Trial = @{ Kind = 'Add'; Count = 3; Base = $prior; Candidate = $prior }
+            $plan.Count = 3
+            Complete-BandwidthEstimateTrial $plan 20 Accepted AddGain $prior
+            $plan.Maximum = 3
+            Update-BandwidthEstimateSteady $plan 40 $rate 3
+            $plan.Estimate.Trial | Should -BeNullOrEmpty
+            $peer = @{ Plan = $plan; Pumps = @(1..3); Sinks = @(1,2); Direction = 'Both'; PeerId = 'b'
+                RemoteStats = @{ StreamWant = 4; PairBudget = 5 } }
+            $state = @{ Peers = @($peer); MaxStreams = 5; MaxPerPeer = 5; Direction = 'Both'; InstanceId = 'a' }
+            Get-BandwidthTestPumpLimit $state $peer | Should -Be 3
+            Update-BandwidthEstimateSteady $plan 52 $rate 3
+            $plan.Count | Should -Be 2
+            $plan.AcceptedCount | Should -Be 3
+            $plan.Estimate.Trial.Target | Should -Be 8e6
+            $delivered = $rate.Clone()
+            foreach ($field in 'Rate','ScoreRate','Repeatable','Low','High') { $delivered[$field] = $Delivery }
+            Update-BandwidthEstimateTrial $plan 70 $delivered
+            $plan.AcceptedCount | Should -Be $Expected
+            $plan.Count | Should -Be $Expected
+            if ($Expected -eq 2) {
+                $plan.Estimate.MarginalRate = 4e6
+                Update-BandwidthEstimateSteady $plan 110 $rate 2
+                $plan.StreamWant | Should -Be 2
+                $plan.Estimate.Trial | Should -BeNullOrEmpty
+                Update-BandwidthEstimateSteady $plan 125 $prior 2
+                $plan.Estimate.Yielded | Should -BeNullOrEmpty
+                $plan.StreamWant | Should -Be 2
+            }
+        }
+    }
+
+    It 'trims at the configured maximum when the next upward trial has no available slot' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan -Maximum 8
+            $plan.Count = $plan.AcceptedCount = 8
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $plan.Estimate.MarginalRate = 10e6
+            $plan.EstimatePaths = @{}
+            foreach ($id in 1..8) {
+                $plan.EstimatePaths[$id] = @{ Time = 20; Window = 1MB; Rtt = 0.002; Mss = 1440; Retransmitted = 0 }
+            }
+            foreach ($time in 10..20) {
+                Update-BandwidthEstimateLoss $plan $time @{ Time = $time; Expected = 1000 * $time; Received = 1000 * $time }
+            }
+            $rate = @{ Metric = 'Payload'; Rate = 88e6; ScoreRate = 88e6; Repeatable = 88e6; Low = 88e6; High = 88e6 }
+            Update-BandwidthEstimateSteady $plan 20 $rate 8
+            $plan.Estimate.Model.CanShed | Should -BeTrue
+            $plan.Estimate.Trial.Kind | Should -Be 'Shed'
+            $plan.Count | Should -Be 7
+            $plan.Mode | Should -Be 'Steady'
+        }
+    }
+
+    It 'predicts one gradual reduction from a measured plateau and restores a failed shed' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan -Maximum 8
+            $plan.Count = $plan.AcceptedCount = 6
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $rate = @{ Metric = 'Payload'; Rate = 60e6; ScoreRate = 60e6; Repeatable = 60e6; Low = 60e6; High = 60e6 }
+            $plan.Estimate.Trial = @{ Kind = 'Add'; Count = 8; Base = $rate; Candidate = $rate }
+            Complete-BandwidthEstimateTrial $plan 20 Rejected AddGain $rate
+            Update-BandwidthEstimateSteady $plan 60 $rate 6
+            $plan.Count | Should -Be 6
+            Update-BandwidthEstimateSteady $plan 81 $rate 6
+            $plan.Count | Should -Be 5
+            $plan.Mode | Should -Be 'Steady'
+            $lower = $rate.Clone()
+            foreach ($field in 'Rate','ScoreRate','Repeatable','Low','High') { $lower[$field] = 50e6 }
+            Update-BandwidthEstimateTrial $plan 96 $lower
+            Update-BandwidthEstimateSteady $plan 111 $rate 6
+            Update-BandwidthEstimateSteady $plan 360 $rate 6
+            $plan.Count | Should -Be 6
+            $plan.Estimate.ShedBlocked | Should -BeTrue
+        }
+    }
+
+    It 'keeps a one-stream trim steady and <Outcome> after restoring the previous count' -ForEach @(
+        @{ Restored = 100e6; Outcome = 'stays steady'; Mode = 'Steady' }
+        @{ Restored = 90e6; Outcome = 'resumes adaptation'; Mode = 'Adapt' }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Restored = $Restored; Mode = $Mode } {
+            param ($Restored, $Mode)
+            $plan = New-BandwidthStreamPlan -Maximum 16
+            $plan.Count = $plan.AcceptedCount = 8
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $base = @{ Metric = 'Payload'; Rate = 100e6; ScoreRate = 100e6; Repeatable = 100e6
+                Low = 99e6; High = 101e6; Variation = 2e6 }
+            $plan.Estimate.Refine = $true
+            $plan.Estimate.PeakPerFlow = 25e6
+            Update-BandwidthEstimateSteady $plan 20 $base 8
+            $plan.Count | Should -Be 7
+            $plan.Mode | Should -Be 'Steady'
+            $candidate = $base.Clone()
+            foreach ($field in 'Rate','ScoreRate','Repeatable','Low','High') { $candidate[$field] = 80e6 }
+            Update-BandwidthEstimateTrial $plan 36 $candidate
+            $plan.Count | Should -Be 8
+            $plan.Mode | Should -Be 'Steady'
+            $plan.Phase | Should -Be 'EstimateRestore'
+            $plan.VerifiedSteady | Should -BeFalse
+            $delivery = $base.Clone()
+            foreach ($field in 'Rate','ScoreRate','Repeatable','Low','High') { $delivery[$field] = $Restored }
+            Update-BandwidthEstimateSteady $plan 52 $delivery 8
+            $plan.Count | Should -Be 8
+            $plan.Mode | Should -Be $Mode
+            $plan.VerifiedSteady | Should -Be ($Mode -eq 'Steady')
+            $plan.Estimate.ShedBlocked | Should -Be ($Mode -eq 'Steady')
+        }
+    }
+
+    It 'advertises a warranted trial beyond the available slots without starting that trial' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan -Maximum 8
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $plan.Maximum = 2
+            $plan.Estimate.MarginalRate = 10e6
+            $result = @{ Metric = 'Payload'; Rate = 20e6; ScoreRate = 20e6; Repeatable = 20e6; Low = 20e6; High = 20e6 }
+            Update-BandwidthEstimateSteady $plan 30 $result 2
+            $plan.Count | Should -Be 2
+            $plan.Estimate.Trial | Should -BeNullOrEmpty
+            $plan.StreamWant | Should -Be 4
+            $plan.Maximum = 4
+            Update-BandwidthEstimateSteady $plan 32 $result 2
+            $plan.Count | Should -Be 4
+        }
+    }
+
+    It 'keeps both directions active when a spare slot is tied and the bidirectional peer sorts <Order>' -ForEach @(
+        @{ Order = 'first'; PairName = 'a' }, @{ Order = 'last'; PairName = 'z' }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ PairName = $PairName } {
+            param ($PairName)
+            $both = @{ Name = $PairName; Up = $true; Direction = 'Both'; RemoteStreamWant = 1
+                Plan = (New-BandwidthStreamPlan -Fixed 2) }
+            $receiver = @{ Name = 'm'; Up = $true; Direction = 'Receive'; RemoteStreamWant = 0
+                Plan = (New-BandwidthStreamPlan -Fixed 2) }
+            $state = @{ Direction = 'Both'; Peers = @($both,$receiver); MaxStreams = 3; MaxPerPeer = 2 }
+            Update-BandwidthTestBudgetShares $state
+            $both.PairBudget | Should -Be 2
+            $receiver.PairBudget | Should -Be 1
+        }
+    }
+
+    It 'gives a late peer capacity and lets the remaining peer reuse it after disconnect' {
+        InModuleScope Network-Tools {
+            $holder = @{ Up = $true; PeerId = 'a'; Name = 'first'; Pumps = @(1..6); Sinks = @(1,2)
+                Direction = 'Both'; Plan = (New-BandwidthStreamPlan -Fixed 6); RemoteStreamWant = 2 }
+            $late = @{ Up = $true; PeerId = 'b'; Name = 'second'; Pumps = @(); Sinks = @()
+                Direction = 'Both'; Plan = (New-BandwidthStreamPlan -Fixed 2); RemoteStreamWant = 2 }
+            $state = @{ MaxStreams = 8; MaxPerPeer = 8; Direction = 'Both'; Peers = @($holder,$late) }
+            Update-BandwidthTestBudgetShares $state
+            $holder.PairBudget | Should -Be 4
+            $late.PairBudget | Should -Be 4
+            $late.Up = $false
+            Update-BandwidthTestBudgetShares $state
+            $holder.PairBudget | Should -Be 8
+        }
+    }
+
+    It 'starts fixed streams between measurement ticks and stops at the available budget' {
+        InModuleScope Network-Tools {
+            Mock Update-BandwidthTestConnect {}
+            Mock Update-BandwidthTestControlChannel {}
+            Mock New-BandwidthTestTcpPump {
+                $pump = [pscustomobject]@{ State = 'Connecting' }
+                $pump | Add-Member ScriptMethod Start {}
+                return $pump
+            }
+            $peer = @{ Up = $true; PeerId = 'remote'; PeerToken = 1; PeerKey = 2; Direction = 'Receive'
+                Plan = (New-BandwidthStreamPlan -Maximum 128 -Fixed 128); DataHello = @{}; NextFlowId = 0
+                Channels = @(@{ Hello = @{ id = 'remote' }; Channel = @{ Closed = $false }; Token = 1; Key = 2 })
+                Sinks = @(); Pumps = [Collections.Generic.List[object]]::new() }
+            $state = @{ Direction = 'Send'; MaxStreams = 128; MaxPerPeer = 128; Peers = @($peer) }
+            Set-BandwidthTestPumpCount $state $peer 128 0
+            $peer.Pumps.Count | Should -Be 16
+            foreach ($i in 1..7) { Update-BandwidthTestPeer $state $peer ($i / 100.0) }
+            $peer.Pumps.Count | Should -Be 128
+            $peer.RampPending | Should -BeFalse
+            $peer.Pumps.Clear()
+            $peer.RemoteStreamLimit = 35
+            Set-BandwidthTestPumpCount $state $peer 128 1
+            foreach ($i in 1..7) { Update-BandwidthTestPeer $state $peer (1 + $i / 100.0) }
+            $peer.Pumps.Count | Should -Be 35
+            $peer.RampPending | Should -BeFalse
+        }
+    }
+
+    It 'keeps working legacy streams and spaces retries after a silent refusal' {
+        InModuleScope Network-Tools {
+            Mock New-BandwidthTestTcpPump {
+                $pump = [pscustomobject]@{ State = 'Up' }
+                $pump | Add-Member ScriptMethod Start {}
+                $pump | Add-Member ScriptMethod Dispose {}
+                return $pump
+            }
+            $peer = @{ Up = $true; Plan = (New-BandwidthStreamPlan -Fixed 3); DataHello = @{}; NextFlowId = 0
+                Sinks = @(); Pumps = [Collections.Generic.List[object]]::new() }
+            $state = @{ Direction = 'Send'; MaxStreams = 3; MaxPerPeer = 3; Peers = @($peer) }
+            Set-BandwidthTestPumpCount $state $peer 3 0
+            $first = $peer.Pumps[0]
+            foreach ($failureTime in 1,7) {
+                $peer.Pumps[2].State = 'Failed'
+                Set-BandwidthTestPumpCount $state $peer 3 $failureTime
+                foreach ($second in ($failureTime + 1)..([int]$peer.LegacyRetryAt - 1)) {
+                    Set-BandwidthTestPumpCount $state $peer 3 $second
+                    $peer.Pumps.Count | Should -Be 2
+                }
+                Set-BandwidthTestPumpCount $state $peer 3 $peer.LegacyRetryAt
+                $peer.Pumps.Count | Should -Be 3
+                $peer.Pumps[0] | Should -Be $first
+            }
+            $peer.LegacyRetryAt | Should -Be 17
+        }
+    }
+
+    It 'records a zero budget once and lets a measuring peer start its steady window' {
+        InModuleScope Network-Tools {
+            $peer = @{ Name = 'west'; Up = $true; PairBudget = 0; Pumps = @(); Sinks = @()
+                Plan = (New-BandwidthStreamPlan); TcpTxCounter = @{ Value = 500 } }
+            $active = @{ Name = 'active'; Up = $true; Pumps = @(1,2); Sinks = @(); Plan = (New-BandwidthStreamPlan)
+                TcpTxCounter = @{ Value = 100 }; RemoteStats = @{ Time = 5; TcpMeasurement = @{ Streams = 2 } } }
+            $state = @{ Peers = @($active,$peer); MaxStreams = 2; MaxPerPeer = 2; Clock = [Diagnostics.Stopwatch]::StartNew()
+                Events = [Collections.Generic.List[object]]::new(); RunWindow = (New-BandwidthTestRunWindow 10) }
+            Set-BandwidthTestPlanLimit $peer.Plan 0 4
+            Set-BandwidthTestPumpCount $state $peer 0 4
+            Set-BandwidthTestPumpCount $state $peer 0 5
+            $state.Events.Text | Should -Be 'west waiting for an outbound stream slot'
+            $active.Plan.VerifiedSteady = $true
+            Add-BandwidthTestRunSample $state 4.9 5 @{ active = (New-BandwidthTestSample -Dt 0.1) }
+            $state.RunWindow.Begin | Should -Be 5
+        }
+    }
+
+    It 'backs off an interrupted add and keeps its measurement history' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan -Maximum 8
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $plan.Estimate.History.Add(@{ Time = 10; Repeatable = 90e6 })
+            $plan.Estimate.Trial = @{ Kind = 'Add'; Count = 6; Base = @{ ScoreRate = 90e6 } }
+            $plan.AcceptedCount = 4
+            $plan.Count = 6
+            Set-BandwidthTestPlanLimit $plan 4 60
+            $plan.Count | Should -Be 4
+            $plan.Estimate.Trial | Should -BeNullOrEmpty
+            $plan.NextTrial | Should -BeGreaterOrEqual 80
+            $plan.Estimate.History.Count | Should -Be 1
+        }
+    }
+
+    It 'keeps queued control traffic and delivers the latest capacity refusal' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+            $client = [Net.Sockets.TcpClient]::new()
+            try {
+                $listener.Start()
+                $client.Connect($listener.LocalEndpoint)
+                $client.ReceiveTimeout = 3000
+                $channel = $engine.ControlChannel::new($listener.AcceptSocket())
+                $channel.Send('hello') | Should -BeTrue
+                foreach ($id in 1..32) { [void]$channel.SendRefusal("refused $id") }
+                $channel.Send('stats') | Should -BeTrue
+                foreach ($id in 1..14) { $channel.Send("report $id") | Should -BeTrue }
+                $channel.Send('queue is full') | Should -BeFalse
+                $channel.Closed | Should -BeFalse
+                $channel.Start()
+                $reader = [IO.StreamReader]::new($client.GetStream())
+                $reader.ReadLine() | Should -Be 'hello'
+                $reader.ReadLine() | Should -Be 'stats'
+                foreach ($id in 1..14) { $reader.ReadLine() | Should -Be "report $id" }
+                $reader.ReadLine() | Should -Be 'refused 32'
+                $channel.Send('resumed') | Should -BeTrue
+                $reader.ReadLine() | Should -Be 'resumed'
+                $channel.Closed | Should -BeFalse
+            } finally {
+                if ($channel) { $channel.Dispose() }
+                $client.Dispose()
+                $listener.Stop()
+            }
+        }
+    }
+
+    It 'selects reopened capacity by receiver time within the current session' {
+        InModuleScope Network-Tools {
+            $primary = @{ Hello = @{ id = 'peer' }; Key = 7; Token = 8; Channel = @{ Closed = $false }
+                RemoteStats = @{ Time = 42.2; GoodputTime = 700; StreamLimit = 2 } }
+            $backup = $primary.Clone()
+            $backup.RemoteStats = @{ Time = 42.1; GoodputTime = 900; StreamLimit = 4 }
+            $oldSession = $backup.Clone()
+            $oldSession.Token = 11
+            $oldSession.RemoteStats = @{ Time = 42.3; GoodputTime = 1200; StreamLimit = 1 }
+            $peer = @{ Channels = @($primary, $backup, $oldSession); PeerId = 'peer'; PeerKey = 7; PeerToken = 8 }
+            (Get-BandwidthTestLatestReport $peer $primary).StreamLimit | Should -Be 4
+            $backup.Channel = @{ Closed = $true }
+            (Get-BandwidthTestLatestReport $peer $primary).StreamLimit | Should -Be 2
+        }
+    }
+
+    It 'keeps count transitions across <ReadPattern> control reads' -ForEach @(
+        @{ ReadPattern = 'separate' }, @{ ReadPattern = 'batched' }, @{ ReadPattern = 'two channels' }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Layout = $ReadPattern } {
+            param ($Layout)
+            Mock Update-BandwidthTestConnect {}
+            $channels = @(foreach ($n in 0,1) {
+                $channel = [pscustomobject]@{ Closed = $false; Lines = @() }
+                $channel | Add-Member ScriptMethod ReadLines { $lines = $this.Lines; $this.Lines = @(); return $lines }
+                @{ Hello = @{ id = 'peer' }; Key = 7; Token = 8; Channel = $channel; Preferred = ($n -eq 0) }
+            })
+            $peer = @{ Up = $true; PeerId = 'peer'; PeerKey = 7; PeerToken = 8; Channels = $channels; Sinks = @() }
+            $state = @{ Direction = 'Receive' }
+            $lines = @(foreach ($i in 0..2) {
+                @{ type = 'stats'; sent = 0; exp = 0; rcv = 0; pps = 0; tcp_rx = 10 + $i; tcp_us = 1000000 + $i * 100000
+                    tcp_streams = @(2,1,2)[$i]; tcp_echo = 1; tcp_id = 1; tcp_bytes = 5 + $i } | ConvertTo-Json -Compress
+            })
+            $channels[0].Channel.Lines = @($lines[0])
+            Update-BandwidthTestPeer $state $peer 1
+            if ($Layout -eq 'batched') {
+                $channels[0].Channel.Lines = $lines[1..2]
+            } else {
+                $channels[1].Channel.Lines = @($lines[1])
+                if ($Layout -eq 'separate') { Update-BandwidthTestPeer $state $peer 1.1 }
+                $channels[0].Channel.Lines = @($lines[2])
+            }
+            Update-BandwidthTestPeer $state $peer 1.2
+            $peer.RemoteStats.TcpMeasurement.Epoch | Should -Be 1.2
+        }
+    }
+
+    It 'keeps a continuous receiver sample when reports alternate channels and starts a new epoch after a gap' {
+        InModuleScope Network-Tools {
+            Mock Update-BandwidthTestConnect {}
+            Mock Update-BandwidthTestControlChannel {}
+            $primary = @{ Hello = @{ id = 'peer' }; Key = 7; Token = 8; Preferred = $true; Channel = @{ Closed = $false } }
+            $backup = $primary.Clone()
+            $backup.Preferred = $false
+            $peer = @{ Up = $true; PeerId = 'peer'; PeerKey = 7; PeerToken = 8; Channels = @($primary,$backup); Sinks = @() }
+            $state = @{ Direction = 'Receive' }
+            foreach ($i in 10,11,12,32) {
+                $channel = if ($i % 2) { $backup } else { $primary }
+                $channel.RemoteStats = @{ Time = $i / 10.0; GoodputTime = $i * 100000
+                    TcpMeasurement = @{ Time = $i / 10.0; Mark = 1; Focus = 2; Streams = 2; Bytes = $i * 20; Flow = $i * 10 } }
+                Update-BandwidthTestPeer $state $peer ($i / 10.0)
+                $peer.RemoteStats.GoodputTime | Should -Be ($i * 100000)
+                $peer.RemoteStats.TcpMeasurement.Epoch | Should -Be $(if ($i -eq 32) { 3.2 } else { 1.0 })
+            }
+        }
+    }
+
+    It 'has a fresh retransmission delta for every flow at <Count> streams' -TestCases @(
+        @{ Count = 128 }, @{ Count = 256 }
+    ) {
+        param ($Count)
+        InModuleScope Network-Tools -Parameters @{ N = $Count } {
+            param ($N)
+            $plan = New-BandwidthStreamPlan -Maximum $N
+            $plan.Count = $N
+            $paths = foreach ($id in 1..$N) {
+                $flow = [pscustomobject]@{ State = 'Up'; Id = $id; Counter = 0L }
+                $flow | Add-Member ScriptMethod ReadPath {
+                    @{ RttSeconds = 0.02; Mss = 1460; EffectiveWindowBytes = 65536; ReceiveWindowBytes = 65536
+                        CongestionBytes = 65536; RetransmittedBytes = $this.Counter; InRecovery = $false }
+                }
+                $flow
+            }
+            $peer = @{ Plan = $plan; Pumps = $paths }
+            foreach ($i in 0..30) { Update-BandwidthEstimatePaths $peer ($i * 0.22) }
+            $plan.EstimatePaths.Count | Should -Be $N
+            @($plan.EstimatePaths.Values | Where-Object { $null -eq $_.Retransmitted -or 6.6 - $_.Time -gt 2.5 }).Count | Should -Be 0
+            $paths[-1].Counter = 8000
+            $hit = foreach ($i in 31..42) {
+                Update-BandwidthEstimatePaths $peer ($i * 0.22)
+                if ($plan.EstimatePaths[$N].Retransmitted -gt 0) { $true }
+            }
+            @($hit).Count | Should -BeGreaterThan 0
+        }
+    }
+}
+
+Describe 'Bandwidth test settings' {
+    It 'parses rates in bits per second with SI prefixes' {
+        InModuleScope Network-Tools {
+            ConvertFrom-BandwidthTestRate '1.5G' | Should -Be 1.5e9
+            ConvertFrom-BandwidthTestRate '500k' | Should -Be 500000
+            ConvertFrom-BandwidthTestRate '100Mbps' | Should -Be 1e8
+            ConvertFrom-BandwidthTestRate 2000 | Should -Be 2000
+        }
+    }
+
+    It 'rejects byte units, junk and zero' {
+        InModuleScope Network-Tools {
+            { ConvertFrom-BandwidthTestRate '100MB' } | Should -Throw '*bits per second*'
+            { ConvertFrom-BandwidthTestRate 'fast' } | Should -Throw
+            { ConvertFrom-BandwidthTestRate 0 } | Should -Throw
+        }
+    }
+
+    It 'parses peers with and without ports, including IPv6' {
+        InModuleScope Network-Tools {
+            $plain = ConvertTo-BandwidthTestEndpoint 'host-b' 5301
+            $plain.Host | Should -Be 'host-b'
+            $plain.Port | Should -Be 5301
+            (ConvertTo-BandwidthTestEndpoint '10.0.0.2:5302' 5301).Port | Should -Be 5302
+            $v6 = ConvertTo-BandwidthTestEndpoint '[fe80::1]:5303' 5301
+            $v6.Host | Should -Be 'fe80::1'
+            $v6.Port | Should -Be 5303
+            (ConvertTo-BandwidthTestEndpoint 'fe80::1' 5301).Host | Should -Be 'fe80::1'
+            { ConvertTo-BandwidthTestEndpoint 'host:99999' 5301 } | Should -Throw
+        }
+    }
+
+    It 'validates positive values for -<Option>' -TestCases @(
+        @{ Option = 'Streams' }
+        @{ Option = 'MaxStreams' }
+        @{ Option = 'MaxPerPeer' }
+    ) {
+        param ($Option)
+        $limit = @{ $Option = 0 }
+        { Invoke-BandwidthTest -Peer 127.0.0.1 -LocalAddress 'invalid' -NoDisplay -NoPlot @limit } |
+            Should -Throw "*$Option*"
+    }
+
+    It 'rejects a multicast address that is not a group before opening anything' {
+        { Invoke-BandwidthTest -Multicast 10.0.0.1 -NoDisplay -Duration 1 } | Should -Throw '*multicast group*'
+    }
+
+    It 'allows 32 distinct peers and rejects a 33rd before resolving any names' {
+        InModuleScope Network-Tools {
+            Mock Resolve-BandwidthTestAddress { throw 'Reached peer resolution' }
+            $names = (1..32 | ForEach-Object { "peer$_" }) -join ','
+            { Invoke-BandwidthTest -Peer $names,'peer1:5302' -NoPlot -NoDisplay } |
+                Should -Throw '*at most 32 distinct peers*'
+            Should -Invoke Resolve-BandwidthTestAddress -Times 0 -Exactly
+            { Invoke-BandwidthTest -Peer $names,'PEER1:5301' -NoPlot -NoDisplay } |
+                Should -Throw '*Reached peer resolution*'
+        }
+    }
+}
+
+Describe 'Bandwidth test buckets' {
+    It 'recovers the transferred bytes and probe counts in both directions from a partial CSV bucket' {
+        InModuleScope Network-Tools {
+            $aggregate = New-BandwidthTestAggregator 1
+            $first = New-BandwidthTestSample -Dt 0.125 -InBytes 301 -OutBytes 77 -InExpected 8 -InReceived 7 -OutExpected 3 -OutReceived 3
+            $second = New-BandwidthTestSample -Dt 0.375 -InBytes 710 -OutBytes 1220 -InExpected 2 -InReceived 2 -OutExpected 9 -OutReceived 7
+            $null = Add-BandwidthTestSample $aggregate 'peer' 100 $first
+            $null = Add-BandwidthTestSample $aggregate 'peer' 100.125 $second
+            $row = @(Complete-BandwidthTestAggregator $aggregate)[0]
+            $csv = ConvertFrom-Csv -InputObject @($script:BandwidthTestCsvHeader, (ConvertTo-BandwidthTestCsvLine $row))
+            [double]$csv.IntervalSeconds | Should -Be 0.5
+            ([double]$csv.InBpsAvg * [double]$csv.IntervalSeconds / 8) | Should -Be 1011
+            ([double]$csv.OutBpsAvg * [double]$csv.IntervalSeconds / 8) | Should -Be 1297
+            $csv.InPackets | Should -Be '10'
+            $csv.InLost | Should -Be '1'
+            $csv.OutPackets | Should -Be '12'
+            $csv.OutLost | Should -Be '2'
+        }
+    }
+
+    It 'reports min, average and max over the samples in each bucket' {
+        InModuleScope Network-Tools {
+            $aggregator = New-BandwidthTestAggregator 1
+            $rows = @()
+            for ($i = 0; $i -lt 10; $i++) {
+                $sample = New-BandwidthTestSample -Dt 0.1 -InBytes (1000 * ($i % 2 + 1)) -OutBytes 500 -InExpected 10 -InReceived $(if ($i -eq 3) { 8 } else { 10 }) -OutExpected 10 -OutReceived 10
+                $rows += Add-BandwidthTestSample -Aggregator $aggregator -Entity 'b' -Time (100 + $i * 0.1) -Sample $sample
+            }
+            $rows.Count | Should -Be 0
+            $rows = @(Complete-BandwidthTestAggregator $aggregator)
+            $rows.Count | Should -Be 1
+            $row = $rows[0]
+            $row.Time | Should -Be 100
+            $row.InMin | Should -Be 80000
+            $row.InMax | Should -Be 160000
+            [Math]::Round($row.InAvg) | Should -Be 120000
+            [Math]::Round($row.OutAvg) | Should -Be 40000
+            $row.InLossMax | Should -Be 20
+            $row.InLossMin | Should -Be 0
+            $row.InLossAvg | Should -Be 2
+            $row.InLost | Should -Be 2
+            $row.OutLossAvg | Should -Be 0
+        }
+    }
+
+    It 'completes a bucket when a sample lands in the next one' {
+        InModuleScope Network-Tools {
+            $aggregator = New-BandwidthTestAggregator 5
+            $first = Add-BandwidthTestSample -Aggregator $aggregator -Entity 'b' -Time 1003 -Sample (New-BandwidthTestSample -Dt 1 -InBytes 100)
+            $second = Add-BandwidthTestSample -Aggregator $aggregator -Entity 'b' -Time 1005 -Sample (New-BandwidthTestSample -Dt 1 -InBytes 100)
+            $first.Count | Should -Be 0
+            $second.Count | Should -Be 1
+            $second[0].Time | Should -Be 1000
+            $second[0].Seconds | Should -Be 1
+        }
+    }
+
+    It 'leaves loss empty when nothing was expected and out empty when unknown' {
+        InModuleScope Network-Tools {
+            $aggregator = New-BandwidthTestAggregator 1
+            [void](Add-BandwidthTestSample -Aggregator $aggregator -Entity 'b' -Time 50 -Sample (New-BandwidthTestSample -Dt 0.5 -InBytes 100 -OutBytes $null))
+            $row = @(Complete-BandwidthTestAggregator $aggregator)[0]
+            $row.InLossAvg | Should -BeNullOrEmpty
+            $row.OutAvg | Should -BeNullOrEmpty
+            $row.OutLossAvg | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'weights RTT by the number of packets measured and keeps the extrema' {
+        InModuleScope Network-Tools {
+            $aggregator = New-BandwidthTestAggregator 1
+            $first = New-BandwidthTestSample -Dt 0.1 -Timing @{ RttCount = 1; RttSumMs = 1; RttMsMin = 1; RttMsMax = 1; InJitterMs = 0.1 }
+            $second = New-BandwidthTestSample -Dt 0.1 -Timing @{ RttCount = 3; RttSumMs = 9; RttMsMin = 2; RttMsMax = 4; InJitterMs = 0.3 }
+            [void](Add-BandwidthTestSample $aggregator 'peer' 100 $first)
+            [void](Add-BandwidthTestSample $aggregator 'peer' 100.1 $second)
+            $row = @(Complete-BandwidthTestAggregator $aggregator)[0]
+            $row.RttMsMin | Should -Be 1
+            $row.RttMsAvg | Should -Be 2.5
+            $row.RttMsMax | Should -Be 4
+            [Math]::Round($row.InJitterMs, 3) | Should -Be 0.2
+            $row.OutJitterMs | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'credits packets arriving after the send report has already advanced' {
+        InModuleScope Network-Tools {
+            $aggregator = New-BandwidthTestAggregator 1
+            [void](Add-BandwidthTestSample $aggregator 'peer' 100 (New-BandwidthTestSample -Dt 0.1 -InExpected 10 -InReceived 5 -OutExpected 10 -OutReceived 5))
+            [void](Add-BandwidthTestSample $aggregator 'peer' 100.1 (New-BandwidthTestSample -Dt 0.1 -InExpected 0 -InReceived 5 -OutExpected 0 -OutReceived 5))
+            $row = @(Complete-BandwidthTestAggregator $aggregator)[0]
+            $row.InLost | Should -Be 0
+            $row.OutLost | Should -Be 0
+        }
+    }
+}
+
+Describe 'Bandwidth test stream count' {
+    It 'uses the estimate on captured ingress and keeps fixed counts pinned' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan
+            $fixed = New-BandwidthStreamPlan -Fixed 3
+            Update-BandwidthStreamPlan $fixed 0 -FlowIds (1..3) | Should -Be 3
+            $fixed.Estimate | Should -BeNullOrEmpty
+            for ($i = 0; $i -le 120; $i++) {
+                $t = $i / 4.0
+                $report = @{ Mark = $plan.Mark; Focus = 1; Streams = 2; Time = $t; Epoch = 1
+                    Bytes = $i * 10000; Flow = $i * 5000; NetworkMetric = 'IP/1'
+                    NetworkBytes = $i * 12000; SinkBytes = $i * 11000 }
+                $null = Update-BandwidthStreamPlan $plan $t $report -FlowIds (1,2)
+            }
+            $plan.Estimate.Sustained | Should -Be 384000
+            $plan.VerifiedSteady | Should -BeTrue
+            $plan.CaptureFallback | Should -BeFalse
+        }
+    }
+
+    It 'samples initial delivery over the same receiver interval with and without capture' {
+        InModuleScope Network-Tools {
+            $packet = New-BandwidthStreamPlan
+            $payload = New-BandwidthStreamPlan
+            for ($i = 0; $i -le 20; $i++) {
+                $now = $i / 4.0
+                $report = @{ Time = $now; Epoch = 0; Mark = if ($now -ge $payload.MeasureAfter) { $payload.Mark } else { 0 }
+                    Streams = 2; Focus = 1
+                    Bytes = $i * 10000; Flow = $i * 5000 }
+                $null = Update-BandwidthStreamPlan $payload $now $report -FlowIds (1,2)
+                $captured = $report + @{ NetworkMetric = 'Link/1'; NetworkBytes = $i * 12000; SinkBytes = $i * 11000 }
+                $captured.Mark = if ($now -ge $packet.MeasureAfter) { $packet.Mark } else { 0 }
+                $null = Update-BandwidthStreamPlan $packet $now $captured -FlowIds (1,2)
+            }
+            $payload.Estimate.StartupHint | Should -Be 320000
+            $packet.Estimate.StartupHint | Should -Be 384000
+            $payload.Estimate.HintTime | Should -Be $packet.Estimate.HintTime
+        }
+    }
+
+    It 'returns a temporary estimate count to the incumbent when only payload remains available' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan
+            $null = Update-BandwidthStreamPlan $plan 0 -FlowIds (1,2)
+            Set-BandwidthEstimatePhase $plan 1 'EstimateAdd' 4
+            $null = Update-BandwidthStreamPlan $plan 1 -FlowIds (1..4)
+            $report = @{ Mark = $plan.Mark; Focus = $plan.Focus; Streams = 4; Time = 3; Bytes = 8000; Flow = 2000 }
+            Update-BandwidthStreamPlan $plan 3 $report -FlowIds (1..4) | Should -Be 4
+            Update-BandwidthStreamPlan $plan 4.5 $report -FlowIds (1..4) | Should -Be 4
+            $report.Time = 4.5
+            Update-BandwidthStreamPlan $plan 4.5 $report -FlowIds (1..4) | Should -Be 2
+            $plan.Mark | Should -BeGreaterThan $report.Mark
+            $plan.CaptureFallback | Should -BeTrue
+            $plan.Estimate.History.Count | Should -Be 0
+            $plan.VerifiedSteady | Should -BeFalse
+            $plan.Phase | Should -Be 'EstimateObserve'
+            $flowBytes = 95000
+            for ($i = 20; $i -le 105; $i++) {
+                $t = $i / 4.0
+                $flowBytes += if ($plan.CalibrationRate -gt 0) { $plan.CalibrationRate / 4 } else { 5000 }
+                $payload = @{ Mark = $plan.Mark; Focus = 1; Streams = 2; Time = $t; Epoch = 5
+                    Bytes = 10000 * $i; Flow = $flowBytes }
+                $null = Update-BandwidthStreamPlan $plan $t $payload -FlowIds (1,2)
+            }
+            $plan.ScoreMetric | Should -Be 'Payload'
+            $plan.VerifiedSteady | Should -BeTrue
+            $plan.Estimate.Sustained | Should -Be 320000
+            $plan.NetworkScored | Should -BeFalse
+            $plan.SteadyNetworkRate | Should -Be 0
+        }
+    }
+
+    It 'starts negotiated plans at two and caps fixed plans at the maximum' {
+        InModuleScope Network-Tools {
+            (New-BandwidthStreamPlan).Count | Should -Be 2
+            (New-BandwidthStreamPlan -Maximum 1).Count | Should -Be 1
+            (New-BandwidthStreamPlan -Steering $false).Count | Should -Be 1
+            (New-BandwidthStreamPlan -Fixed 3 -Maximum 4).Count | Should -Be 3
+            (New-BandwidthStreamPlan -Fixed 3 -Maximum 1).Count | Should -Be 1
+        }
+    }
+
+}
+Describe 'Bandwidth test automatic short duration' {
+    It 'selects the last connected interval when a peer leaves before the fallback window' {
+        InModuleScope Network-Tools {
+            $window = New-BandwidthTestRunWindow 10
+            $plan = New-BandwidthStreamPlan
+            $peer = @{ Name = 'peer'; Plan = $plan; Up = $true; TcpTxCounter = @{ Value = 100L } }
+            $state = @{ RunWindow = $window; Peers = @($peer); ShowTotal = $false }
+            foreach ($second in 1..31) {
+                $peer.Up = $second -le 5
+                $bytes = if ($peer.Up) { 250000 } else { 0 }
+                Add-BandwidthTestRunSample $state ($second - 1) $second @{
+                    peer = (New-BandwidthTestSample -Dt 1 -InBytes $bytes -OutBytes $bytes)
+                } @{ peer = $peer.Up }
+            }
+            $window.Fallback | Should -BeTrue
+            $window.Begin | Should -Be 1
+            $window.End | Should -Be 5
+            $summary = Get-BandwidthTestSummary $state
+            $summary.Seconds | Should -Be 4
+            $summary.OutAvgBps | Should -Be 2e6
+        }
+    }
+
+    It 'counts only live samples for each peer inside a selected window' {
+        InModuleScope Network-Tools {
+            $window = New-BandwidthTestRunWindow 10
+            $plan = New-BandwidthStreamPlan
+            $plan.VerifiedSteady = $true
+            $always = @{ Name = 'always'; Plan = $plan; Up = $true; TcpTxCounter = @{ Value = 100L }
+                RemoteStats = @{ Time = 1.0; TcpMeasurement = @{ Streams = $plan.Count } } }
+            $state = @{ RunWindow = $window; Peers = @($always); ShowTotal = $false }
+            foreach ($tick in 1..101) {
+                $sample = New-BandwidthTestSample -Dt 0.1 -InBytes 500 -OutBytes 1000
+                Add-BandwidthTestRunSample $state (($tick - 1) / 10.0) ($tick / 10.0) @{ always = $sample; intermittent = $sample } @{
+                    always = $true; intermittent = ($tick -ge 9 -and $tick -le 14)
+                }
+            }
+            $result = Get-BandwidthTestSummary $state
+            ($result | Where-Object Peer -eq 'always').Seconds | Should -Be 10
+            $intermittent = $result | Where-Object Peer -eq 'intermittent'
+            $intermittent.Seconds | Should -Be 0.6
+            $intermittent.InAvgBps | Should -Be 40000
+            $intermittent.OutAvgBps | Should -Be 80000
+            $intermittent.InPeakBps | Should -Be 40000
+            $intermittent.OutPeakBps | Should -Be 80000
+        }
+    }
+
+    It 'reports a measured peak for an interval shorter than half a second' {
+        InModuleScope Network-Tools {
+            $peer = New-BandwidthTestView -Name 'peer'
+            Add-BandwidthTestViewSample $peer (New-BandwidthTestSample -Dt 0.25 -InBytes 100 -OutBytes 300) -Count
+            $summary = Get-BandwidthTestSummary @{ Views = @{ peer = $peer } }
+            $summary.Seconds | Should -Be 0.2
+            $summary.InPeakBps | Should -Be 3200
+            $summary.OutPeakBps | Should -Be 9600
+        }
+    }
+
+    It 'uses the stability deadline as an inclusive cutoff and keeps normal timers outside it' {
+        InModuleScope Network-Tools {
+            (New-BandwidthTestRunWindow 0) | Should -BeNullOrEmpty
+            (New-BandwidthTestRunWindow 120) | Should -BeNullOrEmpty
+            (New-BandwidthTestRunWindow 31) | Should -BeNullOrEmpty
+            $window = New-BandwidthTestRunWindow 30
+            Update-BandwidthTestRunWindow $window 100 $true $false
+            Update-BandwidthTestRunWindow $window 130 $true $false
+            $window.Begin | Should -Be 100
+            $window.End | Should -Be 130
+            $window.Fallback | Should -Be $true
+        }
+    }
+
+    It 'starts an early window only after usable traffic and steady evidence' {
+        InModuleScope Network-Tools {
+            $window = New-BandwidthTestRunWindow 10
+            Update-BandwidthTestRunWindow $window 2 $false $true
+            $window.Begin | Should -BeNullOrEmpty
+            Update-BandwidthTestRunWindow $window 5 $true $false
+            $window.UsableAt | Should -Be 5
+            Update-BandwidthTestRunWindow $window 9 $true $true
+            $window.Begin | Should -Be 9
+            $window.End | Should -Be 19
+            $window.Fallback | Should -Be $false
+        }
+    }
+
+    It 'keeps the 27-to-37 window after a late loss of steady evidence' {
+        InModuleScope Network-Tools {
+            $window = New-BandwidthTestRunWindow 10
+            Update-BandwidthTestRunWindow $window 0 $true $false
+            Update-BandwidthTestRunWindow $window 27 $true $true
+            Update-BandwidthTestRunWindow $window 34 $true $false
+            Update-BandwidthTestRunWindow $window 36 $true $true
+            $window.Begin | Should -Be 27
+            $window.End | Should -Be 37
+            $window.Fallback | Should -Be $false
+        }
+    }
+
+    It 'reports the sampled network rates in seconds 20 through 30 and warns once' {
+        InModuleScope Network-Tools {
+            $window = New-BandwidthTestRunWindow 10
+            Update-BandwidthTestRunWindow $window 0 $true $false
+            Update-BandwidthTestRunWindow $window 29.9 $true $false
+            $window.Begin | Should -BeNullOrEmpty
+            Update-BandwidthTestRunWindow $window 30 $true $false
+            $window.Begin | Should -Be 20
+            $window.End | Should -Be 30
+            for ($second = 0; $second -lt 40; $second++) {
+                $delivered = if ($second -ge 20 -and $second -lt 30) { 100 } else { 900 }
+                Add-BandwidthTestRunFrame $window @{
+                    Start = $second; End = $second + 1
+                    Samples = @{ peer = (New-BandwidthTestSample -Dt 1 -InBytes $delivered -OutBytes 9999) }
+                }
+            }
+            $summary = Get-BandwidthTestSummary @{ RunWindow = $window }
+            $summary.Seconds | Should -Be 10
+            $summary.InAvgBps | Should -Be 800
+            $summary.OutAvgBps | Should -Be (9999 * 8)
+            $notice = @(& { Write-BandwidthTestRunNotice $window; Write-BandwidthTestRunNotice $window } 3>&1)
+            $notice.Count | Should -Be 1
+            $notice[0].Message | Should -Be 'Failed to stabilize, consider a longer test.'
+        }
+    }
+
+    It 'uses local throughput samples when control reports arrive at uneven intervals' {
+        InModuleScope Network-Tools {
+            $window = New-BandwidthTestRunWindow 10
+            $plan = New-BandwidthStreamPlan
+            $plan.VerifiedSteady = $true
+            $peer = @{ Name = 'peer'; Plan = $plan; Up = $true; TcpTxCounter = @{ Value = 100L }
+                RemoteStats = @{ Time = 20.0; TcpMeasurement = @{ Time = 100.0; Bytes = 50L; Streams = 2 } } }
+            $state = @{ RunWindow = $window; Peers = @($peer); ShowTotal = $false }
+            Add-BandwidthTestRunSample $state 19.9 20 @{ peer = (New-BandwidthTestSample -Dt 0.1) }
+            $peer.RemoteStats.Time = 20.9
+            $peer.RemoteStats.TcpMeasurement = @{ Time = 101.0; Bytes = 150L; Streams = 2 }
+            Add-BandwidthTestRunSample $state 20 20.9 @{ peer = (New-BandwidthTestSample -Dt 0.9 -OutBytes 250) }
+            $window.Views.peer.OutBytes | Should -Be 250
+        }
+    }
+
+    It 'serves a later short peer within the local duration bound' {
+        InModuleScope Network-Tools {
+            $window = New-BandwidthTestRunWindow 10
+            Update-BandwidthTestRunWindow $window 0 $true $false
+            Update-BandwidthTestRunWindow $window 17 $true $true
+            $peer = @{ Up = $true; RemoteStats = @{ Time = 27.0; TcpWaitUs = 10000000L } }
+            Get-BandwidthTestRunStop $window 27 @($peer) | Should -Be 37
+            $window.End | Should -Be 27
+            $peer.RemoteStats.TcpWaitUs = 60000000L
+            Get-BandwidthTestRunStop $window 27 @($peer) | Should -Be 40
+            Get-BandwidthTestRunStop $window 29 @($peer) | Should -Be 27
+        }
+    }
+
+    It 'continues serving a peer measuring seconds 27 to 37 after selecting its own fallback' {
+        InModuleScope Network-Tools {
+            $fallback = New-BandwidthTestRunWindow 10
+            $measuring = New-BandwidthTestRunWindow 10
+            Get-BandwidthTestRunWaitUs $fallback 0 | Should -Be 0
+            Update-BandwidthTestRunWindow $fallback 0 $true $false
+            Update-BandwidthTestRunWindow $measuring 0 $true $false
+            Get-BandwidthTestRunWaitUs $fallback 29 | Should -Be 2000000
+            Update-BandwidthTestRunWindow $measuring 27 $true $true
+            Update-BandwidthTestRunWindow $fallback 30 $true $false
+            $peer = @{ Up = $true; RemoteStats = @{ Time = 30; TcpWaitUs = Get-BandwidthTestRunWaitUs $measuring 30 } }
+            Get-BandwidthTestRunStop $fallback 30 @($peer) | Should -Be 37
+            $fallback.Begin | Should -Be 20
+            $fallback.End | Should -Be 30
+            Get-BandwidthTestRunWaitUs $fallback 30 | Should -Be 0
+            $peer.RemoteStats = @{ Time = 37; TcpWaitUs = Get-BandwidthTestRunWaitUs $measuring 37 }
+            Get-BandwidthTestRunStop $fallback 37 @($peer) | Should -Be 30
+        }
+    }
+}
+
+Describe 'Bandwidth test instrumentation' {
+    It 'paces receive-only reports from their outbound direction and still echoes focus changes promptly' {
+        InModuleScope Network-Tools {
+            $channel = [pscustomobject]@{ Closed = $false; Reports = [System.Collections.Generic.List[string]]::new() }
+            $channel | Add-Member ScriptMethod Send { param($report) $this.Reports.Add($report); $true }
+            $link = @{ Channel = $channel; Hello = @{ id = 'peer' }; Key = 7; Preferred = $true }
+            $peer = @{ Channels = @($link); PeerId = 'peer'; PeerKey = 7; InExpected = 0L
+                UdpSequence = 0L; RxCounter = @{ Value = 8MB }
+                Sinks = @(@{ Sink = @{ Alive = $true; Id = 3; Bytes = 8MB } })
+                RemoteStats = @{ TcpActive = $true; TcpFocus = 3; TcpProbe = 2 } }
+            $tracker = @{ BytesPerSecond = 0 }
+            $cadence = Get-BandwidthTestStatsInterval $tracker $peer.RemoteStats.TcpActive $false
+            $cadence | Should -Be 0.75
+            Send-BandwidthTestStats $peer 0 $null 1000000 -Now 1.0 -Interval $cadence
+            Send-BandwidthTestStats $peer 0 $null 1700000 -Now 1.7 -Interval $cadence
+            $channel.Reports.Count | Should -Be 1
+            Send-BandwidthTestStats $peer 0 $null 1750000 -Now 1.75 -Interval $cadence
+            $channel.Reports.Count | Should -Be 2
+            $peer.RemoteStats.TcpProbe = 5
+            Send-BandwidthTestStats $peer 0 $null 1960000 -Now 1.96 -Interval $cadence
+            $channel.Reports.Count | Should -Be 3
+            $last = ConvertFrom-BandwidthTestMessage $channel.Reports[-1]
+            $last.tcp_echo | Should -Be 5
+            $last.tcp_id | Should -Be 3
+            $last.tcp_bytes | Should -Be 8MB
+            $last.tcp_us | Should -Be 1960000
+            $tracker.BytesPerSecond = 62500
+            $cadence = Get-BandwidthTestStatsInterval $tracker $true $false
+            $cadence | Should -Be 0.25
+            ([Text.Encoding]::UTF8.GetByteCount($channel.Reports[-1]) + 128) / $cadence |
+                Should -BeLessThan (0.03 * $tracker.BytesPerSecond)
+        }
+    }
+
+    It 'budgets automatic probes from independently received TCP delivery in each direction' {
+        InModuleScope Network-Tools {
+            $slow = @{}
+            $fast = @{}
+            $report = @{ GoodputTime = 1000000L; GoodputTcpBytes = 0L; GoodputUdpBytes = 1e9; Time = 0.0 }
+            Update-BandwidthTestDeliveryRate $slow $report 0.0
+            Update-BandwidthTestDeliveryRate $fast $report 0.0
+            Get-BandwidthTestProbeRate $slow | Should -Be 1
+            Get-BandwidthTestProbeRate $fast | Should -Be 1
+            $report.GoodputTime = 1800000L
+            $report.Time = 0.8
+            $report.GoodputTcpBytes = 5600L
+            Update-BandwidthTestDeliveryRate $slow $report 0.8
+            Get-BandwidthTestProbeRate $slow | Should -Be 1
+            Get-BandwidthTestStatsInterval $slow $true $false | Should -Be 0.75
+            $report.GoodputTcpBytes = 20000000L
+            Update-BandwidthTestDeliveryRate $fast $report 0.8
+            Get-BandwidthTestProbeRate $fast | Should -Be 1000
+            Get-BandwidthTestStatsInterval $fast $false $false | Should -Be 0.25
+            Get-BandwidthTestStatsInterval $fast $true $false | Should -Be 0
+            $report.GoodputTime = 2600000L
+            $report.Time = 1.6
+            $report.GoodputTcpBytes += 3000000L
+            Update-BandwidthTestDeliveryRate $fast $report 1.6
+            Get-BandwidthTestProbeRate $fast | Should -Be 878
+            $report.GoodputTime = 3400000L
+            $report.Time = 2.4
+            $report.GoodputTcpBytes += 5600L
+            Update-BandwidthTestDeliveryRate $fast $report 2.4
+            Get-BandwidthTestProbeRate $fast | Should -Be 1
+            Get-BandwidthTestStatsInterval $fast $true $false | Should -Be 0.75
+            Get-BandwidthTestStatsInterval $fast $false $true | Should -Be 0
+            Update-BandwidthTestDeliveryRate $fast $report 5.0
+            Get-BandwidthTestProbeRate $fast | Should -Be 1
+            $fast.Count | Should -Be 0
+        }
+    }
+
+    It 'bounds steady reports and accelerates changed phase markers on the main connection' {
+        InModuleScope Network-Tools {
+            $last = @{ Marker = 'old'; Time = 0.0 }
+            Test-BandwidthTestStatsDue $null 0.0 'old' $true | Should -BeTrue
+            Test-BandwidthTestStatsDue $last 0.74 'old' $true | Should -BeFalse
+            Test-BandwidthTestStatsDue $last 0.75 'old' $true | Should -BeTrue
+            Test-BandwidthTestStatsDue $last 0.1 'new' $true | Should -BeFalse
+            Test-BandwidthTestStatsDue $last 0.2 'new' $true | Should -BeTrue
+            Test-BandwidthTestStatsDue $last 0.75 'new' $false | Should -BeFalse
+            Test-BandwidthTestStatsDue $last 2.2 'new' $false | Should -BeTrue
+            Test-BandwidthTestStatsDue $last 0.1 'old' $true -Interval 0 | Should -BeTrue
+        }
+    }
+
+    It 'sends every eligible fast trial report on the elected connection with its sample timestamp' {
+        InModuleScope Network-Tools {
+            $reports = [System.Collections.Generic.List[string]]::new()
+            $backupReports = [System.Collections.Generic.List[string]]::new()
+            $channel = [pscustomobject]@{ Closed = $false; Reports = $reports }
+            $backupChannel = [pscustomobject]@{ Closed = $false; Reports = $backupReports }
+            $channel, $backupChannel | Add-Member ScriptMethod Send { param($report) $this.Reports.Add($report); $true }
+            $hello = @{ id = 'peer' }
+            $primary = @{ Channel = $channel; Hello = $hello; Key = 7; Preferred = $true }
+            $backup = @{ Channel = $backupChannel; Hello = $hello; Key = 7 }
+            $peer = @{ Channels = @($backup, $primary); PeerId = 'peer'; PeerKey = 7; InExpected = 0L
+                UdpSequence = 0L; RxCounter = @{ Value = 500L }; Sinks = @() }
+            $cadence = Get-BandwidthTestStatsInterval @{ BytesPerSecond = 250000 } $true $false
+            Send-BandwidthTestStats $peer 0 $null 1000000 -Now 1.0 -Probe 7 -Interval $cadence -Active
+            Send-BandwidthTestStats $peer 0 $null 1100000 -Now 1.1 -Probe 7 -Interval $cadence -Active
+            $reports.Count | Should -Be 2
+            $backupReports.Count | Should -Be 1
+            $last = ConvertFrom-BandwidthTestMessage $reports[-1]
+            $last.tcp_us | Should -Be 1100000
+            $last.tcp_probe | Should -Be 7
+            $last.tcp_active | Should -BeTrue
+        }
+    }
+
+}
+Describe 'Bandwidth test loss accounting' {
+    It 'uses recent successful sends for the outage allowance at any configured pace' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $window = $engine.UdpSendWindow::new(8)
+            foreach ($sentAt in 1000, 20000, 35000, 40000) {
+                $window.RecordSent($sentAt)
+            }
+            $progress = $window.Snapshot(130000)
+            $progress.Sent | Should -Be 12
+            $progress.InFlight | Should -Be 2
+            Get-BandwidthTestExpectedCount -Observed 0 -Sent $progress.Sent -Rate 1e6 -InFlight $progress.InFlight | Should -Be 10
+        }
+    }
+
+    It 'counts only new TCP and UDP bytes when a peer replaces its UDP session' {
+        InModuleScope Network-Tools {
+            $before = @{ InTcpBytes = 5000; InUdpBytes = 700 }
+            $after = @{ InTcpBytes = 5100; InUdpBytes = 50 }
+            Get-BandwidthTestReceivedBytesDelta $before $after | Should -Be 150
+        }
+    }
+
+    It 'retains exact packet counts through the summary and across peers' {
+        InModuleScope Network-Tools {
+            $view = New-BandwidthTestView Total -Kind Total
+            $largest = [long]::MaxValue
+            Add-BandwidthTestViewSample $view (New-BandwidthTestSample -Dt 1 -InExpected $largest -OutExpected $largest) -Count
+            Add-BandwidthTestViewSample $view (New-BandwidthTestSample -Dt 1 -InExpected 3 -OutExpected 3) -Count
+            $summary = Get-BandwidthTestSummary @{ Views = @{ Total = $view }; TotalView = $view; ShowTotal = $true }
+            $summary.InPackets | Should -Be ([decimal]$largest + 3)
+            $summary.OutLost | Should -Be ([decimal]$largest + 3)
+        }
+    }
+
+    It 'counts gaps as loss and ignores duplicates' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $stream = $engine.RxStream::new(1, 'test')
+            foreach ($sequence in 0, 1, 2, 5, 4, 4, 3, 10) {
+                $stream.Accept([uint64]$sequence, 100)
+            }
+            $stream.Received | Should -Be 7
+            $stream.Expected | Should -Be 11
+            $stream.Duplicates | Should -Be 1
+        }
+    }
+
+    It 'counts packets older than the duplicate window as late' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $stream = $engine.RxStream::new(1, 'test')
+            $stream.Accept([uint64]0, 100)
+            $stream.Accept([uint64]10000, 100)
+            $stream.Accept([uint64]5, 100)
+            $stream.Late | Should -Be 1
+            $stream.Received | Should -Be 2
+        }
+    }
+
+    It 'clears duplicate slots at the top of the sequence range' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $stream = $engine.RxStream::new(1, 'test')
+            $last = [uint64]::MaxValue
+            $stream.Accept(($last - [uint64]4096), 100)
+            $stream.Accept(($last - [uint64]1), 100)
+            $stream.Accept($last, 100)
+            $stream.Accept($last, 100)
+            $stream.Received | Should -Be 3
+            $stream.Expected | Should -Be 4097
+            $stream.Duplicates | Should -Be 1
+        }
+    }
+}
+
+Describe 'Bandwidth test UDP timing' {
+    It 'uses protocol 2 and a 52 byte UDP header' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $engine.Wire::HeaderSize | Should -Be 52
+            $engine.Wire::Magic | Should -Be 0x42575432
+            $hello = New-BandwidthTestHello @{
+                InstanceId = 'test'; Token = [uint64]1; Key = [uint64]2; Port = 5501; MaxStreams = 128; MaxPerPeer = 128
+            } | ConvertFrom-Json
+            $hello.v | Should -Be 2
+            { Invoke-BandwidthTest -Peer 127.0.0.1 -PacketRate 5 -PacketSize 51 -NoDisplay -NoPlot -Duration 0.2 } | Should -Throw '*52*'
+        }
+    }
+
+    It 'subtracts remote hold time and samples each genuine echo once' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $stream = $engine.RxStream::new(1, 'peer', $true)
+            $stream.EnableEchoTracking(5)
+            $stream.RecordSent(10000)
+            $stream.RecordSent(11000)
+            $stream.RecordSent(12000)
+            $stream.AcceptTimed(0, 52, 8000000, 10000, 200000, 210350)
+            $stream.AcceptTimed(1, 52, 8002000, 10000, 201000, 212350)
+            $stream.AcceptTimed(2, 52, 8004000, 10001, 200000, 214350)
+            $stream.AcceptTimed(3, 52, 8006000, 11000, 5000000, 5101350)
+            $stream.AcceptTimed(4, 52, 8008000, 12000, 204000, 215350)
+            $snapshot = $stream.TakeSnapshot()
+            $snapshot.RttCount | Should -Be 1
+            $snapshot.RttSumMs | Should -Be 0.35
+            $snapshot.RttMsMin | Should -Be 0.35
+            $snapshot.RttMsMax | Should -Be 0.35
+            $stream.TakeSnapshot().RttCount | Should -Be 0
+        }
+    }
+
+    It 'measures RFC 3550 jitter in arrival order and relative clock drift over a minute' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $stream = $engine.RxStream::new(1, 'peer', $true)
+            $stream.AcceptTimed(1, 52, 2000000, 0, 0, 4000000)
+            $stream.AcceptTimed(0, 52, 1999000, 0, 0, 4015000)
+            $snapshot = $stream.TakeSnapshot()
+            $snapshot.JitterMs | Should -Be 1
+            $snapshot.Expected | Should -Be 2
+            $snapshot.Received | Should -Be 2
+            $snapshot.DriftPpm | Should -BeNullOrEmpty
+
+            $drift = $engine.RxStream::new(2, 'peer', $false)
+            foreach ($i in 0..90) {
+                $drift.AcceptTimed([uint64]$i, 52, (1000000 + $i * 1000000), 0, 0, (5000000 + $i * 1000100))
+            }
+            [Math]::Round($drift.TakeSnapshot().DriftPpm, 1) | Should -Be 100
+        }
+    }
+
+    It 'keeps sequence progress and allows for UDP packets still in flight' {
+        InModuleScope Network-Tools {
+            Get-BandwidthTestExpectedCount -Observed 0 -Sent 60 -Rate 100 | Should -Be 50
+            Get-BandwidthTestExpectedCount -Observed 58 -Sent 60 -Rate 100 | Should -Be 58
+            Get-BandwidthTestExpectedCount -Observed 0 -Sent 1 -Rate 5 | Should -Be 0
+        }
+    }
+}
+
+Describe 'Bandwidth test payload goodput' {
+    BeforeAll { InModuleScope Network-Tools { [void](Initialize-BandwidthTestEngine) } }
+
+    It 'counts the application payload of each accepted UDP sequence once' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $stream = $engine.RxStream::new([uint64]1, 'test', $true)
+            $stream.Accept([uint64]0, 100)
+            $stream.Accept([uint64]2, 52)
+            $stream.Accept([uint64]0, 100)
+            $stream.Accept([uint64]1, 80)
+            $stream.TakeSnapshot().PayloadBytes | Should -Be (48 + 28)
+        }
+    }
+
+    It 'uses the receiver clock and rebaselines when feedback is stale or the counter resets' {
+        InModuleScope Network-Tools {
+            $tracker = @{}
+            Measure-BandwidthTestGoodput $tracker Out 100 1000000 5 | Should -BeNullOrEmpty
+            $measurement = Measure-BandwidthTestGoodput $tracker Out 200 1250000 5.5
+            $measurement.Rate | Should -Be 3200
+            $measurement.Seconds | Should -Be 0.25
+            Measure-BandwidthTestGoodput $tracker Out 100 1000000 5.6 | Should -BeNullOrEmpty
+            $tracker.Out.Bytes | Should -Be 200
+            Measure-BandwidthTestGoodput $tracker Out 200 1250000 7 5.5 | Should -BeNullOrEmpty
+            (Measure-BandwidthTestGoodput $tracker Out 300 2250000 7.1).Rate | Should -Be 800
+            Measure-BandwidthTestGoodput $tracker Out 50 2350000 7.2 | Should -BeNullOrEmpty
+            (Measure-BandwidthTestGoodput $tracker Out 100 2450000 7.3).Rate | Should -Be 4000
+            Measure-BandwidthTestGoodput $tracker Out $null 1700000 7.4 | Should -BeNullOrEmpty
+            $tracker.Out | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'weights buckets by receiver time and adds the goodput panel only when requested' {
+        InModuleScope Network-Tools {
+            $aggregator = New-BandwidthTestAggregator 1
+            $store = New-BandwidthTestPlotStore 1 'unused.svg'
+            $a = New-BandwidthTestSample -Dt 0.1 -InGoodput @{ Rate = 1000; Seconds = 0.1 }
+            $b = New-BandwidthTestSample -Dt 0.1 -InGoodput @{ Rate = 2000; Seconds = 0.3 }
+            $null = Add-BandwidthTestSample $aggregator peer 10 $a
+            $null = Add-BandwidthTestSample $aggregator peer 10.1 $b
+            $row = Complete-BandwidthTestBucket $aggregator.Buckets.peer 1 peer
+            $row.InGoodputMin | Should -Be 1000
+            $row.InGoodputAvg | Should -Be 1750
+            $row.InGoodputMax | Should -Be 2000
+            $row.OutGoodputAvg | Should -BeNullOrEmpty
+            Add-BandwidthTestPlotRow $store $row
+            (ConvertTo-BandwidthTestSvg $store) | Should -Not -Match 'data-panel="Goodput"'
+            $store.Goodput = $true
+            $svg = ConvertTo-BandwidthTestSvg $store
+            $svg | Should -Match 'data-panel="Rate"'
+            $svg | Should -Match 'data-panel="Goodput"'
+            $goodputTitle = ([xml]$svg).SelectSingleNode('//*[@data-panel="Goodput"]/*[local-name()="text"]')
+            $goodputTitle.InnerText | Should -Match ', Goodput$'
+        }
+    }
+}
+
+Describe 'Bandwidth test connection admission' {
+    It 'accepts multicast only on the selected group and interface' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $socket = [System.Net.Sockets.Socket]::new('InterNetwork', 'Dgram', 'Udp')
+            try {
+                $group = [System.Net.IPAddress]::Parse('239.255.77.77')
+                $receiver = $engine.UdpReceiver::new($socket, [uint64[]]@(1), 0, $true)
+                $receiver.SetMulticastDestination($group, 3)
+                $receiver.MatchesMulticastDestination($group, 3) | Should -Be $true
+                $receiver.MatchesMulticastDestination($group, 4) | Should -Be $false
+                $receiver.MatchesMulticastDestination([System.Net.IPAddress]::Parse('239.255.77.78'), 3) | Should -Be $false
+                $receiver.MatchesMulticastDestination([System.Net.IPAddress]::Loopback, 3) | Should -Be $false
+            } finally {
+                $socket.Dispose()
+            }
+        }
+    }
+
+    It 'binds outbound TCP to the local address and rejects peers of the wrong family' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $local = [System.Net.IPAddress]::Loopback
+            $socket = $engine.Wire::NewTcpSocket([System.Net.Sockets.AddressFamily]::InterNetwork, $local)
+            try {
+                $socket.LocalEndPoint.Address | Should -Be $local
+                $socket.LocalEndPoint.Port | Should -BeGreaterThan 0
+                { Resolve-BandwidthTestAddress '::1' -LocalAddress $local } | Should -Throw '*address family*'
+            } finally {
+                $socket.Dispose()
+            }
+        }
+    }
+
+    It 'queues control writes before starting and sends complete lines in order' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $client = [System.Net.Sockets.TcpClient]::new()
+            $channel = $null
+            try {
+                $listener.Start()
+                $client.Connect($listener.LocalEndpoint)
+                $client.ReceiveTimeout = 3000
+                $channel = $engine.ControlChannel::new($listener.AcceptSocket())
+                $channel.Send('{"type":"hello"}') | Should -Be $true
+                $channel.Send('{"type":"stats"}') | Should -Be $true
+                $client.Client.Poll(50000, [System.Net.Sockets.SelectMode]::SelectRead) | Should -Be $false
+                $channel.Start()
+                $reader = [System.IO.StreamReader]::new($client.GetStream())
+                $reader.ReadLine() | Should -Be '{"type":"hello"}'
+                $reader.ReadLine() | Should -Be '{"type":"stats"}'
+            } finally {
+                if ($channel) { $channel.Dispose() }
+                $client.Dispose()
+                $listener.Stop()
+            }
+        }
+    }
+
+    It 'tracks only the registered unicast stream and removes it on disconnect' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $socket = [System.Net.Sockets.Socket]::new('InterNetwork', 'Dgram', 'Udp')
+            $receiver = $engine.UdpReceiver::new($socket, [uint64[]]@(1), 0, $false)
+            $address = [System.Net.IPAddress]::Loopback
+            try {
+                $receiver.FindPeerStream(2, $address, 5501) | Should -BeNullOrEmpty
+                $stream = $receiver.RegisterPeer(2, $address, 5501, $null)
+                $receiver.FindPeerStream(2, $address, 5501) | Should -Be $stream
+                $receiver.FindPeerStream(2, $address, 5502) | Should -BeNullOrEmpty
+                $receiver.FindPeerStream(2, [System.Net.IPAddress]::Parse('192.0.2.2'), 5501) | Should -BeNullOrEmpty
+                $receiver.UnregisterPeer(2, $address, 5501, $stream)
+                $receiver.FindPeerStream(2, $address, 5501) | Should -BeNullOrEmpty
+                $receiver.RegisterPeer(2, $address, 5501, $stream) | Should -Be $stream
+            } finally {
+                $receiver.Dispose()
+                $socket.Dispose()
+            }
+        }
+    }
+
+    It 'retires idle multicast registrations while keeping active senders' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $socket = [System.Net.Sockets.Socket]::new('InterNetwork', 'Dgram', 'Udp')
+            $receiver = $engine.UdpReceiver::new($socket, [uint64[]]@(1), 0, $true)
+            $address = [System.Net.IPAddress]::Loopback
+            try {
+                $idle = $receiver.GetMulticastStream(2, $address, 1000)
+                $active = $receiver.GetMulticastStream(3, $address, 300000000)
+                $snapshot = $receiver.Snapshot(301000000)
+                $snapshot.Key | Should -Be 3
+                $receiver.GetMulticastStream(2, $address, 302000000) | Should -Not -Be $idle
+                $receiver.GetMulticastStream(3, $address, 302000000) | Should -Be $active
+            } finally {
+                $receiver.Dispose()
+                $socket.Dispose()
+            }
+        }
+    }
+
+    It 'leaves a jitter value outside the measurement range out of a valid report' {
+        InModuleScope Network-Tools {
+            [void](Initialize-BandwidthTestEngine)
+            $channel = [pscustomobject]@{ Closed = $false; Lines = @('{"type":"stats","exp":12,"rcv":11,"sent":14,"pps":5,"jitter":61000}') }
+            $channel | Add-Member ScriptMethod ReadLines { $this.Lines }
+            $wrapper = @{ Channel = $channel; Hello = @{ id = 'peer' }; LastValidMessage = 0 }
+            Update-BandwidthTestControlChannel @{} @{} $wrapper 4
+            $wrapper.LastValidMessage | Should -Be 4
+            $wrapper.RemoteStats.Received | Should -Be 11
+            $wrapper.RemoteStats.JitterMs | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'accepts exact ingress counters only with a valid layer and epoch' {
+        InModuleScope Network-Tools {
+            [void](Initialize-BandwidthTestEngine)
+            $stats = '{"type":"stats","exp":12,"rcv":11,"sent":14,"pps":5,"tcp_rx":1000,"tcp_us":1800000,"tcp_echo":1,"tcp_streams":2,"tcp_id":1,"tcp_bytes":500'
+            $channel = [pscustomobject]@{ Closed = $false; Lines = @() }
+            $channel | Add-Member ScriptMethod ReadLines { $this.Lines }
+            $wrapper = @{ Channel = $channel; Hello = @{ id = 'peer' }; LastValidMessage = 0 }
+            $channel.Lines = @($stats + ',"tcp_net_rx":1500,"tcp_sink_rx":1300,"tcp_layer":"Link","tcp_net_epoch":2}')
+            Update-BandwidthTestControlChannel @{} @{} $wrapper 4
+            $wrapper.RemoteStats.TcpMeasurement.NetworkMetric | Should -Be 'Link/2'
+            $wrapper.RemoteStats.TcpMeasurement.NetworkBytes | Should -Be 1500
+            $wrapper.RemoteStats.TcpMeasurement.SinkBytes | Should -Be 1300
+            foreach ($invalid in @(
+                ',"tcp_net_rx":1500,"tcp_layer":"transport","tcp_net_epoch":2}'
+                ',"tcp_net_rx":1500,"tcp_layer":"Link","tcp_net_epoch":0}'
+                ',"tcp_net_rx":"1500","tcp_layer":"IP","tcp_net_epoch":2}'
+                ',"tcp_net_rx":1500,"tcp_sink_rx":1600,"tcp_layer":"IP","tcp_net_epoch":2}'
+            )) {
+                $channel.Lines = @($stats + $invalid)
+                Update-BandwidthTestControlChannel @{} @{} $wrapper 5
+                $wrapper.RemoteStats.TcpMeasurement.NetworkMetric | Should -BeNullOrEmpty
+                $wrapper.RemoteStats.TcpMeasurement.Bytes | Should -Be 1000
+            }
+        }
+    }
+
+    It 'resumes packet rates after an interval with capture drops' {
+        InModuleScope Network-Tools {
+            $initial = @{ Valid = $true; Drops = 0 }
+            $dropped = @{ Valid = $true; Drops = 4 }
+            Test-BandwidthTestPacketInterval $null $initial | Should -BeTrue
+            Test-BandwidthTestPacketInterval $initial $dropped | Should -BeFalse
+            Test-BandwidthTestPacketInterval $dropped $dropped | Should -BeTrue
+            Test-BandwidthTestPacketInterval $dropped @{ Valid = $false; Drops = 4 } | Should -BeFalse
+        }
+    }
+
+    It 'binds the default unicast UDP socket on the supported address family' {
+        InModuleScope Network-Tools {
+            [void](Initialize-BandwidthTestEngine)
+            $socket = New-BandwidthTestUdpSocket -Port 0
+            try {
+                if ([System.Net.Sockets.Socket]::OSSupportsIPv6) {
+                    $socket.AddressFamily | Should -Be 'InterNetworkV6'
+                    $socket.DualMode | Should -BeTrue
+                } else {
+                    $socket.AddressFamily | Should -Be 'InterNetwork'
+                    $socket.LocalEndPoint.Address | Should -Be ([System.Net.IPAddress]::Any)
+                }
+            } finally {
+                $socket.Dispose()
+            }
+        }
+    }
+
+    It 'resolves the IPv6 multicast interface from the local IPv6 address' {
+        InModuleScope Network-Tools {
+            $group = [System.Net.IPAddress]::Parse('ff02::114')
+            Get-BandwidthTestMulticastInterface $group ([System.Net.IPAddress]::IPv6Loopback) |
+                Should -Be ([System.Net.NetworkInformation.NetworkInterface]::IPv6LoopbackInterfaceIndex)
+        }
+    }
+
+    It 'requires the data hello to match a live control session even when the stream budget is full' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $state = @{ Engine = $engine; Token = [uint64]42; MaxStreams = 1; MaxPerPeer = 1 }
+            $peer = @{
+                Port = 5501
+                Channels = @(@{ Hello = @{ id = 'peer' }; Key = [uint64]7; Channel = @{ Closed = $false } })
+                Sinks = @()
+            }
+            $data = [pscustomobject]@{ type = 'data'; v = 2; token = '000000000000002a'; key = '0000000000000007'; port = 5501 }
+
+            Test-BandwidthTestDataHello $state $peer $data | Should -Be $true
+            $state.Direction = 'Send'
+            Test-BandwidthTestDataHello $state $peer $data | Should -Be $false
+            $state.Direction = 'Both'
+            $data.token = '2a'
+            Test-BandwidthTestDataHello $state $peer $data | Should -Be $false
+            $data.token = '000000000000002b'
+            Test-BandwidthTestDataHello $state $peer $data | Should -Be $false
+            $data.token = '000000000000002a'
+            $data.key = '0000000000000008'
+            Test-BandwidthTestDataHello $state $peer $data | Should -Be $false
+            $data.key = '0000000000000007'
+            $peer.Channels[0].Channel.Closed = $true
+            Test-BandwidthTestDataHello $state $peer $data | Should -Be $false
+            $peer.Channels[0].Channel.Closed = $false
+            $peer.Sinks = @(1, 2, 3 | ForEach-Object { @{ Sink = @{ Alive = $true; Id = $_ } } })
+            Test-BandwidthTestDataHello $state $peer $data | Should -BeTrue
+            $data | Add-Member NoteProperty flow 2
+            Test-BandwidthTestDataHello $state $peer $data | Should -BeFalse
+        }
+    }
+
+    It 'bounds aborted accepts per tick and propagates listener faults' {
+        InModuleScope Network-Tools {
+            $listener = [pscustomobject]@{ Calls = 0; Failure = [Net.Sockets.SocketError]::ConnectionReset }
+            $listener | Add-Member ScriptMethod Pending { $true }
+            $listener | Add-Member ScriptMethod AcceptSocket {
+                $this.Calls++
+                throw [Net.Sockets.SocketException]::new([int]$this.Failure)
+            }
+            $state = @{ Listener = $listener; Pending = @() }
+            Update-BandwidthTestAccepts $state 10
+            $listener.Calls | Should -Be 16
+            $listener.Failure = [Net.Sockets.SocketError]::AccessDenied
+            { Update-BandwidthTestAccepts $state 11 } | Should -Throw
+            $listener.Calls | Should -Be 17
+        }
+    }
+
+    It 'counts pending sends against both budgets when admitting queued TCP hellos' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $local = [System.Net.IPAddress]::Loopback
+            $listener = [System.Net.Sockets.TcpListener]::new($local, 0)
+            $clients = [System.Collections.Generic.List[System.Net.Sockets.TcpClient]]::new()
+            $reports = [System.Collections.Generic.List[string]]::new()
+            $channel = [pscustomobject]@{ Closed = $false; Reports = $reports }
+            $channel | Add-Member ScriptMethod SendRefusal { param ($Line); $this.Reports.Add($Line); $true }
+            $peer = @{
+                Name = 'test-peer'; Port = 5501; Endpoint = [System.Net.IPEndPoint]::new($local, 5501)
+                Channels = @(@{ Hello = @{ id = 'peer'; stream_limit = 2 }; Channel = $channel; Key = [uint64]7 })
+                Sinks = [System.Collections.Generic.List[object]]::new(); Pumps = @()
+                RxCounter = $engine.Counter::new(); Transport = $engine.TransportMeter::new()
+            }
+            $other = @{
+                Port = 5502; Endpoint = [System.Net.IPEndPoint]::new($local, 5502); Sinks = @()
+                Pumps = @(@{ State = 'Connecting' }, @{ State = 'Connecting' })
+            }
+            $state = @{
+                Engine = $engine; Listener = $listener; Direction = 'Both'; Token = [uint64]42; Key = [uint64]13
+                InstanceId = 'local'; MaxStreams = 3; MaxPerPeer = 2; Peers = @($peer, $other)
+                Pending = [System.Collections.Generic.List[object]]::new()
+            }
+            $connect = {
+                param ([int]$Flow, [string]$Key = '0000000000000007')
+                $hello = @{ type = 'data'; v = 2; token = '000000000000002a'; port = $peer.Port; flow = $Flow; key = $Key }
+                $client = [System.Net.Sockets.TcpClient]::new()
+                $clients.Add($client)
+                $client.Connect($listener.LocalEndpoint)
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes(($hello | ConvertTo-Json -Compress) + "`n")
+                $client.GetStream().Write($bytes, 0, $bytes.Length)
+            }
+            $drain = {
+                $timeout = [Diagnostics.Stopwatch]::StartNew()
+                do {
+                    Update-BandwidthTestAccepts $state $timeout.Elapsed.TotalSeconds
+                    if (-not $listener.Pending() -and -not $state.Pending.Count) { return }
+                    Start-Sleep -Milliseconds 5
+                } while ($timeout.Elapsed.TotalSeconds -lt 2)
+                throw 'Queued data hellos did not finish'
+            }
+            try {
+                $listener.Start()
+                & $connect 1
+                & $connect 2 -Key '0000000000000008'
+                & $connect 3
+
+                & $drain
+                $peer.Sinks.Count | Should -Be 1
+                $peer.Sinks[0].Sink.Id | Should -Be 1
+                Get-BandwidthTestStreamRoom $state $peer | Should -Be 0
+                $reports.Count | Should -Be 1
+                $notice = $reports[0] | ConvertFrom-Json
+                $notice.type | Should -Be 'stream_reject'
+                $notice.flow | Should -Be 3
+                $notice.id | Should -Be $state.InstanceId
+                $notice.key | Should -Be $state.Key.ToString('x16')
+                $notice.at_us | Should -BeGreaterThan 0
+
+                $other.Pumps = @()
+                Get-BandwidthTestStreamRoom $state $peer | Should -Be 1
+                & $connect 3
+                & $connect 4
+                & $drain
+
+                @($peer.Sinks | ForEach-Object { $_.Sink.Id }) | Should -Be @(1, 3)
+                Get-BandwidthTestStreamRoom $state $peer | Should -Be 0
+                Get-BandwidthTestStreamRoom $state $other | Should -Be 1
+                $reports.Count | Should -Be 2
+                ($reports[1] | ConvertFrom-Json).flow | Should -Be 4
+                $peer.Channels[0].Hello.Remove('stream_limit')
+                & $connect 5
+                & $drain
+                $peer.Sinks.Count | Should -Be 2
+                $reports.Count | Should -Be 2
+            } finally {
+                foreach ($entry in $state.Pending) { $entry.Socket.Dispose() }
+                foreach ($entry in $peer.Sinks) { $entry.Sink.Dispose() }
+                foreach ($client in $clients) { $client.Dispose() }
+                $listener.Stop()
+            }
+        }
+    }
+
+    It 'removes the authenticated refused send and waits for a newer report with room' {
+        InModuleScope Network-Tools {
+            [void](Initialize-BandwidthTestEngine)
+            $kept = [pscustomobject]@{ Id = 1; State = 'Up' }
+            $refused = [pscustomobject]@{ Id = 2; State = 'Up' }
+            $refused | Add-Member ScriptMethod Dispose { $this.State = 'Stopped' }
+            $pumps = [System.Collections.Generic.List[object]]::new()
+            $pumps.Add($kept)
+            $pumps.Add($refused)
+            $peer = @{
+                PeerId = 'remote'; PeerKey = [uint64]7; Up = $true; NextFlowId = 2; NextPump = 0
+                Pumps = $pumps; Sinks = @(); DataHello = @{ flow = 0 }
+            }
+            $state = @{ MaxStreams = 3; MaxPerPeer = 3; Peers = @($peer) }
+            $channel = [pscustomobject]@{ Closed = $false; Lines = @() }
+            $channel | Add-Member ScriptMethod ReadLines { $this.Lines }
+            $wrapper = @{ Channel = $channel; Hello = @{ id = $peer.PeerId }; Key = $peer.PeerKey; LastValidMessage = 0 }
+            $notice = @{ type = 'stream_reject'; flow = 2; at_us = 1000000; key = '0000000000000007'; id = 'remote' }
+            foreach ($override in @(@{ key = '0000000000000008' }, @{ id = 'previous' }, @{ flow = 3 })) {
+                $invalid = $notice.Clone()
+                foreach ($field in $override.Keys) { $invalid[$field] = $override[$field] }
+                $channel.Lines = @($invalid | ConvertTo-Json -Compress)
+                Update-BandwidthTestControlChannel $state $peer $wrapper 1
+                $pumps.Count | Should -Be 2
+                $refused.State | Should -Be 'Up'
+                $wrapper.LastValidMessage | Should -Be 0
+            }
+
+            $channel.Lines = @($notice | ConvertTo-Json -Compress)
+            $wrapper.Key = [uint64]8
+            Update-BandwidthTestControlChannel $state $peer $wrapper 2
+            $pumps.Count | Should -Be 2
+            $wrapper.LastValidMessage | Should -Be 0
+            $wrapper.Key = $peer.PeerKey
+            Update-BandwidthTestControlChannel $state $peer $wrapper 2
+            $pumps.Count | Should -Be 1
+            $pumps[0] | Should -Be $kept
+            $refused.State | Should -Be 'Stopped'
+
+            Mock New-BandwidthTestTcpPump {
+                param ($State, $Peer, $Id, $Hello)
+                $pump = [pscustomobject]@{ Id = $Id; State = 'Connecting' }
+                $pump | Add-Member ScriptMethod Start { $this.State = 'Up' }
+                return $pump
+            }
+
+            $stats = @{
+                type = 'stats'; exp = 0; rcv = 0; sent = 0; pps = 0; tcp_rx = 100; tcp_echo = 0
+                tcp_streams = 1; tcp_id = 0; tcp_bytes = 0
+            }
+            foreach ($report in @(
+                @{ tcp_us = 1000000; stream_room = 1 }
+                @{ tcp_us = 1100000; stream_room = 0 }
+                @{ tcp_us = 1200000; stream_room = 1 }
+            )) {
+                $now = $report.tcp_us / 1e6 + 2
+                $channel.Lines = @(($stats + $report) | ConvertTo-Json -Compress)
+                Update-BandwidthTestControlChannel $state $peer $wrapper $now
+                $peer.RemoteStats = $wrapper.RemoteStats
+                Set-BandwidthTestPumpCount $state $peer 2 $now
+                if ($report.tcp_us -lt 1200000) { $pumps.Count | Should -Be 1 }
+            }
+
+            Should -Invoke New-BandwidthTestTcpPump -Times 1 -Exactly
+            @($pumps.Id) | Should -Be @(1, 3)
+        }
+    }
+
+    It 'requires the control hello to use the wire field types' {
+        InModuleScope Network-Tools {
+            $state = @{ InstanceId = [guid]::NewGuid().ToString('N') }
+            $peer = @{ Port = 5501 }
+            $hello = [pscustomobject]@{
+                type = 'hello'; v = 2; id = [guid]::NewGuid().ToString('N')
+                token = '000000000000002a'; key = '0000000000000007'; port = 5501; name = 'peer'
+            }
+            Test-BandwidthTestHello $state $peer $hello | Should -Be $true
+            $hello.port = '5501'
+            Test-BandwidthTestHello $state $peer $hello | Should -Be $false
+            $hello.port = 5501
+            $hello.name = 17
+            Test-BandwidthTestHello $state $peer $hello | Should -Be $false
+        }
+    }
+
+    It 'closes an idle TCP data sink' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $client = [System.Net.Sockets.TcpClient]::new()
+            $socket = $null
+            $sink = $null
+            try {
+                $listener.Start()
+                $client.Connect($listener.LocalEndpoint)
+                $socket = $listener.AcceptSocket()
+                $sink = $engine.TcpSink::new($socket, $engine.Counter::new(), 200)
+                $sink.Start()
+                [System.Threading.SpinWait]::SpinUntil([Func[bool]]{ -not $sink.Alive }, 3000) | Should -Be $true
+            } finally {
+                if ($sink) { $sink.Dispose() }
+                if ($socket) { $socket.Dispose() }
+                $client.Dispose()
+                $listener.Stop()
+            }
+        }
+    }
+
+    It 'limits control channels per peer and across the listener' {
+        InModuleScope Network-Tools {
+            $peer = @{ Channels = @() }
+            $other = @{ Channels = @() }
+            $state = @{ Peers = @($peer, $other) }
+            Test-BandwidthTestControlCapacity $state $peer | Should -Be $true
+            $peer.Channels = @(1)
+            Test-BandwidthTestControlCapacity $state $peer | Should -Be $true
+            $peer.Connect = @{}
+            Test-BandwidthTestControlCapacity $state $peer | Should -Be $false
+            $peer.Connect = $null
+            $peer.Channels = @(1, 2)
+            Test-BandwidthTestControlCapacity $state $peer | Should -Be $false
+            $state.Peers = @(1..64 | ForEach-Object { @{ Channels = @(1, 2) } }) + @($other)
+            Test-BandwidthTestControlCapacity $state $other | Should -Be $false
+        }
+    }
+
+    It 'identifies an occupied remote instance even after its refusal socket closes' {
+        InModuleScope Network-Tools {
+            $local = [ipaddress]::Loopback
+            $listener = [Net.Sockets.TcpListener]::new($local, 0)
+            $client = [Net.Sockets.TcpClient]::new($local.AddressFamily)
+            try {
+                $listener.Start()
+                $client.Connect($listener.LocalEndpoint)
+                $peer = @{ Up = $true; PeerId = [guid]::NewGuid().ToString('N'); PeerKey = 7; PeerToken = 42
+                    Endpoint = $client.Client.LocalEndPoint; Port = $client.Client.LocalEndPoint.Port; Channels = @(1,2) }
+                $state = @{ InstanceId = [guid]::NewGuid().ToString('N'); Peers = @($peer) }
+                $hello = New-BandwidthTestHello @{ InstanceId = $peer.PeerId; Key = [uint64]7; Token = [uint64]42
+                    Port = $peer.Port; Mode = 'Udp'; MaxStreams = 8; MaxPerPeer = 8 }
+                Receive-BandwidthTestConnection $state $listener.AcceptSocket() $hello 1
+                $client.ReceiveTimeout = 2000
+                $reader = [IO.StreamReader]::new($client.GetStream())
+                $line = $reader.ReadLine()
+                ($line | ConvertFrom-Json).type | Should -BeExactly 'peer_busy'
+                $channel = [pscustomobject]@{ Closed = $true; Line = $line }
+                $channel | Add-Member ScriptMethod ReadLines { @($this.Line) }
+                $channel | Add-Member ScriptMethod Close {}
+                $wrapper = @{ Channel = $channel; RemoteAddress = $local }
+                Update-BandwidthTestControlChannel @{} @{} $wrapper 1
+                $wrapper.BusyId | Should -BeExactly $state.InstanceId
+                $wrapper.Hello | Should -BeNullOrEmpty
+                $peer.Channels.Count | Should -Be 2
+            } finally {
+                $client.Dispose()
+                $listener.Stop()
+            }
+        }
+    }
+
+    It 'honors duplicate peer error preferences with interactive display <Interactive>' -ForEach @(
+        @{ Interactive = $true }, @{ Interactive = $false }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Interactive = $Interactive } {
+            param ($Interactive)
+            $endpoint = [Net.IPEndPoint]::new([ipaddress]::Loopback, 5301)
+            $owner = @{ Name = 'first'; Up = $true; PeerId = 'instance'; Endpoint = $endpoint; Port = 5301 }
+            $peer = @{ Name = 'second'; Channels = [Collections.Generic.List[object]]::new(); Sinks = @(); Port = 5301 }
+            $state = @{ Peers = @($owner, $peer); Interactive = $Interactive; Events = [Collections.Generic.List[object]]::new() }
+            Mock Update-BandwidthTestConnect {}
+            Mock Get-BandwidthTestLiveChannel { @{ Hello = @{ id = 'instance' }; RemoteAddress = [ipaddress]::Loopback } }
+            $update = { [CmdletBinding()] param() Update-BandwidthTestPeer $state $peer 1 }
+            & $update -ErrorAction SilentlyContinue -ErrorVariable reports
+            @($reports).Count | Should -Be 1
+            $reports[0].FullyQualifiedErrorId | Should -Match '^DuplicateBandwidthTestPeer'
+            $reports[0].TargetObject | Should -Be 'second'
+            $peer.DuplicateOf | Should -Be 'first'
+            if ($Interactive) { $state.LastError | Should -Be $reports[0].ToString() }
+            $peer.DuplicateOf = $null
+            { & $update -ErrorAction Stop } | Should -Throw "*'second'*'first'*"
+        }
+    }
+
+    It 'extends control liveness when a valid report arrives and lets it expire otherwise' {
+        InModuleScope Network-Tools {
+            [void](Initialize-BandwidthTestEngine)
+            $channel = [pscustomobject]@{ Closed = $false; Lines = @('{"type":"stats","exp":12,"rcv":11,"sent":14,"pps":5,"jitter":0.25}') }
+            $channel | Add-Member ScriptMethod ReadLines { $this.Lines }
+            $channel | Add-Member ScriptMethod Close { $this.Closed = $true }
+            $wrapper = @{ Channel = $channel; Hello = @{ id = 'peer' }; LastValidMessage = 0 }
+            $peer = @{}
+
+            Update-BandwidthTestControlChannel @{} $peer $wrapper 4
+            $wrapper.LastValidMessage | Should -Be 4
+            $wrapper.RemoteStats.Received | Should -Be 11
+            $wrapper.RemoteStats.Sent | Should -Be 14
+            $wrapper.RemoteStats.JitterMs | Should -Be 0.25
+            $channel.Lines = @('{"type":"stats"}')
+            Update-BandwidthTestControlChannel @{} $peer $wrapper 8
+            $wrapper.LastValidMessage | Should -Be 4
+            $wrapper.RemoteStats.Received | Should -Be 11
+            Update-BandwidthTestControlChannel @{} $peer $wrapper 24
+            $channel.Closed | Should -BeFalse
+            $wrapper.LastValidMessage | Should -Be 4
+            $channel.Lines = @('{"type":"stats","exp":14,"rcv":13,"sent":16,"pps":5}')
+            Update-BandwidthTestControlChannel @{} $peer $wrapper 25
+            $wrapper.RemoteStats.Received | Should -Be 13
+            $wrapper.LastValidMessage | Should -Be 25
+            $channel.Lines = @()
+            Update-BandwidthTestControlChannel @{} $peer $wrapper 55
+            $channel.Closed | Should -BeFalse
+            Update-BandwidthTestControlChannel @{} $peer $wrapper 56
+            $channel.Closed | Should -BeTrue
+        }
+    }
+
+    It 'bounds each control read to 16 lines and accepts a 2 KiB line' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $client = [System.Net.Sockets.TcpClient]::new()
+            $channel = $null
+            try {
+                $listener.Start()
+                $client.Connect($listener.LocalEndpoint)
+                $channel = $engine.ControlChannel::new($listener.AcceptSocket())
+                $channel.Start()
+
+                $stats = '{"type":"stats","exp":12,"rcv":11}'
+                $lines = @($stats.PadRight(2048)) + (@($stats) * 19)
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n") + "`n")
+                $client.GetStream().Write($bytes, 0, $bytes.Length)
+                $client.Client.Shutdown([System.Net.Sockets.SocketShutdown]::Send)
+                [System.Threading.SpinWait]::SpinUntil([Func[bool]]{ $channel.Closed }, 3000) | Should -Be $true
+
+                $received = $channel.ReadLines()
+                $received.Count | Should -Be 16
+                $received[0].Length | Should -Be 2048
+                $channel.ReadLines().Count | Should -Be 0
+            } finally {
+                if ($channel) { $channel.Dispose() }
+                $client.Dispose()
+                $listener.Stop()
+            }
+        }
+    }
+
+    It 'admits resolved addresses while connecting and pins the established peer address and port' {
+        InModuleScope Network-Tools {
+            $primary = [System.Net.IPAddress]::Parse('192.0.2.1')
+            $secondary = [System.Net.IPAddress]::Parse('192.0.2.2')
+            $peer = @{
+                Port = 5501
+                Endpoint = [System.Net.IPEndPoint]::new($primary, 5501)
+                Addresses = @($primary, $secondary)
+            }
+            $state = @{ Peers = @($peer) }
+            (Find-BandwidthTestPeer $state $primary 5501).Endpoint | Should -Be $peer.Endpoint
+            (Find-BandwidthTestPeer $state ($primary.MapToIPv6()) 5501).Endpoint | Should -Be $peer.Endpoint
+            (Find-BandwidthTestPeer $state $secondary 5501).Port | Should -Be 5501
+            Find-BandwidthTestPeer $state $secondary 5502 | Should -BeNullOrEmpty
+            Find-BandwidthTestPeer $state ([ipaddress]'192.0.2.3') 5501 | Should -BeNullOrEmpty
+            $peer.Channels = @(@{ Hello = @{ id = 'peer' }; RemoteAddress = $secondary; Channel = @{ Closed = $false } })
+            Find-BandwidthTestPeer $state $primary 5501 | Should -BeNullOrEmpty
+            (Find-BandwidthTestPeer $state $secondary 5501).Port | Should -Be 5501
+            $peer.Up = $true
+            $peer.Endpoint = [net.IPEndPoint]::new($secondary, 5501)
+            Find-BandwidthTestPeer $state $primary 5501 | Should -BeNullOrEmpty
+            $alias = @{ Port = 5501; Endpoint = $peer.Endpoint; Addresses = @($secondary) }
+            foreach ($order in @(@($alias, $peer), @($peer, $alias))) {
+                $state.Peers = $order
+                [object]::ReferenceEquals((Find-BandwidthTestPeer $state $secondary 5501), $peer) | Should -BeTrue
+            }
+        }
+    }
+}
+
+Describe 'Bandwidth peer admission and reporting' {
+    It 'reads a partial hello without consuming bytes from the next message' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $reader = $engine.LineReader::new(4)
+            $listener = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0)
+            $sender = [Net.Sockets.TcpClient]::new()
+            try {
+                $listener.Start()
+                $sender.Connect($listener.LocalEndpoint)
+                $socket = $listener.AcceptSocket()
+                $null = $sender.Client.Send([Text.Encoding]::ASCII.GetBytes('pi'))
+                $socket.Poll(1000000, 'SelectRead') | Should -BeTrue
+                $reader.Poll($socket) | Should -BeFalse
+                $null = $sender.Client.Send([Text.Encoding]::ASCII.GetBytes("ng`nnext"))
+                $until = [Diagnostics.Stopwatch]::StartNew()
+                while (!$reader.Poll($socket) -and $until.Elapsed.TotalSeconds -lt 2) { Start-Sleep -Milliseconds 5 }
+                $reader.Line | Should -BeExactly 'ping'
+                $stream = [Net.Sockets.NetworkStream]::new($socket)
+                $stream.ReadTimeout = 2000
+                $tail = [IO.BinaryReader]::new($stream).ReadBytes(4)
+                [Text.Encoding]::ASCII.GetString($tail) | Should -BeExactly 'next'
+            } finally {
+                if ($stream) { $stream.Dispose() }
+                if ($socket) { $socket.Dispose() }
+                $sender.Dispose()
+                $listener.Stop()
+            }
+        }
+    }
+
+    It 'reserves pending handshake slots for another configured peer' {
+        InModuleScope Network-Tools {
+            $listener = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0)
+            $state = @{
+                Engine = Initialize-BandwidthTestEngine
+                Listener = $listener
+                Pending = [Collections.Generic.List[object]]::new()
+                Peers = @('127.0.0.1','127.0.0.2' | ForEach-Object { @{ Endpoint = [Net.IPEndPoint]::new([ipaddress]$_, 5301) } })
+            }
+            $clients = [Collections.Generic.List[object]]::new()
+            $limit = $script:BandwidthTestMaxPendingConnections
+            try {
+                $script:BandwidthTestMaxPendingConnections = 4
+                $listener.Start()
+                foreach ($addr in '127.0.0.1','127.0.0.1','127.0.0.1','127.0.0.2') {
+                    $client = [Net.Sockets.TcpClient]::new([Net.IPEndPoint]::new([ipaddress]$addr, 0))
+                    $clients.Add($client)
+                    $client.Connect($listener.LocalEndpoint)
+                    Update-BandwidthTestAccepts $state 1
+                }
+                @($state.Pending | Where-Object { $_.Address -eq '127.0.0.1' }).Count | Should -Be 2
+                @($state.Pending | Where-Object { $_.Address -eq '127.0.0.2' }).Count | Should -Be 1
+                Update-BandwidthTestAccepts $state 5
+                $state.Pending.Count | Should -Be 0
+            } finally {
+                $script:BandwidthTestMaxPendingConnections = $limit
+                foreach ($entry in $state.Pending) { $entry.Socket.Dispose() }
+                foreach ($client in $clients) { $client.Dispose() }
+                $listener.Stop()
+            }
+        }
+    }
+
+    It 'continues from the last plausible packet counters after a bad report' {
+        InModuleScope Network-Tools {
+            foreach ($field in 'Sent','Expected','Received') {
+                $peer = @{ ReportStart = 9; RemoteStats = $null }
+                $good = @{ Time = 10; Sent = 20; Expected = 24; Received = 22 }
+                $bad = $good.Clone()
+                $bad[$field] = [long]::MaxValue
+                Set-BandwidthTestRemoteReport $peer $bad
+                $peer.RemoteStats | Should -BeNullOrEmpty
+                Set-BandwidthTestRemoteReport $peer $good
+                $bad.Time = 11
+                Set-BandwidthTestRemoteReport $peer $bad
+                $peer.RemoteStats.Time | Should -Be 10
+                $next = @{ Time = 20; Sent = 70000000; Expected = 70000000; Received = 70000000 }
+                Set-BandwidthTestRemoteReport $peer $next
+                $peer.RemoteStats.Time | Should -Be 20
+            }
+        }
+    }
+}
+
+Describe 'Bandwidth test plots and CSV' {
+    BeforeAll {
+        $fixture = (Get-Module Network-Tools).NewBoundScriptBlock({
+            [void](Initialize-BandwidthTestEngine)
+            function New-TestRow ([double]$Time, [string]$Entity = 'peer-b', [double]$Rate = 1e6) {
+                [PSCustomObject]@{
+                    Time = $Time; Interval = 1.0; Entity = $Entity; Seconds = 1.0
+                    InMin = $Rate * 0.5; InAvg = $Rate; InMax = $Rate * 1.5
+                    OutMin = $Rate * 0.4; OutAvg = $Rate * 0.8; OutMax = $Rate
+                    InLossMin = 0; InLossAvg = 0.5; InLossMax = 2
+                    OutLossMin = 0; OutLossAvg = 0; OutLossMax = 0
+                    InPackets = 1000; InLost = 5; OutPackets = 1000; OutLost = 0; Streams = 2
+                }
+            }
+        })
+    }
+
+    It 'labels the measured layer and preserves source changes when resuming a plot' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $path = Join-Path $folder 'sources.svg'
+            $store = New-BandwidthTestPlotStore 1 $path
+            foreach ($time in 1000, 1001) {
+                $row = New-TestRow $time
+                $row | Add-Member -NotePropertyMembers @{ InLayer = 'Link'; OutLayer = 'Link' }
+                Add-BandwidthTestPlotRow $store $row
+            }
+            Save-BandwidthTestPlot $store 'test'
+            $xml = [xml][IO.File]::ReadAllText($path)
+            $panel = $xml.SelectSingleNode('//*[@data-panel="Rate"]')
+            $panel.SelectSingleNode('./*[local-name()="text"]').InnerText | Should -BeExactly 'peer-b, Throughput'
+            $panel.SelectSingleNode('./*[local-name()="title"]').InnerText | Should -BeExactly 'Link-layer capture'
+            $xml.SelectNodes('//*[@data-source-change]').Count | Should -Be 0
+            $oldLayers = $xml.SelectSingleNode('//*[@id="bwtest-layers"]').FirstChild
+            $oldLayers.Value = '{"peer-b":{"In":"Link","Out":"Link"}}'
+            $xml.Save($path)
+            $next = New-BandwidthTestPlotStore 1 $path
+            Import-BandwidthTestPlot $next
+            $row = New-TestRow 1010
+            $row | Add-Member -NotePropertyMembers @{ InLayer = 'TCP unique payload + UDP'; OutLayer = 'TCP payload + UDP' }
+            Add-BandwidthTestPlotRow $next $row
+            $row.Time++
+            Add-BandwidthTestPlotRow $next $row
+            Save-BandwidthTestPlot $next 'test'
+            $saved = New-BandwidthTestPlotStore 1 $path
+            Import-BandwidthTestPlot $saved
+            $history = $saved.Layers['peer-b'].Changes
+            $history.Count | Should -Be 2
+            $history[0].Time | Should -Be 1000
+            $history[1].Time | Should -Be 1010
+            $xml = [xml](ConvertTo-BandwidthTestSvg $saved)
+            $markers = $xml.SelectNodes('//*[@data-panel="Rate"]//*[@data-source-change]')
+            $markers.Count | Should -Be 2
+            $markers[1].InnerText | Should -Match 'Inbound: TCP unique payload \+ UDP · Outbound: TCP payload \+ UDP'
+            $xml.SelectNodes('//*[@data-panel="Loss"]//*[@data-source-change]').Count | Should -Be 0
+        }
+    }
+
+    It 'draws a line per run segment and keeps the data for the next run' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $path = Join-Path $folder 'plot-1s.svg'
+            $store = New-BandwidthTestPlotStore -Interval 1 -Path $path
+            foreach ($time in 1000..1009) { Add-BandwidthTestPlotRow -Store $store -Row (New-TestRow $time) }
+            Save-BandwidthTestPlot -Store $store -Title 'test'
+
+            $next = New-BandwidthTestPlotStore -Interval 1 -Path $path
+            Import-BandwidthTestPlot -Store $next
+            $next.Series['peer-b'].Count | Should -Be 10
+            foreach ($time in 4600..4604) { Add-BandwidthTestPlotRow -Store $next -Row (New-TestRow $time) }
+            Save-BandwidthTestPlot -Store $next -Title 'test'
+
+            $svg = Get-Content -LiteralPath $path -Raw
+            ([xml]$svg).svg | Should -Not -BeNullOrEmpty
+            $last = New-BandwidthTestPlotStore -Interval 1 -Path $path
+            Import-BandwidthTestPlot -Store $last
+            $last.Series['peer-b'].Count | Should -Be 15
+            ([regex]::Matches($svg, '<polyline')).Count | Should -Be 8
+        }
+    }
+
+    It 'round trips multi-chunk histories and rejects a reserved delimiter in an imported name' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $path = Join-Path $folder 'long-history.svg'
+            $store = New-BandwidthTestPlotStore 1 $path
+            foreach ($time in 1000..1520) { Add-BandwidthTestPlotRow $store (New-TestRow $time 'rack & west') }
+            Save-BandwidthTestPlot $store 'test'
+            $saved = New-BandwidthTestPlotStore 1 $path
+            Import-BandwidthTestPlot $saved
+            $saved.Series['rack & west'].Count | Should -Be 521
+            $saved.Series['rack & west'].LastTime | Should -Be 1520
+            $text = [IO.File]::ReadAllText($path).Replace('rack & west,', 'rack]]]]><![CDATA[>west,')
+            [IO.File]::WriteAllText($path, $text)
+            { Import-BandwidthTestPlot (New-BandwidthTestPlotStore 1 $path) } | Should -Throw '*series name*'
+            [IO.File]::ReadAllText($path) | Should -BeExactly $text
+        }
+    }
+
+    It 'refuses linked output files without modifying their targets' {
+        InModuleScope Network-Tools -Parameters @{ folder = $TestDrive } {
+            $engine = Initialize-BandwidthTestEngine
+            $original = Join-Path $folder 'original'
+            [IO.File]::WriteAllText($original, '')
+            foreach ($name in 'linked.csv','linked.svg.lock','linked.svg') {
+                $link = Join-Path $folder $name
+                $null = New-Item -ItemType HardLink -Path $link -Value $original
+                { $engine.OutputFile::Open($link, $name -ne 'linked.svg', $name -like '*.lock') } | Should -Throw '*single link*'
+                [IO.File]::ReadAllText($original) | Should -BeExactly ''
+            }
+            if ($IsLinux) {
+                $target = Join-Path $folder 'absent'
+                $link = Join-Path $folder 'symbolic.csv'
+                $null = [IO.File]::CreateSymbolicLink($link, $target)
+                { Open-BandwidthTestCsv $link } | Should -Throw
+                [IO.File]::Exists($target) | Should -BeFalse
+            }
+        }
+    }
+
+    It 'rejects an oversized CSV header with a matching prefix' {
+        InModuleScope Network-Tools -Parameters @{ folder = $TestDrive } {
+            $path = Join-Path $folder 'long-header.csv'
+            $text = $script:BandwidthTestCsvHeader + ('x' * 100000)
+            [IO.File]::WriteAllText($path, $text)
+            { Open-BandwidthTestCsv $path } | Should -Throw '*different columns*'
+            [IO.File]::ReadAllText($path) | Should -BeExactly $text
+        }
+    }
+
+    It 'allows a CSV reader while excluding a second writer in the same process' {
+        InModuleScope Network-Tools -Parameters @{ folder = $TestDrive } {
+            $path = Join-Path $folder 'recording.csv'
+            $engine = Initialize-BandwidthTestEngine
+            $first = $engine.CsvFile::new($path, 'sample')
+            try {
+                $first.WriteLine('first')
+                $reader = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+                $reader.Dispose()
+                { $engine.CsvFile::new($path, 'sample').Dispose() } | Should -Throw
+                $first.WriteLine('second')
+            } finally { $first.Dispose() }
+            "$path.lock" | Should -Not -Exist
+            $next = $engine.CsvFile::new($path, 'sample')
+            try { $next.WriteLine('third') } finally { $next.Dispose() }
+            [IO.File]::ReadAllLines($path) | Should -Be @('sample','first','second','third')
+        }
+    }
+
+    It 'reserves one UTC timestamp per recording set even when two runs start at the same instant' {
+        InModuleScope Network-Tools -Parameters @{ folder = $TestDrive; fixture = $fixture } {
+            . $fixture
+            $start = [DateTimeOffset]'2026-11-30T10:45:12.037-08:00'
+            $suffixes = @('5s.svg', '1s.csv')
+            $first = New-BandwidthTestRecordings $folder 'new' $suffixes $start
+            $path = $first['5s.svg'].Path
+            $a = New-BandwidthTestPlotStore 5 $path
+            try {
+                $second = New-BandwidthTestRecordings $folder 'new' $suffixes $start
+                try {
+                    foreach ($suffix in $suffixes) {
+                        $first[$suffix].Path | Should -Be (Join-Path $folder "new-20261130T184512.037Z-$suffix")
+                        $second[$suffix].Path | Should -Be (Join-Path $folder "new-20261130T184512.038Z-$suffix")
+                    }
+                } finally { foreach ($file in $second.Values) { $file.Lock.Dispose() } }
+                Add-BandwidthTestPlotRow $a (New-TestRow 1000)
+                Save-BandwidthTestPlot $a 'test'
+            } finally { foreach ($file in $first.Values) { $file.Lock.Dispose() } }
+            $saved = Open-BandwidthTestPlot ([double]::NaN) $path
+            try {
+                $saved.Interval | Should -Be 5
+                $saved.Series['peer-b'].Count | Should -Be 1
+            } finally { $saved.Lock.Dispose() }
+        }
+    }
+
+    It 'refuses to overwrite a file that is not one of its plots' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $path = Join-Path $folder 'foreign.svg'
+            Set-Content -LiteralPath $path -Value '<svg xmlns="http://www.w3.org/2000/svg"/>'
+            { Import-BandwidthTestPlot -Store (New-BandwidthTestPlotStore -Interval 1 -Path $path) } | Should -Throw '*isn''t a bandwidth test plot*'
+        }
+    }
+
+    It 'keeps sub-bucket stream transitions, same-count state changes and gaps across checkpoints and append' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $path = Join-Path $folder 'stream-history.svg'
+            $store = New-BandwidthTestPlotStore 10 $path
+            Add-BandwidthTestPlotRow $store (New-TestRow 1000)
+            $series = $store.Series['peer-b']
+            $series.RecordStreams(1000, 1001, 2, 'adapting')
+            $series.RecordStreams(1001, 1002, 2, 'adapting')
+            $series.RecordStreams(1002, 1003, 4, 'adapting')
+            $series.RecordStreams(1003, 1004, 4, 'steady')
+            $copy = $series.Copy()
+            $series.RecordStreams(1006, 1007, 4, 'steady')
+            $copy.StreamCounts.Length | Should -Be 3
+            Save-BandwidthTestPlot $store 'test'
+            $next = New-BandwidthTestPlotStore 10 $path
+            Import-BandwidthTestPlot $next
+            $spans = $next.Series['peer-b'].StreamCounts
+            $spans.Length | Should -Be 4
+            $spans[0].End | Should -Be 1002
+            $spans[2].State | Should -BeExactly 'steady'
+            $spans[3].Start | Should -Be 1006
+            $svg = [xml](ConvertTo-BandwidthTestSvg $next)
+            $paths = $svg.SelectNodes('//*[local-name()="path" and *[local-name()="title"]]')
+            $paths.Count | Should -Be 4
+            $paths[0].ParentNode.ParentNode.GetAttribute('data-panel') | Should -BeExactly 'Rate'
+            $svg.SelectNodes('//*[@data-panel="Loss"]//*[local-name()="title"]').Count | Should -Be 0
+            $svg.svg.style | Should -Match 'prefers-color-scheme: dark'
+            $paths[0].stroke | Should -Not -Be $paths[2].stroke
+            $paths[0].GetAttribute('stroke-dasharray') | Should -Be '1 4'
+            $paths[2].GetAttribute('stroke-dasharray') | Should -Be '12 4'
+            $legend = $paths[0].ParentNode.SelectNodes('./*[local-name()="path" and not(@fill) and @stroke-width]')
+            $legend.Count | Should -Be 2
+            foreach ($i in 0, 1) {
+                $legend[$i].GetAttribute('stroke-dasharray') | Should -Be $paths[2 * $i].GetAttribute('stroke-dasharray')
+                $legend[$i].stroke | Should -Be $paths[2 * $i].stroke
+            }
+            $paths[1].d | Should -Match ' V '
+            $paths[3].d | Should -Not -Match ' V '
+        }
+    }
+
+    It 'marks an exceptional RTT bucket on the left axis while jitter stays on the right' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $store = New-BandwidthTestPlotStore 1 (Join-Path $folder 'peak.svg')
+            foreach ($i in 0..9) {
+                $row = New-TestRow (1000 + $i)
+                $timing = @{ RttMsMin = 0.01; RttMsAvg = 0.05; RttMsMax = $(if ($i -eq 7) { 95.296 } else { 0.1 })
+                    InJitterMs = 0.01; OutJitterMs = 0.02 }
+                foreach ($key in $timing.Keys) { $row | Add-Member -NotePropertyName $key -NotePropertyValue $timing[$key] }
+                Add-BandwidthTestPlotRow $store $row
+            }
+            $svg = [xml](ConvertTo-BandwidthTestSvg $store)
+            $panel = $svg.SelectSingleNode('//*[@data-panel="Timing"]')
+            $panel.InnerText | Should -Match 'RTT \(left\), peak 95\.296 ms'
+            $panel.InnerText | Should -Match 'Inbound jitter \(right\)'
+            $dots = $panel.SelectNodes('*[local-name()="circle"]')
+            $dots.Count | Should -Be 1
+            $dots[0].fill | Should -Be 'var(--rtt)'
+            $dots[0].cx | Should -Be '1160'
+            $traces = $panel.SelectNodes('*[local-name()="polyline"]')
+            $traces[1].stroke | Should -Be 'var(--in-jitter)'
+            $traces[2].stroke | Should -Be 'var(--out-jitter)'
+            $traces[1].HasAttribute('stroke-dasharray') | Should -BeFalse
+            $traces[2].HasAttribute('stroke-dasharray') | Should -BeFalse
+        }
+    }
+
+    It 'scales loss from rare events through outages and uses the timing measurements available' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            foreach ($case in @(
+                @{ Loss = 0.0; Ceiling = '0.01%'; Timing = @{ InJitterMs = 0.12 }; Title = 'jitter' }
+                @{ Loss = 0.0001; Ceiling = '0.00011%'; Timing = @{ RttMsMin = 25; RttMsAvg = 26; RttMsMax = 28 }; Title = 'RTT' }
+                @{ Loss = 0.00001234; Ceiling = '1.36E-05%'; Timing = @{} }
+                @{ Loss = 0.002; Ceiling = '0.0022%'; Timing = @{ OutJitterMs = 0.2 }; Title = 'jitter' }
+                @{ Loss = 0.1; Ceiling = '0.11%'; Timing = @{} }
+                @{ Loss = 1.0; Ceiling = '1.1%'; Timing = @{} }
+                @{ Loss = 30.0; Ceiling = '33%'; Timing = @{} }
+                @{ Loss = 95.0; Ceiling = '100%'; Timing = @{} }
+                @{ Loss = 100.0; Ceiling = '100%'; Timing = @{} }
+            )) {
+                $store = New-BandwidthTestPlotStore 1 (Join-Path $folder 'scale.svg')
+                $row = New-TestRow 1000
+                $row.InLossMin = $row.InLossAvg = $row.InLossMax = $case.Loss
+                foreach ($key in $case.Timing.Keys) {
+                    Add-Member -InputObject $row -NotePropertyName $key -NotePropertyValue $case.Timing[$key]
+                }
+                Add-BandwidthTestPlotRow $store $row
+                Save-BandwidthTestPlot $store 'scale test'
+                $store = New-BandwidthTestPlotStore 1 $store.Path
+                Import-BandwidthTestPlot $store
+                $store.Series['peer-b'].Value(0, 7) | Should -Be $case.Loss
+                $svg = [xml](ConvertTo-BandwidthTestSvg $store)
+                $labels = $svg.SelectNodes('//*[@data-panel="Loss"]/*[local-name()="text" and contains(text(), "%")]')
+                $labels[-1].InnerText | Should -Be $case.Ceiling
+                $svg.SelectSingleNode('//*[@data-panel="Loss"]').InnerText.Contains('(log scale)') | Should -Be ($case.Loss -gt 1)
+                $timing = $svg.SelectNodes('//*[@data-panel="Timing"]')
+                if ($case.Title) {
+                    $timing.Count | Should -Be 1
+                    $timing[0].InnerText | Should -Match "peer-b, $($case.Title)"
+                    $timing[0].InnerText | Should -Not -Match '\(right\)'
+                    $timing[0].SelectNodes('*[local-name()="polyline"]').Count | Should -Be 1
+                } else {
+                    $timing.Count | Should -Be 0
+                }
+            }
+        }
+    }
+
+    It 'plots zero, rare loss and severe spikes against the same labeled log ticks' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $store = New-BandwidthTestPlotStore 1 (Join-Path $folder 'mixed-loss.svg')
+            $time = 1000
+            foreach ($loss in 0, 0.001, 1, 20, 90, 0.001) {
+                $row = New-TestRow $time
+                $row.InLossMin = 0
+                $row.InLossAvg = $row.InLossMax = $loss
+                Add-BandwidthTestPlotRow $store $row
+                $time++
+            }
+            $panel = ([xml](ConvertTo-BandwidthTestSvg $store)).SelectSingleNode('//*[@data-panel="Loss"]')
+            $points = $panel.SelectSingleNode('*[local-name()="polyline"]').GetAttribute('points').Trim().Split(' ')
+            $y = @($points | ForEach-Object { [double]($_.Split(',')[1]) })
+            $tick = $panel.SelectSingleNode('*[local-name()="text" and text()="0.001%"]')
+            $ticks = $panel.SelectNodes('*[local-name()="text" and @text-anchor="end" and contains(text(), "%")]')
+            ($ticks | ForEach-Object InnerText) -join ',' | Should -Be '0%,0.001%,0.01%,0.1%,1%,10%,30%,99%'
+            ([double]$ticks[-3].y - [double]$ticks[-2].y) | Should -BeGreaterOrEqual 14
+            ([double]$ticks[-2].y - [double]$ticks[-1].y) | Should -BeGreaterOrEqual 14
+            [Math]::Abs(([double]$tick.y - 4) - $y[1]) | Should -BeLessThan 0.11
+            $y[5] | Should -Be $y[1]
+            $span = $y[0] - $y[4]
+            (($y[0] - $y[2]) / $span) | Should -BeGreaterThan 0.65
+            (($y[3] - $y[4]) / $span) | Should -BeLessThan 0.12
+            $band = $panel.SelectSingleNode('*[local-name()="polygon"]').GetAttribute('points')
+            $band.StartsWith(($points -join ' ')) | Should -BeTrue
+        }
+    }
+
+    It 'keeps v<Version> plots intact when they use older throughput accounting' -TestCases @(@{ Version = 2 }, @{ Version = 3 }) {
+        param ($Version)
+        InModuleScope Network-Tools -Parameters @{ folder = $TestDrive; version = $Version } {
+            $path = Join-Path $folder "v$version.svg"
+            $legacy = '<svg><metadata id="bwtest-data"><![CDATA[' + "bwtest-plot v$version interval=1`n" +
+                'entity,time,InMin,InAvg,InMax,OutMin,OutAvg,OutMax,InLossMin,InLossAvg,InLossMax,OutLossMin,OutLossAvg,OutLossMax,RttMsMin,RttMsAvg,RttMsMax,InJitterMs,OutJitterMs' +
+                "`n]]></metadata></svg>"
+            [IO.File]::WriteAllText($path, $legacy)
+            { Open-BandwidthTestPlot 1 $path } | Should -Throw "*v$version*"
+            [IO.File]::ReadAllText($path) | Should -BeExactly $legacy
+        }
+    }
+
+    It 'preserves the configured cadence in file names and SVG and the measured duration in CSV' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $interval = 1.0004
+            Format-BandwidthTestInterval $interval | Should -Be '1.0004s'
+            $path = Join-Path $folder 'precise.svg'
+            $store = New-BandwidthTestPlotStore $interval $path
+            $row = New-TestRow 1000
+            $row.Interval = $interval
+            $row.Seconds = 0.83004
+            Add-BandwidthTestPlotRow $store $row
+            Save-BandwidthTestPlot $store 'precise'
+            Import-BandwidthTestPlot (New-BandwidthTestPlotStore $interval $path)
+            ((ConvertTo-BandwidthTestCsvLine $row) -split ',')[1] | Should -Be '0.83004'
+        }
+    }
+
+    It 'keeps sequential partial runs in the same aligned plot bucket' {
+        InModuleScope Network-Tools -Parameters @{ folder = $TestDrive } {
+            [void](Initialize-BandwidthTestEngine)
+            $store = New-BandwidthTestPlotStore 60 (Join-Path $folder 'overlap.svg')
+            foreach ($time in 1000.1, 1005.3) {
+                $aggregator = New-BandwidthTestAggregator 60
+                [void](Add-BandwidthTestSample $aggregator 'peer' $time (New-BandwidthTestSample -Dt 0.2 -InBytes 500))
+                Add-BandwidthTestPlotRow $store @(Complete-BandwidthTestAggregator $aggregator)[0]
+            }
+            $store.Series['peer'].Count | Should -Be 2
+            $store.Series['peer'].LastTime | Should -Be 1005.3
+        }
+    }
+
+    It 'locks a plot for one run and releases it for the next run' {
+        InModuleScope Network-Tools -Parameters @{ folder = $TestDrive } {
+            $path = Join-Path $folder 'owned.svg'
+            $first = Open-BandwidthTestPlot 1 $path
+            try {
+                { Open-BandwidthTestPlot 1 $path } | Should -Throw '*already in use*'
+            } finally {
+                $first.Lock.Dispose()
+            }
+            "$path.lock" | Should -Not -Exist
+            $second = Open-BandwidthTestPlot 1 $path
+            $second.Lock.Dispose()
+        }
+    }
+
+    It 'submits checkpoints without saving a plot on the foreground runspace' {
+        InModuleScope Network-Tools {
+            $state = @{ Outputs = @(@{ Plot = @{ Series = @{ a = 'row' } } }); Clock = [Diagnostics.Stopwatch]::StartNew() }
+            Mock Save-BandwidthTestPlot { throw 'This write belongs in the checkpoint worker' }
+            Mock Start-BandwidthTestPlotCheckpoint { }
+            Save-BandwidthTestOutputs -State $state
+            Should -Invoke Start-BandwidthTestPlotCheckpoint -Times 1 -Exactly
+            Should -Invoke Save-BandwidthTestPlot -Times 0 -Exactly
+        }
+    }
+
+    It 'writes a checkpoint on its worker and reports completion' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $path = Join-Path $folder 'checkpoint.svg'
+            $store = New-BandwidthTestPlotStore 1 $path
+            Add-BandwidthTestPlotRow $store (New-TestRow 1000)
+            $state = @{
+                Outputs = @(@{ Interval = 1; Plot = $store }); PlotTitle = 'checkpoint'
+                Clock = [Diagnostics.Stopwatch]::StartNew()
+            }
+            Save-BandwidthTestOutputs $state
+            Complete-BandwidthTestPlotCheckpoint $state -Wait
+            $state.LastError | Should -BeNullOrEmpty
+            $state.LastSave | Should -Not -BeNullOrEmpty
+            $path | Should -Exist
+        }
+    }
+
+    It 'recovers a failed SVG checkpoint while a second plot keeps saving' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $path = Join-Path $folder 'blocked.svg'
+            [void][IO.Directory]::CreateDirectory($path)
+            $blocked = @{ Plot = (New-BandwidthTestPlotStore 1 $path); Interval = 1 }
+            $good = @{ Plot = (New-BandwidthTestPlotStore 1 (Join-Path $folder 'healthy.svg')); Interval = 1 }
+            $state = @{ Outputs = @($blocked,$good); OutputLimit = 8192; Clock = [Diagnostics.Stopwatch]::StartNew() }
+            foreach ($output in $state.Outputs) { Write-BandwidthTestRow $state $output (New-TestRow 1000) }
+            Start-BandwidthTestPlotCheckpoint $state
+            Complete-BandwidthTestPlotCheckpoint $state -Wait
+            $blocked.PlotError | Should -Not -BeNullOrEmpty
+            $good.PlotError | Should -BeNullOrEmpty
+            $good.Plot.Path | Should -Exist
+            Write-BandwidthTestRow $state $blocked (New-TestRow 1001)
+            $state.BufferedBytes | Should -BeGreaterThan 0
+            [IO.Directory]::Delete($path)
+            $blocked.PlotRetry = 0
+            Start-BandwidthTestPlotCheckpoint $state -FailedOnly
+            Complete-BandwidthTestPlotCheckpoint $state -Wait
+            $blocked.PlotError | Should -BeNullOrEmpty
+            $state.BufferedBytes | Should -Be 0
+            $reopened = Open-BandwidthTestPlot 1 $path
+            try { $reopened.Series['peer-b'].Count | Should -Be 2 } finally { $reopened.Lock.Dispose() }
+        }
+    }
+
+    It 'reports a final SVG write failure to a headless caller' {
+        InModuleScope Network-Tools {
+            Mock Save-BandwidthTestPlot { throw 'Fixture write failure' }
+            $state = @{
+                Outputs = @(@{ Plot = @{ Series = @{ a = 'row' }; Path = 'fixture.svg' }; Aggregator = (New-BandwidthTestAggregator 1) })
+                Clock = [Diagnostics.Stopwatch]::StartNew()
+            }
+            { Save-BandwidthTestOutputs -State $state -Final } | Should -Throw '*fixture.svg*Fixture write failure*'
+        }
+    }
+
+    It 'attempts every final plot save and releases locks after an independent CSV failure' {
+        InModuleScope Network-Tools {
+            Mock Write-BandwidthTestRow { throw 'Fixture row failure' }
+            Mock Save-BandwidthTestPlot { }
+            $aggregator = New-BandwidthTestAggregator 1
+            [void](Add-BandwidthTestSample $aggregator 'peer' 1000 (New-BandwidthTestSample -Dt 0.2))
+            $csv = [pscustomobject]@{}
+            $csv | Add-Member ScriptMethod Dispose { throw 'Fixture close failure' }
+            $lock = [pscustomobject]@{ Closed = $false }
+            $lock | Add-Member ScriptMethod Dispose { $this.Closed = $true }
+            $state = @{
+                Outputs = @(
+                    @{ Interval = 1; Csv = $csv; Aggregator = $aggregator }
+                    @{ Interval = 2; Plot = @{ Series = @{ a = 'row' }; Path = 'survivor.svg'; Lock = $lock }; Aggregator = (New-BandwidthTestAggregator 2) }
+                )
+                Clock = [Diagnostics.Stopwatch]::StartNew()
+            }
+            { Save-BandwidthTestOutputs $state -Final } | Should -Throw '*Fixture row failure*'
+            Should -Invoke Save-BandwidthTestPlot -Times 1 -Exactly
+            (Close-BandwidthTestOutputs $state.Outputs) | Should -Match 'Fixture close failure'
+            $lock.Closed | Should -Be $true
+        }
+    }
+
+    It 'preserves the final unsaved file and omitted count for reporting after the UI closes' {
+        InModuleScope Network-Tools {
+            Mock Save-BandwidthTestOutputs { throw 'capture.csv: disk full (2 unsaved rows)' }
+            $state = @{ Omitted = 3 }
+            $notices = @(Complete-BandwidthTestOutputSave $state $false)
+            $notices.Count | Should -Be 2
+            $notices[0] | Should -Match 'capture.csv.*2 unsaved rows'
+            $notices[1] | Should -Match '3 output records were omitted'
+        }
+    }
+
+    It 'recovers CSV rows in order while another output and the live summary continue' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture } {
+            . $fixture
+            $sink = [pscustomobject]@{ Offline = $true; Lines = [Collections.Generic.List[string]]::new() }
+            $sink | Add-Member ScriptMethod WriteLine { param ($line)
+                if ($this.Offline) { throw [IO.IOException]::new('disk full') }
+                $this.Lines.Add($line)
+            }
+            $out = @{ Csv = $sink; CsvPath = 'recover.csv'; Summary = $true }
+            $healthy = @{ Csv = [IO.StringWriter]::new() }
+            $view = New-BandwidthTestView 'peer-b'
+            $state = @{ Outputs = @($out,$healthy); Views = @{ 'peer-b' = $view }; OutputLimit = 1048576
+                Clock = [Diagnostics.Stopwatch]::StartNew() }
+            $expected = @(foreach ($t in 1000..1004) {
+                $row = New-TestRow $t
+                Write-BandwidthTestRow $state $out $row
+                Write-BandwidthTestRow $state $healthy $row
+                ConvertTo-BandwidthTestCsvLine $row
+            })
+            $view.PeakIn1s | Should -Be 1e6
+            $healthy.Csv.ToString().TrimEnd() -split '\r?\n' | Should -Be $expected
+            $out.PendingCsv.Count | Should -Be 5
+            $state.BufferedBytes | Should -BeGreaterThan 0
+            ((Get-BandwidthTestOutputStatus $state) -join ' ') | Should -Match 'recover.csv.*disk full'
+            $ctrlC = [ConsoleKeyInfo]::new([char]3, [ConsoleKey]::C, $false, $false, $true)
+            Invoke-BandwidthTestKey $state $ctrlC | Should -BeTrue
+            $state.ConfirmQuit | Should -BeTrue
+            Invoke-BandwidthTestKey $state ([ConsoleKeyInfo]::new('n','N',$false,$false,$false)) | Should -BeTrue
+            $state.ConfirmQuit | Should -BeFalse
+            Invoke-BandwidthTestKey $state $ctrlC | Should -BeTrue
+            $sink.Offline = $false
+            Restore-BandwidthTestCsv $state $out -Final
+            $sink.Lines.ToArray() | Should -Be $expected
+            $state.BufferedBytes | Should -Be 0
+            $out.CsvError | Should -BeNullOrEmpty
+            Invoke-BandwidthTestKey $state $ctrlC | Should -BeFalse
+        }
+    }
+
+    It 'bounds the shared output backlog and requires an explicit yes to abandon pending data' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture } {
+            . $fixture
+            $sink = [pscustomobject]@{}
+            $sink | Add-Member ScriptMethod WriteLine { throw 'disk full' }
+            $a = @{ Csv = $sink; CsvPath = 'a.csv' }
+            $b = @{ Csv = $sink; CsvPath = 'b.csv' }
+            $row = New-TestRow 1000
+            $state = @{ Outputs = @($a,$b); OutputLimit = 64 + 2 * (ConvertTo-BandwidthTestCsvLine $row).Length
+                Clock = [Diagnostics.Stopwatch]::StartNew() }
+            Write-BandwidthTestRow $state $a $row
+            Write-BandwidthTestRow $state $b $row
+            $a.PendingCsv.Count | Should -Be 1
+            $b.PendingCsv.Count | Should -Be 0
+            $state.BufferedBytes | Should -BeLessOrEqual $state.OutputLimit
+            $state.Omitted | Should -Be 1
+            $quit = [ConsoleKeyInfo]::new('q','Q',$false,$false,$false)
+            Invoke-BandwidthTestKey $state $quit | Should -BeTrue
+            Invoke-BandwidthTestKey $state $quit | Should -BeTrue
+            Invoke-BandwidthTestKey $state ([ConsoleKeyInfo]::new('y','Y',$false,$false,$false)) | Should -BeFalse
+            $state.DiscardConfirmed | Should -BeTrue
+        }
+    }
+
+    It 'writes the CSV row even when appending the same row to a plot fails' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture } {
+            . $fixture
+            Mock Add-BandwidthTestPlotRow { throw 'Fixture plot append failure' }
+            $writer = [IO.StringWriter]::new()
+            try {
+                $output = @{ Plot = @{ Path = 'fixture.svg' }; Csv = $writer }
+                $state = @{}
+                Write-BandwidthTestRow $state $output (New-TestRow 1000)
+                $state.LastError | Should -Match 'Fixture plot append failure'
+                $state.Omitted | Should -Be 1
+                $writer.ToString() | Should -Match 'peer-b'
+            } finally {
+                $writer.Dispose()
+            }
+        }
+    }
+
+    It 'refuses malformed plot chronology without touching the existing file' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $path = Join-Path $folder 'chronology.svg'
+            $store = New-BandwidthTestPlotStore 1 $path
+            Add-BandwidthTestPlotRow $store (New-TestRow 1000)
+            Save-BandwidthTestPlot $store 'chronology'
+            $text = [IO.File]::ReadAllText($path)
+            $record = @($text -split "`n" | Where-Object { $_ -like 'peer-b,*' })[0]
+            $fixtureText = $text.Replace(']]></metadata>', "$record`n]]></metadata>")
+            [IO.File]::WriteAllText($path, $fixtureText)
+            { Import-BandwidthTestPlot (New-BandwidthTestPlotStore 1 $path) } | Should -Throw '*timestamp*'
+            [IO.File]::ReadAllText($path) | Should -Be $fixtureText
+        }
+    }
+
+    It 'refuses to mix bucket intervals in one plot' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $path = Join-Path $folder 'interval.svg'
+            $store = New-BandwidthTestPlotStore -Interval 1 -Path $path
+            Add-BandwidthTestPlotRow -Store $store -Row (New-TestRow 1000)
+            Save-BandwidthTestPlot -Store $store -Title 'test'
+            { Import-BandwidthTestPlot -Store (New-BandwidthTestPlotStore -Interval 5 -Path $path) } | Should -Throw '*not 5s*'
+        }
+    }
+
+    It 'writes the CSV header once and appends later runs' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $path = Join-Path $folder 'log-5s.csv'
+            foreach ($run in 1, 2) {
+                $writer = Open-BandwidthTestCsv -Path $path
+                $writer.WriteLine((ConvertTo-BandwidthTestCsvLine (New-TestRow (1000 * $run))))
+                $file = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+                try { $file.Length | Should -BeGreaterThan $script:BandwidthTestCsvHeader.Length }
+                finally { $file.Dispose() }
+                $writer.Dispose()
+            }
+            $lines = @(Get-Content -LiteralPath $path)
+            $lines.Count | Should -Be 3
+            $lines[0] | Should -Be $script:BandwidthTestCsvHeader
+            $rows = @(Import-Csv -LiteralPath $path)
+            $rows[1].Peer | Should -Be 'peer-b'
+            $rows[1].InBpsAvg | Should -Be '1000000'
+            $rows[1].InLossPctMax | Should -Be '2'
+        }
+    }
+
+    It 'appends a complete CSV row after a final row without a line terminator' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $path = Join-Path $folder 'no-newline.csv'
+            $first = ConvertTo-BandwidthTestCsvLine (New-TestRow 1000 'original')
+            [IO.File]::WriteAllText($path, "$script:BandwidthTestCsvHeader" + [char]10 + $first)
+            $writer = Open-BandwidthTestCsv $path
+            try {
+                $writer.WriteLine((ConvertTo-BandwidthTestCsvLine (New-TestRow 1001 'later')))
+            } finally {
+                $writer.Dispose()
+            }
+            $rows = @(Import-Csv -LiteralPath $path)
+            $rows.Count | Should -Be 2
+            $rows[0].Peer | Should -Be 'original'
+            $rows[1].Peer | Should -Be 'later'
+        }
+    }
+
+    It 'refuses future-dated <History> before capture or socket startup and leaves it intact' -TestCases @(
+        @{ History = 'measurements' }
+        @{ History = 'stream spans' }
+    ) {
+        param ($History)
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive; History = $History } {
+            . $fixture
+            $path = Join-Path $folder 'future-1s.svg'
+            $store = New-BandwidthTestPlotStore 1 $path
+            $future = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600
+            if ($History -eq 'measurements') {
+                Add-BandwidthTestPlotRow $store (New-TestRow $future)
+            } else {
+                Add-BandwidthTestPlotRow $store (New-TestRow ($future - 7200))
+                $store.Series['peer-b'].RecordStreams(($future - 2), $future, 2, 'steady')
+            }
+            Save-BandwidthTestPlot $store 'future'
+            $before = [IO.File]::ReadAllText($path)
+            Mock Open-BandwidthTestPacketObserver { throw 'Capture should never open' }
+            {
+                Invoke-BandwidthTest -Peer 127.0.0.1 -PacketRate 50 -Duration 1 -NoDisplay `
+                    -OutputPath $folder -PlotFile 'future-1s.svg' -OutputPrefix 'future' -CsvInterval 1
+            } | Should -Throw '*dated after the start of this run*'
+            Should -Invoke Open-BandwidthTestPacketObserver -Times 0 -Exactly
+            [IO.File]::ReadAllText($path) | Should -Be $before
+            @(Get-ChildItem -LiteralPath $folder -Filter 'future-*.csv*').Count | Should -Be 0
+            "$path.lock" | Should -Not -Exist
+        }
+    }
+
+    It 'refuses to append to a CSV with other columns' {
+        InModuleScope Network-Tools -Parameters @{ folder = $TestDrive } {
+            $path = Join-Path $folder 'other.csv'
+            Set-Content -LiteralPath $path -Value 'a,b,c'
+            { Open-BandwidthTestCsv -Path $path } | Should -Throw '*different columns*'
+        }
+    }
+
+    It 'preserves v1 plots and logs when their timing columns are missing' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $path = Join-Path $folder 'legacy.svg'
+            $legacy = '<svg><metadata id="bwtest-data"><![CDATA[bwtest-plot v1 interval=1' + "`nentity,time`n" + ']]></metadata></svg>'
+            [IO.File]::WriteAllText($path, $legacy)
+            { Import-BandwidthTestPlot -Store (New-BandwidthTestPlotStore 1 $path) } | Should -Throw '*v1*timing*'
+            [IO.File]::ReadAllText($path) | Should -Be $legacy
+
+            $csv = Join-Path $folder 'legacy.csv'
+            $legacyHeader = 'Time,IntervalSeconds,Peer,InBpsMin,InBpsAvg,InBpsMax,OutBpsMin,OutBpsAvg,OutBpsMax,InLossPctMin,InLossPctAvg,InLossPctMax,OutLossPctMin,OutLossPctAvg,OutLossPctMax,InPackets,InLost,OutPackets,OutLost,Streams'
+            [IO.File]::WriteAllText($csv, $legacyHeader)
+            { Open-BandwidthTestCsv -Path $csv } | Should -Throw '*different columns*measurement layers*'
+            [IO.File]::ReadAllText($csv) | Should -Be $legacyHeader
+        }
+    }
+}
+
+Describe 'Bandwidth test display' {
+    It 'renders a connected peer before the first stream and timing samples arrive' {
+        InModuleScope Network-Tools {
+            $view = New-BandwidthTestView -Name 'peer' -Peer @{ Up = $true }
+            $columns = [ordered]@{ 'RTT (ms)' = 8; 'In jitter (ms)' = 14; 'Out jitter (ms)' = 15; Streams = 7; State = 8 }
+            $row = Format-BandwidthTestRow @{ BarStyle = 'Ascii' } $view 120 4 10 $columns ' ' -NoColor
+            $row | Should -Match '^peer\s+0 \[ {10}\] 0\s*$'
+        }
+    }
+
+    It 'divides the meter by directional rate and leaves idle meters empty' {
+        InModuleScope Network-Tools {
+            foreach ($case in @(
+                @{ In = 100; Out = 100; Meter = '#####:::::' }
+                @{ In = 300; Out = 100; Meter = '########::' }
+                @{ In = 0; Out = 100; Meter = '::::::::::' }
+                @{ In = 100; Out = 0; Meter = '##########' }
+                @{ In = 0; Out = 0; Meter = '          ' }
+            )) {
+                $view = New-BandwidthTestView -Name 'test'
+                Add-BandwidthTestViewSample $view (New-BandwidthTestSample -Dt 1 -InBytes $case.In -OutBytes $case.Out)
+                $row = Format-BandwidthTestRow @{ BarStyle = 'Ascii' } $view 80 4 10 @{} ' ' -NoColor
+                $row | Should -BeExactly ('test {0,5} [{1}] {2,-5}' -f (Format-SnmpBitRateShort ($case.In * 8)), $case.Meter, (Format-SnmpBitRateShort ($case.Out * 8)))
+            }
+        }
+    }
+
+    It 'renders peers, loss and the total within the terminal width' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            $peerUp = @{ Name = 'core-a'; Up = $true; EverUp = $true; DownSince = 0.0 }
+            $peerDown = @{ Name = 'core-b'; Up = $false; EverUp = $true; DownSince = 0.0 }
+            $total = New-BandwidthTestView -Name 'Total' -Kind Total
+            $views = [ordered]@{
+                'core-a' = New-BandwidthTestView -Name 'core-a' -Peer $peerUp
+                'core-b' = New-BandwidthTestView -Name 'core-b' -Peer $peerDown
+                'Total'  = $total
+            }
+            $sample = New-BandwidthTestSample -Dt 1 -InBytes 1.25e7 -OutBytes 6e6 -InExpected 1000 -InReceived 990 -OutExpected 1000 -OutReceived 1000 -Streams 4 -StreamState 'adapting' -Timing @{
+                RttCount = 2; RttSumMs = 0.5; RttMsMin = 0.2; RttMsMax = 0.3; InJitterMs = 0.012; OutJitterMs = 0.023
+            }
+            Add-BandwidthTestViewSample -View $views['core-a'] -Sample $sample -Count
+            Add-BandwidthTestViewSample -View $total -Sample $sample -Count
+            $state = @{
+                Mode = 'Saturate'; ModeText = 'TCP saturate'; LocalName = 'here'; ListenText = 'listening on 5301'
+                Clock = [System.Diagnostics.Stopwatch]::StartNew(); Views = $views; TotalView = $total; ShowTotal = $true
+                Peers = @($peerUp, $peerDown); Events = [System.Collections.Generic.List[object]]::new()
+                PlotIntervals = @(1.0); CsvIntervals = @(); LastSave = $null; LastError = $null; BarStyle = 'Block'
+            }
+            foreach ($size in @(120, 30), @(105, 6), @(60, 12), @(40, 8), @(12, 2), @(11, 8), @(3, 10), @(1, 1)) {
+                $lines = Format-BandwidthTestFrame -State $state -Width $size[0] -Height $size[1] -NoColor
+                $lines.Count | Should -BeLessOrEqual $size[1]
+                foreach ($line in $lines) {
+                    $line.Length | Should -BeLessOrEqual $size[0]
+                }
+            }
+            $text = (Format-BandwidthTestFrame -State $state -Width 120 -Height 30 -NoColor) -join "`n"
+            $text | Should -Match 'core-a'
+            $text | Should -Match '100Mb'
+            $text | Should -Match '1\.00%'
+            $text | Should -Match 'RTT \(ms\)'
+            $text | Should -Match '0\.25\s+0\.012\s+0\.023'
+            $text | Should -Match '4\s+adapting'
+            ((Format-BandwidthTestFrame -State $state -Width 60 -Height 12 -NoColor) -join "`n") | Should -Not -Match 'jitter'
+            foreach ($width in 120, 160, 220) {
+                $frame = Format-BandwidthTestFrame $state $width 12 -NoColor
+                $heading, $row = $frame[2..3]
+                foreach ($field in @{ 'RTT (ms)' = '0.25'; 'In jitter (ms)' = '0.012'; 'Out jitter (ms)' = '0.023'; 'Streams' = '4' }.GetEnumerator()) {
+                    $offset = $heading.IndexOf($field.Key) + $field.Key.Length - $field.Value.Length
+                    $row.Substring($offset, $field.Value.Length) | Should -BeExactly $field.Value
+                }
+                $row.IndexOf('adapting') | Should -Be $heading.IndexOf('State')
+                $row.Length | Should -BeLessThan $width
+                $row.IndexOf(']') | Should -BeLessOrEqual 81
+                $colored = Format-BandwidthTestFrame $state $width 12
+                ($colored[3] -replace '\x1b\[[0-9;]*m', '') | Should -BeExactly $row
+            }
+            $text | Should -Match 'lost'
+            $text | Should -Match 'total'
+            $text | Should -Not -Match ([char]27)
+        }
+    }
+}
+
+Describe 'Invoke-BandwidthTest on loopback' {
+    BeforeAll {
+        InModuleScope Network-Tools { [void](Initialize-BandwidthTestEngine) }
+
+        function Get-FreeTestPort {
+            while ($true) {
+                $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+                $listener.Start()
+                $port = $listener.LocalEndpoint.Port
+                $listener.Stop()
+                $udp = [System.Net.Sockets.UdpClient]::new()
+                try {
+                    $udp.Client.Bind([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Any, $port))
+                    if ($fixturePorts.Add($port)) { return $port }
+                } catch {
+                    continue
+                } finally {
+                    $udp.Dispose()
+                }
+            }
+        }
+
+        function Start-TestInstance ([hashtable]$Parameters, [switch]$DropUdp, [int]$FlowBitsPerSecond, [switch]$TrackStreams,
+            [hashtable]$ResolvedAddresses, [switch]$InboundControlOnly) {
+            if (-not ($Parameters.PacketRate -or $Parameters.Bandwidth -or $Parameters.Direction -eq 'Receive')) {
+                $maximum = if ($Parameters.Streams) { $Parameters.Streams } else { $Parameters.MaxStreams }
+                if ($FlowBitsPerSecond -lt 1 -or $FlowBitsPerSecond -gt 1200000 -or $maximum -lt 1 -or $maximum -gt 8) {
+                    throw 'The loopback fixture requires a cap of eight flows at up to 1.2 Mbit/s each before opening sockets.'
+                }
+            }
+            $shell = [powershell]::Create()
+            $metrics = [System.Collections.Concurrent.ConcurrentDictionary[string, bool]]::new()
+            $latest = [hashtable]::Synchronized(@{})
+            [void]$shell.AddScript({
+                    param ($ModulePath, $Parameters, $DropUdp, $FlowBitsPerSecond, $Metrics, $TrackStreams, $Latest,
+                        $ResolvedAddresses, $InboundControlOnly)
+                    $ErrorActionPreference = 'Stop'
+                    $module = Import-Module $ModulePath -Force -PassThru
+                    if ($ResolvedAddresses) {
+                        & $module {
+                            param ($Addresses, $InboundOnly)
+                            $script:FixtureAddresses = $Addresses
+                            function script:Resolve-BandwidthTestAddress {
+                                param ($HostName, $LocalAddress)
+                                return ,([ipaddress[]]$script:FixtureAddresses[$HostName])
+                            }
+                            if ($InboundOnly) { function script:Update-BandwidthTestConnect {} }
+                        } $ResolvedAddresses $InboundControlOnly
+                    }
+                    if ($DropUdp) {
+                        & (Get-Module Network-Tools) {
+                            $script:OpenTestUdpSocket = ${function:New-BandwidthTestUdpSocket}
+                            function script:New-BandwidthTestUdpSocket {
+                                & $script:OpenTestUdpSocket -Port 0
+                            }
+                        }
+                    }
+                    if ($TrackStreams) {
+                        & $module {
+                            param ($Metrics, $Latest)
+                            $script:LatestStreams = $Latest
+                            $script:StreamMetrics = $Metrics
+                            $script:OriginalBandwidthTick = (Get-Item Function:Invoke-BandwidthTestTick).ScriptBlock
+                            function script:Open-BandwidthTestPacketObserver { }
+                            function script:Invoke-BandwidthTestTick {
+                                param ($State)
+                                & $script:OriginalBandwidthTick @PSBoundParameters
+                                $sample = foreach ($entry in $State.Peers) {
+                                    $inbound = @($entry.Sinks | Where-Object { $_.Sink.Alive }).Count
+                                    $outbound = @($entry.Pumps | Where-Object State -eq 'Up').Count
+                                    "$inbound/$outbound/$($entry.Pumps.Count)"
+                                }
+                                $shape = $sample -join ' '
+                                $wants = @($State.Peers | ForEach-Object { [int]$_.RemoteStats.StreamWant }) -join ' '
+                                $script:LatestStreams.Sample = @{ Shape = $shape; Wants = $wants; Time = $State.Clock.Elapsed.TotalSeconds }
+                                [void]$script:StreamMetrics.TryAdd($shape, $true)
+                                [void]$script:StreamMetrics.TryAdd("limits=$($State.MaxStreams)/$($State.MaxPerPeer)/$($State.Streams)", $true)
+                            }
+                        } $Metrics $Latest
+                    }
+                    if ($FlowBitsPerSecond) {
+                        & $module {
+                            param ($FlowBitsPerSecond, $Metrics)
+                            $script:FixtureFlowRate = $FlowBitsPerSecond / 8.0
+                            $script:FixtureMetrics = $Metrics
+                            $script:OriginalTcpPump = (Get-Item Function:New-BandwidthTestTcpPump).ScriptBlock
+                            $script:OriginalStreamPlan = (Get-Item Function:Update-BandwidthStreamPlan).ScriptBlock
+                            function script:Open-BandwidthTestPacketObserver { }
+                            function script:New-BandwidthTestTcpPump {
+                                param ($State, $Peer, [int]$Id, [byte[]]$Hello)
+                                $Peer.Limiter = $State.Engine.RateLimiter::new($script:FixtureFlowRate)
+                                & $script:OriginalTcpPump @PSBoundParameters
+                            }
+                            function script:Update-BandwidthEstimatePaths {
+                                param ($Peer, [double]$Now)
+                                $paths = @{}
+                                foreach ($flow in $Peer.Pumps) {
+                                    if ($flow.State -eq 'Up') {
+                                        $paths[$flow.Id] = @{
+                                            Rtt = 0.020; Window = $script:FixtureFlowRate * 0.020; Mss = 1440
+                                            Time = $Now; Retransmitted = 0L; Recovery = $false
+                                        }
+                                    }
+                                }
+                                $Peer.Plan.EstimatePaths = $paths
+                            }
+                            function script:Update-BandwidthStreamPlan {
+                                param ($Plan, [double]$Now, $Measurement, $RttMs, [bool]$Ready = $true,
+                                    [int[]]$FlowIds = @(), $ProbeReport)
+                                $count = & $script:OriginalStreamPlan @PSBoundParameters
+                                if ($Plan.VerifiedSteady) { [void]$script:FixtureMetrics.TryAdd($Plan.ScoreMetric, $true) }
+                                return $count
+                            }
+                        } $FlowBitsPerSecond $Metrics
+                    }
+                    Invoke-BandwidthTest @Parameters -NoDisplay
+                }).AddArgument($modulePath).AddArgument($Parameters).AddArgument([bool]$DropUdp).
+                    AddArgument($FlowBitsPerSecond).AddArgument($metrics).AddArgument([bool]$TrackStreams).AddArgument($latest).
+                    AddArgument($ResolvedAddresses).AddArgument([bool]$InboundControlOnly)
+            $inputBuffer = [Management.Automation.PSDataCollection[psobject]]::new()
+            $inputBuffer.Complete()
+            $output = [Management.Automation.PSDataCollection[psobject]]::new()
+            $handle = $shell.BeginInvoke[psobject, psobject]($inputBuffer, $output)
+            $instance = @{ Shell = $shell; Handle = $handle; Output = $output; Metrics = $metrics; Latest = $latest }
+            $loopbackFixtures.Add($instance)
+            return $instance
+        }
+
+        function Wait-TestInstance ($Instance, [int]$TimeoutSeconds = 30, [switch]$AllowErrors) {
+            try {
+                if (-not $Instance.Handle.AsyncWaitHandle.WaitOne($TimeoutSeconds * 1000)) {
+                    $Instance.Shell.Stop()
+                    throw "A bandwidth test instance didn't finish within $TimeoutSeconds seconds."
+                }
+                [void]$Instance.Shell.EndInvoke($Instance.Handle)
+                $Instance.Errors = @($Instance.Shell.Streams.Error)
+                if (!$AllowErrors -and $Instance.Errors.Count) {
+                    throw $Instance.Shell.Streams.Error[0]
+                }
+                $Instance.Warnings = @($Instance.Shell.Streams.Warning.Message)
+                return , @($Instance.Output)
+            } finally {
+                [void]$loopbackFixtures.Remove($Instance)
+                $Instance.Shell.Dispose()
+            }
+        }
+
+        function Wait-TestStreamSample ($Instance, [string]$Pattern) {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $sample = $Instance.Metrics.Keys | Where-Object { $_ -match $Pattern } | Select-Object -First 1
+                if ($sample) { return $sample }
+                if ($Instance.Handle.IsCompleted) {
+                    [void](Wait-TestInstance $Instance)
+                    break
+                }
+                Start-Sleep -Milliseconds 50
+            } while ($clock.Elapsed.TotalSeconds -lt 8)
+            throw "No stream sample matched '$Pattern'. Observed: $($Instance.Metrics.Keys -join ', ')"
+        }
+
+        function Wait-TestSustainedStreams ($Instance, [string]$Shape, [string]$Wants) {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $since = $null
+            do {
+                $row = $Instance.Latest.Sample
+                if ($row -and $row.Shape -eq $Shape -and (-not $Wants -or $row.Wants -eq $Wants)) {
+                    if ($null -eq $since) { $since = $row.Time }
+                    if ($row.Time - $since -ge 1.5) { return }
+                } else { $since = $null }
+                if ($Instance.Handle.IsCompleted) { [void](Wait-TestInstance $Instance); break }
+                Start-Sleep -Milliseconds 80
+            } while ($clock.Elapsed.TotalSeconds -lt 15)
+            throw "Expected sustained streams $Shape (peer wants $Wants), observed $($row.Shape) (peer wants $($row.Wants))"
+        }
+
+        function Assert-TestStreamLimits ($Instance, [int]$Total, [int]$PerPeer) {
+            foreach ($sample in $Instance.Metrics.Keys) {
+                if ($sample.StartsWith('limits=')) { continue }
+                $reserved = 0
+                foreach ($link in ($sample -split ' ')) {
+                    $inbound, $outbound, $attempts = $link -split '/'
+                    $combined = [int]$inbound + [int]$attempts
+                    $combined | Should -BeLessOrEqual $PerPeer -Because "the observed stream sample was $sample"
+                    $reserved += $combined
+                }
+                $reserved | Should -BeLessOrEqual $Total -Because "the observed stream sample was $sample"
+            }
+        }
+
+        function Wait-TestCheckpoint ([string]$Plot, [int]$MinimumRows = 2, $Process) {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                if ($Process -and $Process.HasExited) {
+                    throw "The checkpoint fixture exited with code $($Process.ExitCode). $($Process.StandardError.ReadToEnd())"
+                }
+                try {
+                    $text = [IO.File]::ReadAllText($Plot)
+                    $rows = [regex]::Matches($text, '(?m)^127[.]0[.]0[.]1:[0-9]+,[0-9]+[.]?[0-9]*,[^\r\n]+').Value
+                    if ($rows.Count -ge $MinimumRows) { return , $rows }
+                } catch [IO.IOException] { }
+                Start-Sleep -Milliseconds 100
+            } while ($clock.Elapsed.TotalSeconds -lt 20)
+            throw "No checkpoint with at least $MinimumRows rows appeared at $Plot."
+        }
+
+        function Open-TestPlot ([string]$Path) {
+            & (Get-Module Network-Tools) {
+                param ($PlotPath)
+                $store = Open-BandwidthTestPlot 1 $PlotPath
+                try { $store.Series.Values | ForEach-Object Count } finally { $store.Lock.Dispose() }
+            } $Path
+        }
+    }
+
+    BeforeEach {
+        $loopbackFixtures = [System.Collections.Generic.List[hashtable]]::new()
+        $fixturePorts = [System.Collections.Generic.HashSet[int]]::new()
+    }
+    AfterEach {
+        foreach ($instance in $loopbackFixtures) {
+            try {
+                if (-not $instance.Handle.IsCompleted) { $instance.Shell.Stop() }
+            } finally { $instance.Shell.Dispose() }
+        }
+    }
+
+    It 'passes <Case> TCP budgets through the public command without opening data streams' -TestCases @(
+        @{ Case = 'default'; Limits = @{}; Expected = '128/128/0' }
+        @{ Case = 'explicit large'; Limits = @{ MaxStreams = 6001; MaxPerPeer = 5003; Streams = 5002 }; Expected = '6001/5003/5002' }
+    ) {
+        param ($Case, $Limits, $Expected)
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $settings = @{
+            Peer = "127.0.0.1:$portB"; Port = $portA; Bandwidth = '100k'; NoPlot = $true; Duration = 0.6
+        }
+        $instance = Start-TestInstance ($settings + $Limits) -TrackStreams
+        [void](Wait-TestInstance $instance)
+        $instance.Metrics.Keys | Should -Contain "limits=$Expected"
+        @($instance.Metrics.Keys | Where-Object { $_ -notlike 'limits=*' }) | Should -Be @('0/0/0')
+    }
+
+    It 'shares each endpoint budget across peers and directions with fixed and automatic sends' {
+        $hubPort = Get-FreeTestPort
+        $bothPort = Get-FreeTestPort
+        $receivePort = Get-FreeTestPort
+        $common = @{ Bandwidth = '300k'; ProbeRate = 10; Duration = 20; NoPlot = $true }
+        $both = Start-TestInstance (@{
+            Peer = "127.0.0.1:$hubPort"; Port = $bothPort; MaxStreams = 4; MaxPerPeer = 3
+        } + $common) -TrackStreams
+        $hub = Start-TestInstance (@{
+            Peer = "127.0.0.1:$bothPort", "127.0.0.1:$receivePort"; Port = $hubPort
+            Streams = 2; MaxStreams = 3; MaxPerPeer = 2
+        } + $common) -TrackStreams
+
+        [void](Wait-TestStreamSample $hub '^1/1/1 0/0/0$')
+        [void](Wait-TestStreamSample $both '^1/1/1$')
+        $receive = Start-TestInstance (@{
+            Peer = "127.0.0.1:$hubPort"; Port = $receivePort; Direction = 'Receive'; MaxStreams = 4; MaxPerPeer = 4
+        } + $common) -TrackStreams
+        [void](Wait-TestStreamSample $hub '^1/1/1 0/1/1$')
+        [void](Wait-TestStreamSample $receive '^1/0/0$')
+        Assert-TestStreamLimits $hub 3 2
+        Assert-TestStreamLimits $both 4 3
+        Assert-TestStreamLimits $receive 4 4
+    }
+
+    It 'redistributes slots limited by remote contention and restores them when demand changes' {
+        $a,$b,$c,$d,$e = @(1..5 | ForEach-Object { Get-FreeTestPort })
+        $common = @{ Bandwidth = '300k'; MaxStreams = 6; MaxPerPeer = 6; NoPlot = $true; ProbeRate = 10 }
+        $hub = Start-TestInstance (@{ Port = $b; Peer = "127.0.0.1:$a","127.0.0.1:$d","127.0.0.1:$e"; Direction = 'Receive' } + $common) -TrackStreams
+        $null = Start-TestInstance (@{ Port = $c; Peer = "127.0.0.1:$a"; Direction = 'Receive' } + $common)
+        $first = Start-TestInstance (@{ Port = $d; Peer = "127.0.0.1:$b"; Direction = 'Send'; Streams = 6 } + $common)
+        $null = Start-TestInstance (@{ Port = $e; Peer = "127.0.0.1:$b"; Direction = 'Send'; Streams = 6 } + $common)
+        $sender = Start-TestInstance (@{ Port = $a; Peer = "127.0.0.1:$b","127.0.0.1:$c"; Direction = 'Send'; Streams = 6 } + $common) -TrackStreams
+        Wait-TestSustainedStreams $sender '0/2/2 0/4/4'
+        Wait-TestSustainedStreams $hub '2/0/0 2/0/0 2/0/0'
+        $first.Shell.Stop()
+        Wait-TestSustainedStreams $sender '0/3/3 0/3/3'
+        Assert-TestStreamLimits $sender 6 6
+        Assert-TestStreamLimits $hub 6 6
+    }
+
+    It 'clears outbound demand when a receiver restarts as send-only on the same port' {
+        $a,$b,$c = @(1..3 | ForEach-Object { Get-FreeTestPort })
+        $common = @{ Bandwidth = '300k'; MaxStreams = 6; MaxPerPeer = 6; NoPlot = $true; ProbeRate = 10 }
+        $old = Start-TestInstance (@{ Port = $b; Peer = "127.0.0.1:$a"; Direction = 'Receive' } + $common)
+        $null = Start-TestInstance (@{ Port = $c; Peer = "127.0.0.1:$a"; Direction = 'Receive' } + $common)
+        $hub = Start-TestInstance (@{ Port = $a; Peer = "127.0.0.1:$b","127.0.0.1:$c"; Streams = 6 } + $common) -TrackStreams
+        Wait-TestSustainedStreams $hub '0/3/3 0/3/3'
+        $old.Shell.Stop()
+        $new = Start-TestInstance (@{ Port = $b; Peer = "127.0.0.1:$a"; Direction = 'Send'; Streams = 1 } + $common) -TrackStreams
+        Wait-TestSustainedStreams $new '0/1/1' '0'
+        Wait-TestSustainedStreams $hub '1/0/0 0/5/5'
+        Assert-TestStreamLimits $hub 6 6
+    }
+
+    It 'lets a waiting fixed sender fill a slot released by a different peer' {
+        $hubPort = Get-FreeTestPort
+        $leftPort = Get-FreeTestPort
+        $rightPort = Get-FreeTestPort
+        $common = @{ Bandwidth = '300k'; ProbeRate = 10; Duration = 20; NoPlot = $true }
+        $hub = Start-TestInstance (@{
+            Peer = "127.0.0.1:$leftPort", "127.0.0.1:$rightPort"; Port = $hubPort
+            Direction = 'Receive'; MaxStreams = 3; MaxPerPeer = 2
+        } + $common) -TrackStreams
+        $left = Start-TestInstance (@{
+            Peer = "127.0.0.1:$hubPort"; Port = $leftPort; Direction = 'Send'; Streams = 2; MaxStreams = 2; MaxPerPeer = 2
+        } + $common) -TrackStreams
+        $right = Start-TestInstance (@{
+            Peer = "127.0.0.1:$hubPort"; Port = $rightPort; Direction = 'Send'; Streams = 2; MaxStreams = 2; MaxPerPeer = 2
+        } + $common) -TrackStreams
+
+        $full = Wait-TestStreamSample $hub '^(2/0/0 1/0/0|1/0/0 2/0/0)$'
+        if ($full.StartsWith('2/')) {
+            $left.Shell.Stop()
+            [void](Wait-TestStreamSample $hub '^0/0/0 2/0/0$')
+        } else {
+            $right.Shell.Stop()
+            [void](Wait-TestStreamSample $hub '^2/0/0 0/0/0$')
+        }
+        Assert-TestStreamLimits $hub 3 2
+        Assert-TestStreamLimits $left 2 2
+        Assert-TestStreamLimits $right 2 2
+    }
+
+    It 'steers both directions over real control channels with a per-flow loopback cap' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $common = @{ Duration = 84; MaxStreams = 8; MaxPerPeer = 8; CsvInterval = 1; CsvFile = 'bwtest-1s.csv'; NoPlot = $true }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $a = Start-TestInstance (@{ Peer = "127.0.0.1:$portB"; Port = $portA; OutputPath = (Join-Path $TestDrive steer-a) } + $common) -FlowBitsPerSecond 1200000
+        $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB; OutputPath = (Join-Path $TestDrive steer-b) } + $common) -FlowBitsPerSecond 1200000
+        foreach ($entry in @(@{ Instance = $a; Name = 'steer-a' }, @{ Instance = $b; Name = 'steer-b' })) {
+            $result = (Wait-TestInstance $entry.Instance 105)[0]
+            $result.Seconds | Should -BeGreaterThan 79
+            $result.Seconds | Should -BeLessOrEqual 85
+            $result.OutAvgBps | Should -BeGreaterThan 2.6e6
+            $result.OutAvgBps | Should -BeLessThan 10e6
+            $result.InLayer | Should -Match 'TCP.*UDP'
+            @($entry.Instance.Metrics.Keys) | Should -Be @('Payload')
+            $csv = Join-Path $TestDrive "$($entry.Name)/bwtest-1s.csv"
+            $rows = @(Import-Csv -LiteralPath $csv | Where-Object Peer -ne 'Total')
+            @($rows | Where-Object Streams -eq 2).Count | Should -BeGreaterThan 0
+            $last = @($rows | Where-Object { [double]$_.OutBpsAvg -gt 0 } | Select-Object -Last 5)
+            @($last | Where-Object { $_.StreamState -eq 'steady' -and [int]$_.Streams -ge 3 }).Count |
+                Should -BeGreaterOrEqual 4
+        }
+        $clock.Elapsed.TotalSeconds | Should -BeLessThan 105
+    }
+
+    It 'measures a full short window through a receive-only peer with a longer local duration' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $a = Start-TestInstance @{
+            Peer = "127.0.0.1:$portB"; Port = $portA; Duration = 10; MaxStreams = 2; Direction = 'Send'; NoPlot = $true
+        } -FlowBitsPerSecond 1200000
+        $b = Start-TestInstance @{
+            Peer = "127.0.0.1:$portA"; Port = $portB; Duration = 36; Direction = 'Receive'; NoPlot = $true
+        } -FlowBitsPerSecond 1200000
+        $result = (Wait-TestInstance $a 43)[0]
+        $clock.Elapsed.TotalSeconds | Should -BeLessThan 43
+        $result.Seconds | Should -BeGreaterOrEqual 9.5
+        $result.Seconds | Should -BeLessOrEqual 10.5
+        $result.OutAvgBps | Should -BeGreaterThan 2.0e6
+        $result.InPackets | Should -Be 0
+        @($a.Warnings | Where-Object { $_ -like '*Failed to stabilize*' }).Count | Should -Be 0
+        @($a.Metrics.Keys) | Should -Be @('Payload')
+        $receiver = (Wait-TestInstance $b 13)[0]
+        $receiver.InAvgBps | Should -BeGreaterThan 2e6
+        $receiver.OutAvgBps | Should -BeLessThan 100000
+        $clock.Elapsed.TotalSeconds | Should -BeLessThan 43
+    }
+
+    It 'reports only connected time with a <Mode> peer that reaches its explicit duration' -TestCases @(
+        @{ Mode = 'receive-only'; Settings = @{ Direction = 'Receive' } }
+        @{ Mode = 'fixed-stream'; Settings = @{ Streams = 1 } }
+        @{ Mode = 'paced'; Settings = @{ Bandwidth = '800k'; Streams = 1 } }
+    ) {
+        param ($Mode, $Settings)
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $a = Start-TestInstance @{
+            Peer = "127.0.0.1:$portB"; Port = $portA; Duration = 10; MaxStreams = 5; NoPlot = $true
+        } -FlowBitsPerSecond 1200000
+        $b = Start-TestInstance (@{
+            Peer = "127.0.0.1:$portA"; Port = $portB; Duration = 4; NoPlot = $true
+        } + $Settings) -FlowBitsPerSecond 1200000
+        $receiver = (Wait-TestInstance $b 9)[0]
+        $clock.Elapsed.TotalSeconds | Should -BeLessThan 9
+        $receiver.Seconds | Should -BeLessOrEqual 4.3
+        $result = (Wait-TestInstance $a 37)[0]
+        $clock.Elapsed.TotalSeconds | Should -BeLessThan 43
+        $result.Seconds | Should -BeGreaterThan 1.5
+        $result.Seconds | Should -BeLessOrEqual 4.5
+        $result.OutAvgBps | Should -BeGreaterThan 2e6
+        @($a.Warnings | Where-Object { $_ -like '*Failed to stabilize*' }).Count | Should -Be 1
+    }
+
+    It 'flushes the final partial bucket on orderly headless stop and emits no summary' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $folder = Join-Path $TestDrive orderly-stop
+        $a = Start-TestInstance @{
+            Peer = "127.0.0.1:$portB"; Port = $portA; PacketRate = 50; OutputPath = $folder
+            CsvInterval = 1; CheckpointSeconds = 2; PlotFile = 'bwtest-1s.svg'; CsvFile = 'bwtest-1s.csv'
+        }
+        $b = Start-TestInstance @{ Peer = "127.0.0.1:$portA"; Port = $portB; PacketRate = 50; NoPlot = $true }
+        $plot = Join-Path $folder 'bwtest-1s.svg'
+        $before = Wait-TestCheckpoint $plot
+        Start-Sleep -Milliseconds 500
+        $csv = Join-Path $folder 'bwtest-1s.csv'
+        $beforeCsv = @(Import-Csv -LiteralPath $csv).Count
+        $a.Shell.Stop()
+        try {
+            [void]$a.Shell.EndInvoke($a.Handle)
+            throw 'The stopped fixture unexpectedly completed.'
+        } catch [Management.Automation.MethodInvocationException] {
+            $_.Exception.InnerException | Should -BeOfType ([Management.Automation.PipelineStoppedException])
+        }
+        $a.Output.Count | Should -Be 0
+        $finalRows = Open-TestPlot $plot
+        $finalRows | Should -BeGreaterThan $before.Count
+        $finalRows | Should -BeGreaterThan $beforeCsv
+        @(Import-Csv -LiteralPath $csv).Count | Should -Be $finalRows
+    }
+
+    It 'preserves the last checkpoint after an abrupt process kill and resumes the same series' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $folder = Join-Path $TestDrive abrupt-stop
+        $b = Start-TestInstance @{ Peer = "127.0.0.1:$portA"; Port = $portB; PacketRate = 50; NoPlot = $true }
+        $startInfo = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+        $startInfo.UseShellExecute = $false
+        $startInfo.RedirectStandardError = $true
+        $startInfo.RedirectStandardOutput = $true
+        $fixture = Join-Path $PSScriptRoot 'Invoke-BandwidthFixturePeer.ps1'
+        foreach ($argument in '-NoProfile', '-File', $fixture, $modulePath, $folder, "$portA", "$portB") {
+            $startInfo.ArgumentList.Add($argument)
+        }
+        $child = [Diagnostics.Process]::Start($startInfo)
+        $plot = Join-Path $folder 'bwtest-1s.svg'
+        try {
+            $checkpoint = Wait-TestCheckpoint $plot -Process $child
+        } finally {
+            if (-not $child.HasExited) { $child.Kill() }
+            if (-not $child.WaitForExit(5000)) { throw 'The fixture process did not exit after kill.' }
+            $child.Dispose()
+        }
+        Open-TestPlot $plot | Should -BeGreaterOrEqual $checkpoint.Count
+        $csv = Join-Path $folder 'bwtest-1s.csv'
+        $savedCsv = [IO.File]::ReadAllText($csv)
+        Start-Sleep -Seconds 2
+        $resumed = Start-TestInstance @{
+            Peer = "127.0.0.1:$portB"; Port = $portA; PacketRate = 50; OutputPath = $folder
+            PlotFile = $plot; CsvFile = $csv; CsvInterval = 1; Duration = 3
+        }
+        $result = (Wait-TestInstance $resumed)[0]
+        $result.InPackets | Should -BeGreaterThan 50
+        $final = Wait-TestCheckpoint $plot ($checkpoint.Count + 2)
+        $final[0..($checkpoint.Count - 1)] | Should -Be $checkpoint
+        $svg = [IO.File]::ReadAllText($plot)
+        ([xml]$svg).SelectNodes("//*[local-name()='g' and @data-panel='Rate']").Count | Should -Be 1
+        $ratePanel = ([xml]$svg).SelectNodes("//*[local-name()='g' and @data-panel='Rate']//*[local-name()='polyline']")
+        $ratePanel.Count | Should -Be 4
+        $continuedCsv = [IO.File]::ReadAllText($csv)
+        $continuedCsv.StartsWith($savedCsv, [StringComparison]::Ordinal) | Should -BeTrue
+        $continuedCsv.Length | Should -BeGreaterThan $savedCsv.Length
+        @(Get-Content -LiteralPath $csv | Where-Object { $_ -like 'Time,*' }).Count | Should -Be 1
+        @(Import-Csv -LiteralPath $csv | Where-Object Peer -ne "127.0.0.1:$portB").Count | Should -Be 0
+    }
+
+    It 'plots receiver goodput independently for paced TCP and header-only UDP directions' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $a = Start-TestInstance @{
+            Peer = "127.0.0.1:$portB"; Port = $portA; PacketRate = 100; PacketSize = 52
+            Duration = 4; Goodput = $true; OutputPath = $TestDrive; PlotFile = 'mixed-goodput-1s.svg'
+        }
+        $b = Start-TestInstance @{
+            Peer = "127.0.0.1:$portA"; Port = $portB; Bandwidth = '100k'; Streams = 1
+            ProbeRate = 1000; Duration = 4; NoPlot = $true
+        }
+        $null = Wait-TestInstance $a
+        $null = Wait-TestInstance $b
+        $path = Join-Path $TestDrive 'mixed-goodput-1s.svg'
+        $svg = Get-Content -LiteralPath $path -Raw
+        $svg | Should -Match 'data-panel="Goodput"'
+        InModuleScope Network-Tools -Parameters @{ path = $path } {
+            $store = New-BandwidthTestPlotStore 1 $path
+            Import-BandwidthTestPlot $store
+            $series = @($store.Series.Values)[0]
+            $series.HasData(18) | Should -BeTrue
+            $series.HasData(21) | Should -BeTrue
+            $inbound = for ($i = 0; $i -lt $series.Count; $i++) {
+                $rate = $series.Value($i, 18)
+                if (-not [double]::IsNaN($rate)) { $rate }
+                $rate = $series.Value($i, 21)
+                if (-not [double]::IsNaN($rate)) { $rate | Should -Be 0 }
+            }
+            ($inbound | Measure-Object -Maximum).Maximum | Should -BeGreaterThan 50000
+        }
+    }
+
+    It 'measures sub-millisecond-scale RTT and both jitter directions at five packets per second' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $common = @{ PacketRate = 5; PacketSize = 52; Duration = 4; NoPlot = $true }
+        $a = Start-TestInstance (@{ Peer = "127.0.0.1:$portB"; Port = $portA } + $common)
+        $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB } + $common)
+        foreach ($instance in $a, $b) {
+            $row = (Wait-TestInstance $instance)[0]
+            $row.RttMsAvg | Should -Not -BeNullOrEmpty
+            $row.RttMsAvg | Should -BeLessThan 5
+            $row.RttMsMin | Should -BeLessOrEqual $row.RttMsAvg
+            $row.RttMsMax | Should -BeGreaterOrEqual $row.RttMsAvg
+            $row.InJitterMs | Should -Not -BeNullOrEmpty
+            $row.OutJitterMs | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    It 'leaves a gap in all timing traces between two sessions on the same port' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $path = Join-Path $TestDrive 'timing.svg'
+        $recorder = Start-TestInstance @{ LocalAddress = '127.0.0.1'; Peer = "127.0.0.1:$portB"; Port = $portA
+            PacketRate = 50; Duration = 16; PlotInterval = 0.5; PlotFile = $path }
+        $short = @{ LocalAddress = '127.0.0.1'; Peer = "127.0.0.1:$portA"; Port = $portB; PacketRate = 50; Duration = 4; NoPlot = $true }
+        [void](Wait-TestInstance (Start-TestInstance $short))
+        $stopped = [datetimeoffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0
+        Start-Sleep -Milliseconds 1600
+        [void](Wait-TestInstance (Start-TestInstance $short))
+        [void](Wait-TestInstance $recorder)
+        $svg = [xml](Get-Content -LiteralPath $path -Raw)
+        $data = $svg.SelectSingleNode('//*[@id="bwtest-data"]').InnerText.Trim() -split '\r?\n' | Select-Object -Skip 1 | ConvertFrom-Csv
+        $gap = @($data | Where-Object { [double]$_.time -ge $stopped -and [double]$_.time + 0.5 -le $stopped + 1.6 })
+        $gap.Count | Should -BeGreaterThan 0
+        foreach ($row in $gap) {
+            $row.InJitterMs | Should -BeNullOrEmpty
+            $row.OutJitterMs | Should -BeNullOrEmpty
+            $row.RttMsAvg | Should -BeNullOrEmpty
+        }
+        foreach ($stroke in 'var(--rtt)', 'var(--in-jitter)', 'var(--out-jitter)') {
+            $svg.SelectNodes("//*[@data-panel='Timing']/*[local-name()='polyline' and @stroke='$stroke']").Count | Should -BeGreaterOrEqual 2
+        }
+    }
+
+    It 'reports all packets lost when UDP is dropped and TCP control stays up' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $common = @{ PacketRate = 100; Duration = 3; NoPlot = $true }
+        $discard = [System.Net.Sockets.UdpClient]::new($portB)
+        try {
+            $a = Start-TestInstance (@{ Peer = "127.0.0.1:$portB"; Port = $portA } + $common)
+            $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB; Direction = 'Receive' } + $common) -DropUdp
+            $sender = (Wait-TestInstance $a)[0]
+            $receiver = (Wait-TestInstance $b)[0]
+            $sender.OutLossPct | Should -Be 100
+            $receiver.InLossPct | Should -Be 100
+            $receiver.InPackets | Should -BeGreaterThan 100
+            $receiver.InLost | Should -Be $receiver.InPackets
+            $receiver.RttMsAvg | Should -BeNullOrEmpty
+        } finally {
+            $discard.Dispose()
+        }
+    }
+
+    It 'reports jitter and loss with a receive-only peer and leaves RTT empty' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $common = @{ PacketRate = 50; Duration = 3; NoPlot = $true }
+        $a = Start-TestInstance (@{ Peer = "127.0.0.1:$portB"; Port = $portA } + $common)
+        $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB; Direction = 'Receive' } + $common)
+        $sender = (Wait-TestInstance $a)[0]
+        $receiver = (Wait-TestInstance $b)[0]
+        $sender.OutLossPct | Should -Be 0
+        $sender.OutJitterMs | Should -Not -BeNullOrEmpty
+        $sender.RttMsAvg | Should -BeNullOrEmpty
+        $receiver.InLossPct | Should -Be 0
+        $receiver.InJitterMs | Should -Not -BeNullOrEmpty
+        $receiver.RttMsAvg | Should -BeNullOrEmpty
+    }
+
+    It 'keeps test traffic one-way when a send-only peer meets a default peer' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $common = @{ Bandwidth = '2M'; ProbeRate = 100; Duration = 3; NoPlot = $true }
+        $a = Start-TestInstance (@{ Peer = "127.0.0.1:$portB"; Port = $portA; Direction = 'Send' } + $common)
+        $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB } + $common)
+        $sender = (Wait-TestInstance $a)[0]
+        $receiver = (Wait-TestInstance $b)[0]
+        $sender.InAvgBps | Should -BeGreaterThan 0
+        $sender.InPackets | Should -Be 0
+        $sender.OutAvgBps | Should -BeGreaterThan 1e6
+        $sender.OutLossPct | Should -Be 0
+        $receiver.InAvgBps | Should -BeGreaterThan 1e6
+        $receiver.OutAvgBps | Should -BeGreaterThan 0
+        $receiver.OutAvgBps | Should -BeLessThan $receiver.InAvgBps
+    }
+
+    It 'measures UDP throughput and loss both ways at a fixed packet rate' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $common = @{ PacketRate = 200; PacketSize = 200; Duration = 4; NoPlot = $true }
+        $a = Start-TestInstance (@{ Peer = "127.0.0.1:$portB"; Port = $portA } + $common)
+        $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB } + $common)
+        $resultA = Wait-TestInstance $a
+        $resultB = Wait-TestInstance $b
+
+        foreach ($result in $resultA, $resultB) {
+            $result.Count | Should -Be 1
+            $result[0].InLayer | Should -Not -BeNullOrEmpty
+            $result[0].OutLayer | Should -Not -BeNullOrEmpty
+            $result[0].InPackets | Should -BeGreaterThan 400
+            $result[0].InLost | Should -Be 0
+            $result[0].OutLossPct | Should -Be 0
+
+            $result[0].InAvgBps | Should -BeGreaterThan 250000
+            $result[0].InAvgBps | Should -BeLessThan 400000
+        }
+        $resultA[0].Peer | Should -Be "127.0.0.1:$portB"
+    }
+
+    It 'treats equivalent endpoint spellings as one peer and one UDP sequence space' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $common = @{ PacketRate = 60; Duration = 3; NoPlot = $true }
+        $a = Start-TestInstance (@{ Peer = @("127.0.0.1:$portB", "[::ffff:127.0.0.1]:$portB"); Port = $portA } + $common)
+        $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB } + $common)
+        $sender = Wait-TestInstance $a
+        $receiver = Wait-TestInstance $b
+        $sender.Count | Should -Be 1
+        $sender[0].InPackets | Should -BeGreaterThan 60
+        $receiver[0].InLost | Should -Be 0
+    }
+
+    It 'paces TCP to -Bandwidth, probes loss alongside, and writes plots and CSV' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $folderA = Join-Path $TestDrive 'a'
+        $folderB = Join-Path $TestDrive 'b'
+        $common = @{ Bandwidth = '4M'; ProbeRate = 200; Duration = 5; PlotInterval = 1, 2; CsvInterval = 1 }
+        $a = Start-TestInstance (@{ Peer = "127.0.0.1:$portB"; Port = $portA; OutputPath = $folderA } + $common)
+        $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB; OutputPath = $folderB } + $common)
+        $resultA = Wait-TestInstance $a
+        [void](Wait-TestInstance $b)
+
+        $resultA[0].InAvgBps | Should -BeGreaterThan 2.5e6
+        $resultA[0].InAvgBps | Should -BeLessThan 5e6
+        $resultA[0].OutAvgBps | Should -BeLessThan 5e6
+        $resultA[0].InPackets | Should -BeGreaterThan 500
+        $resultA[0].InLost | Should -Be 0
+
+        $csv = Get-ChildItem -LiteralPath $folderA -Filter '*.csv'
+        $csv.Name | Should -Match '^bwtest-\d{8}T\d{6}\.\d{3}Z-1s\.csv$'
+        $recording = $csv.FullName -replace '-1s\.csv$'
+        "$recording-2s.svg" | Should -Exist
+        $svg = Get-Content -LiteralPath "$recording-1s.svg" -Raw
+        $svg | Should -Match '<polyline'
+        $svg | Should -Match "127\.0\.0\.1:$portB"
+        $svg | Should -Match 'bwtest-plot v4'
+        $svg | Should -Match 'Outbound TCP streams'
+        $svg | Should -Match ', RTT and jitter'
+        $svg | Should -Match 'Inbound jitter \(right\)'
+        $svg | Should -Match 'Outbound jitter \(right\)'
+        $rows = @(Import-Csv -LiteralPath $csv.FullName)
+        $rows.Count | Should -BeGreaterThan 2
+        @($rows | Where-Object StreamState -CEQ 'steady').Count | Should -BeGreaterThan 0
+        ($rows | Where-Object { [double]$_.InBpsAvg -gt 2e6 }).Count | Should -BeGreaterThan 0
+        ($rows | Where-Object { $_.RttMsAvg -and $_.InJitterMs -and $_.OutJitterMs }).Count | Should -BeGreaterThan 0
+    }
+
+    It 'creates separate SVG and CSV recordings on the next run' {
+        $folder = Join-Path $TestDrive 'extend'
+        foreach ($run in 1, 2) {
+            $portA = Get-FreeTestPort
+            $portB = Get-FreeTestPort
+            $common = @{ PacketRate = 50; PacketSize = 100; Duration = 2.5; CsvInterval = 1 }
+            $a = Start-TestInstance (@{ Peer = "127.0.0.1:$portB"; Port = $portA; OutputPath = $folder; OutputPrefix = 'shared' } + $common)
+            $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB; OutputPath = (Join-Path $folder 'other') } + $common)
+            [void](Wait-TestInstance $a)
+            [void](Wait-TestInstance $b)
+            $plots = @(Get-ChildItem -LiteralPath $folder -Filter '*.svg' | Sort-Object Name)
+            @(Get-ChildItem -LiteralPath $folder -Filter '*.lock').Count | Should -Be 0
+            $plots.Count | Should -Be $run
+            $plots[-1].Name | Should -Match '^shared-\d{8}T\d{6}\.\d{3}Z-1s\.svg$'
+            $csv = [IO.Path]::ChangeExtension($plots[-1].FullName, 'csv')
+            if ($run -eq 1) {
+                $firstCsvPath = $csv
+                $firstPlot = [IO.File]::ReadAllText($plots[0].FullName)
+                $firstCsv = [IO.File]::ReadAllText($firstCsvPath)
+            }
+        }
+        [IO.File]::ReadAllText($firstCsvPath) | Should -BeExactly $firstCsv
+        @(Import-Csv -LiteralPath $csv).Count | Should -BeGreaterThan 0
+        @(Get-Content -LiteralPath $csv | Where-Object { $_ -like 'Time,*' }).Count | Should -Be 1
+        [IO.File]::ReadAllText($plots[0].FullName) | Should -BeExactly $firstPlot
+        $svg = [xml][IO.File]::ReadAllText($plots[1].FullName)
+        $svg.SelectNodes("//*[local-name()='g' and @data-panel='Rate']").Count | Should -Be 1
+    }
+
+    It 'delivers traffic over secondary addresses and records a peer named Total' {
+        $port = Get-FreeTestPort
+        $common = @{ PacketRate = 50; Port = $port; Duration = 7 }
+        $folder = Join-Path $TestDrive 'dns'
+        $b = Start-TestInstance ($common + @{
+            Peer = 'Total'; LocalAddress = '127.0.0.2'; CsvInterval = 1; OutputPath = $folder
+        }) -ResolvedAddresses @{ Total = '127.0.0.4','127.0.0.1' } -InboundControlOnly
+        $a = Start-TestInstance ($common + @{
+            Peer = 'other'; LocalAddress = '127.0.0.1'; NoPlot = $true
+        }) -ResolvedAddresses @{ other = '127.0.0.3','127.0.0.2' }
+        $sender = Wait-TestInstance $a
+        $receiver = Wait-TestInstance $b
+        $receiver.Count | Should -Be 1
+        $receiver[0].Peer | Should -Be "Total:$port"
+        $receiver[0].InPackets | Should -BeGreaterThan 10
+        $sender[0].InPackets | Should -BeGreaterThan 10
+        $csv = Get-ChildItem -LiteralPath $folder -Filter '*.csv'
+        @(Import-Csv $csv.FullName | Select-Object -ExpandProperty Peer -Unique) | Should -Be @("Total:$port")
+        $svg = Get-ChildItem -LiteralPath $folder -Filter '*.svg'
+        [IO.File]::ReadAllText($svg.FullName) | Should -Match "Total:$port"
+    }
+
+    It 'delivers traffic to both peers when they share an unreachable first DNS address' {
+        $common = @{ PacketRate = 50; Port = Get-FreeTestPort; Duration = 8; NoPlot = $true }
+        $leaves = foreach ($address in '127.0.0.2','127.0.0.3') {
+            Start-TestInstance ($common + @{ Peer = 'hub'; LocalAddress = $address }) -ResolvedAddresses @{
+                hub = '127.0.0.1'
+            } -InboundControlOnly
+        }
+        $hub = Start-TestInstance ($common + @{ Peer = 'alpha','beta'; LocalAddress = '127.0.0.1' }) -ResolvedAddresses @{
+            alpha = '127.0.0.4','127.0.0.2'
+            beta  = '127.0.0.4','127.0.0.3'
+        }
+        $received = @((Wait-TestInstance $hub) | Where-Object Peer -ne 'Total')
+        @($received.Peer | Sort-Object) | Should -Be @('alpha', 'beta')
+        foreach ($peer in $received) { $peer.InPackets | Should -BeGreaterThan 10 }
+        foreach ($leaf in $leaves) { (Wait-TestInstance $leaf)[0].InPackets | Should -BeGreaterThan 10 }
+    }
+
+    It 'dials overlapping DNS answers independently in <Order> order' -ForEach @(
+        @{ Order = 'alpha,beta'; SharedOnly = $false }
+        @{ Order = 'beta,alpha'; SharedOnly = $false }
+        @{ Order = 'example.com,www.example.com'; SharedOnly = $true }
+    ) {
+        $port = Get-FreeTestPort
+        $listeners = @{}
+        $sockets = [Collections.Generic.List[Net.Sockets.Socket]]::new()
+        $accept = {
+            param ($octet)
+            $pending = $listeners[$octet].AcceptSocketAsync()
+            $pending.Wait(5000) | Should -BeTrue -Because "both DNS lists must be dialed independently, including 127.0.0.$octet"
+            $sockets.Add($pending.Result)
+            $pending.Result
+        }
+        try {
+            foreach ($octet in 2,3,4) {
+                $listener = [Net.Sockets.TcpListener]::new([ipaddress]"127.0.0.$octet", $port)
+                $listeners[$octet] = $listener
+                $listener.Start()
+            }
+            $answers = @{
+                alpha = '127.0.0.4','127.0.0.2','127.0.0.3'
+                beta  = '127.0.0.4','127.0.0.3'
+            }
+            if ($SharedOnly) {
+                $answers = @{ 'example.com' = '127.0.0.4'; 'www.example.com' = '127.0.0.4' }
+            }
+            $null = Start-TestInstance @{
+                Peer = $Order; Port = $port; LocalAddress = '127.0.0.1'; NoPlot = $true; PacketRate = 50
+            } -ResolvedAddresses $answers
+            $first = & $accept 4
+            $second = & $accept 4
+            $first.Dispose()
+            $second.Dispose()
+            if (!$SharedOnly) {
+                (& $accept 2).Dispose()
+                $null = & $accept 3
+                $null = & $accept 3
+            }
+        } finally {
+            foreach ($listener in $listeners.Values) { $listener.Stop() }
+            foreach ($socket in $sockets) { $socket.Dispose() }
+        }
+    }
+
+    It 'reports a duplicate remote instance once and measures only the established peer' {
+        $common = @{ Port = Get-FreeTestPort; Duration = 6; PacketRate = 100; NoPlot = $true }
+        $server = Start-TestInstance ($common + @{ Peer = '127.0.0.1'; LocalAddress = '127.0.0.2' })
+        $client = Start-TestInstance ($common + @{
+            Peer = 'example.com','www.example.com'; LocalAddress = '127.0.0.1'; ErrorAction = 'Continue'
+        }) -ResolvedAddresses @{ 'example.com' = '127.0.0.2'; 'www.example.com' = '127.0.0.2' }
+        $result = Wait-TestInstance $client -AllowErrors
+        $remote = Wait-TestInstance $server
+        $client.Errors.Count | Should -Be 1
+        $client.Errors[0].FullyQualifiedErrorId | Should -Match '^DuplicateBandwidthTestPeer'
+        $client.Errors[0].ToString() | Should -Match "'example\.com'"
+        $client.Errors[0].ToString() | Should -Match "'www\.example\.com'"
+        $measured = @($result | Where-Object Peer -ne Total)
+        $measured.Count | Should -Be 1
+        $measured[0].InPackets | Should -BeGreaterThan 100
+        $remote[0].InPackets | Should -BeGreaterThan 100
+        ($result | Where-Object Peer -eq Total).InPackets | Should -Be $measured[0].InPackets
+    }
+
+    It 'tests several peers at once and adds a total' {
+        $ports = 1..3 | ForEach-Object { Get-FreeTestPort }
+        $instances = for ($i = 0; $i -lt 3; $i++) {
+            $others = @($ports | Where-Object { $_ -ne $ports[$i] } | ForEach-Object { "127.0.0.1:$_" })
+            Start-TestInstance @{ Peer = $others; Port = $ports[$i]; PacketRate = 100; PacketSize = 100; Duration = 4; NoPlot = $true }
+        }
+        $results = @($instances | ForEach-Object { , (Wait-TestInstance $_) })
+        foreach ($result in $results) {
+            $result.Count | Should -Be 3
+            $total = $result | Where-Object Peer -eq 'Total'
+            $total | Should -Not -BeNullOrEmpty
+            $peerRows = @($result | Where-Object Peer -ne 'Total')
+            $total.InPackets | Should -Be (($peerRows | Measure-Object InPackets -Sum).Sum)
+            $total.InLost | Should -Be 0
+        }
+    }
+
+    It 'measures loss and plots inbound payload goodput for a multicast sender and total' {
+        $port = Get-FreeTestPort
+
+        $common = @{ Multicast = "239.255.77.77:$port"; PacketRate = 100; PacketSize = 100; Duration = 4; MulticastTtl = 0 }
+        $a = Start-TestInstance ($common + @{ Goodput = $true; OutputPath = $TestDrive; PlotFile = 'multicast-goodput-1s.svg' })
+        $b = Start-TestInstance ($common + @{ NoPlot = $true })
+        $resultA = Wait-TestInstance $a
+        $resultB = Wait-TestInstance $b
+        foreach ($result in $resultA, $resultB) {
+            $sender = @($result | Where-Object Peer -ne 'Total')
+            $sender.Count | Should -Be 1 -Because 'each instance should receive multicast traffic from the other sender'
+            $sender[0].InPackets | Should -BeGreaterThan 200
+            $sender[0].InLost | Should -Be 0
+            $sender[0].InJitterMs | Should -Not -BeNullOrEmpty
+            $sender[0].OutJitterMs | Should -BeNullOrEmpty
+            $sender[0].RttMsAvg | Should -BeNullOrEmpty
+        }
+        $path = Join-Path $TestDrive 'multicast-goodput-1s.svg'
+        InModuleScope Network-Tools -Parameters @{ path = $path } {
+            $store = New-BandwidthTestPlotStore 1 $path
+            Import-BandwidthTestPlot $store
+            $store.Series.Count | Should -Be 2
+            foreach ($series in $store.Series.Values) {
+                $series.HasData(18) | Should -BeTrue
+                $series.HasData(21) | Should -BeFalse
+            }
+        }
+    }
+}
+
+Describe 'Bandwidth link acceptance checker' {
+    It 'checks simultaneous stream counts and receiver gains on a slow runner (<Case>, <Fault>)' -ForEach @(
+        @{ Case = 'per-flow'; Fault = 'none' }
+        @{ Case = 'per-flow'; Fault = 'no receiver gain' }
+        @{ Case = 'reverse-demand'; Fault = 'none' }
+        @{ Case = 'reverse-demand'; Fault = 'counts never reversed' }
+    ) {
+        $checker = Join-Path $PSScriptRoot 'Check-BandwidthLink.ps1'
+        $work = Join-Path $TestDrive "$Case-$Fault"
+        foreach ($side in 'a','b') {
+            $folder = [IO.Directory]::CreateDirectory((Join-Path $work $side)).FullName
+            $rows = foreach ($t in 0..79) {
+                if ($Case -eq 'per-flow') {
+                    $streams = if ($t -lt 20) { 2 } else { 4 }
+                    $outRate = $streams * 1e6
+                    $inRate = if ($Fault -eq 'no receiver gain') { 2e6 } else { $outRate }
+                } else {
+                    $fast = ($side -eq 'a') -eq ($t -lt 40)
+                    $streams = if ($fast) { 3 } else { 2 }
+                    $outRate = if ($fast) { 3e6 } else { 1e6 }
+                    $inRate = if ($fast) { 1e6 } else { 3e6 }
+                    if ($Fault -eq 'counts never reversed') { $streams = if ($side -eq 'a') { 3 } else { 2 } }
+                }
+                [pscustomobject]@{ Peer = 'peer'; Time = [DateTimeOffset]::FromUnixTimeSeconds($t).ToString('o')
+                    Streams = $streams; StreamState = 'steady'; InLayer = 'Link'; InBpsAvg = $inRate; OutBpsAvg = $outRate }
+            }
+            $rows | Export-Csv -LiteralPath (Join-Path $folder test.csv)
+            Set-Content -LiteralPath (Join-Path $folder summary.json) -Value '[{"InLayer":"Link"}]'
+            Set-Content -LiteralPath (Join-Path $folder test.svg) -Value '<svg/>'
+            Set-Content -LiteralPath (Join-Path $folder metrics) -Value 'Link/1'
+        }
+        Set-Content -LiteralPath (Join-Path $work switched) -Value 40
+        if ($Fault -eq 'no receiver gain') { { & $checker $Case $work } | Should -Throw '*without a sustained receiver gain*' }
+        elseif ($Fault -eq 'counts never reversed') { { & $checker $Case $work } | Should -Throw '*after reversal: 0/*' }
+        else { { & $checker $Case $work } | Should -Not -Throw }
+    }
+
+    It 'requires sustained delivery in the final chronological window (<Label>)' -ForEach @(
+        @{ Label = 'sustained'; TailCount = 2; Stalled = $false }
+        @{ Label = 'active but stalled'; TailCount = 2; Stalled = $true }
+        @{ Label = 'zero streams'; TailCount = 0; Stalled = $true }
+        @{ Label = 'missing count'; TailCount = ''; Stalled = $true }
+    ) {
+        $checker = Join-Path $PSScriptRoot 'Check-BandwidthLink.ps1'
+        $good = [pscustomobject]@{ Peer = 'peer'; Streams = 2; StreamState = 'steady'; OutBpsAvg = 48e6 }
+        $stall = [pscustomobject]@{ Peer = 'peer'; Streams = $TailCount; StreamState = 'adapting'; OutBpsAvg = 0 }
+        $rows = if ($Stalled) { @($good) * 20 + @($stall) * 60 } else { @($good) * 40 }
+        foreach ($side in 'a','b') {
+            $folder = Join-Path $TestDrive "$Label/$side"
+            $null = [IO.Directory]::CreateDirectory($folder)
+            $rows | Export-Csv -LiteralPath (Join-Path $folder test.csv)
+            Set-Content -LiteralPath (Join-Path $folder summary.json) -Value '[{"InLayer":"Link"}]'
+            Set-Content -LiteralPath (Join-Path $folder test.svg) -Value '<svg/>'
+        }
+        $work = Join-Path $TestDrive $Label
+        if ($Stalled) { { & $checker aggregate $work } | Should -Throw '*0/20 final samples*' }
+        else { { & $checker aggregate $work } | Should -Not -Throw }
+    }
+}
+
+
+Describe 'Bandwidth matrix profiles' {
+    It 'defaults to the lossy 64 kbit/s case from the development matrix' {
+        $scriptPath = Join-Path $PSScriptRoot 'bandwidth/Get-BandwidthMatrix.ps1'
+        $ci = @(& $scriptPath)
+        $full = @(& $scriptPath -Profile Development)
+        $ci.Count | Should -Be 1
+        $ci[0].Name | Should -Be 'dirty-64k'
+        $ci[0].RateBps | Should -Be 64000
+        $ci[0].LossPercent | Should -Be 1
+        $ci[0].AddedRttMs | Should -Be 100
+        $full.Count | Should -Be 120
+        ($full.RateBps | Measure-Object -Minimum).Minimum | Should -Be 64000
+        @(& $scriptPath -Profile Development -Include10Gigabit).Count | Should -Be 140
+        foreach ($case in $ci) {
+            $match = @($full | Where-Object Name -eq $case.Name)
+            $match.Count | Should -Be 1
+            $match[0].RateBps | Should -Be $case.RateBps
+            $match[0].LossPercent | Should -Be $case.LossPercent
+            $match[0].AddedRttMs | Should -Be $case.AddedRttMs
+            $match[0].DurationSeconds | Should -Be 600
+        }
+    }
+
+    It 'checks live measurement integrity (<Fault>)' -ForEach @(
+        @{ Fault = 'below fixed reference'; Rx = 185e6; Payload = 175e6; Flows = 2; Mode = 'steady' }
+        @{ Fault = 'control traffic only'; Rx = 925e6; Payload = 0; Flows = 32; Mode = 'steady' }
+        @{ Fault = 'excess streams'; Rx = 925e6; Payload = 880e6; Flows = 129; Mode = 'steady' }
+        @{ Fault = 'inactive sender'; Rx = 925e6; Payload = 880e6; Flows = 0; Mode = 'adapting' }
+        @{ Fault = 'stalled final block'; Rx = 925e6; Payload = 880e6; Flows = 4; Mode = 'steady' }
+        @{ Fault = 'nonfinite rate'; Rx = [double]::NaN; Payload = 880e6; Flows = 4; Mode = 'steady' }
+        @{ Fault = 'missing SVG second'; Rx = 925e6; Payload = 880e6; Flows = 4; Mode = 'steady' }
+        @{ Fault = 'duplicate SVG second'; Rx = 925e6; Payload = 880e6; Flows = 4; Mode = 'steady' }
+        @{ Fault = 'wrong SVG peer'; Rx = 925e6; Payload = 880e6; Flows = 4; Mode = 'steady' }
+        @{ Fault = 'gap in both files'; Rx = 925e6; Payload = 880e6; Flows = 4; Mode = 'steady' }
+        @{ Fault = 'reordered stalled SVG block'; Rx = 925e6; Payload = 880e6; Flows = 4; Mode = 'steady' }
+        @{ Fault = '64k above configured rate'; Rx = 66000; Payload = 38000; Flows = 2; Mode = 'steady' }
+        @{ Fault = 'dirty link still adapting'; Rx = 925e6; Payload = 880e6; Flows = 32; Mode = 'adapting' }
+        @{ Fault = '64k clean link still adapting'; Rx = 64000; Payload = 38000; Flows = 2; Mode = 'adapting' }
+        @{ Fault = '64k inside tolerance'; Rx = 60000; Payload = 38000; Flows = 2; Mode = 'steady' }
+        @{ Fault = '64k unequal block durations'; Rx = 64000; Payload = 38000; Flows = 2; Mode = 'steady' }
+        @{ Fault = '64k below tolerance'; Rx = 58000; Payload = 38000; Flows = 2; Mode = 'steady' }
+        @{ Fault = 'none'; Rx = 925e6; Payload = 880e6; Flows = 32; Mode = 'steady' }
+    ) {
+        $folder = Join-Path $TestDrive $Fault
+        foreach ($side in 'a','b','reference/a','reference/b') {
+            $path = [IO.Directory]::CreateDirectory((Join-Path $folder $side)).FullName
+            $reference = $side -like 'reference/*'
+            $rate = if ($reference) { 925e6 } else { $Rx }
+            $goodput = if ($reference) { 880e6 } else { $Payload }
+            $row = [pscustomobject]@{ Peer = 'peer'; InBpsAvg = $rate; IntervalSeconds = 1; StreamState = $Mode; Streams = $Flows }
+            $rows = if ($Fault -eq '64k unequal block durations') {
+                foreach ($i in 0..29) {
+                    $sample = $row.PSObject.Copy()
+                    $sample.IntervalSeconds = if ($i -lt 10) { 0.85 } else { 1.075 }
+                    $sample.InBpsAvg = 64000 / $sample.IntervalSeconds
+                    $sample
+                }
+            } elseif ($Fault -eq 'stalled final block' -and !$reference) {
+                @($row) * 20
+                $stall = $row.PSObject.Copy()
+                $stall.InBpsAvg = 0
+                @($stall) * 10
+            } else { @($row) * 30 }
+            $start = [DateTimeOffset]'2026-12-01T09:00:00-08:00'
+            $seconds = @(0..30)
+            $csvSeconds = if ($Fault -eq 'gap in both files' -and !$reference) { $seconds -ne 15 } else { $seconds }
+            $csvRows = foreach ($i in $csvSeconds) {
+                $sample = $rows[[Math]::Max(0, $i - 1)].PSObject.Copy()
+                $sample | Add-Member Time $start.AddSeconds($i).ToString('yyyy-MM-ddTHH:mm:ss.fffzzz', [CultureInfo]::InvariantCulture)
+                $sample
+            }
+            $csvRows | Export-Csv -LiteralPath (Join-Path $path 'bwtest-1s.csv')
+            $svgSeconds = $csvSeconds
+            if (!$reference) {
+                switch ($Fault) {
+                    'missing SVG second' { $svgSeconds = $seconds -ne 15 }
+                    'duplicate SVG second' { $svgSeconds = @($seconds -ne 15) + 16 }
+                    'reordered stalled SVG block' { $svgSeconds = @($seconds.Where({ $_ % 2 -eq 0 })) + $seconds.Where({ $_ % 2 -eq 1 }) }
+                }
+            }
+            $samples = foreach ($i in $svgSeconds) {
+                $name = if ($Fault -eq 'wrong SVG peer' -and $i -eq 15 -and !$reference) { 'other' } else { 'peer' }
+                $payloadRate = if ($Fault -eq 'reordered stalled SVG block' -and $i -gt 20 -and !$reference) { 0 } else { $goodput }
+                "$name,$($start.AddSeconds($i).ToUnixTimeSeconds()),$payloadRate"
+            }
+            "<svg><metadata id='bwtest-data'><![CDATA[bwtest-plot v4 interval=1`nentity,time,InGoodputAvg`n$($samples -join "`n")]]></metadata></svg>" |
+                Set-Content -LiteralPath (Join-Path $path 'bwtest-1s.svg')
+        }
+        $cell = @{ Name = 'dirty-1g'; RateBps = 1000000000; LossPercent = 0.1; ReferenceStreams = 32 }
+        $checker = Join-Path $PSScriptRoot 'bandwidth/Check-BandwidthMatrixCase.ps1'
+        if ($Fault -like '64k*') { $cell = @{ Name = 'clean-64k'; RateBps = 64000; LossPercent = 0; ReferenceStreams = 0 } }
+        $expectedError = switch ($Fault) {
+            'missing SVG second' { '*Missing matching SVG bucket*' }
+            'duplicate SVG second' { '*duplicate SVG bucket*' }
+            'wrong SVG peer' { '*SVG bucket for other*' }
+            'gap in both files' { '*Nonconsecutive CSV buckets*' }
+            'reordered stalled SVG block' { '*Missing live streams, delivery or TCP payload in tail block 20*' }
+        }
+        if ($expectedError) {
+            { & $checker $cell $folder } | Should -Throw $expectedError
+        } elseif ($Fault -in 'control traffic only','excess streams','inactive sender','stalled final block','nonfinite rate') {
+            { & $checker $cell $folder } | Should -Throw
+        } else {
+            $report = (& $checker $cell $folder 6>&1) -join [Environment]::NewLine
+            if ($Fault -eq '64k unequal block durations') { $report | Should -Match 'measured 64000 bit/s' }
         }
     }
 }
