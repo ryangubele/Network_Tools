@@ -3750,6 +3750,185 @@ Describe 'Bandwidth test loss accounting' {
     }
 }
 
+Describe 'Bandwidth test missing packet loss data' {
+    BeforeAll {
+        $fixture = (Get-Module Network-Tools).NewBoundScriptBlock({
+            [void](Initialize-BandwidthTestEngine)
+            # Loss fields are $null when the sample carried no loss measurement.
+            function New-LossRow ([double]$Time, $InLoss, $OutLoss) {
+                [PSCustomObject]@{
+                    Time = $Time; Interval = 1.0; Entity = 'peer-b'; Seconds = 1.0
+                    InMin = 1e6; InAvg = 1e6; InMax = 1e6; OutMin = 1e6; OutAvg = 1e6; OutMax = 1e6
+                    InLossMin = $InLoss; InLossAvg = $InLoss; InLossMax = $InLoss
+                    OutLossMin = $OutLoss; OutLossAvg = $OutLoss; OutLossMax = $OutLoss
+                    InPackets = if ($null -ne $InLoss) { 100 }; InLost = if ($null -ne $InLoss) { $InLoss }
+                    OutPackets = if ($null -ne $OutLoss) { 100 }; OutLost = if ($null -ne $OutLoss) { $OutLoss }
+                    Streams = 2
+                }
+            }
+        })
+    }
+
+    It 'shows N/A, not 0%, when no loss data has arrived' {
+        InModuleScope Network-Tools {
+            Format-BandwidthTestLoss $null | Should -BeExactly 'N/A'
+            Format-BandwidthTestLoss 0 | Should -BeExactly '0%'
+            Format-BandwidthTestLoss 100 | Should -BeExactly '100%'
+
+            $view = New-BandwidthTestView -Name 'peer'
+            Add-BandwidthTestViewSample $view (New-BandwidthTestSample -Dt 1 -InBytes 1000 -InLossUnknown) -Count
+            $loss = Get-BandwidthTestViewLoss $view
+            $loss.In | Should -BeNullOrEmpty
+            $loss.Out | Should -BeNullOrEmpty
+            Format-BandwidthTestLoss $loss.In | Should -BeExactly 'N/A'
+            Format-BandwidthTestLoss $loss.Out | Should -BeExactly 'N/A'
+        }
+    }
+
+    It 'keeps real 100% loss at 100% and real 0% at 0%' {
+        InModuleScope Network-Tools {
+            $dead = New-BandwidthTestView -Name 'dead'
+            Add-BandwidthTestViewSample $dead (New-BandwidthTestSample -Dt 1 -InExpected 50 -InReceived 0 -OutExpected 50 -OutReceived 0) -Count
+            $loss = Get-BandwidthTestViewLoss $dead
+            $loss.In | Should -Be 100
+            $loss.Out | Should -Be 100
+            Format-BandwidthTestLoss $loss.In | Should -BeExactly '100%'
+
+            $clean = New-BandwidthTestView -Name 'clean'
+            Add-BandwidthTestViewSample $clean (New-BandwidthTestSample -Dt 1 -InExpected 50 -InReceived 50 -OutExpected 50 -OutReceived 50) -Count
+            $loss = Get-BandwidthTestViewLoss $clean
+            $loss.In | Should -Be 0
+            $loss.Out | Should -Be 0
+            Format-BandwidthTestLoss $loss.In | Should -BeExactly '0%'
+        }
+    }
+
+    It 'does not show an older healthy window as current once reports stop' {
+        InModuleScope Network-Tools {
+            $view = New-BandwidthTestView -Name 'peer'
+            Add-BandwidthTestViewSample $view (New-BandwidthTestSample -Dt 1 -InExpected 50 -InReceived 50 -OutExpected 50 -OutReceived 50) -Count
+            (Get-BandwidthTestViewLoss $view).In | Should -Be 0
+            Add-BandwidthTestViewSample $view (New-BandwidthTestSample -Dt 1 -InLossUnknown) -Count
+            $loss = Get-BandwidthTestViewLoss $view
+            $loss.In | Should -BeNullOrEmpty
+            $loss.Out | Should -BeNullOrEmpty
+            Add-BandwidthTestViewSample $view (New-BandwidthTestSample -Dt 1 -InExpected 50 -InReceived 25 -OutExpected 50 -OutReceived 25) -Count
+            $loss = Get-BandwidthTestViewLoss $view
+            $loss.In | Should -Be 25
+            $loss.Out | Should -Be 25
+        }
+    }
+
+    It 'leaves loss and packet counts empty in buckets, CSV and the summary when nothing was measured' {
+        InModuleScope Network-Tools {
+            $aggregator = New-BandwidthTestAggregator 1.0
+            $null = Add-BandwidthTestSample $aggregator 'peer-b' 0.0 (New-BandwidthTestSample -Dt 1 -InBytes 1000 -InLossUnknown)
+            $row = @(Complete-BandwidthTestAggregator $aggregator)[0]
+            $row.InLossMin | Should -BeNullOrEmpty
+            $row.InLossAvg | Should -BeNullOrEmpty
+            $row.InLossMax | Should -BeNullOrEmpty
+            $row.OutLossAvg | Should -BeNullOrEmpty
+            $row.InPackets | Should -BeNullOrEmpty
+            $row.InLost | Should -BeNullOrEmpty
+            $row.OutPackets | Should -BeNullOrEmpty
+            $csv = (ConvertTo-BandwidthTestCsvLine $row) -split ','
+            $header = $script:BandwidthTestCsvHeader -split ','
+            foreach ($column in 'InLossPctMin', 'InLossPctAvg', 'InLossPctMax', 'OutLossPctMin', 'OutLossPctAvg', 'OutLossPctMax', 'InPackets', 'InLost', 'OutPackets', 'OutLost') {
+                $csv[[array]::IndexOf($header, $column)] | Should -BeExactly '' -Because $column
+            }
+
+            $view = New-BandwidthTestView Total -Kind Total
+            Add-BandwidthTestViewSample $view (New-BandwidthTestSample -Dt 1 -InBytes 1000 -InLossUnknown) -Count
+            $summary = Get-BandwidthTestSummary @{ Views = @{ Total = $view }; TotalView = $view; ShowTotal = $true }
+            $summary.InLossPct | Should -BeNullOrEmpty
+            $summary.OutLossPct | Should -BeNullOrEmpty
+            $summary.InPackets | Should -BeNullOrEmpty
+            $summary.InLost | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'counts only measured intervals in buckets and the summary' {
+        InModuleScope Network-Tools {
+            $aggregator = New-BandwidthTestAggregator 5.0
+            $view = New-BandwidthTestView Total -Kind Total
+            $samples = @(
+                New-BandwidthTestSample -Dt 1 -InExpected 100 -InReceived 100
+                New-BandwidthTestSample -Dt 1 -InReceived 7 -InLossUnknown
+                New-BandwidthTestSample -Dt 1 -InExpected 100 -InReceived 50
+            )
+            $time = 0.0
+            foreach ($sample in $samples) {
+                $null = Add-BandwidthTestSample $aggregator 'peer-b' $time $sample
+                Add-BandwidthTestViewSample $view $sample -Count
+                $time += 1.0
+            }
+            $row = @(Complete-BandwidthTestAggregator $aggregator)[0]
+            $row.InPackets | Should -Be 200
+            $row.InLost | Should -Be 50
+            $row.InLossAvg | Should -Be 25
+            $row.InLossMin | Should -Be 0
+            $row.InLossMax | Should -Be 50
+            $summary = Get-BandwidthTestSummary @{ Views = @{ Total = $view }; TotalView = $view; ShowTotal = $true }
+            $summary.InPackets | Should -Be 200
+            $summary.InLossPct | Should -Be 25
+        }
+    }
+
+    It 'reports N/A while peer reports are stale and re-baselines instead of dumping the gap into one sample' {
+        InModuleScope Network-Tools {
+            $peer = @{ LossSeen = $false; LossResync = $false }
+            # No report yet: unknown, and nothing to resynchronise.
+            Update-BandwidthTestLossGate $peer $false | Should -BeFalse
+            $peer.LossResync | Should -BeFalse
+            # First fresh report counts from the start of the session.
+            Update-BandwidthTestLossGate $peer $true | Should -BeTrue
+            Update-BandwidthTestLossGate $peer $true | Should -BeTrue
+            # Reports stop: unknown for as long as they are stale.
+            Update-BandwidthTestLossGate $peer $false | Should -BeFalse
+            Update-BandwidthTestLossGate $peer $false | Should -BeFalse
+            # Reports resume: the first interval only sets the baseline.
+            Update-BandwidthTestLossGate $peer $true | Should -BeFalse
+            Update-BandwidthTestLossGate $peer $true | Should -BeTrue
+            # A second outage behaves the same way.
+            Update-BandwidthTestLossGate $peer $false | Should -BeFalse
+            Update-BandwidthTestLossGate $peer $true | Should -BeFalse
+            Update-BandwidthTestLossGate $peer $true | Should -BeTrue
+        }
+    }
+
+    It 'plots unmeasured loss as a gap labelled N/A and keeps measured loss' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
+            . $fixture
+            $path = Join-Path $folder 'loss-na.svg'
+            $store = New-BandwidthTestPlotStore 1 $path
+            foreach ($time in 1000..1004) {
+                Add-BandwidthTestPlotRow $store (New-LossRow $time $null $null)
+            }
+            Save-BandwidthTestPlot $store 'test'
+            $xml = [xml][IO.File]::ReadAllText($path)
+            $panel = $xml.SelectSingleNode('//*[@data-panel="Loss"]')
+            $text = ($panel.SelectNodes('.//*[local-name()="text"]') | ForEach-Object InnerText) -join '|'
+            $text | Should -Match 'Inbound, N/A'
+            $text | Should -Match 'Outbound, N/A'
+            $text | Should -Not -Match 'peak'
+            $panel.SelectNodes('.//*[local-name()="polyline"]').Count | Should -Be 0
+
+            $path = Join-Path $folder 'loss-mixed.svg'
+            $store = New-BandwidthTestPlotStore 1 $path
+            foreach ($time in 1000..1004) {
+                Add-BandwidthTestPlotRow $store (New-LossRow $time 0 $null)
+            }
+            Save-BandwidthTestPlot $store 'test'
+            $xml = [xml][IO.File]::ReadAllText($path)
+            $panel = $xml.SelectSingleNode('//*[@data-panel="Loss"]')
+            $text = ($panel.SelectNodes('.//*[local-name()="text"]') | ForEach-Object InnerText) -join '|'
+            $text | Should -Not -Match 'Inbound, N/A'
+            $text | Should -Match 'Outbound, N/A'
+            $panel.SelectNodes('.//*[local-name()="polyline"]').Count | Should -Be 1
+        }
+    }
+}
+
 Describe 'Bandwidth test UDP timing' {
     It 'uses protocol 2 and a 52 byte UDP header' {
         InModuleScope Network-Tools {
