@@ -34,6 +34,30 @@ jobs:
           fi
           sudo env "PATH=$PATH" pwsh -NoProfile -File tests/Test-BandwidthLinks.ps1 -Scenario "$BW_SCENARIO"
 
+  interoperability:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        reference: [iperf2-ubuntu, iperf2-2.2.2, iperf3-ubuntu, iperf3-3.22.1, btest]
+    env:
+      BANDWIDTH_REFERENCE: ${{ matrix.reference }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Pester
+        shell: pwsh
+        run: Install-Module Pester -RequiredVersion 5.9.1 -Scope CurrentUser -Force -SkipPublisherCheck
+      - name: Prepare the reference peer
+        run: bash tests/interop/Install-BandwidthReference.sh "$BANDWIDTH_REFERENCE" "$RUNNER_TEMP/bandwidth-reference"
+      - name: Run reference interoperability tests
+        shell: pwsh
+        run: ./tests/interop/Invoke-BandwidthInterop.ps1 -Profile $env:BANDWIDTH_REFERENCE -ReferenceDirectory (Join-Path $env:RUNNER_TEMP 'bandwidth-reference')
+
   bandwidth:
     runs-on: ubuntu-latest
     timeout-minutes: 8

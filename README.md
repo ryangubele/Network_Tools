@@ -207,7 +207,11 @@ Invoke-BwMon 127.0.0.1 -Port $agent.Port
 Stop-SnmpTestAgent $agent
 ```
 
-## Peer bandwidth testing
+## Bandwidth testing
+
+`Invoke-BWTest` measures throughput between Network Tools peers or between Network Tools and a compatible endpoint. The terminal and Web UI show live rates, and both modes support SVG plots and CSV recordings.
+
+### Peer bandwidth testing
 
 Run `Invoke-BWTest` on both hosts, giving each one the other host's address. Both listen on TCP and UDP port 5301 by default.
 
@@ -223,9 +227,9 @@ Invoke-BWTest -Peer 192.0.2.20
 Invoke-BWTest -Peer 192.0.2.10
 ```
 
-The default test drives traffic in both directions until you press Ctrl+C. Each sender adjusts its own TCP stream count, so an asymmetric link can settle at different rates and counts in each direction. The throughput graph draws the local sender's stream count alongside the rates. **Adapting** means the sender is evaluating the count. **Steady** means it has settled on a count and is watching for changes. Packet loss, round-trip time, and jitter come from UDP probes. When the packet counts needed to measure loss are unavailable, the dashboard shows `N/A`, CSV fields are blank, and the SVG has a gap. Incoming probe sequence numbers can still reveal inbound loss while peer reports are missing.
+The default test drives traffic in both directions until you press Ctrl+C. Each sender adjusts its own TCP stream count, so an asymmetric link can settle at different rates and counts in each direction. The throughput graph draws the local sender's stream count alongside the rates. **Adapting** means the sender is evaluating the count. **Steady** means it has settled on a count and is watching for changes. Packet loss, round-trip time, and jitter come from UDP probes. When the packet counts needed to measure loss are unavailable, the live display shows `N/A`, CSV fields are blank, and the SVG has a gap. Incoming probe sequence numbers can still reveal inbound loss while peer reports are missing.
 
-If both peers support reverse TCP, a sender that cannot open a data connection can ask the other peer to open it over the existing control channel. One host must be able to open new TCP connections to the other host's configured test port. The dashboard shows any expected TCP direction that is still waiting, and the test warns at exit if that direction never came up. Allow time for the initial connection attempt and any reverse retries when setting a short duration. UDP probes still require their own network path.
+If both peers support reverse TCP, a sender that cannot open a data connection can ask the other peer to open it over the existing control channel. One host must be able to open new TCP connections to the other host's configured test port. The live display shows any expected TCP direction that is still waiting, and the test warns at exit if that direction never came up. Allow time for the initial connection attempt and any reverse retries when setting a short duration. UDP probes still require their own network path.
 
 Automatic stream selection is experimental. On lossy paths it can report **steady** even when more streams would deliver higher throughput. After conditions improve, it can also keep more streams than the link needs. PRs that improve either behavior are welcome. A comparison of automatic mode and a fixed `-Streams` count on the same path is especially useful.
 
@@ -254,6 +258,16 @@ For long runs, a larger `-PlotInterval` reduces the number of samples kept in me
 ```powershell
 Invoke-BWTest -Peer 192.0.2.20 -Goodput -Csv -OutputPath ./results -OutputPrefix vpn
 ```
+
+### Interoperability with other bandwidth tools
+
+Use `-Interop` to run Network Tools as a client or server for any of these protocols.
+
+- **iperf3** for TCP and UDP, including reverse, bidirectional, and parallel tests.
+- **iperf2** for TCP and UDP, including classic TCP callback modes and UDP multicast.
+- **MikroTik btest** for TCP and UDP, with send, receive, and bidirectional tests and optional authentication.
+
+See the [bandwidth test interoperability guide](docs/bandwidth-test-interoperability.md) for commands, supported flags, default ports, and interoperability tests.
 
 ## Tests
 

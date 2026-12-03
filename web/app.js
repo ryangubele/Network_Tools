@@ -27,7 +27,8 @@ const emptyMessages = {
 Object.assign(labels, {
     InPeakBps:'Peak in', OutPeakBps:'Peak out', RttMsMin:'Min RTT (ms)', RttMsMax:'Max RTT (ms)',
     InJitterMs:'In jitter (ms)', OutJitterMs:'Out jitter (ms)', InLayer:'In layer', OutLayer:'Out layer',
-    StreamState:'Stream state', InPackets:'In packets', OutPackets:'Out packets', InLost:'In lost', OutLost:'Out lost'
+    StreamState:'Stream state', InPackets:'In packets', OutPackets:'Out packets', InLost:'In lost', OutLost:'Out lost',
+    RemoteSentBytes:'Peer sent (bytes)', RemoteReceivedBytes:'Peer received (bytes)'
 });
 const rates = new Set(['InBps','OutBps','InAvgBps','OutAvgBps','InPeakBps','OutPeakBps']);
 function rate(value) {
@@ -80,7 +81,7 @@ function buildForm(t,slot) {
         const input = el(f.type === 'select' ? 'select' : 'input');
         input.name = key;
         if (f.type === 'select') {
-            input.append(new Option('Default',''));
+            input.append(new Option(key === 'Interop' ? 'Network Tools' : 'Default',''));
             for (const v of f.options) input.append(new Option(v,v));
         } else {
             input.type = {switch:'checkbox',number:'number',password:'password'}[f.type] || 'text';
@@ -101,7 +102,31 @@ function buildForm(t,slot) {
     }
     if (advanced.children.length > 1) form.append(advanced);
     if (t.id === 'stimulus') form.append(el('p','Sends UDP broadcasts to port 9 from the selected local interface.','field-note'));
-    if (t.id === 'bandwidth') form.append(el('p','Start a bandwidth test on each endpoint and list the other endpoint as its peer.','field-note'));
+    if (t.id === 'bandwidth') {
+        const note = el('p',undefined,'field-note');
+        const nativeFields = ['Peer','Duration','Port','LocalAddress','Direction','Bandwidth','Streams',
+            'MaxStreams','MaxPerPeer','PacketRate','PacketSize','ProbeRate','Multicast','MulticastTtl'];
+        const protocol = form.elements.namedItem('Interop');
+        const updateMode = () => {
+            const interop = protocol.value;
+            for (const key of [...nativeFields, 'InteropArgs', 'InteropUsername', 'InteropPassword']) {
+                const input = form.elements.namedItem(key);
+                if (key === 'InteropArgs') input.disabled = !interop;
+                else if (key === 'InteropUsername' || key === 'InteropPassword') input.disabled = interop !== 'btest';
+                else input.disabled = Boolean(interop);
+                input.closest('label').style.display = input.disabled ? 'none' : '';
+            }
+            form.elements.namedItem('InteropArgs').placeholder = interop === 'btest'
+                ? '-c 192.0.2.20 -r -d 10' : '-c 192.0.2.20 -R -t 10';
+            note.textContent = interop === 'btest'
+                ? 'Use -s to listen or -c HOST to connect. Use -t to transmit, -r to receive, or both flags.'
+                : interop ? 'Use -s to listen or -c HOST to connect. Add -R to receive from the server.'
+                : 'Start a bandwidth test on each endpoint and list the other endpoint as its peer.';
+        };
+        protocol.addEventListener('change',updateMode);
+        updateMode();
+        form.append(note);
+    }
     const buttons = el('div',undefined,'actions');
     const start = el('button',t.action,'primary');
     start.type = 'submit';
@@ -115,16 +140,24 @@ function buildForm(t,slot) {
         const args = {};
         for (const key of t.fields) {
             const input = form.elements.namedItem(key), type = fieldDef(t,key).type;
+            if (input.disabled) continue;
             if (type === 'switch') { if (input.checked) args[key] = true; }
+            else if (key === 'InteropPassword' && form.elements.namedItem('InteropUsername').value.trim()) args[key] = input.value;
             else if (input.value.trim()) {
                 if (type === 'list') args[key] = input.value.trim().split(/[\s,]+/).filter(Boolean);
                 else if (type === 'number') args[key] = Number(input.value);
                 else args[key] = type === 'password' ? input.value : input.value.trim();
             }
         }
-        if (t.id === 'bandwidth' && Boolean(args.Peer) === Boolean(args.Multicast)) {
-            byId('problem').textContent = 'Enter peers or a multicast group.';
-            return;
+        if (t.id === 'bandwidth') {
+            if (args.Interop && !args.InteropArgs) {
+                byId('problem').textContent = 'Enter the protocol arguments.';
+                return;
+            }
+            if (!args.Interop && Boolean(args.Peer) === Boolean(args.Multicast)) {
+                byId('problem').textContent = 'Enter peers or a multicast group.';
+                return;
+            }
         }
         send(t,slot,'start',args);
     };
@@ -383,7 +416,10 @@ function render() {
             } else {
                 if (tool.id === 'tcp') nodes.push(tiles([['Open',run.rows.filter(r => r.Reachable).length],['Unreachable',run.rows.filter(r => !r.Reachable).length]]));
                 if (tool.id === 'bandwidth') nodes.push(el('h3','Run summary','subheading'));
-                nodes.push(table(tool.columns,run.rows));
+                const columns = tool.id === 'bandwidth'
+                    ? tool.columns.filter(key => !key.startsWith('Remote') || run.rows.some(row => row[key] != null))
+                    : tool.columns;
+                nodes.push(table(columns,run.rows));
             }
         }
         if (run?.omitted) nodes.push(el('p','Showing the latest ' + run.rows.length + ' rows.','details'));

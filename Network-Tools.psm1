@@ -4706,7 +4706,7 @@ function Invoke-BandwidthMonitor {
     (not just up or physical ones), e toggle error totals vs since-start, n toggle keeping the
     start/end of long names, r reset since-start counts and peaks, arrows/PgUp/PgDn/Home/End scroll.
 
-    The dashboard requires an interactive terminal. Use -AsObject to stream structured monitor snapshots.
+    The live display requires an interactive terminal. Use -AsObject to stream structured monitor snapshots.
 
     .PARAMETER ComputerName
     Hostname or IP address of the SNMP agent.
@@ -4989,15 +4989,19 @@ function Invoke-BandwidthMonitor {
 $script:BandwidthTestEngineSource = @'
 using System;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml;
@@ -5105,6 +5109,2376 @@ namespace NetworkTools.BandwidthTest
             catch (SocketException) { Failed = true; }
             catch (ObjectDisposedException) { Failed = true; }
             return false;
+        }
+    }
+
+    public sealed class BandwidthInteropSettings
+    {
+        public string Protocol { get; set; } = "iperf3";
+        public string Host { get; set; }
+        public IPAddress BindAddress { get; set; }
+        public int Family { get; set; }
+        public int Port { get; set; } = 5201;
+        public bool OneOff { get; set; }
+        public bool Reverse { get; set; }
+        public bool Bidirectional { get; set; }
+        public bool NoDelay { get; set; }
+        public int Duration { get; set; } = 10;
+        public int Omit { get; set; }
+        public int Parallel { get; set; } = 1;
+        public int Length { get; set; } = 131072;
+        public int Window { get; set; }
+        public bool Udp { get; set; }
+        public bool WideCounter { get; set; }
+        public string User { get; set; }
+        public SecureString Password { get; set; }
+        public bool LegacyAuth { get; set; }
+        public bool Nat { get; set; }
+        public bool RandomData { get; set; } = true;
+        public bool NoUdpFin { get; set; }
+        internal bool Iperf2UdpPair { get; set; }
+        public int Classic { get; set; }
+        public int ReturnPort { get; set; }
+        public int MulticastTtl { get; set; } = 1;
+        public long RemoteBandwidth { get; set; }
+        public long Bandwidth { get; set; }
+        public long Bytes { get; set; }
+        public long Blocks { get; set; }
+
+        internal int StreamCount => Parallel * (Bidirectional ? 2 : 1);
+
+        public void Validate()
+        {
+            if (Duration < 0 || Duration > 86400 || Omit < 0 || Omit > 60 ||
+                Parallel < 1 || Parallel > 128 || Length < 1 || Length > 1048576 ||
+                Window < 0 || Window > 16777216 || Bandwidth < 0 || Bytes < 0 || Blocks < 0 ||
+                RemoteBandwidth < 0 ||
+                (Protocol == "btest" && (Length > ushort.MaxValue || Bandwidth > uint.MaxValue || RemoteBandwidth > uint.MaxValue)) ||
+                (Udp && (Length < (Protocol == "btest" ? 4 : (WideCounter ? 16 : 12)) || Length > 65507 || NoDelay)) ||
+                (!Udp && WideCounter) || (Protocol == "iperf2" && Udp && Length < 76) ||
+                Port < 1 || Port > 65535 || ReturnPort < 0 || ReturnPort > 65535 || (Reverse && Bidirectional) ||
+                (Classic > 0 && (Udp || Reverse || Bidirectional)) || MulticastTtl < 0 || MulticastTtl > 255 ||
+                ((Duration > 0 ? 1 : 0) + (Bytes > 0 ? 1 : 0) + (Blocks > 0 ? 1 : 0)) != 1)
+                throw new ArgumentException("Invalid or unsupported " + Protocol + " test parameters.");
+        }
+
+        internal bool IsSender(bool server, int streamIndex)
+        {
+            // The client opens its outbound streams first in a bidirectional test.
+            return server == (Bidirectional ? streamIndex >= Parallel : Reverse);
+        }
+    }
+
+    public sealed class BandwidthInteropRun
+    {
+        internal sealed class Flow
+        {
+            internal Socket Socket;
+            internal bool Send;
+            internal long Bytes;
+            internal long Blocks;
+            internal int Id;
+            internal Task Worker;
+            internal IPEndPoint DatagramPeer;
+            internal long Sequence;
+            internal long SequenceFloor;
+            internal long Missing;
+            internal bool FinReceived;
+            internal long? PreviousTransit;
+            internal double Jitter;
+        }
+
+        private readonly Flow[] _flows;
+        private Task _datagramReader;
+        private readonly BandwidthInteropSettings _settings;
+        private readonly CancellationTokenSource _stopSending = new CancellationTokenSource();
+        private long _stopping;
+        private long _stopped;
+        private long _reserved;
+        private long _pacing;
+        private string _failure;
+        private readonly int _senderCount;
+
+        public string Peer { get; }
+        public string Protocol => _settings.Protocol;
+        public long StartUs { get; }
+        public long EndUs => Interlocked.Read(ref _stopped);
+        public bool Finishing => Interlocked.Read(ref _stopping) != 0;
+        public bool Receives { get; }
+        public bool Sends { get; }
+        public int Streams => _flows.Length;
+        public long Received => Sum(false, false);
+        public long Sent => Sum(true, false);
+        public long? RemoteSent { get; private set; }
+        public long? RemoteReceived { get; private set; }
+        public long? RemoteLost { get; private set; }
+        public long? RemoteExpected { get; private set; }
+        public double? RemoteJitterMs { get; private set; }
+        public bool IsUdp => _settings.Udp;
+        public long Expected => GetDatagramCount(false);
+        public long Missing => GetDatagramCount(true);
+        public double? JitterMs
+        {
+            get
+            {
+                double sum = 0;
+                int count = 0;
+                foreach (Flow flow in _flows)
+                {
+                    if (flow.Send || _settings.Protocol == "btest" || Interlocked.Read(ref flow.Blocks) < 2) continue;
+                    sum += Volatile.Read(ref flow.Jitter);
+                    count++;
+                }
+                return count > 0 ? (double?)(sum * 1000 / count) : null;
+            }
+        }
+
+        private long GetDatagramCount(bool missing)
+        {
+            long count = 0;
+            foreach (Flow flow in _flows)
+            {
+                if (flow.Send) continue;
+                count += missing ? Interlocked.Read(ref flow.Missing) :
+                    Math.Max(0, Interlocked.Read(ref flow.Sequence) - Interlocked.Read(ref flow.SequenceFloor));
+            }
+            return count;
+        }
+        internal string Failure => Volatile.Read(ref _failure);
+
+        internal BandwidthInteropRun(BandwidthInteropSettings settings, string peer, List<Socket> sockets, bool server,
+            List<IPEndPoint> datagramPeers = null, bool[] directions = null)
+        {
+            _settings = settings;
+            _pacing = settings.Bandwidth;
+            Peer = peer;
+            _flows = new Flow[sockets.Count];
+            for (int i = 0; i < sockets.Count; i++)
+            {
+                bool send = directions == null ? settings.IsSender(server, i) : directions[i];
+                Sends |= send;
+                Receives |= !send;
+                if (send) _senderCount++;
+                // iperf3 wire IDs are 1, 3, 4, ... for historical compatibility.
+                _flows[i] = new Flow {
+                    Socket = sockets[i], Send = send, Id = i == 0 ? 1 : i + 2,
+                    DatagramPeer = datagramPeers == null ? null : datagramPeers[i]
+                };
+            }
+            SetPacing(settings.Bandwidth);
+            StartUs = Wire.NowMicroseconds() + settings.Omit * 1000000L;
+        }
+
+        internal void Start()
+        {
+            var receivers = new Dictionary<IPEndPoint, Flow>();
+            foreach (Flow flow in _flows)
+            {
+                if (!flow.Send && flow.DatagramPeer != null)
+                    receivers.Add(flow.DatagramPeer, flow);
+                else
+                    flow.Worker = Task.Factory.StartNew(() => Transfer(flow), CancellationToken.None,
+                        TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }
+            if (receivers.Count > 0)
+                _datagramReader = Task.Factory.StartNew(() => ReadSharedDatagrams(receivers), CancellationToken.None,
+                    TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+
+        private long Sum(bool send, bool blocks)
+        {
+            long sum = 0;
+            foreach (Flow flow in _flows)
+                if (flow.Send == send)
+                    sum += blocks ? Interlocked.Read(ref flow.Blocks) : Interlocked.Read(ref flow.Bytes);
+            return sum;
+        }
+
+        private bool ReserveBlock()
+        {
+            long limit = _settings.Blocks;
+            if (_settings.Bytes != 0)
+                limit = (_settings.Bytes - 1) / _settings.Length + 1;
+            return limit == 0 || Interlocked.Increment(ref _reserved) <= limit;
+        }
+
+        private void Transfer(Flow flow)
+        {
+            byte[] buffer = new byte[_settings.Length];
+            try
+            {
+                if (flow.Send)
+                {
+                    if (_settings.RandomData) RandomNumberGenerator.Fill(buffer);
+                    if (_settings.Protocol == "btest" && !_settings.Udp) buffer[0] = 7;
+                    if (_settings.Protocol == "iperf2" && _settings.Udp)
+                        Iperf2Wire.WriteHeader(buffer.AsSpan(Iperf2Wire.UdpHeaderSize), _settings);
+                    // Schedule whole blocks so receivers can complete their negotiated reads.
+                    double next = Wire.NowMicroseconds();
+                    while (!_stopSending.IsCancellationRequested)
+                    {
+                        long pacing = Interlocked.Read(ref _pacing);
+                        double spacing = pacing > 0 ? buffer.Length * 8000000.0 / pacing : 0;
+                        long now = Wire.NowMicroseconds();
+                        if (next > now)
+                        {
+                            _stopSending.Token.WaitHandle.WaitOne((int)Math.Min(100, Math.Ceiling((next - now) / 1000)));
+                            continue;
+                        }
+                        if (now >= StartUs && !ReserveBlock()) break;
+                        if (_settings.Udp)
+                        {
+                            SendDatagram(flow, buffer, now);
+                            next = Math.Max(next + spacing, now);
+                            continue;
+                        }
+                        for (int offset = 0; offset < buffer.Length;)
+                        {
+                            int sent = flow.Socket.Send(buffer, offset, buffer.Length - offset, SocketFlags.None);
+                            if (sent == 0) throw new IOException("Data stream closed during a send.");
+                            offset += sent;
+                            if (now >= StartUs) Interlocked.Add(ref flow.Bytes, sent);
+                        }
+                        if (now >= StartUs) Interlocked.Increment(ref flow.Blocks);
+                        next = Math.Max(next + spacing, now);
+                    }
+                    if (!_settings.Udp && _stopSending.IsCancellationRequested)
+                        flow.Socket.Shutdown(SocketShutdown.Send);
+                }
+                else if (_settings.Udp)
+                {
+                    buffer = new byte[65536];
+                    while (!_stopSending.IsCancellationRequested && !flow.FinReceived)
+                    {
+                        if (!flow.Socket.Poll(20000, SelectMode.SelectRead)) continue;
+                        try
+                        {
+                            int read = flow.Socket.Receive(buffer);
+                            ReadDatagram(flow, buffer, read);
+                        }
+                        catch (SocketException e) when (IsBtestUdpStartupError(e))
+                        {
+                            // The server can start transmitting before the client binds the UDP port.
+                        }
+                    }
+                }
+                else
+                {
+                    int pending = 0;
+                    while (true)
+                    {
+                        int read = flow.Socket.Receive(buffer, pending, buffer.Length - pending, SocketFlags.None);
+                        if (read == 0)
+                        {
+                            if (Wire.NowMicroseconds() >= StartUs) Interlocked.Add(ref flow.Bytes, pending);
+                            break;
+                        }
+                        pending += read;
+                        if (pending != buffer.Length) continue;
+                        if (Wire.NowMicroseconds() >= StartUs)
+                        {
+                            Interlocked.Add(ref flow.Bytes, pending);
+                            Interlocked.Increment(ref flow.Blocks);
+                        }
+                        pending = 0;
+                    }
+                }
+            }
+            catch (Exception e) when (e is SocketException || e is ObjectDisposedException || e is IOException)
+            {
+                if (!_stopSending.IsCancellationRequested)
+                    Interlocked.CompareExchange(ref _failure, e.Message, null);
+            }
+        }
+
+        private bool IsBtestUdpStartupError(SocketException error)
+        {
+            return _settings.Protocol == "btest" && Wire.NowMicroseconds() - StartUs < 500000 &&
+                (error.SocketErrorCode == SocketError.ConnectionRefused || error.SocketErrorCode == SocketError.ConnectionReset ||
+                    error.SocketErrorCode == SocketError.AccessDenied);
+        }
+
+        private void SendDatagram(Flow flow, byte[] buffer, long now)
+        {
+            long sequence = Interlocked.Increment(ref flow.Sequence);
+            if (_settings.Protocol == "iperf2") Iperf2Wire.WriteSequence(buffer, sequence);
+            else if (_settings.Protocol == "btest") BinaryPrimitives.WriteUInt32BigEndian(buffer, unchecked((uint)sequence));
+            else
+            {
+                long wall = Wire.NowMicroseconds();
+                BinaryPrimitives.WriteUInt32BigEndian(buffer, unchecked((uint)(wall / 1000000)));
+                BinaryPrimitives.WriteUInt32BigEndian(buffer.AsSpan(4), (uint)(wall % 1000000));
+                if (_settings.WideCounter) BinaryPrimitives.WriteInt64BigEndian(buffer.AsSpan(8), sequence);
+                else BinaryPrimitives.WriteUInt32BigEndian(buffer.AsSpan(8), unchecked((uint)sequence));
+            }
+            int sent;
+            try
+            {
+                sent = flow.DatagramPeer == null ? flow.Socket.Send(buffer) : flow.Socket.SendTo(buffer, flow.DatagramPeer);
+            }
+            catch (SocketException e) when (_settings.Protocol == "btest" &&
+                (e.SocketErrorCode == SocketError.ConnectionRefused || e.SocketErrorCode == SocketError.ConnectionReset ||
+                    e.SocketErrorCode == SocketError.NoBufferSpaceAvailable || IsBtestUdpStartupError(e)))
+            {
+                Interlocked.Decrement(ref flow.Sequence);
+                _stopSending.Token.WaitHandle.WaitOne(1);
+                return;
+            }
+            if (sent != buffer.Length) throw new IOException("Incomplete " + _settings.Protocol + " UDP send.");
+            if (now >= StartUs)
+            {
+                Interlocked.Add(ref flow.Bytes, sent);
+                Interlocked.Increment(ref flow.Blocks);
+            }
+            else Interlocked.Exchange(ref flow.SequenceFloor, sequence);
+        }
+
+        private void ReadSharedDatagrams(Dictionary<IPEndPoint, Flow> receivers)
+        {
+            var socket = _flows[0].Socket;
+            byte[] buffer = new byte[65536];
+            EndPoint peer = BandwidthInteropSession.AnyEndpoint(socket.AddressFamily);
+            try
+            {
+                while (!_stopSending.IsCancellationRequested)
+                {
+                    if (!socket.Poll(20000, SelectMode.SelectRead)) continue;
+                    int read = socket.ReceiveFrom(buffer, ref peer);
+                    if (receivers.TryGetValue((IPEndPoint)peer, out Flow flow)) ReadDatagram(flow, buffer, read);
+                }
+            }
+            catch (Exception e) when (e is IOException || e is SocketException || e is ObjectDisposedException)
+            {
+                if (!_stopSending.IsCancellationRequested)
+                    Interlocked.CompareExchange(ref _failure, e.Message, null);
+            }
+        }
+
+        private void ReadDatagram(Flow flow, byte[] buffer, int length)
+        {
+            bool iperf2 = _settings.Protocol == "iperf2";
+            bool btest = _settings.Protocol == "btest";
+            if (length < (btest ? 4 : (_settings.WideCounter ? 16 : 12)) || flow.FinReceived) return;
+            long sequence;
+            bool fin = false;
+            if (iperf2)
+            {
+                sequence = Iperf2Wire.ReadSequence(buffer, _settings.WideCounter);
+                if (sequence == long.MinValue) return;
+                fin = sequence < 0;
+                sequence = Math.Abs(sequence);
+            }
+            else if (btest)
+            {
+                sequence = BinaryPrimitives.ReadUInt32BigEndian(buffer) + 1L;
+                if (flow.Sequence == 0)
+                {
+                    Interlocked.Exchange(ref flow.SequenceFloor, sequence - 1);
+                    Interlocked.Exchange(ref flow.Sequence, sequence - 1);
+                }
+            }
+            else
+                sequence = _settings.WideCounter ? BinaryPrimitives.ReadInt64BigEndian(buffer.AsSpan(8)) :
+                    BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(8));
+            if (sequence <= 0 || sequence > long.MaxValue / 256) return;
+            long now = Wire.NowMicroseconds();
+            if (now < StartUs)
+            {
+                if (sequence > flow.Sequence)
+                {
+                    Interlocked.Exchange(ref flow.SequenceFloor, sequence);
+                    Interlocked.Exchange(ref flow.Sequence, sequence);
+                }
+                return;
+            }
+            if (sequence <= flow.SequenceFloor) return;
+
+            long previous = Interlocked.Read(ref flow.Sequence);
+            if (sequence > previous)
+            {
+                Interlocked.Add(ref flow.Missing, sequence - previous - 1);
+                Interlocked.Exchange(ref flow.Sequence, sequence);
+            }
+            else if (flow.Missing > 0) Interlocked.Decrement(ref flow.Missing);
+
+            if (!btest)
+            {
+                int offset = iperf2 ? 4 : 0;
+                long seconds = BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(offset));
+                long microseconds = BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(offset + 4));
+                long transit = now - (seconds * 1000000 + microseconds);
+                if (flow.PreviousTransit.HasValue)
+                {
+                    double difference = Math.Abs(transit - flow.PreviousTransit.Value) / 1000000.0;
+                    Volatile.Write(ref flow.Jitter, flow.Jitter + (difference - flow.Jitter) / 16.0);
+                }
+                flow.PreviousTransit = transit;
+            }
+            Interlocked.Add(ref flow.Bytes, length);
+            Interlocked.Increment(ref flow.Blocks);
+            if (fin) Volatile.Write(ref flow.FinReceived, true);
+        }
+
+        internal bool AllReceiversStopped
+        {
+            get
+            {
+                foreach (Flow flow in _flows)
+                    if (!flow.Send && (flow.Worker == null || !flow.Worker.IsCompleted)) return false;
+                return Receives;
+            }
+        }
+
+        internal long FirstSequence => Interlocked.Read(ref _flows[0].Sequence);
+
+        internal bool DatagramFinished
+        {
+            get
+            {
+                foreach (Flow flow in _flows)
+                    if (!flow.Send && Volatile.Read(ref flow.FinReceived)) return true;
+                return false;
+            }
+        }
+
+        internal void SeedDatagramSender(long sequence)
+        {
+            foreach (Flow flow in _flows)
+                if (flow.Send) Interlocked.Exchange(ref flow.Sequence, sequence);
+        }
+
+        internal void AddReceivedHeader(long bytes)
+        {
+            if (bytes == 0) return;
+            foreach (Flow flow in _flows)
+            {
+                if (flow.Send) continue;
+                Interlocked.Add(ref flow.Bytes, bytes);
+                return;
+            }
+        }
+
+        internal void RecordFirstDatagram(byte[] data, int length)
+        {
+            foreach (Flow flow in _flows)
+            {
+                if (flow.Send) continue;
+                ReadDatagram(flow, data, length);
+                return;
+            }
+        }
+
+        internal void SetRemoteUdpStats(long? bytes, long? expected, long? lost, double? jitterMs)
+        {
+            RemoteReceived = bytes;
+            RemoteExpected = expected;
+            RemoteLost = lost;
+            RemoteJitterMs = jitterMs;
+        }
+
+        internal void SetPacing(long bitsPerSecond)
+        {
+            if (_settings.Protocol == "btest" && bitsPerSecond > 0 && _senderCount > 1)
+                bitsPerSecond = Math.Max(1, bitsPerSecond / _senderCount);
+            Interlocked.Exchange(ref _pacing, bitsPerSecond);
+        }
+
+        internal bool LimitReached(long now)
+        {
+            if (_settings.Duration > 0) return now >= StartUs + _settings.Duration * 1000000L;
+            if (_settings.Bytes > 0)
+                return (!Sends || Sent >= _settings.Bytes) && (!Receives || Received >= _settings.Bytes);
+            return (!Sends || Sum(true, true) >= _settings.Blocks) &&
+                (!Receives || Sum(false, true) >= _settings.Blocks);
+        }
+
+        internal void Stop()
+        {
+            long stop = Wire.NowMicroseconds();
+            if (Interlocked.CompareExchange(ref _stopping, stop, 0) != 0) return;
+            _stopSending.Cancel();
+            var workers = new List<Task>();
+            if (_datagramReader != null) workers.Add(_datagramReader);
+            foreach (Flow flow in _flows)
+                if (flow.Worker != null) workers.Add(flow.Worker);
+            try
+            {
+                if (!Task.WaitAll(workers.ToArray(), 250))
+                {
+                    foreach (Flow flow in _flows)
+                    {
+                        try
+                        {
+                            if (_settings.Udp) flow.Socket.Dispose();
+                            else flow.Socket.Shutdown(SocketShutdown.Both);
+                        }
+                        catch (SocketException) { }
+                        catch (ObjectDisposedException) { }
+                    }
+                    Task.WaitAll(workers.ToArray());
+                }
+            }
+            finally
+            {
+                _stopSending.Dispose();
+                Interlocked.Exchange(ref _stopped, stop);
+            }
+        }
+
+        internal Dictionary<string, object> GetResults()
+        {
+            double seconds = Math.Max(0, EndUs - StartUs) / 1000000.0;
+            var streams = new List<Dictionary<string, object>>();
+            foreach (Flow flow in _flows)
+            {
+                streams.Add(new Dictionary<string, object> {
+                    ["id"] = flow.Id, ["bytes"] = Interlocked.Read(ref flow.Bytes), ["retransmits"] = -1,
+                    ["jitter"] = flow.Jitter, ["errors"] = flow.Missing, ["packets"] = flow.Sequence,
+                    ["omitted_errors"] = 0, ["omitted_packets"] = flow.SequenceFloor,
+                    ["start_time"] = 0, ["end_time"] = seconds
+                });
+            }
+            return new Dictionary<string, object> {
+                ["cpu_util_total"] = 0, ["cpu_util_user"] = 0, ["cpu_util_system"] = 0,
+                ["sender_has_retransmits"] = Sends ? 0 : -1, ["streams"] = streams
+            };
+        }
+
+        internal void VerifyResults(JsonElement result)
+        {
+            if (!result.TryGetProperty("streams", out JsonElement streams) || streams.ValueKind != JsonValueKind.Array ||
+                streams.GetArrayLength() != _flows.Length)
+                throw new IOException("Invalid iperf3 result stream count.");
+            var ids = new HashSet<int>();
+            long received = 0, sent = 0, remoteExpected = 0, remoteLost = 0;
+            double remoteJitter = 0;
+            int remoteReports = 0;
+            foreach (JsonElement stream in streams.EnumerateArray())
+            {
+                long id = BandwidthInteropSession.Number(stream, "id", -1);
+                long bytes = BandwidthInteropSession.Number(stream, "bytes", -1);
+                int index = id == 1 ? 0 : (id >= 3 && id <= _flows.Length + 1 ? (int)id - 2 : -1);
+                if (index < 0 || !ids.Add(index) || bytes < 0 ||
+                    bytes > long.MaxValue - (received + sent))
+                    throw new IOException("Invalid iperf3 result stream.");
+                if (_flows[index].Send)
+                {
+                    received += bytes;
+                    if (_settings.Udp)
+                    {
+                        long packets = BandwidthInteropSession.Number(stream, "packets", 0);
+                        long omit = BandwidthInteropSession.Number(stream, "omitted_packets", _flows[index].SequenceFloor);
+                        long errors = BandwidthInteropSession.Number(stream, "errors", 0);
+                        long omittedErrors = BandwidthInteropSession.Number(stream, "omitted_errors", 0);
+                        if (packets < 0 || packets > long.MaxValue / 256 || omit < 0 || errors < 0 ||
+                            omittedErrors < 0 || errors > packets)
+                            throw new IOException("Invalid iperf3 UDP result counters.");
+                        remoteExpected += Math.Max(0, packets - omit);
+                        remoteLost += Math.Min(Math.Max(0, packets - omit), Math.Max(0, errors - omittedErrors));
+                        if (stream.TryGetProperty("jitter", out JsonElement jitter) &&
+                            jitter.ValueKind == JsonValueKind.Number && jitter.TryGetDouble(out double value) &&
+                            double.IsFinite(value) && value >= 0 && value <= 60)
+                        {
+                            remoteJitter += value * 1000;
+                            remoteReports++;
+                        }
+                    }
+                }
+                else sent += bytes;
+            }
+            RemoteSent = Receives ? (long?)sent : null;
+            RemoteReceived = Sends ? (long?)received : null;
+            if (_settings.Udp && Sends)
+            {
+                RemoteExpected = remoteExpected;
+                RemoteLost = remoteLost;
+                RemoteJitterMs = remoteReports > 0 ? (double?)(remoteJitter / remoteReports) : null;
+            }
+        }
+    }
+
+    public sealed partial class BandwidthInteropSession : IDisposable
+    {
+        private const int HandshakeMs = 5000;
+        private const int MaxFrame = 65536;
+        private const int CookieSize = 37;
+        private const uint UdpConnect = 0x36373839, UdpReply = 0x39383736;
+        private const uint LegacyUdpConnect = 123456789, LegacyUdpReply = 987654321;
+        private const byte TestStart = 1, TestRunning = 2, TestEnd = 4, Parameters = 9,
+            CreateStreams = 10, ServerTerminate = 11, ExchangeResults = 13, DisplayResults = 14, Done = 16,
+            AccessDenied = 255;
+        private readonly BandwidthInteropSettings _settings;
+        private readonly CancellationTokenSource _cancel = new CancellationTokenSource();
+        private readonly ConcurrentQueue<BandwidthInteropRun> _runs = new ConcurrentQueue<BandwidthInteropRun>();
+        private readonly ConcurrentQueue<BandwidthInteropRun> _results = new ConcurrentQueue<BandwidthInteropRun>();
+        private readonly TcpListener _listener;
+        private readonly Task _worker;
+        private string _error;
+
+        public bool Completed => _worker.IsCompleted;
+        public string Error => Volatile.Read(ref _error);
+
+        public BandwidthInteropSession(BandwidthInteropSettings settings)
+        {
+            settings.Validate();
+            _settings = settings;
+            if (settings.Host == null)
+            {
+                IPAddress address = settings.BindAddress ??
+                    (settings.Family == 4 || !Socket.OSSupportsIPv6 ? IPAddress.Any : IPAddress.IPv6Any);
+                bool dual = address.Equals(IPAddress.IPv6Any) && settings.Family != 6 && settings.BindAddress == null;
+                if (settings.Protocol == "iperf2" && settings.Udp)
+                {
+                    _iperf2UdpListener = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+                    try
+                    {
+                        if (dual) _iperf2UdpListener.DualMode = true;
+                        ConfigureDataSocket(_iperf2UdpListener, settings);
+                        if (IsMulticastAddress(address))
+                        {
+                            IPAddress any = address.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any;
+                            _iperf2UdpListener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                            _iperf2UdpListener.Bind(new IPEndPoint(any, settings.Port));
+                            if (address.AddressFamily == AddressFamily.InterNetworkV6)
+                                _iperf2UdpListener.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.AddMembership, new IPv6MulticastOption(address, address.ScopeId));
+                            else
+                                _iperf2UdpListener.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership, new MulticastOption(address));
+                        }
+                        else _iperf2UdpListener.Bind(new IPEndPoint(address, settings.Port));
+                    }
+                    catch { _iperf2UdpListener.Dispose(); _cancel.Dispose(); throw; }
+                }
+                else
+                {
+                    _listener = new TcpListener(address, settings.Port);
+                    if (dual) _listener.Server.DualMode = true;
+                    try { _listener.Start(128); }
+                    catch { _listener.Stop(); _cancel.Dispose(); throw; }
+                }
+            }
+            _worker = Task.Factory.StartNew(Run, CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+
+        public BandwidthInteropRun TakeRun()
+        {
+            return _runs.TryDequeue(out BandwidthInteropRun run) ? run : null;
+        }
+
+        public BandwidthInteropRun TakeResult()
+        {
+            return _results.TryDequeue(out BandwidthInteropRun run) ? run : null;
+        }
+
+        internal static long Number(JsonElement root, string key, long fallback)
+        {
+            if (root.ValueKind != JsonValueKind.Object) throw new IOException("Invalid iperf3 JSON object.");
+            if (!root.TryGetProperty(key, out JsonElement value)) return fallback;
+            if (value.ValueKind == JsonValueKind.Number)
+            {
+                if (value.TryGetInt64(out long result)) return result;
+                // cJSON may render an integer as scientific notation.
+                if (value.TryGetDecimal(out decimal precise) &&
+                    precise >= long.MinValue && precise <= long.MaxValue && precise == decimal.Truncate(precise))
+                    return (long)precise;
+            }
+            throw new IOException("Invalid iperf3 number: " + key);
+        }
+
+        private static bool Flag(JsonElement root, string key)
+        {
+            if (!root.TryGetProperty(key, out JsonElement value)) return false;
+            return value.ValueKind == JsonValueKind.True;
+        }
+
+        private static long NumberIfPresent(JsonElement root, string key)
+        {
+            return root.TryGetProperty(key, out JsonElement value) && value.ValueKind == JsonValueKind.Number ?
+                Number(root, key, 0) : 0;
+        }
+
+        private static BandwidthInteropSettings ReadParameters(JsonElement data)
+        {
+            if (data.ValueKind != JsonValueKind.Object || Flag(data, "tcp") == Flag(data, "udp") || Flag(data, "sctp"))
+                throw new IOException("Expected an iperf3 TCP or UDP test.");
+            foreach (string excluded in new[] { "authtoken", "fqrate", "TOS", "flowlabel", "mptcp", "congestion",
+                "MSS", "zerocopy", "skip_rx_copy", "get_server_output", "repeating_payload", "server_affinity" })
+                if (data.TryGetProperty(excluded, out _))
+                    throw new IOException("Unsupported iperf3 parameter: " + excluded);
+            if (Number(data, "burst", 0) != 0)
+                throw new IOException("iperf3 burst pacing is unsupported.");
+
+            var settings = new BandwidthInteropSettings {
+                Duration = checked((int)Number(data, "time", 0)),
+                Omit = checked((int)Number(data, "omit", 0)),
+                Parallel = checked((int)Number(data, "parallel", 1)),
+                Length = checked((int)Number(data, "len", 131072)),
+                Window = checked((int)Number(data, "window", 0)),
+                Udp = Flag(data, "udp"),
+                WideCounter = Flag(data, "udp_counters_64bit") || NumberIfPresent(data, "udp_counters_64bit") != 0,
+                Bandwidth = Number(data, "bandwidth", 0),
+                Bytes = Number(data, "num", 0),
+                Blocks = Number(data, "blockcount", 0),
+                Reverse = Flag(data, "reverse"),
+                Bidirectional = Flag(data, "bidirectional"),
+                NoDelay = Flag(data, "nodelay")
+            };
+            settings.Validate();
+            return settings;
+        }
+
+        private static Dictionary<string, object> WriteParameters(BandwidthInteropSettings settings)
+        {
+            var data = new Dictionary<string, object> {
+                [settings.Udp ? "udp" : "tcp"] = true, ["time"] = settings.Duration, ["parallel"] = settings.Parallel,
+                ["len"] = settings.Length, ["bandwidth"] = settings.Bandwidth, ["omit"] = settings.Omit
+            };
+            if (settings.Bytes > 0) data["num"] = settings.Bytes;
+            if (settings.Blocks > 0) data["blockcount"] = settings.Blocks;
+            if (settings.Window > 0) data["window"] = settings.Window;
+            if (settings.Reverse) data["reverse"] = true;
+            if (settings.Bidirectional) data["bidirectional"] = true;
+            if (settings.NoDelay) data["nodelay"] = true;
+            if (settings.WideCounter) data["udp_counters_64bit"] = 1;
+            return data;
+        }
+
+        private void Run()
+        {
+            try
+            {
+                if (_settings.Host != null)
+                {
+                    if (_settings.Protocol == "iperf2") RunIperf2Client();
+                    else if (_settings.Protocol == "btest") RunBtestClient();
+                    else RunClient();
+                }
+                else if (_iperf2UdpListener != null) ServeIperf2Udp();
+                else
+                {
+                    while (!_cancel.IsCancellationRequested)
+                    {
+                        if (_runs.Count >= 16 || _results.Count >= 16 || !_listener.Pending())
+                        {
+                            _cancel.Token.WaitHandle.WaitOne(20);
+                            continue;
+                        }
+                        try
+                        {
+                            using (Socket socket = _listener.AcceptSocket())
+                            using (_cancel.Token.Register(socket.Dispose))
+                            {
+                                if (_settings.Protocol == "iperf2") RunIperf2TcpServer(socket);
+                                else if (_settings.Protocol == "btest") RunBtestServer(socket);
+                                else RunServer(socket);
+                            }
+                            Volatile.Write(ref _error, null);
+                            if (_settings.OneOff) break;
+                        }
+                        catch (Exception e) when (e is IOException || e is SocketException ||
+                            e is TimeoutException || e is JsonException || e is ArgumentException || e is OverflowException)
+                        {
+                            if (!_cancel.IsCancellationRequested) Volatile.Write(ref _error, e.Message);
+                        }
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                if (!_cancel.IsCancellationRequested) Volatile.Write(ref _error, e.Message);
+            }
+        }
+
+        private Socket Connect(IPAddress address, int? port = null)
+        {
+            var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                if (address.IsIPv4MappedToIPv6) socket.DualMode = true;
+                if (_settings.BindAddress != null) socket.Bind(new IPEndPoint(_settings.BindAddress, 0));
+                Task task = socket.ConnectAsync(new IPEndPoint(address, port ?? _settings.Port));
+                if (!task.Wait(HandshakeMs, _cancel.Token)) throw new TimeoutException("iperf3 connect timed out.");
+                return socket;
+            }
+            catch { socket.Dispose(); throw; }
+        }
+
+        private Socket ConnectControl()
+        {
+            IPAddress[] addresses = IPAddress.TryParse(_settings.Host, out IPAddress parsed) ?
+                new[] { parsed } : Dns.GetHostAddresses(_settings.Host);
+            Exception last = null;
+            foreach (IPAddress address in addresses)
+            {
+                if (!MatchesFamily(address)) continue;
+                try { return Connect(address); }
+                catch (Exception e) when (e is SocketException || e is AggregateException || e is TimeoutException) { last = e; }
+            }
+            throw new IOException("Unable to connect to the iperf3 server." +
+                (last == null ? "" : " " + last.GetBaseException().Message), last);
+        }
+
+        private bool MatchesFamily(IPAddress address)
+        {
+            return (_settings.Family != 4 || address.AddressFamily == AddressFamily.InterNetwork) &&
+                (_settings.Family != 6 || address.AddressFamily == AddressFamily.InterNetworkV6) &&
+                (_settings.BindAddress == null || _settings.BindAddress.AddressFamily == address.AddressFamily);
+        }
+
+        private static int RemainingMs(long deadline)
+        {
+            long left = (deadline - Wire.NowMicroseconds() + 999) / 1000;
+            if (left <= 0) throw new TimeoutException("Bandwidth test protocol timed out.");
+            return (int)Math.Min(left, HandshakeMs);
+        }
+
+        private static byte[] ReadExactly(Socket socket, int length, long deadline)
+        {
+            var bytes = new byte[length];
+            for (int offset = 0; offset < length;)
+            {
+                socket.ReceiveTimeout = RemainingMs(deadline);
+                int read = socket.Receive(bytes, offset, length - offset, SocketFlags.None);
+                if (read == 0) throw new IOException("Peer closed the control or setup connection.");
+                offset += read;
+            }
+            return bytes;
+        }
+
+        private static void Write(Socket socket, byte[] bytes)
+        {
+            socket.SendTimeout = HandshakeMs;
+            for (int offset = 0; offset < bytes.Length;)
+            {
+                int sent = socket.Send(bytes, offset, bytes.Length - offset, SocketFlags.None);
+                if (sent == 0) throw new IOException("Peer closed the control or setup connection.");
+                offset += sent;
+            }
+        }
+
+        private static long HandshakeDeadline() => Wire.NowMicroseconds() + HandshakeMs * 1000L;
+        private static void SendState(Socket socket, byte value) => Write(socket, new[] { value });
+
+        private static void Expect(Socket socket, byte expected)
+        {
+            byte received = ReadExactly(socket, 1, HandshakeDeadline())[0];
+            if (received != expected)
+                throw new IOException("Unexpected iperf3 control state " + unchecked((sbyte)received) + " (expected " + expected + ").");
+        }
+
+        private static JsonDocument ReceiveJson(Socket socket)
+        {
+            long deadline = HandshakeDeadline();
+            int length = BinaryPrimitives.ReadInt32BigEndian(ReadExactly(socket, 4, deadline));
+            if (length < 2 || length > MaxFrame) throw new IOException("Invalid iperf3 JSON frame length.");
+            return JsonDocument.Parse(ReadExactly(socket, length, deadline));
+        }
+
+        private static void SendJson(Socket socket, Dictionary<string, object> data)
+        {
+            byte[] payload = JsonSerializer.SerializeToUtf8Bytes(data);
+            var length = new byte[4];
+            BinaryPrimitives.WriteInt32BigEndian(length, payload.Length);
+            Write(socket, length);
+            Write(socket, payload);
+        }
+
+        private static void ConfigureDataSocket(Socket socket, BandwidthInteropSettings settings)
+        {
+            if (!settings.Udp) socket.NoDelay = settings.NoDelay;
+            socket.ReceiveTimeout = 0;
+            socket.SendTimeout = 1000;
+            if (settings.Window > 0)
+            {
+                socket.SendBufferSize = settings.Window;
+                socket.ReceiveBufferSize = settings.Window;
+            }
+        }
+
+        internal static EndPoint AnyEndpoint(AddressFamily family)
+        {
+            return new IPEndPoint(family == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
+        }
+
+        private static bool IsMulticastAddress(IPAddress address)
+        {
+            return address.IsIPv6Multicast ||
+                (address.AddressFamily == AddressFamily.InterNetwork && (address.GetAddressBytes()[0] & 0xf0) == 0xe0);
+        }
+
+        private static IPAddress NormalizeAddress(IPAddress address)
+        {
+            return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+        }
+
+        private Socket ConnectUdp(IPEndPoint endpoint)
+        {
+            var socket = new Socket(endpoint.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            try
+            {
+                using (_cancel.Token.Register(socket.Dispose))
+                {
+                    if (_settings.BindAddress != null) socket.Bind(new IPEndPoint(_settings.BindAddress, 0));
+                    socket.Connect(endpoint);
+                    ConfigureDataSocket(socket, _settings);
+                    byte[] hello = new byte[4];
+                    BinaryPrimitives.WriteUInt32LittleEndian(hello, UdpConnect);
+                    socket.Send(hello);
+                    byte[] response = new byte[Math.Max(_settings.Length, 4)];
+                    long deadline = HandshakeDeadline();
+                    while (true)
+                    {
+                        socket.ReceiveTimeout = RemainingMs(deadline);
+                        if (socket.Receive(response) != 4) continue;
+                        uint answer = BinaryPrimitives.ReadUInt32LittleEndian(response);
+                        if (answer == UdpReply || answer == LegacyUdpReply) break;
+                    }
+                    socket.ReceiveTimeout = 0;
+                    return socket;
+                }
+            }
+            catch { socket.Dispose(); throw; }
+        }
+
+        private void RunUdpServer(Socket control, BandwidthInteropSettings settings, IPAddress address)
+        {
+            var local = (IPEndPoint)control.LocalEndPoint;
+            IPAddress bind = NormalizeAddress(local.Address);
+            using (var socket = new Socket(bind.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
+            using (_cancel.Token.Register(socket.Dispose))
+            {
+                ConfigureDataSocket(socket, settings);
+                socket.Bind(new IPEndPoint(bind, local.Port));
+                SendState(control, CreateStreams);
+                var peers = new List<IPEndPoint>();
+                var accepted = new HashSet<IPEndPoint>();
+                var sockets = new List<Socket>();
+                long deadline = HandshakeDeadline();
+                byte[] buffer = new byte[65536];
+                EndPoint endpoint = AnyEndpoint(socket.AddressFamily);
+                while (peers.Count < settings.StreamCount)
+                {
+                    socket.ReceiveTimeout = RemainingMs(deadline);
+                    int read = socket.ReceiveFrom(buffer, ref endpoint);
+                    var peer = (IPEndPoint)endpoint;
+                    if (read != 4 || !NormalizeAddress(peer.Address).Equals(NormalizeAddress(address))) continue;
+                    uint hello = BinaryPrimitives.ReadUInt32LittleEndian(buffer);
+                    if (hello != UdpConnect && hello != LegacyUdpConnect) continue;
+                    BinaryPrimitives.WriteUInt32LittleEndian(buffer, hello == LegacyUdpConnect ? LegacyUdpReply : UdpReply);
+                    socket.SendTo(buffer, 0, 4, SocketFlags.None, peer);
+                    if (!accepted.Add(peer)) continue;
+                    peers.Add(peer);
+                    sockets.Add(socket);
+                }
+                socket.ReceiveTimeout = 0;
+                SendState(control, TestStart);
+                SendState(control, TestRunning);
+                RunTransfer(control, settings, sockets, NormalizeAddress(address).ToString(), true, peers);
+            }
+        }
+
+        private void RunClient()
+        {
+            using (Socket control = ConnectControl())
+            using (_cancel.Token.Register(control.Dispose))
+            {
+                control.NoDelay = true;
+                var endpoint = (IPEndPoint)control.RemoteEndPoint;
+                byte[] cookie = Encoding.ASCII.GetBytes(Guid.NewGuid().ToString("D") + "\0");
+                Write(control, cookie);
+                Expect(control, Parameters);
+                SendJson(control, WriteParameters(_settings));
+                Expect(control, CreateStreams);
+                var sockets = new List<Socket>();
+                try
+                {
+                    for (int i = 0; i < _settings.StreamCount; i++)
+                    {
+                        Socket socket = _settings.Udp ? ConnectUdp(endpoint) : Connect(endpoint.Address);
+                        sockets.Add(socket);
+                        if (!_settings.Udp)
+                        {
+                            ConfigureDataSocket(socket, _settings);
+                            Write(socket, cookie);
+                        }
+                    }
+                    Expect(control, TestStart);
+                    Expect(control, TestRunning);
+                    RunTransfer(control, _settings, sockets, endpoint.Address.ToString(), false);
+                }
+                finally { foreach (Socket socket in sockets) socket.Dispose(); }
+            }
+        }
+
+        private void RunServer(Socket control)
+        {
+            control.NoDelay = true;
+            IPAddress address = ((IPEndPoint)control.RemoteEndPoint).Address;
+            byte[] cookie = ReadExactly(control, CookieSize, HandshakeDeadline());
+            SendState(control, Parameters);
+            BandwidthInteropSettings request;
+            try
+            {
+                using (JsonDocument data = ReceiveJson(control))
+                    request = ReadParameters(data.RootElement);
+            }
+            catch (Exception e) when (e is IOException || e is JsonException || e is ArgumentException || e is OverflowException)
+            {
+                try { SendState(control, ServerTerminate); } catch (SocketException) { }
+                throw;
+            }
+            if (request.Udp)
+            {
+                RunUdpServer(control, request, address);
+                return;
+            }
+            SendState(control, CreateStreams);
+            var sockets = new List<Socket>();
+            long deadline = HandshakeDeadline();
+            try
+            {
+                while (sockets.Count < request.StreamCount)
+                {
+                    _cancel.Token.ThrowIfCancellationRequested();
+                    if (!_listener.Server.Poll(RemainingMs(deadline) * 1000, SelectMode.SelectRead))
+                        throw new TimeoutException("Timed out waiting for iperf3 data streams.");
+                    Socket socket = _listener.AcceptSocket();
+                    try
+                    {
+                        using (_cancel.Token.Register(socket.Dispose))
+                        {
+                            IPAddress peer = ((IPEndPoint)socket.RemoteEndPoint).Address;
+                            if (!peer.Equals(address) ||
+                                !CryptographicOperations.FixedTimeEquals(ReadExactly(socket, CookieSize, deadline), cookie))
+                            {
+                                SendState(socket, AccessDenied);
+                                continue;
+                            }
+                            ConfigureDataSocket(socket, request);
+                            sockets.Add(socket);
+                            socket = null;
+                        }
+                    }
+                    finally { socket?.Dispose(); }
+                }
+                SendState(control, TestStart);
+                SendState(control, TestRunning);
+                RunTransfer(control, request, sockets, address.IsIPv4MappedToIPv6 ? address.MapToIPv4().ToString() : address.ToString(), true);
+            }
+            finally { foreach (Socket socket in sockets) socket.Dispose(); }
+        }
+
+        private void RunTransfer(Socket control, BandwidthInteropSettings request, List<Socket> sockets, string peer, bool server,
+            List<IPEndPoint> datagramPeers = null)
+        {
+            var run = new BandwidthInteropRun(request, peer, sockets, server, datagramPeers);
+            _runs.Enqueue(run);
+            try
+            {
+                run.Start();
+                long deadline = run.StartUs + (request.Duration > 0 ? request.Duration + 15L : 86400L) * 1000000;
+                while (true)
+                {
+                    _cancel.Token.ThrowIfCancellationRequested();
+                    long now = Wire.NowMicroseconds();
+                    // A timed client owns the test-end transition in both directions.
+                    if (!server && run.LimitReached(now))
+                    {
+                        SendState(control, TestEnd);
+                        break;
+                    }
+                    if (now >= deadline) throw new TimeoutException("iperf3 test did not finish in time.");
+                    if (control.Poll(5000, SelectMode.SelectRead))
+                    {
+                        if (server)
+                        {
+                            Expect(control, TestEnd);
+                            break;
+                        }
+                        byte state = ReadExactly(control, 1, HandshakeDeadline())[0];
+                        throw new IOException("iperf3 server ended the test early (state " + unchecked((sbyte)state) + ").");
+                    }
+                    if (run.Failure != null) throw new IOException("iperf3 data stream: " + run.Failure);
+                }
+            }
+            finally { run.Stop(); }
+
+            if (server)
+            {
+                SendState(control, ExchangeResults);
+                using (JsonDocument result = ReceiveJson(control)) run.VerifyResults(result.RootElement);
+                SendJson(control, run.GetResults());
+                SendState(control, DisplayResults);
+                Expect(control, Done);
+            }
+            else
+            {
+                Expect(control, ExchangeResults);
+                SendJson(control, run.GetResults());
+                using (JsonDocument result = ReceiveJson(control)) run.VerifyResults(result.RootElement);
+                Expect(control, DisplayResults);
+                SendState(control, Done);
+            }
+            _results.Enqueue(run);
+        }
+
+        public void Dispose()
+        {
+            _cancel.Cancel();
+            _listener?.Stop();
+            _iperf2UdpListener?.Dispose();
+            _worker.GetAwaiter().GetResult();
+            _cancel.Dispose();
+        }
+    }
+
+    internal static class Iperf2Wire
+    {
+        internal const int HeaderSize = 60, UdpHeaderSize = 16, ReportSize = 128;
+        private const uint Version1 = 0x80000000, Extend = 0x40000000, UdpTests = 0x20000000,
+            PermitKey = 0x10000000, Wide = 0x08000000, Version2 = 0x04000000, PeerDetect = 0x02000000,
+            Bounceback = 0x00800000, HasLength = 0x00010000, LengthMask = 0x1fe;
+        private const ushort Reverse = 0x0400, FullDuplex = 0x0800, NoUdpFin = 0x0008;
+
+        internal static int GetHeaderSize(uint flags)
+        {
+            if ((flags & (PermitKey | Bounceback)) != 0)
+                throw new IOException("Unsupported iperf2 test header features.");
+            if ((flags & HasLength) != 0)
+            {
+                int size = (int)((flags & LengthMask) >> 1);
+                if (size >= 24 && size <= 256) return size;
+                throw new IOException("Invalid iperf2 test header length.");
+            }
+            if ((flags & (Extend | Version2)) != 0) return HeaderSize;
+            return (flags & Version1) != 0 ? 24 : 4;
+        }
+
+        internal static bool RequestsTcpAck(uint flags)
+        {
+            return (flags & PeerDetect) != 0 || (flags & (Version2 | Extend)) == Extend;
+        }
+
+        internal static byte[] MakeTcpAck()
+        {
+            byte[] ack = new byte[28];
+            BinaryPrimitives.WriteInt32BigEndian(ack, 2);
+            BinaryPrimitives.WriteInt32BigEndian(ack.AsSpan(4), ack.Length);
+            BinaryPrimitives.WriteUInt32BigEndian(ack.AsSpan(12), 0x00020001);
+            BinaryPrimitives.WriteUInt32BigEndian(ack.AsSpan(16), 0x00090000);
+            return ack;
+        }
+
+        internal static void WriteHeader(Span<byte> header, BandwidthInteropSettings settings)
+        {
+            header.Slice(0, HeaderSize).Clear();
+            bool turns = settings.Reverse || settings.Bidirectional;
+            int length = HeaderSize + (settings.Udp ? UdpHeaderSize : 0);
+            uint flags = Extend | HasLength | (uint)(length << 1);
+            if (settings.Classic > 0) flags |= Version1 | (settings.Classic == 1 ? 1U : 0);
+            if (settings.Udp && settings.WideCounter) flags |= Wide;
+            if (turns) flags |= Version2 | (settings.Udp ? UdpTests : 0);
+            if (settings.Udp && settings.NoUdpFin) flags |= UdpTests;
+            BinaryPrimitives.WriteUInt32BigEndian(header, flags);
+            BinaryPrimitives.WriteInt32BigEndian(header.Slice(4), settings.Parallel);
+            BinaryPrimitives.WriteInt32BigEndian(header.Slice(8), settings.ReturnPort > 0 ? settings.ReturnPort : settings.Port);
+            BinaryPrimitives.WriteInt32BigEndian(header.Slice(12), settings.Length);
+            BinaryPrimitives.WriteInt32BigEndian(header.Slice(20),
+                settings.Bytes > 0 ? checked((int)settings.Bytes) : -settings.Duration * 100);
+            ushort options = settings.Reverse ? Reverse : (settings.Bidirectional ? FullDuplex : (ushort)0);
+            if (settings.Udp && settings.NoUdpFin) options |= NoUdpFin;
+            BinaryPrimitives.WriteUInt16BigEndian(header.Slice(32), options);
+            BinaryPrimitives.WriteUInt32BigEndian(header.Slice(36), 0x00020001);
+            BinaryPrimitives.WriteUInt32BigEndian(header.Slice(40), 0x00090000);
+            BinaryPrimitives.WriteUInt32BigEndian(header.Slice(48), (uint)settings.Bandwidth);
+            BinaryPrimitives.WriteUInt32BigEndian(header.Slice(52), (uint)((settings.Bandwidth >> 32) << 8));
+        }
+
+        internal static BandwidthInteropSettings ReadHeader(ReadOnlySpan<byte> header, bool udp)
+        {
+            if (header.Length < 4) throw new IOException("Missing iperf2 test header.");
+            uint flags = BinaryPrimitives.ReadUInt32BigEndian(header);
+            int length = GetHeaderSize(flags) - (udp && (flags & HasLength) != 0 ? UdpHeaderSize : 0);
+            if (length < 4 || length > header.Length) throw new IOException("Truncated iperf2 test header.");
+            var request = new BandwidthInteropSettings { Protocol = "iperf2", Udp = udp, Duration = 86400, Length = udp ? 1470 : 131072 };
+            if (header.Length >= 24 && length >= 24)
+            {
+                request.Parallel = BinaryPrimitives.ReadInt32BigEndian(header.Slice(4));
+                if ((flags & Version1) != 0 && (flags & Version2) == 0)
+                {
+                    request.Classic = (flags & 1) != 0 ? 1 : 2;
+                    request.ReturnPort = BinaryPrimitives.ReadInt32BigEndian(header.Slice(8));
+                    if (request.ReturnPort < 1 || request.ReturnPort > 65535)
+                        throw new IOException("Invalid iperf2 return port.");
+                }
+                if (request.Parallel < 1 || request.Parallel > 128) throw new IOException("Invalid iperf2 stream count.");
+                int size = BinaryPrimitives.ReadInt32BigEndian(header.Slice(12));
+                if (size > 0) request.Length = size;
+                int amount = BinaryPrimitives.ReadInt32BigEndian(header.Slice(20));
+                if (amount < 0) request.Duration = (int)Math.Min(86400, (-((long)amount) + 99) / 100);
+                else if (amount > 0) { request.Bytes = amount; request.Duration = 0; }
+            }
+            if ((flags & Extend) != 0)
+            {
+                if (length < HeaderSize) throw new IOException("Incomplete iperf2 extended header.");
+                ushort options = BinaryPrimitives.ReadUInt16BigEndian(header.Slice(32));
+                if ((options & ~(Reverse | FullDuplex | NoUdpFin | 0x0100)) != 0)
+                    throw new IOException("Unsupported iperf2 test options in peer header.");
+                request.Reverse = (options & Reverse) != 0;
+                request.Bidirectional = (options & FullDuplex) != 0;
+                request.NoUdpFin = (options & NoUdpFin) != 0;
+                request.Bandwidth = BinaryPrimitives.ReadUInt32BigEndian(header.Slice(48)) |
+                    ((long)(BinaryPrimitives.ReadUInt32BigEndian(header.Slice(52)) >> 8) << 32);
+            }
+            if (udp && request.Parallel != 1)
+                throw new IOException("This iperf2 UDP endpoint supports one stream per direction.");
+            request.WideCounter = udp && (flags & Wide) != 0;
+            request.Iperf2UdpPair = udp && request.Reverse && request.NoUdpFin &&
+                (flags & (Version1 | Version2)) == (Version1 | Version2);
+            request.Validate();
+            return request;
+        }
+
+        internal static void WriteSequence(Span<byte> buffer, long sequence)
+        {
+            long micros = (DateTime.UtcNow.Ticks - 621355968000000000L) / 10;
+            BinaryPrimitives.WriteUInt32BigEndian(buffer, unchecked((uint)sequence));
+            BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(4), (uint)(micros / 1000000));
+            BinaryPrimitives.WriteUInt32BigEndian(buffer.Slice(8), (uint)(micros % 1000000));
+            if (buffer.Length >= UdpHeaderSize)
+                BinaryPrimitives.WriteInt32BigEndian(buffer.Slice(12), (int)(sequence >> 32));
+        }
+
+        internal static long ReadSequence(ReadOnlySpan<byte> buffer, bool wide)
+        {
+            return wide ? BinaryPrimitives.ReadUInt32BigEndian(buffer) |
+                ((long)BinaryPrimitives.ReadInt32BigEndian(buffer.Slice(12)) << 32) :
+                BinaryPrimitives.ReadInt32BigEndian(buffer);
+        }
+
+        internal static byte[] MakeReport(BandwidthInteropRun run, bool wide)
+        {
+            var bytes = new byte[ReportSize];
+            Span<byte> header = bytes.AsSpan(UdpHeaderSize);
+            double elapsed = Math.Max(0, run.EndUs - run.StartUs) / 1000000.0;
+            double jitter = (run.JitterMs ?? 0) / 1000.0;
+            BinaryPrimitives.WriteUInt32BigEndian(header, Version1 | (wide ? Wide : 0));
+            BinaryPrimitives.WriteInt64BigEndian(header.Slice(4), run.Received);
+            BinaryPrimitives.WriteInt32BigEndian(header.Slice(12), (int)elapsed);
+            BinaryPrimitives.WriteInt32BigEndian(header.Slice(16), (int)((elapsed % 1) * 1000000));
+            BinaryPrimitives.WriteUInt32BigEndian(header.Slice(20), unchecked((uint)run.Missing));
+            BinaryPrimitives.WriteUInt32BigEndian(header.Slice(28), unchecked((uint)run.Expected));
+            BinaryPrimitives.WriteInt32BigEndian(header.Slice(32), (int)jitter);
+            BinaryPrimitives.WriteInt32BigEndian(header.Slice(36), (int)((jitter % 1) * 1000000));
+            BinaryPrimitives.WriteUInt32BigEndian(header.Slice(100), (uint)(run.Missing >> 32));
+            BinaryPrimitives.WriteUInt32BigEndian(header.Slice(108), (uint)(run.Expected >> 32));
+            return bytes;
+        }
+
+        internal static bool ReadReport(BandwidthInteropRun run, ReadOnlySpan<byte> report)
+        {
+            if (report.Length < UdpHeaderSize + 40) return false;
+            ReadOnlySpan<byte> header = report.Slice(UdpHeaderSize);
+            uint flags = BinaryPrimitives.ReadUInt32BigEndian(header);
+            if ((flags & Version1) == 0) return false;
+            long bytes = BinaryPrimitives.ReadInt64BigEndian(header.Slice(4));
+            long lost = BinaryPrimitives.ReadUInt32BigEndian(header.Slice(20));
+            long expected = BinaryPrimitives.ReadUInt32BigEndian(header.Slice(28));
+            if ((flags & Wide) != 0 && report.Length >= ReportSize)
+            {
+                lost |= (long)BinaryPrimitives.ReadUInt32BigEndian(header.Slice(100)) << 32;
+                expected |= (long)BinaryPrimitives.ReadUInt32BigEndian(header.Slice(108)) << 32;
+            }
+            if (bytes < 0 || lost < 0 || expected < 0 || expected > long.MaxValue / 256 || lost > expected)
+                throw new IOException("Invalid iperf2 UDP receiver report.");
+            uint seconds = BinaryPrimitives.ReadUInt32BigEndian(header.Slice(32));
+            uint micros = BinaryPrimitives.ReadUInt32BigEndian(header.Slice(36));
+            double? jitter = seconds < 60 && micros < 1000000 ? (double?)(seconds * 1000.0 + micros / 1000.0) : null;
+            run.SetRemoteUdpStats(bytes, expected, lost, jitter);
+            return true;
+        }
+    }
+
+    public sealed partial class BandwidthInteropSession
+    {
+        private readonly Socket _iperf2UdpListener;
+
+        private static (List<Socket>, bool[]) GetLegacyFlows(List<Socket> connections, BandwidthInteropSettings request, bool server)
+        {
+            var sockets = new List<Socket>();
+            var directions = new List<bool>();
+            foreach (Socket socket in connections)
+            {
+                if (request.Bidirectional || request.IsSender(server, 0))
+                {
+                    sockets.Add(socket);
+                    directions.Add(true);
+                }
+                if (request.Bidirectional || !request.IsSender(server, 0))
+                {
+                    sockets.Add(socket);
+                    directions.Add(false);
+                }
+            }
+            return (sockets, directions.ToArray());
+        }
+
+        private BandwidthInteropRun RunLegacyTcp(List<Socket> connections, BandwidthInteropSettings request,
+            string peer, bool server, long receivedHeaderBytes = 0, List<Socket> returnConnections = null)
+        {
+            (List<Socket> sockets, bool[] directions) = GetLegacyFlows(connections, request, server);
+            if (returnConnections != null)
+            {
+                (List<Socket> returns, bool[] reverseDirections) = GetLegacyFlows(returnConnections, request, !server);
+                sockets.AddRange(returns);
+                var bothDirections = new List<bool>(directions);
+                bothDirections.AddRange(reverseDirections);
+                directions = bothDirections.ToArray();
+            }
+            var run = new BandwidthInteropRun(request, peer, sockets, server, directions: directions);
+            run.AddReceivedHeader(receivedHeaderBytes);
+            _runs.Enqueue(run);
+            try
+            {
+                run.Start();
+                long deadline = run.StartUs + ((server && request.Duration == 0 ? 86400 : request.Duration) + 10L) * 1000000;
+                while (!_cancel.IsCancellationRequested)
+                {
+                    long now = Wire.NowMicroseconds();
+                    if ((run.Sends || !server) && run.LimitReached(now)) break;
+                    if (run.AllReceiversStopped || now >= deadline) break;
+                    if (!run.Receives && connections.TrueForAll(socket => socket.Poll(0, SelectMode.SelectRead) && socket.Available == 0)) break;
+                    if (run.Failure != null)
+                    {
+                        if (run.Sent > 0 || run.Received > 0) break;
+                        throw new IOException(request.Protocol + " data stream: " + run.Failure);
+                    }
+                    _cancel.Token.WaitHandle.WaitOne(5);
+                }
+            }
+            finally { run.Stop(); }
+            _results.Enqueue(run);
+            return run;
+        }
+
+        private void RunIperf2Client()
+        {
+            if (_settings.Udp)
+            {
+                RunIperf2UdpClient();
+                return;
+            }
+            var connections = new List<Socket>();
+            var returnSockets = new List<Socket>();
+            TcpListener callback = null;
+            try
+            {
+                Socket first = ConnectControl();
+                connections.Add(first);
+                var endpoint = (IPEndPoint)first.RemoteEndPoint;
+                if (_settings.Classic > 0)
+                {
+                    var local = (IPEndPoint)first.LocalEndPoint;
+                    int port = _settings.ReturnPort > 0 ? _settings.ReturnPort : _settings.Port;
+                    callback = new TcpListener(local.Address, port);
+                    callback.Start(_settings.Parallel);
+                }
+                byte[] header = new byte[Iperf2Wire.HeaderSize];
+                Iperf2Wire.WriteHeader(header, _settings);
+                for (int i = 0; i < _settings.Parallel; i++)
+                {
+                    Socket socket = i == 0 ? first : Connect(endpoint.Address);
+                    if (i != 0) connections.Add(socket);
+                    ConfigureDataSocket(socket, _settings);
+                    Write(socket, header);
+                }
+                if (_settings.Classic != 1) RunLegacyTcp(connections, _settings, endpoint.Address.ToString(), false);
+                if (callback != null)
+                {
+                    long deadline = HandshakeDeadline();
+                    while (returnSockets.Count < _settings.Parallel)
+                    {
+                        _cancel.Token.ThrowIfCancellationRequested();
+                        if (!callback.Server.Poll(RemainingMs(deadline) * 1000, SelectMode.SelectRead))
+                            throw new TimeoutException("Timed out waiting for the iperf2 return connection.");
+                        Socket returned = callback.AcceptSocket();
+                        try
+                        {
+                            using (_cancel.Token.Register(returned.Dispose))
+                            {
+                                if (!((IPEndPoint)returned.RemoteEndPoint).Address.Equals(endpoint.Address)) continue;
+                                // Classic return connections start directly with test data.
+                                ConfigureDataSocket(returned, _settings);
+                                returnSockets.Add(returned);
+                                returned = null;
+                            }
+                        }
+                        finally { returned?.Dispose(); }
+                    }
+                    if (_settings.Classic == 1)
+                        RunLegacyTcp(connections, _settings, endpoint.Address.ToString(), false, returnConnections: returnSockets);
+                    else
+                        RunLegacyTcp(returnSockets, _settings, endpoint.Address.ToString(), true);
+                }
+            }
+            finally
+            {
+                callback?.Stop();
+                foreach (Socket socket in connections) socket.Dispose();
+                foreach (Socket socket in returnSockets) socket.Dispose();
+            }
+        }
+
+        private static BandwidthInteropSettings ReadIperf2TcpHeader(Socket socket, out int measured)
+        {
+            long deadline = HandshakeDeadline();
+            byte[] head = ReadExactly(socket, 4, deadline);
+            uint flags = BinaryPrimitives.ReadUInt32BigEndian(head);
+            int length = Iperf2Wire.GetHeaderSize(flags);
+            measured = 0;
+            if (length == 4) return Iperf2Wire.ReadHeader(head, false);
+            var header = new byte[length];
+            head.CopyTo(header, 0);
+            ReadExactly(socket, length - 4, deadline).CopyTo(header, 4);
+            var settings = Iperf2Wire.ReadHeader(header, false);
+            if (Iperf2Wire.RequestsTcpAck(flags)) Write(socket, Iperf2Wire.MakeTcpAck());
+            if (!settings.Reverse) measured = length;
+            return settings;
+        }
+
+        private void RunIperf2TcpServer(Socket first)
+        {
+            IPAddress address = ((IPEndPoint)first.RemoteEndPoint).Address;
+            BandwidthInteropSettings request = ReadIperf2TcpHeader(first, out int measured);
+            var connections = new List<Socket> { first };
+            long received = measured;
+            long deadline = HandshakeDeadline();
+            try
+            {
+                ConfigureDataSocket(first, request);
+                while (connections.Count < request.Parallel)
+                {
+                    _cancel.Token.ThrowIfCancellationRequested();
+                    if (!_listener.Server.Poll(RemainingMs(deadline) * 1000, SelectMode.SelectRead))
+                        throw new TimeoutException("Timed out waiting for iperf2 parallel streams.");
+                    Socket socket = _listener.AcceptSocket();
+                    try
+                    {
+                        using (_cancel.Token.Register(socket.Dispose))
+                        {
+                            if (!((IPEndPoint)socket.RemoteEndPoint).Address.Equals(address)) continue;
+                            var candidate = ReadIperf2TcpHeader(socket, out measured);
+                            if (candidate.Parallel != request.Parallel || candidate.Reverse != request.Reverse ||
+                                candidate.Bidirectional != request.Bidirectional || candidate.Duration != request.Duration ||
+                                candidate.Classic != request.Classic || candidate.ReturnPort != request.ReturnPort) continue;
+                            ConfigureDataSocket(socket, request);
+                            received += measured;
+                            connections.Add(socket);
+                            socket = null;
+                        }
+                    }
+                    finally { socket?.Dispose(); }
+                }
+                string peer = NormalizeAddress(address).ToString();
+                if (request.Classic != 1) RunLegacyTcp(connections, request, peer, true, received);
+                if (request.Classic > 0)
+                {
+                    var callback = new BandwidthInteropSettings {
+                        Protocol = "iperf2", Port = request.ReturnPort, Parallel = request.Parallel,
+                        Duration = request.Duration, Bytes = request.Bytes, Length = request.Length, Bandwidth = request.Bandwidth
+                    };
+                    var sends = new List<Socket>();
+                    try
+                    {
+                        for (int i = 0; i < callback.Parallel; i++)
+                        {
+                            Socket socket = Connect(address, callback.Port);
+                            sends.Add(socket);
+                            ConfigureDataSocket(socket, callback);
+                        }
+                        if (request.Classic == 1) RunLegacyTcp(connections, request, peer, true, received, sends);
+                        else RunLegacyTcp(sends, callback, peer, false);
+                    }
+                    finally { foreach (Socket socket in sends) socket.Dispose(); }
+                }
+            }
+            finally
+            {
+                for (int i = 1; i < connections.Count; i++) connections[i].Dispose();
+            }
+        }
+
+        private void RunIperf2UdpClient()
+        {
+            using (Socket resolver = ConnectDatagramPeer(_settings.Port))
+            using (_cancel.Token.Register(resolver.Dispose))
+            {
+                var peer = (IPEndPoint)resolver.RemoteEndPoint;
+                byte[] first = null;
+                if (IsMulticastAddress(peer.Address))
+                {
+                    if (_settings.Reverse || _settings.Bidirectional)
+                        throw new IOException("iperf2 multicast supports forward UDP traffic.");
+                    _settings.NoUdpFin = true;
+                }
+                if (_settings.Reverse || _settings.Bidirectional)
+                {
+                    first = new byte[_settings.Length];
+                    Iperf2Wire.WriteHeader(first.AsSpan(Iperf2Wire.UdpHeaderSize), _settings);
+                    Iperf2Wire.WriteSequence(first, 1);
+                    resolver.Send(first);
+                }
+                RunIperf2Datagrams(resolver, null, peer, _settings, false, null, 0, first != null);
+            }
+        }
+
+        private Socket ConnectDatagramPeer(int port)
+        {
+            IPAddress[] addresses = IPAddress.TryParse(_settings.Host, out IPAddress ip) ?
+                new[] { ip } : Dns.GetHostAddresses(_settings.Host);
+            foreach (IPAddress address in addresses)
+            {
+                if (!MatchesFamily(address)) continue;
+                var socket = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+                try
+                {
+                    if (_settings.BindAddress != null) socket.Bind(new IPEndPoint(_settings.BindAddress, 0));
+                    if (IsMulticastAddress(address))
+                    {
+                        SocketOptionLevel level = address.AddressFamily == AddressFamily.InterNetwork ? SocketOptionLevel.IP : SocketOptionLevel.IPv6;
+                        socket.SetSocketOption(level, SocketOptionName.MulticastTimeToLive, _settings.MulticastTtl);
+                    }
+                    socket.Connect(new IPEndPoint(address, port));
+                    ConfigureDataSocket(socket, _settings);
+                    return socket;
+                }
+                catch { socket.Dispose(); throw; }
+            }
+            throw new IOException("No address of the requested family was found.");
+        }
+
+        private void ServeIperf2Udp()
+        {
+            byte[] buffer = new byte[65536];
+            EndPoint peer = AnyEndpoint(_iperf2UdpListener.AddressFamily);
+            while (!_cancel.IsCancellationRequested)
+            {
+                if (_runs.Count >= 16 || _results.Count >= 16 || !_iperf2UdpListener.Poll(100000, SelectMode.SelectRead)) continue;
+                int read = _iperf2UdpListener.ReceiveFrom(buffer, ref peer);
+                if (read < Iperf2Wire.UdpHeaderSize + 4) continue;
+                var endpoint = (IPEndPoint)peer;
+                try
+                {
+                    var request = Iperf2Wire.ReadHeader(buffer.AsSpan(Iperf2Wire.UdpHeaderSize, read - Iperf2Wire.UdpHeaderSize), true);
+                    if (Iperf2Wire.ReadSequence(buffer, request.WideCounter) <= 0) continue;
+                    request.Length = read;
+                    if (_settings.BindAddress != null && IsMulticastAddress(_settings.BindAddress))
+                    {
+                        if (request.Reverse || request.Bidirectional)
+                            throw new IOException("iperf2 multicast supports forward UDP traffic.");
+                        request.NoUdpFin = true;
+                    }
+                    IPEndPoint forward = null;
+                    if (request.Iperf2UdpPair)
+                    {
+                        forward = FindIperf2UdpForward(endpoint, request, buffer, out read);
+                        if (forward != null)
+                        {
+                            request.Reverse = false;
+                            request.Bidirectional = true;
+                        }
+                    }
+                    RunIperf2Datagrams(_iperf2UdpListener, endpoint, endpoint, request, true, buffer, read, forwardPeer: forward);
+                    Volatile.Write(ref _error, null);
+                    if (_settings.OneOff) break;
+                }
+                catch (Exception e) when (e is IOException || e is ArgumentException || e is TimeoutException || e is SocketException)
+                {
+                    if (!_cancel.IsCancellationRequested) Volatile.Write(ref _error, e.Message);
+                }
+            }
+        }
+
+        private IPEndPoint FindIperf2UdpForward(IPEndPoint reverse, BandwidthInteropSettings request, byte[] buffer, out int length)
+        {
+            // iperf2 2.2.2 opens the reverse flow first and then sends from a separate socket.
+            long deadline = Wire.NowMicroseconds() + 250000;
+            EndPoint from = AnyEndpoint(_iperf2UdpListener.AddressFamily);
+            while (!_cancel.IsCancellationRequested && Wire.NowMicroseconds() < deadline)
+            {
+                if (!_iperf2UdpListener.Poll(10000, SelectMode.SelectRead)) continue;
+                int read = _iperf2UdpListener.ReceiveFrom(buffer, ref from);
+                var endpoint = (IPEndPoint)from;
+                if (read < Iperf2Wire.UdpHeaderSize + 4 || endpoint.Port == reverse.Port ||
+                    !endpoint.Address.Equals(reverse.Address)) continue;
+                try
+                {
+                    var forward = Iperf2Wire.ReadHeader(buffer.AsSpan(Iperf2Wire.UdpHeaderSize, read - Iperf2Wire.UdpHeaderSize), true);
+                    if (!forward.NoUdpFin || forward.Reverse || forward.Bidirectional || forward.Classic > 0 ||
+                        forward.Duration != request.Duration || forward.Bytes != request.Bytes ||
+                        forward.WideCounter != request.WideCounter || Iperf2Wire.ReadSequence(buffer, forward.WideCounter) <= 0) continue;
+                    length = read;
+                    return endpoint;
+                }
+                catch (IOException) { }
+                catch (ArgumentException) { }
+            }
+            length = 0;
+            return null;
+        }
+
+        private void RunIperf2Datagrams(Socket socket, IPEndPoint unconnectedPeer, IPEndPoint peer,
+            BandwidthInteropSettings request, bool server, byte[] first, int firstLength, bool sentSetup = false,
+            IPEndPoint forwardPeer = null)
+        {
+            (List<Socket> sockets, bool[] directions) = GetLegacyFlows(new List<Socket> { socket }, request, server);
+            List<IPEndPoint> peers = null;
+            if (unconnectedPeer != null)
+            {
+                peers = new List<IPEndPoint>();
+                foreach (bool send in directions) peers.Add(send ? unconnectedPeer : forwardPeer ?? unconnectedPeer);
+            }
+            var run = new BandwidthInteropRun(request, NormalizeAddress(peer.Address).ToString(), sockets, server, peers, directions);
+            if (firstLength > 0 && run.Receives) run.RecordFirstDatagram(first, firstLength);
+            if (sentSetup) run.SeedDatagramSender(1);
+            _runs.Enqueue(run);
+            try
+            {
+                run.Start();
+                long deadline = run.StartUs + (request.Duration > 0 ? request.Duration + 5L : 86400L) * 1000000;
+                while (!_cancel.IsCancellationRequested)
+                {
+                    long now = Wire.NowMicroseconds();
+                    if ((run.Sends && run.LimitReached(now)) || (!run.Sends && run.DatagramFinished) || now >= deadline) break;
+                    if (run.Failure != null) throw new IOException("iperf2 UDP data stream: " + run.Failure);
+                    _cancel.Token.WaitHandle.WaitOne(5);
+                }
+            }
+            finally { run.Stop(); }
+
+            if (!_cancel.IsCancellationRequested)
+            {
+                try
+                {
+                    if (!request.NoUdpFin && run.Receives && run.DatagramFinished)
+                        SendIperf2Report(socket, unconnectedPeer, request, run);
+                    if (run.Sends) FinishIperf2Sender(socket, unconnectedPeer, request, run);
+                }
+                catch (SocketException e) when ((run.Sent > 0 || run.Received > 0) &&
+                    (e.SocketErrorCode == SocketError.ConnectionRefused || e.SocketErrorCode == SocketError.ConnectionReset))
+                {
+                    // The peer can close its UDP socket after exchanging the last report.
+                }
+            }
+            _results.Enqueue(run);
+        }
+
+        private static void SendIperf2Report(Socket socket, IPEndPoint peer, BandwidthInteropSettings request, BandwidthInteropRun run)
+        {
+            byte[] report = Iperf2Wire.MakeReport(run, request.WideCounter);
+            if (peer == null) socket.Send(report);
+            else socket.SendTo(report, peer);
+        }
+
+        private void FinishIperf2Sender(Socket socket, IPEndPoint unconnectedPeer, BandwidthInteropSettings request, BandwidthInteropRun run)
+        {
+            var fin = new byte[request.Length];
+            Iperf2Wire.WriteHeader(fin.AsSpan(Iperf2Wire.UdpHeaderSize), request);
+            var report = new byte[65536];
+            bool receivedReport = false;
+            for (int attempt = 1; attempt <= 4 && !_cancel.IsCancellationRequested; attempt++)
+            {
+                Iperf2Wire.WriteSequence(fin, -(run.FirstSequence + attempt));
+                if (unconnectedPeer == null) socket.Send(fin);
+                else socket.SendTo(fin, unconnectedPeer);
+                if (request.NoUdpFin) break;
+                long deadline = Wire.NowMicroseconds() + 200000;
+                while (!_cancel.IsCancellationRequested && Wire.NowMicroseconds() < deadline)
+                {
+                    if (!socket.Poll(10000, SelectMode.SelectRead)) continue;
+                    EndPoint from = AnyEndpoint(socket.AddressFamily);
+                    int length = unconnectedPeer == null ? socket.Receive(report) : socket.ReceiveFrom(report, ref from);
+                    if (unconnectedPeer != null && !unconnectedPeer.Equals(from)) continue;
+                    if (Iperf2Wire.ReadReport(run, report.AsSpan(0, length)))
+                    {
+                        if (!run.Receives) return;
+                        // The peer may still be waiting for its report and retransmit the FIN.
+                        if (!receivedReport) deadline = Wire.NowMicroseconds() + 250000;
+                        receivedReport = true;
+                    }
+                    else if (run.Receives && length >= Iperf2Wire.UdpHeaderSize &&
+                        Iperf2Wire.ReadSequence(report, request.WideCounter) < 0)
+                    {
+                        SendIperf2Report(socket, unconnectedPeer, request, run);
+                    }
+                }
+                if (receivedReport) return;
+            }
+        }
+    }
+
+    public sealed partial class BandwidthInteropSession
+    {
+        private const int BtestPortOffset = 256;
+        private const byte BtestHello = 1, BtestMd5 = 2, BtestEcSrp5 = 3, BtestStatus = 7;
+
+        private static byte ReadBtestMarker(Socket socket, out ushort token)
+        {
+            byte[] marker = ReadExactly(socket, 4, HandshakeDeadline());
+            token = BinaryPrimitives.ReadUInt16BigEndian(marker.AsSpan(1));
+            if (marker[3] != 0 || (marker[0] != BtestHello && token != 0))
+                throw new IOException("Unsupported MikroTik btest handshake marker.");
+            return marker[0];
+        }
+
+        private static void WriteBtestMarker(Socket socket, byte marker, ushort token = 0)
+        {
+            Write(socket, new byte[] { marker, (byte)(token >> 8), (byte)token, 0 });
+        }
+
+        private static byte[] MakeBtestCommand(BandwidthInteropSettings settings)
+        {
+            var command = new byte[16];
+            command[0] = settings.Udp ? (byte)0 : (byte)1;
+            command[1] = settings.Bidirectional ? (byte)3 : (settings.Reverse ? (byte)2 : (byte)1);
+            command[2] = settings.RandomData ? (byte)0 : (byte)1;
+            command[3] = settings.Parallel > 1 ? (byte)settings.Parallel : (byte)0;
+            BinaryPrimitives.WriteUInt16LittleEndian(command.AsSpan(4), (ushort)settings.Length);
+            BinaryPrimitives.WriteUInt32LittleEndian(command.AsSpan(8), (uint)settings.RemoteBandwidth);
+            BinaryPrimitives.WriteUInt32LittleEndian(command.AsSpan(12), (uint)settings.Bandwidth);
+            return command;
+        }
+
+        private static BandwidthInteropSettings ReadBtestCommand(Socket control)
+        {
+            byte[] message = ReadExactly(control, 16, HandshakeDeadline());
+            if (message[0] > 1 || message[1] < 1 || message[1] > 3 || message[2] > 1 || message[3] > 128)
+                throw new IOException("Unsupported MikroTik btest mode or connection count.");
+            var request = new BandwidthInteropSettings {
+                Protocol = "btest", Udp = message[0] == 0, Reverse = message[1] == 2,
+                Bidirectional = message[1] == 3, RandomData = message[2] == 0, Duration = 86400,
+                Parallel = Math.Max(1, (int)message[3]),
+                Length = BinaryPrimitives.ReadUInt16LittleEndian(message.AsSpan(4)),
+                Bandwidth = BinaryPrimitives.ReadUInt32LittleEndian(message.AsSpan(8)),
+                RemoteBandwidth = BinaryPrimitives.ReadUInt32LittleEndian(message.AsSpan(12))
+            };
+            if (request.Length == 0) request.Length = request.Udp ? 1500 : 32768;
+            request.Validate();
+            return request;
+        }
+
+        private void RunBtestClient()
+        {
+            using (Socket control = ConnectControl())
+            using (_cancel.Token.Register(control.Dispose))
+            {
+                control.NoDelay = true;
+                if (ReadBtestMarker(control, out ushort greetingToken) != BtestHello || greetingToken != 0)
+                    throw new IOException("Expected MikroTik btest greeting.");
+                Write(control, MakeBtestCommand(_settings));
+                byte auth = ReadBtestMarker(control, out ushort token);
+                if (auth != BtestHello)
+                {
+                    try
+                    {
+                        BtestAuthenticateClient(control, auth);
+                        if (ReadBtestMarker(control, out token) != BtestHello)
+                            throw new IOException("The server did not accept the credentials.");
+                    }
+                    catch (Exception e) when (e is IOException || e is SocketException || e is TimeoutException)
+                    {
+                        throw new IOException("MikroTik btest authentication failed: " + e.Message, e);
+                    }
+                }
+
+                var peer = (IPEndPoint)control.RemoteEndPoint;
+                if (!_settings.Udp)
+                {
+                    RunBtestTcpClient(control, peer, token);
+                    return;
+                }
+
+                int serverPort = BinaryPrimitives.ReadUInt16BigEndian(ReadExactly(control, 2, HandshakeDeadline()));
+                int count = _settings.Reverse ? 1 : _settings.Parallel;
+                if (serverPort == 0 || serverPort > 65536 - BtestPortOffset - count)
+                    throw new IOException("Invalid MikroTik btest UDP port.");
+
+                var local = (IPEndPoint)control.LocalEndPoint;
+                var sockets = new List<Socket>();
+                var directions = new List<bool>();
+                try
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        Socket udp = OpenBtestUdp(local.Address, serverPort + BtestPortOffset + i);
+                        if (!_settings.Reverse) { sockets.Add(udp); directions.Add(true); }
+                        if (i == 0 && (_settings.Reverse || _settings.Bidirectional)) { sockets.Add(udp); directions.Add(false); }
+                        udp.Connect(new IPEndPoint(peer.Address, serverPort));
+                        if (_settings.Nat) udp.Send(Array.Empty<byte>());
+                    }
+                    RunBtestUdp(control, _settings, peer.Address.ToString(), false, sockets, directions.ToArray());
+                }
+                finally { foreach (Socket socket in sockets) socket.Dispose(); }
+            }
+        }
+
+        private void RunBtestServer(Socket control)
+        {
+            control.NoDelay = true;
+            WriteBtestMarker(control, BtestHello);
+            BandwidthInteropSettings request = ReadBtestCommand(control);
+            if (_settings.User != null) BtestAuthenticateServer(control);
+            ushort token = 0;
+            if (!request.Udp && request.Parallel > 1)
+            {
+                var tokenBytes = new byte[2];
+                RandomNumberGenerator.Fill(tokenBytes);
+                token = (ushort)(BinaryPrimitives.ReadUInt16BigEndian(tokenBytes) | 0x0101);
+            }
+            WriteBtestMarker(control, BtestHello, token);
+
+            var peer = (IPEndPoint)control.RemoteEndPoint;
+            if (!request.Udp)
+            {
+                RunBtestTcpServer(control, peer, request, token);
+                return;
+            }
+
+            var local = (IPEndPoint)control.LocalEndPoint;
+            IPAddress bind = NormalizeAddress(local.Address);
+            IPAddress remote = NormalizeAddress(peer.Address);
+            using (Socket udp = OpenBtestServerUdp(bind, request.Parallel))
+            using (_cancel.Token.Register(udp.Dispose))
+            {
+                int port = ((IPEndPoint)udp.LocalEndPoint).Port;
+                var sockets = new List<Socket>();
+                var directions = new List<bool>();
+                var peers = new List<IPEndPoint>();
+                int clientPort = port + BtestPortOffset;
+                if (request.Reverse || request.Bidirectional)
+                {
+                    sockets.Add(udp); directions.Add(true); peers.Add(new IPEndPoint(remote, clientPort));
+                }
+                if (!request.Reverse)
+                {
+                    for (int i = 0; i < request.Parallel; i++)
+                    {
+                        sockets.Add(udp); directions.Add(false); peers.Add(new IPEndPoint(remote, clientPort + i));
+                    }
+                }
+                if (request.Parallel == 1)
+                {
+                    udp.Connect(peers[0]);
+                    peers = null;
+                }
+                var reply = new byte[2];
+                BinaryPrimitives.WriteUInt16BigEndian(reply, (ushort)port);
+                Write(control, reply);
+                RunBtestUdp(control, request, remote.ToString(), true, sockets, directions.ToArray(), peers);
+            }
+        }
+
+        private void RunBtestTcpClient(Socket control, IPEndPoint peer, ushort token)
+        {
+            if (_settings.Parallel > 1 && token == 0) throw new IOException("The MikroTik btest server did not negotiate multiple TCP streams.");
+            var connections = new List<Socket> { control };
+            try
+            {
+                for (int i = 1; i < _settings.Parallel; i++)
+                {
+                    Socket socket = Connect(peer.Address);
+                    connections.Add(socket);
+                    using (_cancel.Token.Register(socket.Dispose))
+                    {
+                        if (ReadBtestMarker(socket, out ushort hello) != BtestHello || hello != 0)
+                            throw new IOException("Expected a secondary MikroTik btest greeting.");
+                        var join = new byte[16];
+                        BinaryPrimitives.WriteUInt16BigEndian(join, token);
+                        join[2] = 2;
+                        Write(socket, join);
+                        if (ReadBtestMarker(socket, out ushort echoed) != BtestHello || echoed != token)
+                            throw new IOException("MikroTik btest rejected a secondary TCP stream.");
+                    }
+                }
+                RunLegacyTcp(connections, _settings, peer.Address.ToString(), false);
+            }
+            finally { for (int i = 1; i < connections.Count; i++) connections[i].Dispose(); }
+        }
+
+        private void RunBtestTcpServer(Socket control, IPEndPoint peer, BandwidthInteropSettings request, ushort token)
+        {
+            var connections = new List<Socket> { control };
+            long deadline = HandshakeDeadline();
+            try
+            {
+                while (connections.Count < request.Parallel)
+                {
+                    _cancel.Token.ThrowIfCancellationRequested();
+                    if (!_listener.Server.Poll(RemainingMs(deadline) * 1000, SelectMode.SelectRead))
+                        throw new TimeoutException("Timed out waiting for MikroTik btest TCP streams.");
+                    Socket socket = _listener.AcceptSocket();
+                    try
+                    {
+                        using (_cancel.Token.Register(socket.Dispose))
+                        {
+                            if (!((IPEndPoint)socket.RemoteEndPoint).Address.Equals(peer.Address)) continue;
+                            WriteBtestMarker(socket, BtestHello);
+                            byte[] join = ReadExactly(socket, 16, deadline);
+                            if (join[2] != 2 || BinaryPrimitives.ReadUInt16BigEndian(join) != token) continue;
+                            WriteBtestMarker(socket, BtestHello, token);
+                            connections.Add(socket);
+                            socket = null;
+                        }
+                    }
+                    finally { socket?.Dispose(); }
+                }
+                RunLegacyTcp(connections, request, NormalizeAddress(peer.Address).ToString(), true);
+            }
+            finally { for (int i = 1; i < connections.Count; i++) connections[i].Dispose(); }
+        }
+
+        private static Socket OpenBtestServerUdp(IPAddress address, int connections)
+        {
+            // The client derives its own ports from the server port.
+            int lastPort = 65536 - BtestPortOffset - connections;
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                Socket socket = OpenBtestUdp(address, 0);
+                if (((IPEndPoint)socket.LocalEndPoint).Port <= lastPort) return socket;
+                socket.Dispose();
+            }
+            throw new IOException("Cannot allocate a valid MikroTik btest UDP port.");
+        }
+
+        private static Socket OpenBtestUdp(IPAddress address, int port)
+        {
+            var socket = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            try
+            {
+                socket.Bind(new IPEndPoint(address, port));
+                Wire.DisableUdpConnectionReset(socket);
+                socket.SendTimeout = 500;
+                socket.ReceiveBufferSize = 1024 * 1024;
+                return socket;
+            }
+            catch { socket.Dispose(); throw; }
+        }
+
+        private void RunBtestUdp(Socket control, BandwidthInteropSettings request, string peer, bool server,
+            List<Socket> sockets, bool[] directions, List<IPEndPoint> datagramPeers = null)
+        {
+            var run = new BandwidthInteropRun(request, peer, sockets, server, datagramPeers, directions);
+            _runs.Enqueue(run);
+            try
+            {
+                run.Start();
+                long nextStatus = Wire.NowMicroseconds() + 1000000;
+                long lastBytes = 0;
+                uint sequence = 0;
+                while (!_cancel.IsCancellationRequested)
+                {
+                    long now = Wire.NowMicroseconds();
+                    if (run.LimitReached(now)) break;
+                    if (control.Poll(10000, SelectMode.SelectRead))
+                    {
+                        if (control.Available == 0) break;
+                        if (control.Available < 12)
+                        {
+                            _cancel.Token.WaitHandle.WaitOne(5);
+                            continue;
+                        }
+                        byte[] feedback = ReadExactly(control, 12, HandshakeDeadline());
+                        if (feedback[0] != BtestStatus) throw new IOException("Invalid MikroTik btest status message.");
+                        if (request.Bandwidth == 0 && run.Sends)
+                        {
+                            uint amount = BinaryPrimitives.ReadUInt32LittleEndian(feedback.AsSpan(8));
+                            if (amount > 0) run.SetPacing(Math.Min(uint.MaxValue, amount * 12L));
+                        }
+                    }
+                    if (run.Failure != null) throw new IOException("MikroTik btest UDP data stream: " + run.Failure);
+                    if (now < nextStatus) continue;
+                    byte[] status = new byte[12];
+                    long received = run.Received;
+                    status[0] = BtestStatus;
+                    status[1] = 0x80;
+                    BinaryPrimitives.WriteUInt32LittleEndian(status.AsSpan(4), ++sequence);
+                    BinaryPrimitives.WriteUInt32LittleEndian(status.AsSpan(8), (uint)Math.Min(uint.MaxValue, received - lastBytes));
+                    Write(control, status);
+                    lastBytes = received;
+                    nextStatus = now + 1000000;
+                }
+            }
+            catch (SocketException e) when ((run.Sent > 0 || run.Received > 0) &&
+                (e.SocketErrorCode == SocketError.ConnectionReset || e.SocketErrorCode == SocketError.ConnectionAborted ||
+                    e.SocketErrorCode == SocketError.Shutdown))
+            {
+                // A timed client can close while the server sends the final status update.
+            }
+            finally { run.Stop(); }
+            _results.Enqueue(run);
+        }
+
+        private void BtestAuthenticateClient(Socket control, byte mode)
+        {
+            if (_settings.User == null || _settings.Password == null)
+                throw new IOException("MikroTik btest requires -InteropCredential.");
+            byte[] secret = GetBtestPassword();
+            try
+            {
+                if (mode == BtestMd5)
+                {
+                    byte[] challenge = ReadExactly(control, 16, HandshakeDeadline());
+                    byte[] reply = BtestMd5Reply(_settings.User, secret, challenge);
+                    try { Write(control, reply); }
+                    finally { CryptographicOperations.ZeroMemory(reply); }
+                }
+                else if (mode == BtestEcSrp5)
+                    BtestExchangeSrp(control, secret, false);
+                else throw new IOException("Unsupported MikroTik btest authentication mode.");
+            }
+            finally { CryptographicOperations.ZeroMemory(secret); }
+        }
+
+        private void BtestAuthenticateServer(Socket control)
+        {
+            byte[] secret = GetBtestPassword();
+            try
+            {
+                if (_settings.LegacyAuth)
+                {
+                    var challenge = new byte[16];
+                    RandomNumberGenerator.Fill(challenge);
+                    WriteBtestMarker(control, BtestMd5);
+                    Write(control, challenge);
+                    byte[] received = ReadExactly(control, 48, HandshakeDeadline());
+                    byte[] expected = BtestMd5Reply(_settings.User, secret, challenge);
+                    bool match;
+                    try { match = CryptographicOperations.FixedTimeEquals(received, expected); }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(received);
+                        CryptographicOperations.ZeroMemory(expected);
+                    }
+                    if (!match) throw new IOException("MikroTik btest credentials do not match.");
+                }
+                else
+                {
+                    WriteBtestMarker(control, BtestEcSrp5);
+                    BtestExchangeSrp(control, secret, true);
+                }
+            }
+            finally { CryptographicOperations.ZeroMemory(secret); }
+        }
+
+        private byte[] GetBtestPassword()
+        {
+            var chars = new char[_settings.Password.Length];
+            IntPtr pointer = Marshal.SecureStringToGlobalAllocUnicode(_settings.Password);
+            try
+            {
+                for (int i = 0; i < chars.Length; i++) chars[i] = (char)Marshal.ReadInt16(pointer, i * 2);
+                return Encoding.UTF8.GetBytes(chars);
+            }
+            finally
+            {
+                Array.Clear(chars, 0, chars.Length);
+                Marshal.ZeroFreeGlobalAllocUnicode(pointer);
+            }
+        }
+
+        private static byte[] BtestMd5Reply(string user, byte[] secret, byte[] challenge)
+        {
+            var bytes = new byte[secret.Length + 16];
+            var reply = new byte[48];
+            byte[] hashed = null;
+            try
+            {
+                secret.CopyTo(bytes, 0);
+                challenge.CopyTo(bytes, secret.Length);
+                using (MD5 md5 = MD5.Create())
+                {
+                    hashed = md5.ComputeHash(bytes);
+                    hashed.CopyTo(bytes, secret.Length);
+                    byte[] result = md5.ComputeHash(bytes);
+                    try { result.CopyTo(reply, 0); }
+                    finally { CryptographicOperations.ZeroMemory(result); }
+                }
+                byte[] name = Encoding.UTF8.GetBytes(user);
+                if (name.Length > 32) throw new IOException("MikroTik legacy btest usernames must fit in 32 bytes.");
+                name.CopyTo(reply, 16);
+                return reply;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(bytes);
+                if (hashed != null) CryptographicOperations.ZeroMemory(hashed);
+            }
+        }
+    }
+
+    internal static class BtestSrp
+    {
+        private static readonly BigInteger Prime = (BigInteger.One << 255) - 19;
+        private static readonly BigInteger Order = (BigInteger.One << 252) +
+            BigInteger.Parse("27742317777372353535851937790883648493", CultureInfo.InvariantCulture);
+        private static readonly BigInteger Shift = Mod(486662 * Invert(3));
+        private static readonly BigInteger CurveA = Mod(1 - 486662 * Shift);
+        private static readonly BigInteger RootOfMinusOne = BigInteger.ModPow(2, (Prime - 1) / 4, Prime);
+        private static readonly Point Generator = Lift(9, false);
+
+        internal readonly struct Point
+        {
+            internal BigInteger X { get; }
+            internal BigInteger Y { get; }
+            internal bool IsFinite { get; }
+
+            internal Point(BigInteger x, BigInteger y)
+            {
+                X = x;
+                Y = y;
+                IsFinite = true;
+            }
+        }
+
+        private static BigInteger Mod(BigInteger value)
+        {
+            BigInteger reduced = value % Prime;
+            return reduced.Sign < 0 ? reduced + Prime : reduced;
+        }
+
+        private static BigInteger Invert(BigInteger value)
+        {
+            return BigInteger.ModPow(Mod(value), Prime - 2, Prime);
+        }
+
+        private static Point Lift(BigInteger u, bool odd)
+        {
+            u = Mod(u);
+            BigInteger square = Mod(u * (u * (u + 486662) + 1));
+            BigInteger y = BigInteger.ModPow(square, (Prime + 3) / 8, Prime);
+            if (Mod(y * y) != square) y = Mod(y * RootOfMinusOne);
+            if (Mod(y * y) != square || (y.IsZero && odd)) return default;
+            if (y.IsEven == odd) y = Prime - y;
+            return new Point(Mod(u + Shift), y);
+        }
+
+        internal static Point Add(Point p, Point q)
+        {
+            if (!p.IsFinite) return q;
+            if (!q.IsFinite) return p;
+            if (p.X == q.X && (p.Y != q.Y || p.Y.IsZero)) return default;
+            BigInteger slope = p.X == q.X ? Mod((3 * p.X * p.X + CurveA) * Invert(2 * p.Y)) :
+                Mod((q.Y - p.Y) * Invert(q.X - p.X));
+            BigInteger x = Mod(slope * slope - p.X - q.X);
+            return new Point(x, Mod(slope * (p.X - x) - p.Y));
+        }
+
+        internal static Point Multiply(Point point, BigInteger scalar)
+        {
+            Point result = default;
+            for (; scalar > 0; scalar >>= 1)
+            {
+                if (!scalar.IsEven) result = Add(result, point);
+                point = Add(point, point);
+            }
+            return result;
+        }
+
+        internal static Point PublicKey(BigInteger scalar) => Multiply(Generator, scalar);
+
+        internal static BigInteger Integer(ReadOnlySpan<byte> bytes) => new BigInteger(bytes, isUnsigned: true, isBigEndian: true);
+
+        private static byte[] FixedWidth(BigInteger integer)
+        {
+            byte[] raw = integer.ToByteArray(isUnsigned: true, isBigEndian: true);
+            var result = new byte[32];
+            raw.AsSpan(Math.Max(0, raw.Length - result.Length)).CopyTo(result.AsSpan(Math.Max(0, result.Length - raw.Length)));
+            CryptographicOperations.ZeroMemory(raw);
+            return result;
+        }
+
+        internal static byte[] Encode(Point point)
+        {
+            if (!point.IsFinite) throw new IOException("Invalid MikroTik EC-SRP5 point.");
+            return FixedWidth(Mod(point.X - Shift));
+        }
+
+        internal static Point Decode(ReadOnlySpan<byte> bytes, byte parity)
+        {
+            BigInteger x = Integer(bytes);
+            Point point = parity <= 1 && x < Prime ? Lift(x, parity == 1) : default;
+            if (!point.IsFinite || !Multiply(point, 8).IsFinite)
+                throw new IOException("Invalid MikroTik EC-SRP5 public key.");
+            return point;
+        }
+
+        internal static void RequirePrimeSubgroup(Point point)
+        {
+            if (!point.IsFinite || Multiply(point, Order).IsFinite)
+                throw new IOException("Invalid MikroTik EC-SRP5 public key subgroup.");
+        }
+
+        internal static BigInteger Nonce()
+        {
+            var random = new byte[32];
+            try
+            {
+                BigInteger scalar;
+                do
+                {
+                    RandomNumberGenerator.Fill(random);
+                    random[0] &= 0x1F;
+                    scalar = Integer(random);
+                } while (scalar.IsZero || scalar >= Order);
+                return scalar;
+            }
+            finally { CryptographicOperations.ZeroMemory(random); }
+        }
+
+        internal static byte[] Digest(byte[] first, byte[] second = null, byte[] third = null)
+        {
+            using (var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+            {
+                hash.AppendData(first);
+                if (second != null) hash.AppendData(second);
+                if (third != null) hash.AppendData(third);
+                return hash.GetHashAndReset();
+            }
+        }
+
+        internal static BigInteger PasswordScalar(string user, byte[] secret, byte[] salt)
+        {
+            byte[] prefix = Encoding.UTF8.GetBytes(user + ":");
+            byte[] inner = Digest(prefix, secret);
+            byte[] digest = null;
+            try
+            {
+                digest = Digest(salt, inner);
+                return Integer(digest) % Order;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(inner);
+                if (digest != null) CryptographicOperations.ZeroMemory(digest);
+            }
+        }
+
+        internal static Point PasswordMask(Point validator, bool odd)
+        {
+            byte[] seed = Digest(Encode(validator));
+            for (int attempt = 0; attempt < 256; attempt++)
+            {
+                Point point = Lift(Integer(Digest(seed)), odd);
+                if (point.IsFinite) return point;
+                seed = FixedWidth(Integer(seed) + 1);
+            }
+            throw new IOException("Could not derive the MikroTik EC-SRP5 password mask.");
+        }
+
+        internal static BigInteger ClientScalar(BigInteger secret, BigInteger validator, byte[] transcript)
+        {
+            return (secret + validator * Integer(transcript)) % Order;
+        }
+    }
+
+    public sealed partial class BandwidthInteropSession
+    {
+        private static byte[] BtestReadSrp(Socket control, int minimum, int maximum)
+        {
+            long deadline = HandshakeDeadline();
+            int size = ReadExactly(control, 1, deadline)[0];
+            if (size < minimum || size > maximum) throw new IOException("Invalid MikroTik EC-SRP5 frame length.");
+            return ReadExactly(control, size, deadline);
+        }
+
+        private static void BtestWriteSrp(Socket control, byte[] frame)
+        {
+            Write(control, new[] { checked((byte)frame.Length) });
+            Write(control, frame);
+        }
+
+        private void BtestExchangeSrp(Socket control, byte[] password, bool server)
+        {
+            byte[] user = Encoding.UTF8.GetBytes(_settings.User);
+            if (user.Length == 0 || user.Length > 221 || Array.IndexOf(user, (byte)0) >= 0)
+                throw new IOException("Invalid MikroTik EC-SRP5 username.");
+
+            BigInteger ephemeral = BtestSrp.Nonce();
+            BtestSrp.Point local = BtestSrp.PublicKey(ephemeral);
+            byte[] transcript;
+            BtestSrp.Point sharedPoint;
+
+            if (server)
+            {
+                byte[] hello = BtestReadSrp(control, 35, 255);
+                int nameLength = hello.Length - 34;
+                if (hello[nameLength] != 0 || !CryptographicOperations.FixedTimeEquals(hello.AsSpan(0, nameLength), user))
+                    throw new IOException("MikroTik btest credentials do not match.");
+                byte[] clientX = hello.AsSpan(nameLength + 1, 32).ToArray();
+                BtestSrp.Point client = BtestSrp.Decode(clientX, hello[hello.Length - 1]);
+                BtestSrp.RequirePrimeSubgroup(client);
+                var salt = new byte[16];
+                RandomNumberGenerator.Fill(salt);
+                BtestSrp.Point validator = BtestSrp.PublicKey(BtestSrp.PasswordScalar(_settings.User, password, salt));
+                BtestSrp.Point blinded = BtestSrp.Add(local, BtestSrp.PasswordMask(validator, false));
+                byte[] serverX = BtestSrp.Encode(blinded);
+                var challenge = new byte[49];
+                serverX.CopyTo(challenge, 0);
+                challenge[32] = blinded.Y.IsEven ? (byte)0 : (byte)1;
+                salt.CopyTo(challenge, 33);
+                BtestWriteSrp(control, challenge);
+                transcript = BtestSrp.Digest(clientX, serverX);
+                BtestSrp.Point verifiedClient = BtestSrp.Add(client, BtestSrp.Multiply(validator, BtestSrp.Integer(transcript)));
+                sharedPoint = BtestSrp.Multiply(verifiedClient, ephemeral);
+            }
+            else
+            {
+                byte[] clientX = BtestSrp.Encode(local);
+                var hello = new byte[user.Length + 34];
+                user.CopyTo(hello, 0);
+                clientX.CopyTo(hello, user.Length + 1);
+                hello[hello.Length - 1] = local.Y.IsEven ? (byte)0 : (byte)1;
+                BtestWriteSrp(control, hello);
+                byte[] challenge = BtestReadSrp(control, 49, 49);
+                var serverX = challenge.AsSpan(0, 32).ToArray();
+                byte[] salt = challenge.AsSpan(33, 16).ToArray();
+                BigInteger scalar = BtestSrp.PasswordScalar(_settings.User, password, salt);
+                BtestSrp.Point validator = BtestSrp.PublicKey(scalar);
+                BtestSrp.Point unblinded = BtestSrp.Add(BtestSrp.Decode(serverX, challenge[32]),
+                    BtestSrp.PasswordMask(validator, true));
+                BtestSrp.RequirePrimeSubgroup(unblinded);
+                transcript = BtestSrp.Digest(clientX, serverX);
+                sharedPoint = BtestSrp.Multiply(unblinded, BtestSrp.ClientScalar(ephemeral, scalar, transcript));
+            }
+
+            byte[] shared = BtestSrp.Encode(sharedPoint);
+            byte[] clientProof = BtestSrp.Digest(transcript, shared);
+            byte[] serverProof = BtestSrp.Digest(transcript, clientProof, shared);
+            byte[] received = null;
+            try
+            {
+                if (server)
+                {
+                    received = BtestReadSrp(control, 32, 32);
+                    if (!CryptographicOperations.FixedTimeEquals(received, clientProof))
+                        throw new IOException("MikroTik btest credentials do not match.");
+                    BtestWriteSrp(control, serverProof);
+                }
+                else
+                {
+                    BtestWriteSrp(control, clientProof);
+                    received = BtestReadSrp(control, 32, 32);
+                    if (!CryptographicOperations.FixedTimeEquals(received, serverProof))
+                        throw new IOException("MikroTik btest server proof does not match.");
+                }
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(shared);
+                CryptographicOperations.ZeroMemory(clientProof);
+                CryptographicOperations.ZeroMemory(serverProof);
+                if (received != null) CryptographicOperations.ZeroMemory(received);
+            }
         }
     }
 
@@ -8109,7 +10483,7 @@ function Initialize-BandwidthTestEngine {
         }
     }
     $engine = @{}
-    foreach ($name in 'Wire', 'LineReader', 'Counter', 'RateLimiter', 'TcpPump', 'TcpSink', 'ControlChannel', 'UdpSender', 'UdpSendWindow', 'RxStream', 'UdpReceiver', 'OutputFile', 'CsvFile', 'PlotSeries', 'TransportMeter', 'PacketObservation') {
+    foreach ($name in 'Wire', 'BandwidthInteropSettings', 'BandwidthInteropSession', 'LineReader', 'Counter', 'RateLimiter', 'TcpPump', 'TcpSink', 'ControlChannel', 'UdpSender', 'UdpSendWindow', 'RxStream', 'UdpReceiver', 'OutputFile', 'CsvFile', 'PlotSeries', 'TransportMeter', 'PacketObservation') {
         $engine[$name] = "$namespace.$name" -as [type]
     }
     $script:BandwidthTestEngine = $engine
@@ -10437,7 +12811,10 @@ function Format-BandwidthTestFrame {
         $last = $total.CurrentLayer
         if ($last) { $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart $last '2')) -Priority 2 }
     }
-    if ($State.Mode -eq 'Multicast') {
+    if ($State.Mode -eq 'Interop') {
+        $status = if ($State.BandwidthInteropRun) { 'test connected' } else { 'waiting for test' }
+        $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart $status)) -Priority 2
+    } elseif ($State.Mode -eq 'Multicast') {
         $sources = @($State.Views.Values | Where-Object { $_.Kind -eq 'Source' }).Count
         $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart "senders $sources")) -Priority 3
     } else {
@@ -12138,8 +14515,14 @@ function Invoke-BandwidthTestTick {
         Add-BandwidthTestRunSample $State ($start - $State.StartUnix) $monotonic $samples $counted
     }
 
+    Write-BandwidthTestSamples $State $samples $start $now
+}
+
+function Write-BandwidthTestSamples {
+    param ($State, $Samples, [double]$Start, [double]$Now)
+
     foreach ($output in $State.Outputs) {
-        foreach ($entry in $samples.GetEnumerator()) {
+        foreach ($entry in $Samples.GetEnumerator()) {
             if ($output.Plot -and $entry.Value.StreamState) {
                 $bounded = $State.MemoryRecording -or $output.PlotError
                 $allow = -not $bounded -or $State.BufferedBytes + 128 -le $State.OutputLimit
@@ -12651,7 +15034,7 @@ function Get-BandwidthTestSummary {
         }
         $inPeak = if ($view.Seconds -lt 0.5) { $view.InBytes * 8 / $view.Seconds } else { $view.PeakIn1s }
         $outPeak = if ($view.Seconds -lt 0.5) { $view.OutBytes * 8 / $view.Seconds } else { $view.PeakOut1s }
-        [PSCustomObject]@{
+        $row = [ordered]@{
             PSTypeName = 'NetworkTools.BandwidthTestResult'
             Peer       = if ($view.Kind -eq 'Total') { $script:BandwidthTestTotalName } else { $view.Name }
             Seconds    = [Math]::Round($view.Seconds, 1)
@@ -12674,6 +15057,18 @@ function Get-BandwidthTestSummary {
             OutPackets = if ($view.OutLossKnown) { ConvertTo-BandwidthTestSummaryCount $view.OutExpected } else { $null }
             OutLost    = if ($view.OutLossKnown) { ConvertTo-BandwidthTestSummaryCount ([Math]::Max([decimal]0, $view.OutExpected - $view.OutReceived)) } else { $null }
         }
+        if ($State.Mode -eq 'Interop') {
+            $totals = $State.BandwidthInteropTotals[$view.Name]
+            if ($totals -and $null -ne $totals.RemoteExpected) {
+                $row.OutPackets = ConvertTo-BandwidthTestSummaryCount $totals.RemoteExpected
+                $row.OutLost = ConvertTo-BandwidthTestSummaryCount $totals.RemoteLost
+                $row.OutLossPct = Get-BandwidthTestLossPercent $totals.RemoteExpected ($totals.RemoteExpected - $totals.RemoteLost)
+                $row.OutJitterMs = $totals.RemoteJitterMs
+            }
+            $row.RemoteSentBytes = if ($totals) { $totals.RemoteSent }
+            $row.RemoteReceivedBytes = if ($totals) { $totals.RemoteReceived }
+        }
+        [pscustomobject]$row
     }
 }
 
@@ -12751,6 +15146,345 @@ function Get-BandwidthTestMulticastInterface {
     throw "No multicast interface has the local address '$LocalAddress'."
 }
 
+function ConvertFrom-BandwidthInteropQuantity {
+    param ([string]$Text, [string]$Option, [int]$Base)
+
+    if ($Text -notmatch '^(?<number>[0-9]+(?:\.[0-9]+)?)(?<suffix>[KMGT]?)$') {
+        throw "Invalid value for $($Option): $Text"
+    }
+    $factor = switch ($Matches.suffix.ToUpperInvariant()) {
+        K { $Base }
+        M { [decimal]$Base * $Base }
+        G { [decimal]$Base * $Base * $Base }
+        T { [decimal]$Base * $Base * $Base * $Base }
+        default { 1 }
+    }
+    $amount = [decimal]::Truncate([decimal]::Parse($Matches.number, $script:BandwidthTestInvariant) * $factor)
+    if ($amount -gt [long]::MaxValue) { throw "Value for $Option is too large." }
+    return [long]$amount
+}
+
+function Get-BtestInteropSettings {
+    param ($Engine, [string[]]$Arguments, [pscredential]$Credential)
+
+    $settings = $Engine.BandwidthInteropSettings::new()
+    $settings.Protocol = 'btest'
+    $settings.Port = 2000
+    $settings.Duration = 10
+    $settings.Length = 32768
+    $settings.RandomData = $false
+    if ($Credential) {
+        $settings.User = $Credential.UserName
+        $settings.Password = $Credential.Password
+    }
+    $server = $false
+    $transmit = $false
+    $receive = $false
+    $length = $null
+    $bothRates = 0L
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $Arguments.Count; $i++) {
+        $option = $Arguments[$i]
+        $value = $null
+        if ($option -cmatch '^(--[^=]+)=(.*)$') {
+            $option = $Matches[1]
+            $value = $Matches[2]
+        }
+        $option = switch -CaseSensitive ($option) {
+            '--server' { '-s' }
+            '--client' { '-c' }
+            '--port' { '-P' }
+            '--listen' { '-B' }
+            '--duration' { '-d' }
+            '--transmit' { '-t' }
+            '--receive' { '-r' }
+            '--bandwidth' { '-b' }
+            '--length' { '-l' }
+            '--udp' { '-u' }
+            '--nat' { '-n' }
+            '--one-off' { '-1' }
+            default { $option }
+        }
+        if (-not $seen.Add($option)) { throw "Duplicate btest option: $option" }
+        if ($option -cin '-c', '-P', '-B', '-d', '-b', '-l', '--tx-rate', '--rx-rate', '--connections') {
+            if ($null -eq $value) {
+                if (++$i -ge $Arguments.Count) { throw "btest option $option requires a value." }
+                $value = $Arguments[$i]
+            }
+            if (-not $value -or $value.StartsWith('-')) { throw "btest option $option requires a value." }
+        } elseif ($null -ne $value) { throw "btest option $option does not take a value." }
+        switch -CaseSensitive ($option) {
+            '-s' { $server = $true }
+            '-c' { $settings.Host = $value }
+            '-P' { $settings.Port = [int]::Parse($value, $script:BandwidthTestInvariant) }
+            '-B' {
+                $bind = $null
+                if (-not [ipaddress]::TryParse($value, [ref]$bind)) { throw 'MikroTik btest -B requires a local IP address.' }
+                $settings.BindAddress = $bind
+            }
+            '-d' { $settings.Duration = [int]::Parse($value, $script:BandwidthTestInvariant) }
+            '-b' { $bothRates = ConvertFrom-BandwidthInteropQuantity $value $option 1000 }
+            '-l' { $length = ConvertFrom-BandwidthInteropQuantity $value $option 1024 }
+            '--connections' { $settings.Parallel = [int]::Parse($value, $script:BandwidthTestInvariant) }
+            '-t' { $transmit = $true }
+            '-r' { $receive = $true }
+            '--both' { $transmit = $true; $receive = $true }
+            '--tx-rate' { $settings.Bandwidth = ConvertFrom-BandwidthInteropQuantity $value $option 1000 }
+            '--rx-rate' { $settings.RemoteBandwidth = ConvertFrom-BandwidthInteropQuantity $value $option 1000 }
+            '-u' { $settings.Udp = $true }
+            '-n' { $settings.Nat = $true }
+            '-1' { $settings.OneOff = $true }
+            '--md5-auth' { $settings.LegacyAuth = $true }
+            '--random-data' { $settings.RandomData = $true }
+            default { throw "Unsupported MikroTik btest option: $option" }
+        }
+    }
+    if ($server -eq [bool]$settings.Host) { throw 'Specify btest -s or -c HOST.' }
+    if (($settings.OneOff -and -not $server) -or ($settings.LegacyAuth -and (-not $server -or -not $Credential))) {
+        throw 'btest -1 and --md5-auth apply to the server. MD5 authentication requires -InteropCredential.'
+    }
+    if ($server -and @($seen | Where-Object { $_ -cnotin '-s', '-1', '-B', '-P', '--md5-auth' }).Count) {
+        throw 'Specify btest test settings on the client.'
+    }
+    if ($settings.Nat -and -not $settings.Udp) { throw 'btest NAT probing requires UDP.' }
+    if (-not $seen.Contains('--tx-rate')) { $settings.Bandwidth = $bothRates }
+    if (-not $seen.Contains('--rx-rate')) { $settings.RemoteBandwidth = $bothRates }
+    if ($null -ne $length) { $settings.Length = $length }
+    elseif ($settings.Udp) { $settings.Length = 1500 }
+    if ($settings.Duration -eq 0) { $settings.Duration = 86400 }
+    $settings.Bidirectional = $transmit -and $receive
+    $settings.Reverse = $receive -and -not $transmit
+    $settings.Validate()
+    return @{ Settings = $settings; Interval = 1 }
+}
+
+function Get-BandwidthInteropSettings {
+    param ($Engine, [string]$Protocol, [string[]]$Arguments, [pscredential]$Credential)
+
+    if ($Protocol -eq 'btest') { return (Get-BtestInteropSettings $Engine $Arguments $Credential) }
+    if ($Credential) { throw '-InteropCredential is available for MikroTik btest.' }
+    $settings = $Engine.BandwidthInteropSettings::new()
+    $settings.Protocol = $Protocol
+    if ($Protocol -eq 'iperf2') { $settings.Port = 5001 }
+    $server = $false
+    $interval = 1.0
+    $options = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $Arguments.Count; $i++) {
+        $option = $Arguments[$i]
+        $value = $null
+        if ($option -cmatch '^(--[^=]+)=(.*)$' -or $option -cmatch '^(-[cpBtlPbnkOwiLT])(.+)$') {
+            $option = $Matches[1]
+            $value = $Matches[2]
+        }
+        $option = switch -CaseSensitive ($option) {
+            '--server' { '-s' }
+            '--client' { '-c' }
+            '--one-off' { '-1' }
+            '--port' { '-p' }
+            '--bind' { '-B' }
+            '--time' { '-t' }
+            '--length' { '-l' }
+            '--parallel' { '-P' }
+            '--bitrate' { '-b' }
+            '--bandwidth' { '-b' }
+            '--bytes' { '-n' }
+            '--blockcount' { '-k' }
+            '--omit' { '-O' }
+            '--window' { '-w' }
+            '--udp' { '-u' }
+            '--interval' { '-i' }
+            '--reverse' { '-R' }
+            '--full-duplex' { '--bidir' }
+            '--dualtest' { '-d' }
+            '--tradeoff' { '-r' }
+            '--listenport' { '-L' }
+            '--ttl' { '-T' }
+            '--ipv6_domain' { '-V' }
+            '--no-delay' { '-N' }
+            '--version4' { '-4' }
+            '--version6' { '-6' }
+            default { $option }
+        }
+        if (-not $options.Add($option)) { throw "Duplicate $Protocol option: $option" }
+        if ($option -cin '-c', '-p', '-B', '-t', '-l', '-P', '-b', '-n', '-k', '-O', '-w', '-i', '-L', '-T') {
+            if ($null -eq $value) {
+                if (++$i -ge $Arguments.Count) { throw "$Protocol option $option requires a value." }
+                $value = $Arguments[$i]
+            }
+            if (-not $value -or $value.StartsWith('-')) { throw "$Protocol option $option requires a value." }
+        } elseif ($null -ne $value) { throw "$Protocol option $option does not take a value." }
+        switch -CaseSensitive ($option) {
+            '-s' { $server = $true }
+            '-c' { $settings.Host = $value }
+            '-1' { $settings.OneOff = $true }
+            '-p' { $settings.Port = [int]::Parse($value, $script:BandwidthTestInvariant) }
+            '-B' {
+                $address = $null
+                if (-not [ipaddress]::TryParse($value, [ref]$address)) { throw "$Protocol -B requires a local IP address: $value" }
+                $settings.BindAddress = $address
+            }
+            '-t' { $settings.Duration = [int]::Parse($value, $script:BandwidthTestInvariant) }
+            '-l' { $settings.Length = ConvertFrom-BandwidthInteropQuantity $value $option 1024 }
+            '-P' { $settings.Parallel = [int]::Parse($value, $script:BandwidthTestInvariant) }
+            '-b' { $settings.Bandwidth = ConvertFrom-BandwidthInteropQuantity $value $option 1000 }
+            '-n' { $settings.Bytes = ConvertFrom-BandwidthInteropQuantity $value $option 1024 }
+            '-k' { $settings.Blocks = ConvertFrom-BandwidthInteropQuantity $value $option 1024 }
+            '-O' { $settings.Omit = [int]::Parse($value, $script:BandwidthTestInvariant) }
+            '-w' { $settings.Window = ConvertFrom-BandwidthInteropQuantity $value $option 1024 }
+            '-i' {
+                if (-not [double]::TryParse($value, [Globalization.NumberStyles]::AllowDecimalPoint, $script:BandwidthTestInvariant, [ref]$interval) -or
+                    ($interval -ne 0 -and ($interval -lt 0.1 -or $interval -gt 60))) {
+                    throw "$Protocol -i accepts 0 or an interval from 0.1 to 60 seconds."
+                }
+            }
+            '-R' { $settings.Reverse = $true }
+            '-d' { $settings.Classic = 1 }
+            '-r' { $settings.Classic = 2 }
+            '-L' { $settings.ReturnPort = [int]::Parse($value, $script:BandwidthTestInvariant) }
+            '-T' { $settings.MulticastTtl = [int]::Parse($value, $script:BandwidthTestInvariant) }
+            '--no-udp-fin' { $settings.NoUdpFin = $true }
+            '-u' { $settings.Udp = $true }
+            '--udp-counters-64bit' { $settings.WideCounter = $true }
+            '-N' { $settings.NoDelay = $true }
+            '-4' { $settings.Family = 4 }
+            '-6' { $settings.Family = 6 }
+            '-V' {
+                if ($Protocol -ne 'iperf2') { throw 'This protocol mode uses -6 for IPv6.' }
+                $settings.Family = 6
+            }
+            '--bidir' { $settings.Bidirectional = $true }
+            default { throw "Unsupported $Protocol option: $option" }
+        }
+    }
+    if ($server -eq [bool]$settings.Host) { throw "Specify $Protocol -s or -c HOST." }
+    if ($settings.OneOff -and -not $server) { throw "$Protocol -1 requires -s." }
+    $clientOptions = @('-t', '-l', '-P', '-b', '-n', '-k', '-O', '-w', '-R', '-N', '--bidir', '--udp-counters-64bit', '-d', '-r', '-L', '-T', '--no-udp-fin')
+    if ($Protocol -eq 'iperf3') { $clientOptions += '-u' }
+    if ($server -and @($options | Where-Object { $_ -cin $clientOptions }).Count) {
+        throw "Specify $Protocol test settings on the client."
+    }
+    if (($options.Contains('-4') -and $options.Contains('-6')) -or
+        ($settings.BindAddress -and $settings.Family -and
+            ($settings.BindAddress.AddressFamily -eq 'InterNetwork') -ne ($settings.Family -eq 4))) {
+        throw "Conflicting $Protocol address families."
+    }
+    $limits = @('-t', '-n', '-k' | Where-Object { $options.Contains($_) })
+    if ($limits.Count -gt 1) { throw "$Protocol -t, -n and -k are mutually exclusive." }
+    if ($options.Contains('-n') -or $options.Contains('-k')) { $settings.Duration = 0 }
+    if ($settings.Udp) {
+        if (-not $options.Contains('-l')) { $settings.Length = if ($Protocol -eq 'iperf2') { 1470 } else { 1200 } }
+        if (-not $options.Contains('-b')) { $settings.Bandwidth = 1MB }
+    }
+    if (($settings.NoUdpFin -or $options.Contains('-T')) -and ($Protocol -ne 'iperf2' -or -not $settings.Udp)) {
+        throw 'Multicast TTL and UDP finish options apply to iperf2 UDP.'
+    }
+    if ($settings.Classic -or $settings.ReturnPort) {
+        if ($Protocol -ne 'iperf2' -or ($options.Contains('-d') -and $options.Contains('-r')) -or
+            ($settings.ReturnPort -and -not $settings.Classic)) {
+            throw 'Use one iperf2 TCP return-connection mode with an optional -L port.'
+        }
+    }
+    if ($Protocol -eq 'iperf2') {
+        if ($settings.Omit -or $settings.Blocks -or $settings.Bytes -gt [int]::MaxValue -or $options.Contains('--udp-counters-64bit')) {
+            throw 'Unsupported iperf2 duration, block, byte, or sequence option.'
+        }
+        if ($settings.Udp) {
+            if ($settings.Parallel -ne 1) {
+                throw 'This iperf2 UDP endpoint supports one stream per direction.'
+            }
+            $settings.WideCounter = $true
+        }
+    }
+    $settings.Validate()
+    return @{ Settings = $settings; Interval = $interval }
+}
+
+function Update-BandwidthInteropTest {
+    param ($State)
+
+    $session = $State.BandwidthInteropSession
+    $errorText = $session.Error
+    if ($errorText -and $errorText -ne $State.LastError) {
+        $State.LastError = $errorText
+        Add-BandwidthTestEvent $State $errorText '33'
+    } elseif (-not $errorText -and $State.BandwidthInteropError -and $State.LastError -eq $State.BandwidthInteropError) {
+        $State.LastError = $null
+    }
+    $State.BandwidthInteropError = $errorText
+    while ($result = $session.TakeResult()) {
+        $totals = $State.BandwidthInteropTotals[$result.Peer]
+        if (-not $totals) {
+            $totals = @{ RemoteSent = $null; RemoteReceived = $null }
+            $State.BandwidthInteropTotals[$result.Peer] = $totals
+        }
+        if ($null -ne $result.RemoteSent) { $totals.RemoteSent = [decimal]$totals.RemoteSent + $result.RemoteSent }
+        if ($null -ne $result.RemoteReceived) { $totals.RemoteReceived = [decimal]$totals.RemoteReceived + $result.RemoteReceived }
+        if ($null -ne $result.RemoteExpected) {
+            $totals.RemoteExpected = [decimal]$totals.RemoteExpected + $result.RemoteExpected
+            $totals.RemoteLost = [decimal]$totals.RemoteLost + $result.RemoteLost
+            $totals.RemoteJitterMs = $result.RemoteJitterMs
+        }
+    }
+    while ($true) {
+        if (-not $State.BandwidthInteropRun) {
+            $run = $session.TakeRun()
+            if (-not $run) { break }
+            $view = $State.Views[$run.Peer]
+            if (-not $view) {
+                $view = New-BandwidthTestView $run.Peer
+                $State.Views[$run.Peer] = $view
+            } else {
+                $view.Recent.Clear()
+                $view.RecentSpan = 0.0
+            }
+            Add-BandwidthTestEvent $State "$($run.Protocol) connected to $($run.Peer)" '32'
+            $State.BandwidthInteropRun = @{ Test = $run; At = $run.StartUs; In = 0L; Out = 0L; Expected = 0L; Received = 0L }
+        }
+
+        $current = $State.BandwidthInteropRun
+        $run = $current.Test
+        $end = $run.EndUs
+        if (-not $end -and $run.Finishing) { break }
+        $at = if ($end) { $end } else { $State.Engine.Wire::NowMicroseconds() }
+        if ($at -gt $current.At) {
+            $received = $run.Received
+            $sent = $run.Sent
+            $span = ($at - $current.At) / 1000000.0
+            $start = $State.StartUnix + ($current.At - $State.BandwidthInteropEpoch) / 1000000.0
+            $outBytes = if ($run.Sends) { $sent - $current.Out }
+            $lossKnown = $run.IsUdp -and $run.Receives
+            $expected = if ($lossKnown) { $run.Expected } else { 0L }
+            $accepted = if ($lossKnown) { [Math]::Max(0L, $expected - $run.Missing) } else { 0L }
+            $sampleArgs = @{
+                Dt = $span; InBytes = $received - $current.In; OutBytes = $outBytes; Streams = $run.Streams
+                InLossUnknown = -not $lossKnown
+                InExpected = [Math]::Max(0L, $expected - $current.Expected)
+                InReceived = [Math]::Max(0L, $accepted - $current.Received)
+            }
+            if ($lossKnown) { $sampleArgs.Timing = @{ InJitterMs = $run.JitterMs } }
+            if (-not $run.IsUdp) { $sampleArgs.StreamState = 'steady' }
+            $sample = New-BandwidthTestSample @sampleArgs
+            $layer = if ($run.IsUdp) { 'UDP payload' } else { 'TCP payload' }
+            if ($run.Receives) { $sample.InLayer = $layer }
+            if ($run.Sends) { $sample.OutLayer = $layer }
+            $current.Expected = $expected
+            $current.Received = $accepted
+            if ($run.Receives -and $State.Goodput) {
+                $sample.InGoodput = @{ Rate = $sample.InBytes * 8 / $span; Seconds = $span }
+            }
+            Add-BandwidthTestViewSample $State.Views[$run.Peer] $sample -Count
+            Add-BandwidthTestViewSample $State.TotalView $sample -Count
+            $sampleEnd = $State.StartUnix + ($at - $State.BandwidthInteropEpoch) / 1000000.0
+            Write-BandwidthTestSamples $State @{ $run.Peer = $sample } $start $sampleEnd
+            $current.At = $at
+            $current.In = $received
+            $current.Out = $sent
+        }
+        if (-not $end) { break }
+        $State.BandwidthInteropRun = $null
+    }
+}
+
 function Invoke-BandwidthTest {
     <#
     .SYNOPSIS
@@ -12759,6 +15493,12 @@ function Invoke-BandwidthTest {
     Run the command on both endpoints, giving each the other's address. By default
     both send TCP traffic, adjust their own stream counts, and exchange UDP timing
     probes. Press Ctrl+C to finish, or set a duration for an unattended test.
+    .PARAMETER Interop
+    Speak iperf3, iperf2, or MikroTik btest with a compatible endpoint.
+    .PARAMETER InteropArgs
+    Protocol arguments. Put Network Tools options before --, or pass the arguments as a string array.
+    .PARAMETER InteropCredential
+    Credentials for a MikroTik btest client or an authenticated btest server.
     .PARAMETER Peer
     Up to 32 peer names or addresses, optionally with ports. Use [address]:port for IPv6.
     .PARAMETER Multicast
@@ -12816,11 +15556,11 @@ function Invoke-BandwidthTest {
     .PARAMETER BarStyle
     Directional meter glyphs. Select Block (default) or Ascii.
     .PARAMETER NoColor
-    Displays the terminal dashboard without color.
+    Displays the terminal UI without color.
     .PARAMETER LiveSnapshot
     Emit structured live readings once per second as well as the final summary.
     .PARAMETER NoDisplay
-    Runs without the terminal dashboard. Use with Duration for scripted measurements.
+    Runs without the terminal UI. Use with Duration for scripted measurements.
     .EXAMPLE
     PS> Invoke-BWTest -Peer 192.0.2.20
 
@@ -12836,16 +15576,36 @@ function Invoke-BandwidthTest {
         [ValidateNotNullOrEmpty()]
         [string]$Multicast,
 
+        [Parameter(Mandatory = $true, ParameterSetName = 'Interop')]
+        [ValidateSet('iperf3', 'iperf2', 'btest')]
+        [string]$Interop,
+
+        [Parameter(ParameterSetName = 'Interop', ValueFromRemainingArguments = $true)]
+        [string[]]$InteropArgs,
+
+        [Parameter(ParameterSetName = 'Interop')]
+        [pscredential]$InteropCredential,
+
+        [Parameter(ParameterSetName = 'Peer')]
+        [Parameter(ParameterSetName = 'Multicast')]
         [ValidateRange(1, 65535)]
         [int]$Port = 5301,
 
+        [Parameter(ParameterSetName = 'Peer')]
+        [Parameter(ParameterSetName = 'Multicast')]
         [string]$LocalAddress,
 
+        [Parameter(ParameterSetName = 'Peer')]
+        [Parameter(ParameterSetName = 'Multicast')]
         [object]$Bandwidth,
 
+        [Parameter(ParameterSetName = 'Peer')]
+        [Parameter(ParameterSetName = 'Multicast')]
         [ValidateRange(1, 10000000)]
         [int]$PacketRate,
 
+        [Parameter(ParameterSetName = 'Peer')]
+        [Parameter(ParameterSetName = 'Multicast')]
         [ValidateRange(52, 65000)]
         [int]$PacketSize = 1200,
 
@@ -12873,6 +15633,8 @@ function Invoke-BandwidthTest {
         [ValidateRange(0, 255)]
         [int]$MulticastTtl = 16,
 
+        [Parameter(ParameterSetName = 'Peer')]
+        [Parameter(ParameterSetName = 'Multicast')]
         [ValidateRange(0.1, 31536000)]
         [double]$Duration,
 
@@ -12928,7 +15690,10 @@ function Invoke-BandwidthTest {
     $udpRate = 0.0
     $autoProbeRate = $false
     $group = $null
-    if ($PSCmdlet.ParameterSetName -eq 'Multicast') {
+    if ($Interop) {
+        $mode = 'Interop'
+        $modeText = $Interop
+    } elseif ($PSCmdlet.ParameterSetName -eq 'Multicast') {
         $mode = 'Multicast'
         $groupSpec = ConvertTo-BandwidthTestEndpoint -Spec $Multicast -DefaultPort $Port
         if (-not [System.Net.IPAddress]::TryParse($groupSpec.Host, [ref]$group) -or
@@ -12963,7 +15728,7 @@ function Invoke-BandwidthTest {
     }
 
     $peerSpecs = @()
-    if ($mode -ne 'Multicast') {
+    if ($mode -ne 'Multicast' -and -not $Interop) {
         $seen = @{}
         foreach ($spec in $Peer) {
             foreach ($item in ($spec -split ',')) {
@@ -12995,6 +15760,14 @@ function Invoke-BandwidthTest {
     $interactive = -not $NoDisplay -and (Test-BandwidthMonitorTerminal)
 
     $engine = Initialize-BandwidthTestEngine
+    if ($Interop) {
+        $interopTest = Get-BandwidthInteropSettings $engine $Interop $InteropArgs $InteropCredential
+        $interopSettings = $interopTest.Settings
+        $modeText += if ($interopSettings.Host) {
+            if ($interopSettings.Udp) { ' UDP client' } else { ' TCP client' }
+        } elseif ($Interop -in 'iperf3', 'btest') { ' TCP/UDP server' }
+        elseif ($interopSettings.Udp) { ' UDP server' } else { ' TCP server' }
+    }
     $peers = [System.Collections.Generic.List[object]]::new()
     foreach ($endpointSpec in $peerSpecs) {
         $seenAddresses = [System.Collections.Generic.HashSet[ipaddress]]::new()
@@ -13115,6 +15888,7 @@ function Invoke-BandwidthTest {
 
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $startUnix = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0
+    $interopEpoch = if ($Interop) { $engine.Wire::NowMicroseconds() }
     $totalView = New-BandwidthTestView -Name $script:BandwidthTestTotalName -Kind Total
     $views = [ordered]@{}
     foreach ($entry in $peers) {
@@ -13126,7 +15900,12 @@ function Invoke-BandwidthTest {
         Mode            = $mode
         ModeText        = $modeText
         LocalName       = $localName
-        ListenText      = if ($mode -eq 'Multicast') { "group port $($groupSpec.Port)" } else { "listening on $Port" }
+        ListenText      = if ($Interop) {
+            if ($interopSettings.Host) { "connecting to $($interopSettings.Host) port $($interopSettings.Port)" }
+            else { "listening on $($interopSettings.Port)" }
+        } elseif ($mode -eq 'Multicast') { "group port $($groupSpec.Port)" } else { "listening on $Port" }
+        BandwidthInteropEpoch     = $interopEpoch
+        BandwidthInteropTotals    = @{}
         Clock           = $clock
         StartUnix       = $startUnix
         LastTick        = $startUnix
@@ -13180,7 +15959,9 @@ function Invoke-BandwidthTest {
     $savedEncoding = $null
     $completed = $false
     try {
-        if ($mode -eq 'Multicast') {
+        if ($Interop) {
+            $state.BandwidthInteropSession = $engine.BandwidthInteropSession::new($interopSettings)
+        } elseif ($mode -eq 'Multicast') {
             $family = $group.AddressFamily
             $interfaceIndex = Get-BandwidthTestMulticastInterface $group $localIp
             try {
@@ -13269,10 +16050,12 @@ function Invoke-BandwidthTest {
                 (Get-BandwidthTestRunStop $runWindow $now $peers) ?? ($runWindow.UsableAt + $script:BandwidthTestStabilitySeconds)
             }
             if ($now -ge $nextTick -or ($null -ne $windowDeadline -and $now -ge $windowDeadline)) {
-                Invoke-BandwidthTestTick -State $state
+                if ($Interop) { Update-BandwidthInteropTest $state }
+                else { Invoke-BandwidthTestTick -State $state }
                 if ($LiveSnapshot -and $now -ge $nextSnapshot) {
                     Get-BandwidthTestLiveSnapshot $state
-                    $nextSnapshot = $now + 1
+                    $nextSnapshot = if ($Interop -and $interopTest.Interval -eq 0) { [double]::PositiveInfinity }
+                        elseif ($Interop) { $now + $interopTest.Interval } else { $now + 1 }
                 }
                 $nextTick = [Math]::Max($nextTick + $tick, $clock.Elapsed.TotalSeconds + 0.01)
             }
@@ -13289,6 +16072,12 @@ function Invoke-BandwidthTest {
             if ($plotIntervals.Count -and $now -ge $nextCheckpoint) {
                 Save-BandwidthTestOutputs -State $state
                 $nextCheckpoint = $clock.Elapsed.TotalSeconds + $CheckpointSeconds
+            }
+            if ($state.BandwidthInteropSession -and $state.BandwidthInteropSession.Completed) {
+                Update-BandwidthInteropTest $state
+                if ($state.BandwidthInteropSession.Error) { throw $state.BandwidthInteropSession.Error }
+                if ($LiveSnapshot) { Get-BandwidthTestLiveSnapshot $state }
+                break
             }
             if ($PSBoundParameters.ContainsKey('Duration')) {
                 if ($runWindow -and $null -ne $runWindow.UsableAt) {
@@ -13318,6 +16107,10 @@ function Invoke-BandwidthTest {
         if ($StopToken.IsCancellationRequested) { Invoke-BandwidthTestTick -State $state }
         $completed = $true
     } finally {
+        if ($state.BandwidthInteropSession) {
+            $state.BandwidthInteropSession.Dispose()
+            Update-BandwidthInteropTest $state
+        }
         foreach ($entry in $peers) {
             Stop-BandwidthTestPeerTraffic -Peer $entry
             if ($entry.Connect) {
@@ -13679,7 +16472,24 @@ function Start-NetworkToolsWebUI {
                         $stopSource = $null
                         $memoryCsv = $null
                         if ($id -eq 'bandwidth') {
-                            if ((!$argsMap.Peer) -eq (!$argsMap.Multicast)) { throw 'Specify peers or one multicast group.' }
+                            if ($argsMap.Interop) {
+                                if ($argsMap.Interop -cnotin 'iperf3', 'iperf2', 'btest' -or !$argsMap.InteropArgs -or $argsMap.Peer -or $argsMap.Multicast) {
+                                    throw 'Specify protocol arguments for the interoperability test.'
+                                }
+                            } elseif ($argsMap.InteropArgs -or ((!$argsMap.Peer) -eq (!$argsMap.Multicast))) {
+                                throw 'Specify peers or one multicast group.'
+                            }
+                            if ($argsMap.Contains('InteropUsername') -or $argsMap.Contains('InteropPassword')) {
+                                if ($argsMap.Interop -cne 'btest' -or -not $argsMap.InteropUsername -or -not $argsMap.Contains('InteropPassword')) {
+                                    throw 'Supply both credential fields for a MikroTik btest.'
+                                }
+                                $secret = if ($argsMap.InteropPassword.Length) {
+                                    ConvertTo-SecureString -String $argsMap.InteropPassword -AsPlainText -Force
+                                } else { [System.Security.SecureString]::new() }
+                                $argsMap.InteropCredential = [pscredential]::new($argsMap.InteropUsername, $secret)
+                                [void]$argsMap.Remove('InteropUsername')
+                                [void]$argsMap.Remove('InteropPassword')
+                            }
                             $stopSource = [System.Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                             $argsMap.LiveSnapshot = $true
