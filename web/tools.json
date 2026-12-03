@@ -1,0 +1,510 @@
+{
+  "fields": {
+    "Target": {
+      "label": "Subnet or address and mask",
+      "type": "text",
+      "placeholder": "192.0.2.0/24"
+    },
+    "ComputerName": {
+      "label": "Host",
+      "type": "text",
+      "placeholder": "router.example.net"
+    },
+    "Cidr": {
+      "label": "IPv4 prefix",
+      "type": "text",
+      "placeholder": "192.0.2.0/24"
+    },
+    "MacAddress": {
+      "label": "MAC addresses",
+      "type": "list",
+      "placeholder": "00:50:56:11:22:33"
+    },
+    "InterfaceIP": {
+      "label": "Local interface IPv4",
+      "type": "text",
+      "placeholder": "192.0.2.10"
+    },
+    "Port": {
+      "label": "Port",
+      "type": "number",
+      "min": 1,
+      "max": 65535
+    },
+    "LocalPort": {
+      "label": "Source port",
+      "type": "number",
+      "min": 0,
+      "max": 65535
+    },
+    "Count": {
+      "label": "Packets",
+      "type": "number",
+      "min": 1
+    },
+    "DelayMs": {
+      "label": "Packet spacing (ms)",
+      "type": "number",
+      "min": 0
+    },
+    "TimeoutMs": {
+      "label": "Timeout (ms)",
+      "type": "number",
+      "min": 1
+    },
+    "ResolveDns": {
+      "label": "Resolve hostnames",
+      "type": "switch"
+    },
+    "ResolveMacVendor": {
+      "label": "Identify MAC vendors",
+      "type": "switch"
+    },
+    "UseOnlineApi": {
+      "label": "Use online lookup for unknown vendors",
+      "type": "switch"
+    },
+    "ThrottleLimit": {
+      "label": "Parallel probes",
+      "type": "number",
+      "min": 1,
+      "max": 256
+    },
+    "DnsTimeout": {
+      "label": "DNS timeout (s)",
+      "type": "number",
+      "min": 1
+    },
+    "Version": {
+      "label": "SNMP version",
+      "type": "select",
+      "options": [
+        "2c",
+        "1",
+        "3"
+      ]
+    },
+    "Community": {
+      "label": "Community",
+      "type": "password",
+      "placeholder": "public"
+    },
+    "UserName": {
+      "label": "SNMPv3 user",
+      "type": "text"
+    },
+    "AuthProtocol": {
+      "label": "Authentication",
+      "type": "select",
+      "options": [
+        "SHA",
+        "SHA256",
+        "SHA384",
+        "SHA512",
+        "MD5"
+      ]
+    },
+    "AuthPassword": {
+      "label": "Authentication password",
+      "type": "password"
+    },
+    "PrivProtocol": {
+      "label": "Privacy protocol",
+      "type": "select",
+      "options": [
+        "AES",
+        "AES192",
+        "AES256",
+        "DES"
+      ]
+    },
+    "PrivPassword": {
+      "label": "Privacy password",
+      "type": "password"
+    },
+    "Context": {
+      "label": "SNMP context",
+      "type": "text"
+    },
+    "Retries": {
+      "label": "Retries",
+      "type": "number",
+      "min": 0,
+      "max": 10
+    },
+    "Interface": {
+      "label": "Interface filter",
+      "type": "list",
+      "placeholder": "Gi*, Te*"
+    },
+    "SampleSeconds": {
+      "label": "Sample duration (s)",
+      "type": "number",
+      "min": 0,
+      "step": "any"
+    },
+    "IntervalSeconds": {
+      "label": "Poll interval (s)",
+      "type": "number",
+      "min": 0.1,
+      "step": "any"
+    },
+    "AverageSeconds": {
+      "label": "Averaging window (s)",
+      "type": "number",
+      "min": 0,
+      "step": "any"
+    },
+    "Peer": {
+      "label": "Peers",
+      "type": "list",
+      "placeholder": "192.0.2.20:5301"
+    },
+    "LocalAddress": {
+      "label": "Local address",
+      "type": "text"
+    },
+    "Direction": {
+      "label": "Direction",
+      "type": "select",
+      "options": [
+        "Both",
+        "Send",
+        "Receive"
+      ]
+    },
+    "Duration": {
+      "label": "Duration (s)",
+      "type": "number",
+      "min": 0.1,
+      "step": "any",
+      "placeholder": "Until stopped"
+    },
+    "Bandwidth": {
+      "label": "TCP bandwidth cap",
+      "type": "text",
+      "placeholder": "Unlimited, or e.g. 10M"
+    },
+    "PacketRate": {
+      "label": "UDP packets per second",
+      "type": "number",
+      "min": 1
+    },
+    "Streams": {
+      "label": "Fixed TCP streams",
+      "type": "number",
+      "min": 1
+    },
+    "MaxStreams": {
+      "label": "Stream budget",
+      "type": "number",
+      "min": 1
+    },
+    "MaxPerPeer": {
+      "label": "Streams per peer",
+      "type": "number",
+      "min": 1
+    },
+    "SaveRecordings": {
+      "label": "Save SVG and CSV to disk",
+      "type": "switch"
+    },
+    "Goodput": {
+      "label": "Plot payload goodput",
+      "type": "switch"
+    },
+    "Multicast": {
+      "label": "Multicast group",
+      "type": "text"
+    },
+    "Interop": {
+      "label": "Protocol",
+      "type": "select",
+      "options": ["iperf3", "iperf2", "btest"]
+    },
+    "InteropArgs": {
+      "label": "Protocol arguments",
+      "type": "list"
+    },
+    "InteropUsername": {
+      "label": "btest username",
+      "type": "string"
+    },
+    "InteropPassword": {
+      "label": "btest password",
+      "type": "password"
+    },
+    "MulticastTtl": {
+      "label": "Multicast TTL",
+      "type": "number",
+      "min": 0,
+      "max": 255
+    },
+    "PacketSize": {
+      "label": "UDP packet size (bytes)",
+      "type": "number",
+      "min": 52,
+      "max": 65000
+    },
+    "ProbeRate": {
+      "label": "Probes per second",
+      "type": "number",
+      "min": 1,
+      "max": 100000
+    }
+  },
+  "tools": [
+    {
+      "id": "bandwidth",
+      "title": "Bandwidth test",
+      "command": "Invoke-BandwidthTest",
+      "group": "Measure",
+      "action": "Start test",
+      "fields": [
+        "Interop",
+        "InteropArgs",
+        "Peer",
+        "Duration",
+        "Port",
+        "LocalAddress",
+        "Direction",
+        "Bandwidth",
+        "Streams",
+        "MaxStreams",
+        "MaxPerPeer",
+        "PacketRate",
+        "PacketSize",
+        "ProbeRate",
+        "SaveRecordings",
+        "Goodput",
+        "Multicast",
+        "MulticastTtl",
+        "InteropUsername",
+        "InteropPassword"
+      ],
+      "required": [],
+      "columns": [
+        "Peer",
+        "Seconds",
+        "InAvgBps",
+        "OutAvgBps",
+        "InLossPct",
+        "OutLossPct",
+        "RttMsAvg",
+        "InJitterMs",
+        "OutJitterMs",
+        "InPeakBps",
+        "OutPeakBps",
+        "RttMsMin",
+        "RttMsMax",
+        "InPackets",
+        "OutPackets",
+        "InLost",
+        "OutLost",
+        "InLayer",
+        "OutLayer",
+        "RemoteSentBytes",
+        "RemoteReceivedBytes"
+      ],
+      "advanced": 5
+    },
+    {
+      "id": "monitor",
+      "title": "Bandwidth monitor",
+      "command": "Invoke-BandwidthMonitor",
+      "group": "Measure",
+      "action": "Start monitor",
+      "fields": [
+        "ComputerName",
+        "Version",
+        "Community",
+        "UserName",
+        "AuthProtocol",
+        "AuthPassword",
+        "PrivProtocol",
+        "PrivPassword",
+        "Context",
+        "Interface",
+        "Port",
+        "TimeoutMs",
+        "Retries",
+        "IntervalSeconds",
+        "AverageSeconds"
+      ],
+      "required": [
+        "ComputerName"
+      ],
+      "columns": [
+        "Index",
+        "Name",
+        "Alias",
+        "OperStatus",
+        "InBps",
+        "OutBps",
+        "TotalInErrors",
+        "TotalOutErrors",
+        "TotalInDiscards",
+        "TotalOutDiscards"
+      ]
+    },
+    {
+      "id": "interfaces",
+      "title": "SNMP interfaces",
+      "command": "Get-SnmpInterface",
+      "group": "Measure",
+      "action": "Read interfaces",
+      "fields": [
+        "ComputerName",
+        "Version",
+        "Community",
+        "UserName",
+        "AuthProtocol",
+        "AuthPassword",
+        "PrivProtocol",
+        "PrivPassword",
+        "Context",
+        "Interface",
+        "Port",
+        "TimeoutMs",
+        "Retries",
+        "SampleSeconds"
+      ],
+      "required": [
+        "ComputerName"
+      ],
+      "columns": [
+        "Index",
+        "Name",
+        "Alias",
+        "OperStatus",
+        "SpeedMbps",
+        "InRate",
+        "OutRate",
+        "InErrors",
+        "OutErrors",
+        "InDiscards",
+        "OutDiscards"
+      ]
+    },
+    {
+      "id": "scan",
+      "title": "Network scan",
+      "command": "Invoke-NetworkScan",
+      "group": "Discover",
+      "action": "Scan network",
+      "fields": [
+        "Target",
+        "ResolveDns",
+        "ResolveMacVendor",
+        "TimeoutMs",
+        "ThrottleLimit",
+        "DnsTimeout"
+      ],
+      "required": [
+        "Target"
+      ],
+      "columns": [
+        "IPAddress",
+        "Hostname",
+        "LatencyMs",
+        "MACAddress",
+        "MACVendor"
+      ],
+      "advanced": 3
+    },
+    {
+      "id": "tcp",
+      "title": "TCP ports",
+      "command": "Test-TcpPort",
+      "group": "Discover",
+      "action": "Test ports",
+      "fields": [
+        "ComputerName",
+        "Port",
+        "TimeoutMs",
+        "ResolveDns"
+      ],
+      "required": [
+        "ComputerName",
+        "Port"
+      ],
+      "columns": [
+        "Port",
+        "Reachable",
+        "LatencyMs",
+        "ResolvedAddress",
+        "Error"
+      ],
+      "overrides": {
+        "Port": {
+          "label": "TCP ports",
+          "type": "list",
+          "placeholder": "80, 443"
+        }
+      }
+    },
+    {
+      "id": "vendor",
+      "title": "MAC lookup",
+      "command": "Resolve-MacVendor",
+      "group": "Utilities",
+      "action": "Find vendor",
+      "fields": [
+        "MacAddress",
+        "UseOnlineApi"
+      ],
+      "required": [
+        "MacAddress"
+      ],
+      "columns": [
+        "InputMac",
+        "NormalizedMac",
+        "OuiPrefix",
+        "Vendor",
+        "Source"
+      ]
+    },
+    {
+      "id": "cidr",
+      "title": "CIDR calculator",
+      "command": "Convert-FromCidr",
+      "group": "Utilities",
+      "action": "Calculate",
+      "fields": [
+        "Cidr"
+      ],
+      "required": [
+        "Cidr"
+      ],
+      "columns": [
+        "IPAddress",
+        "PrefixLength",
+        "SubnetMask"
+      ]
+    },
+    {
+      "id": "stimulus",
+      "title": "UDP stimulus",
+      "command": "Send-Stimulus",
+      "group": "Utilities",
+      "action": "Send packets",
+      "fields": [
+        "InterfaceIP",
+        "LocalPort",
+        "Count",
+        "DelayMs"
+      ],
+      "required": [
+        "InterfaceIP"
+      ],
+      "columns": [
+        "InterfaceIP",
+        "LocalPort",
+        "Target",
+        "Port",
+        "Count",
+        "PayloadSize"
+      ]
+    }
+  ]
+}

@@ -4,7 +4,7 @@ This is a small PowerShell module for everyday network checks and lab tasks.
 
 It is built to run cross platform on Windows and Linux with PowerShell 7.
 
-It currently includes eight commands:
+It currently includes nine commands:
 
 - Send-Stimulus: sends UDP broadcast traffic from a chosen local interface and source port.
 - Test-TcpPort: tests TCP connectivity to one or more ports with timeout and latency details.
@@ -14,6 +14,7 @@ It currently includes eight commands:
 - Get-SnmpInterface: reads interface inventory plus traffic, error, and discard counters over SNMP v1/v2c/v3, optionally sampling rates.
 - Invoke-BandwidthMonitor (alias Invoke-BwMon): a live, htop-style SNMP bandwidth and error-counter monitor for every interface on a device.
 - Invoke-BandwidthTest (alias Invoke-BWTest): measures sustainable throughput between peers in both directions, along with packet loss, round-trip time, and jitter.
+- Start-NetworkToolsWebUI: provides a browser alternative to the terminal for the eight network tools.
 
 ## Credits
 
@@ -31,6 +32,27 @@ Import the module from this folder:
 ```powershell
 Import-Module .\Network-Tools.psm1 -Force
 ```
+
+## Web UI
+
+```powershell
+Import-Module ./Network-Tools.psd1
+Start-NetworkToolsWebUI
+```
+
+The web UI tries port 8080 by default and looks for another if it's busy. Use `-Port` to choose your own. The command prints the URL it uses.
+
+Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is running and the SNMP monitor is polling. Switching tools or refreshing the browser keeps those runs alive. Closing the PowerShell server stops them all.
+
+On the bandwidth monitor page, use **+** to open another monitor and **×** to close it. Each tab polls its own device. **Download table CSV** exports the displayed columns and rows in their current order, including any interface filter.
+
+The bandwidth test shows each peer’s inbound and outbound rates on a shared meter. The center mark indicates an even split. Loss, RTT, jitter, and stream counts update once per second. The live SVG refreshes every three seconds.
+
+Download the SVG and CSV from the results after the test finishes or you click **Stop**. These downloads are available until you start another bandwidth test or close the dashboard server.
+
+To also keep copies on disk, check **Save SVG and CSV to disk** under **More options** before starting the test. The dashboard saves both files in a new folder under the current directory. Use `-OutputPath` to choose another directory.
+
+Use `-NoBrowser` to print the URL without opening a browser. The server binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the web UI's origin can control the same runs.
 
 ## Examples
 
@@ -189,7 +211,11 @@ Invoke-BwMon 127.0.0.1 -Port $agent.Port
 Stop-SnmpTestAgent $agent
 ```
 
-## Peer bandwidth testing
+## Bandwidth testing
+
+`Invoke-BWTest` measures throughput between Network Tools peers or between Network Tools and a compatible endpoint. The terminal and Web UI show live rates, and both modes support SVG plots and CSV recordings.
+
+### Peer bandwidth testing
 
 Run `Invoke-BWTest` on both hosts, giving each one the other host's address. Both listen on TCP and UDP port 5301 by default.
 
@@ -205,7 +231,9 @@ Invoke-BWTest -Peer 192.0.2.20
 Invoke-BWTest -Peer 192.0.2.10
 ```
 
-The default test drives traffic in both directions until you press Ctrl+C. Each sender adjusts its own TCP stream count, so an asymmetric link can settle at different rates and counts in each direction. The throughput graph draws the local sender's stream count alongside the rates. **Adapting** means the sender is evaluating the count. **Steady** means it has settled on a count and is watching for changes. Packet loss, round-trip time, and jitter come from UDP probes.
+The default test drives traffic in both directions until you press Ctrl+C. Each sender adjusts its own TCP stream count, so an asymmetric link can settle at different rates and counts in each direction. The throughput graph draws the local sender's stream count alongside the rates. **Adapting** means the sender is evaluating the count. **Steady** means it has settled on a count and is watching for changes. Packet loss, round-trip time, and jitter come from UDP probes. When the packet counts needed to measure loss are unavailable, the live display shows `N/A`, CSV fields are blank, and the SVG has a gap. Incoming probe sequence numbers can still reveal inbound loss while peer reports are missing.
+
+If both peers support reverse TCP, a sender that cannot open a data connection can ask the other peer to open it over the existing control channel. One host must be able to open new TCP connections to the other host's configured test port. The live display shows any expected TCP direction that is still waiting, and the test warns at exit if that direction never came up. Allow time for the initial connection attempt and any reverse retries when setting a short duration. UDP probes still require their own network path.
 
 Automatic stream selection is experimental. On lossy paths it can report **steady** even when more streams would deliver higher throughput. After conditions improve, it can also keep more streams than the link needs. PRs that improve either behavior are welcome. A comparison of automatic mode and a fixed `-Streams` count on the same path is especially useful.
 
@@ -227,13 +255,23 @@ In the SVG, solid blue and orange lines show inbound and outbound traffic. The s
 
 Each run starts a new SVG in the current directory. Its filename includes the UTC start time and sample interval, for example `bwtest-20261130T184512.037Z-1s.svg`. Use `-PlotFile name.svg` to continue a recording at its saved interval. A new named plot defaults to one-second samples. Relative plot filenames are resolved under `-OutputPath`.
 
-Add `-Csv` to start a fresh CSV with five-second samples, or use `-CsvInterval 1` for one-second rows. CSVs and SVGs from the same run share the timestamp. Use `-CsvFile name.csv` to append to a specific file under `-OutputPath`. Set `-CsvInterval` when appending if you want an interval other than five seconds. Each row's `IntervalSeconds` gives the elapsed time used to calculate its throughput.
+Add `-Csv` to start a fresh CSV with one-second samples. CSVs and SVGs from the same run share the timestamp. Use `-CsvFile name.csv` to append to a specific file under `-OutputPath`. Use `-CsvInterval 5` to record five-second samples, including when appending to an existing five-second CSV. Each row's `IntervalSeconds` gives the elapsed time used to calculate its throughput.
 
 For long runs, a larger `-PlotInterval` reduces the number of samples kept in memory. Use `-NoPlot -Csv` to record samples without retaining plot history.
 
 ```powershell
-Invoke-BWTest -Peer 192.0.2.20 -Goodput -CsvInterval 1 -OutputPath ./results -OutputPrefix vpn
+Invoke-BWTest -Peer 192.0.2.20 -Goodput -Csv -OutputPath ./results -OutputPrefix vpn
 ```
+
+### Interoperability with other bandwidth tools
+
+Use `-Interop` to run Network Tools as a client or server for any of these protocols.
+
+- **iperf3** for TCP and UDP, including reverse, bidirectional, and parallel tests.
+- **iperf2** for TCP and UDP, including classic TCP callback modes and UDP multicast.
+- **MikroTik btest** for TCP and UDP, with send, receive, and bidirectional tests and optional authentication.
+
+See the [bandwidth test interoperability guide](docs/bandwidth-test-interoperability.md) for commands, supported flags, default ports, and interoperability tests.
 
 ## Tests
 

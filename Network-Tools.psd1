@@ -9,7 +9,7 @@ Network Tools 1.1 is a PowerShell 7 toolkit for network engineers on Windows and
 
 Measure peer-to-peer network bandwidth with Invoke-BandwidthTest (Invoke-BWTest), including bidirectional TCP or UDP throughput, packet loss, round-trip time, jitter, and optional SVG and CSV recordings. Thank you to Ryan Gubele (https://github.com/ryangubele) for writing the network bandwidth test.
 
-Monitor network devices with Invoke-BandwidthMonitor (Invoke-BwMon), a live SNMP interface dashboard with bandwidth meters, error and discard counters, alerts, and grid, errors, and list views. Get-SnmpInterface provides interface inventory, sampled traffic rates, and error deltas for scripts. Both support SNMP v1, v2c, and v3.
+Use Invoke-BandwidthMonitor (Invoke-BwMon) for live SNMP interface monitoring with bandwidth meters, error and discard counters, alerts, and grid, errors, and list views. Get-SnmpInterface provides interface inventory, sampled traffic rates, and error deltas for scripts. Both support SNMP v1, v2c, and v3.
 
 Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams results and can resolve DNS names and MAC vendors. Test TCP connectivity with Test-TcpPort, identify MAC vendors with Resolve-MacVendor, convert CIDR prefixes with Convert-FromCidr, and send UDP broadcast traffic with Send-Stimulus.
 '@
@@ -23,7 +23,8 @@ Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams resul
         'Invoke-NetworkScan',
         'Get-SnmpInterface',
         'Invoke-BandwidthMonitor',
-        'Invoke-BandwidthTest'
+        'Invoke-BandwidthTest',
+        'Start-NetworkToolsWebUI'
     )
 
     AliasesToExport = @(
