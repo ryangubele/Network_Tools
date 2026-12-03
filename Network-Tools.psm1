@@ -11173,11 +11173,17 @@ function Set-BandwidthTestRemoteReport {
         if ($Report[$field] -gt $sessionLimit -or [decimal]$Report[$field] - [decimal]$previous.$field -gt $advance) { return }
     }
     if ($previous) {
-        $older = if ($Report.GoodputTime -and $previous.GoodputTime) {
+        $hasReportClock = $Report.GoodputTime -and $previous.GoodputTime
+        $older = if ($hasReportClock) {
             $Report.GoodputTime -le $previous.GoodputTime
         } else { $Report.Time -lt $previous.Time }
         if ($older -or $Report.Sent -lt $previous.Sent -or $Report.Expected -lt $previous.Expected -or
             $Report.Received -lt $previous.Received) { return }
+        # Latch the gap before replacing the report, even when no tick saw it go stale.
+        if ($Report.Time - $previous.Time -gt $script:BandwidthTestReportFreshSeconds -or
+            ($hasReportClock -and ($Report.GoodputTime - $previous.GoodputTime) / 1e6 -gt $script:BandwidthTestReportFreshSeconds)) {
+            $Peer.LossResync = $true
+        }
     }
     if ($Report.TcpMeasurement) { Set-BandwidthTestMeasurementEpoch $Report.TcpMeasurement $previous.TcpMeasurement }
     $Peer.RemoteStats = $Report
@@ -11539,8 +11545,9 @@ function Invoke-BandwidthTestTick {
         foreach ($entry in $State.Peers) {
             $snapshot = if ($entry.RxStream) { $entry.RxStream.TakeSnapshot() } else { $null }
             $stats = $entry.RemoteStats
+            $statsFresh = [bool]($stats -and $monotonic - $stats.Time -le $script:BandwidthTestReportFreshSeconds)
             $timing = if ($entry.Up) {
-                $outJitter = if ($stats -and $monotonic - $stats.Time -le $script:BandwidthTestReportFreshSeconds) { $stats.JitterMs }
+                $outJitter = if ($statsFresh) { $stats.JitterMs }
                 Get-BandwidthTestTimingSample $snapshot $nowUs $outJitter
             }
             $expected = if ($State.Direction -ne 'Send') {
@@ -11612,11 +11619,6 @@ function Invoke-BandwidthTestTick {
                 continue
             }
             $transport = $entry.Transport.Read()
-            # Loss is only measurable while the peer's stats reports are fresh. Without them the
-            # expected packet count is frozen, so a dead path would look like 0% loss. The first
-            # fresh tick after a gap only re-establishes the baseline, so the packets of the whole
-            # gap are not dumped into a single one-second sample.
-            $statsFresh = [bool]($stats -and $monotonic - $stats.Time -le $script:BandwidthTestReportFreshSeconds)
             $lossUsable = Update-BandwidthTestLossGate $entry $statsFresh
             $current = @{
                 InTcpBytes  = $transport.RxBytes
@@ -11628,12 +11630,23 @@ function Invoke-BandwidthTestTick {
                 OutExpected = if ($statsFresh) { $stats.Expected } else { $null }
                 OutReceived = if ($statsFresh) { $stats.Received } else { $null }
             }
+            $inLossKnown = $lossUsable
+            $inExpected = 0L
+            $inReceived = 0L
+            if ($lossUsable) {
+                $inExpected = Get-BandwidthTestDelta $entry.Last $current 'InExpected'
+                $inReceived = Get-BandwidthTestDelta $entry.Last $current 'InReceived'
+            } elseif (-not $statsFresh -and $snapshot) {
+                # Sequences can extend the known span without a report. The prior expected count
+                # already includes any packets accounted for by earlier reports.
+                $inExpected = [Math]::Max(0L, $snapshot.Expected - [long]$entry.Last.InExpected)
+                $inReceived = Get-BandwidthTestDelta $entry.Last $current 'InReceived'
+                $inLossKnown = $inExpected -gt 0 -or $inReceived -gt 0
+            }
             $samples[$entry.Name] = New-BandwidthTestSample -Dt $dt `
                 -InBytes (Get-BandwidthTestReceivedBytesDelta $entry.Last $current) `
                 -OutBytes (Get-BandwidthTestDelta $entry.Last $current 'OutBytes') `
-                -InExpected $(if ($lossUsable) { Get-BandwidthTestDelta $entry.Last $current 'InExpected' } else { 0 }) `
-                -InReceived $(if ($lossUsable) { Get-BandwidthTestDelta $entry.Last $current 'InReceived' } else { 0 }) `
-                -InLossUnknown:(-not $lossUsable) `
+                -InExpected $inExpected -InReceived $inReceived -InLossUnknown:(-not $inLossKnown) `
                 -OutExpected $(if ($lossUsable) { Get-BandwidthTestDelta $entry.Last $current 'OutExpected' } else { $null }) `
                 -OutReceived $(if ($lossUsable) { Get-BandwidthTestDelta $entry.Last $current 'OutReceived' } else { $null }) `
                 -Streams $streams -Timing $timing -StreamState $streamState

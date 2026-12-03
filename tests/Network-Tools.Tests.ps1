@@ -3753,7 +3753,31 @@ Describe 'Bandwidth test loss accounting' {
 Describe 'Bandwidth test missing packet loss data' {
     BeforeAll {
         $fixture = (Get-Module Network-Tools).NewBoundScriptBlock({
-            [void](Initialize-BandwidthTestEngine)
+            $engine = Initialize-BandwidthTestEngine
+            function New-LossTickState {
+                $peer = @{
+                    Name = 'peer-b'; Up = $true; EverUp = $true; Direction = 'Both'
+                    RemoteDataTransport = 'udp'; Channels = @(); Pumps = @(); Sinks = @()
+                    ReportStart = 0.0; LossSeen = $false; LossResync = $false; DeliveryTracker = @{}
+                    RxStream = $engine.RxStream::new(1, 'peer-b', $true)
+                    Transport = $engine.TransportMeter::new()
+                    RxCounter = $engine.Counter::new()
+                    UdpTxCounter = $engine.Counter::new()
+                }
+                @{
+                    Engine = $engine; Clock = @{ Elapsed = [timespan]::Zero }
+                    StartUnix = 0.0; LastTick = 0.0; Mode = 'Udp'; Direction = 'Both'; UdpSize = 64
+                    MaxStreams = 2; MaxPerPeer = 2; Peers = @($peer)
+                    Views = @{ 'peer-b' = New-BandwidthTestView -Name 'peer-b' -Peer $peer }
+                    TotalView = New-BandwidthTestView -Name Total -Kind Total
+                }
+            }
+            function Get-LossTick ($State, [double]$Time) {
+                $State.Clock.Elapsed = [timespan]::FromSeconds($Time)
+                Invoke-BandwidthTestTick $State
+                $State.Views['peer-b'].Recent.ToArray()[-1]
+            }
+
             # Loss fields are $null when the sample carried no loss measurement.
             function New-LossRow ([double]$Time, $InLoss, $OutLoss) {
                 [PSCustomObject]@{
@@ -3893,6 +3917,68 @@ Describe 'Bandwidth test missing packet loss data' {
             Update-BandwidthTestLossGate $peer $false | Should -BeFalse
             Update-BandwidthTestLossGate $peer $true | Should -BeFalse
             Update-BandwidthTestLossGate $peer $true | Should -BeTrue
+        }
+    }
+
+    It 're-baselines when a report gap is visible on the <ClockName> clock' -ForEach @(
+        @{ ClockName = 'local'; PreviousTick = 14.98; ReportTime = 15.04; SenderTime = 11000000L }
+        @{ ClockName = 'sender'; PreviousTick = 10.01; ReportTime = 10.02; SenderTime = 15040000L }
+    ) {
+        InModuleScope Network-Tools -Parameters @{
+            fixture = $fixture; previousTick = $PreviousTick; reportTime = $ReportTime; senderTime = $SenderTime
+        } {
+            . $fixture
+            $state = New-LossTickState
+            $peer = $state.Peers[0]
+            Set-BandwidthTestRemoteReport $peer @{ Time = 10.0; GoodputTime = 10000000L; Expected = 100; Received = 100; Sent = 100 }
+            (Get-LossTick $state 10.0).OutExpected | Should -Be 100
+            (Get-LossTick $state $previousTick).OutExpected | Should -Be 0
+
+            Set-BandwidthTestRemoteReport $peer @{ Time = $reportTime; GoodputTime = $senderTime; Expected = 600; Received = 100; Sent = 600 }
+            Set-BandwidthTestRemoteReport $peer @{
+                Time = $reportTime + 0.01; GoodputTime = $senderTime + 10000L; Expected = 601; Received = 100; Sent = 601
+            }
+            $recovery = Get-LossTick $state ($reportTime + 0.03)
+            $recovery.OutExpected | Should -BeNullOrEmpty
+            $recovery.InLossKnown | Should -BeFalse
+
+            Set-BandwidthTestRemoteReport $peer @{
+                Time = $reportTime + 0.04; GoodputTime = $senderTime + 40000L; Expected = 606; Received = 100; Sent = 606
+            }
+            $measured = Get-LossTick $state ($reportTime + 0.05)
+            $measured.OutExpected | Should -Be 5
+            (Get-BandwidthTestLossPercent $measured.OutExpected $measured.OutReceived) | Should -Be 100
+        }
+    }
+
+    It 'keeps new inbound sequence evidence and late arrivals while peer reports are stale' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture } {
+            . $fixture
+            $state = New-LossTickState
+            $peer = $state.Peers[0]
+            $peer.RxStream.Accept(0, 64)
+            $peer.RxStream.Accept(1, 64)
+            Set-BandwidthTestRemoteReport $peer @{ Time = 1.0; Expected = 0; Received = 0; Sent = 6; InFlight = 0 }
+            (Get-LossTick $state 1.1).InExpected | Should -Be 6
+            (Get-LossTick $state 6.1).InLossKnown | Should -BeFalse
+
+            $peer.RxStream.Accept(7, 64)
+            $peer.RxStream.Accept(9, 64)
+            $observed = Get-LossTick $state 6.2
+            $observed.InLossKnown | Should -BeTrue
+            $observed.InExpected | Should -Be 4
+            $observed.InReceived | Should -Be 2
+            $observed.OutExpected | Should -BeNullOrEmpty
+
+            $peer.RxStream.Accept(8, 64)
+            $reordered = Get-LossTick $state 6.3
+            $reordered.InExpected | Should -Be 0
+            $reordered.InReceived | Should -Be 1
+            $reordered.InLossKnown | Should -BeTrue
+            $view = $state.Views['peer-b']
+            $view.InExpected | Should -Be 10
+            $view.InReceived | Should -Be 5
+            (Get-LossTick $state 6.4).InLossKnown | Should -BeFalse
         }
     }
 
