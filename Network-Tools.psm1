@@ -4706,7 +4706,7 @@ function Invoke-BandwidthMonitor {
     (not just up or physical ones), e toggle error totals vs since-start, n toggle keeping the
     start/end of long names, r reset since-start counts and peaks, arrows/PgUp/PgDn/Home/End scroll.
 
-    Requires an interactive terminal. For scripted output use Get-SnmpInterface -SampleSeconds.
+    The dashboard requires an interactive terminal. Use -AsObject to stream structured monitor snapshots.
 
     .PARAMETER ComputerName
     Hostname or IP address of the SNMP agent.
@@ -4750,6 +4750,9 @@ function Invoke-BandwidthMonitor {
     .PARAMETER NameTruncation
     How long interface names are shortened after abbreviation: Start (default) keeps the end of
     the name, e.g. ...1/0/48; End keeps the beginning.
+
+    .PARAMETER AsObject
+    Emit a device and interface snapshot after each poll until stopped.
 
     .PARAMETER ErrorsSinceStart
     Start with error/discard counts since the monitor started instead of the device totals.
@@ -4814,6 +4817,7 @@ function Invoke-BandwidthMonitor {
         [ValidateSet('Start', 'End')]
         [string]$NameTruncation = 'Start',
 
+        [switch]$AsObject,
         [switch]$ErrorsSinceStart,
 
         [ValidateSet('Block', 'Ascii')]
@@ -4832,7 +4836,7 @@ function Invoke-BandwidthMonitor {
         [int]$Retries = 1
     )
 
-    if (-not (Test-BandwidthMonitorTerminal)) {
+    if (!$AsObject -and -not (Test-BandwidthMonitorTerminal)) {
         throw 'Invoke-BandwidthMonitor needs an interactive terminal. Use Get-SnmpInterface -SampleSeconds for scripted output.'
     }
 
@@ -4841,11 +4845,13 @@ function Invoke-BandwidthMonitor {
     $session = New-SnmpSession @sessionParameters
     $escape = [char]27
     $screenActive = $false
-    $savedTreatControlC = [Console]::TreatControlCAsInput
-    $savedEncoding = [Console]::OutputEncoding
+    if (!$AsObject) {
+        $savedTreatControlC = [Console]::TreatControlCAsInput
+        $savedEncoding = [Console]::OutputEncoding
+    }
 
     try {
-        Write-Host "Discovering interfaces on $ComputerName ($($session.VersionLabel))..."
+        if (!$AsObject) { Write-Host "Discovering interfaces on $ComputerName ($($session.VersionLabel))..." }
         $inventory = Get-SnmpInterfaceInventory -Session $session -IncludeHostResources
         $interfaces = @($inventory.Interfaces | Where-Object { Test-SnmpInterfaceMatch -Interface $_ -Pattern $Interface })
         if ($interfaces.Count -eq 0) {
@@ -4898,6 +4904,24 @@ function Invoke-BandwidthMonitor {
             $state.PollMs = $watch.ElapsedMilliseconds
         }
 
+        if ($AsObject) {
+            while ($true) {
+                & $poll
+                [pscustomobject]@{
+                    Device = $state.SysName
+                    Address = $state.Target
+                    Time = [datetime]::UtcNow.ToString('o')
+                    PollMs = $state.PollMs
+                    Error = $state.LastError
+                    CpuLoads = $state.CpuLoads
+                    MemoryUsed = $state.MemUsedBytes
+                    MemoryTotal = $state.MemTotalBytes
+                    Events = @($state.Events | Select-Object -Last 8 -Property Text)
+                    Rows = @($state.Rows | Select-Object Index, Name, Alias, OperStatus, InBps, OutBps, TotalInErrors, TotalOutErrors, TotalInDiscards, TotalOutDiscards)
+                }
+                Start-Sleep -Milliseconds ([int][Math]::Max(50, $IntervalSeconds * 1000 - $state.PollMs))
+            }
+        }
         & $poll
         $nextPoll = $session.Clock.Elapsed.TotalSeconds + $state.IntervalSeconds
 
@@ -4954,8 +4978,10 @@ function Invoke-BandwidthMonitor {
         if ($screenActive) {
             [Console]::Write("$escape[0m$escape[?25h$escape[?1049l")
         }
-        [Console]::TreatControlCAsInput = $savedTreatControlC
-        [Console]::OutputEncoding = $savedEncoding
+        if (!$AsObject) {
+            [Console]::TreatControlCAsInput = $savedTreatControlC
+            [Console]::OutputEncoding = $savedEncoding
+        }
         Close-SnmpSession -Session $session
     }
 }
@@ -10252,6 +10278,41 @@ function Format-BandwidthTestRow {
     return $line
 }
 
+function Get-BandwidthTestLiveSnapshot {
+    param ($State)
+
+    $rows = foreach ($view in $State.Views.Values) {
+        $status = Get-BandwidthTestPeerStatus $view
+        $row = [ordered]@{ Peer = $view.Name; Kind = $view.Kind; Status = $status }
+        if ($status -eq 'Up' -and $view.Recent.Count) {
+            $rates = Get-BandwidthTestViewRates $view
+            $loss = Get-BandwidthTestViewLoss $view
+            $timing = Get-BandwidthTestViewTiming $view
+            $row.InBps = $rates.In
+            if ($view.Kind -ne 'Source') { $row.OutBps = $rates.Out }
+            $row.InLossPct = $loss.In
+            $row.OutLossPct = $loss.Out
+            $row.RttMsAvg = if ($timing.RttCount -gt 0) { $timing.RttSumMs / $timing.RttCount }
+            $row.InJitterMs = Get-BandwidthTestJitterAverage $timing In
+            $row.OutJitterMs = Get-BandwidthTestJitterAverage $timing Out
+            $row.Streams = $view.Streams
+            $row.StreamState = $view.StreamState
+            $row.Layer = $view.CurrentLayer
+        }
+        [pscustomobject]$row
+    }
+    [pscustomobject]@{
+        PSTypeName = 'NetworkTools.BandwidthTestSnapshot'
+        Time = [datetime]::UtcNow.ToString('o')
+        Elapsed = $State.Clock.Elapsed.TotalSeconds
+        Mode = $State.ModeText
+        Listen = $State.ListenText
+        Rows = @($rows)
+        Events = @($State.Events | Select-Object -Last 5 | ForEach-Object { $_.Text })
+        Error = $State.LastError
+    }
+}
+
 function Format-BandwidthTestFrame {
 
     param ($State, [int]$Width, [int]$Height, [switch]$NoColor)
@@ -12413,6 +12474,8 @@ function Invoke-BandwidthTest {
     Directional meter glyphs. Select Block (default) or Ascii.
     .PARAMETER NoColor
     Displays the terminal dashboard without color.
+    .PARAMETER LiveSnapshot
+    Emit structured live readings once per second as well as the final summary.
     .PARAMETER NoDisplay
     Runs without the terminal dashboard. Use with Duration for scripted measurements.
     .EXAMPLE
@@ -12500,6 +12563,7 @@ function Invoke-BandwidthTest {
         [string]$BarStyle = 'Block',
 
         [switch]$NoColor,
+        [switch]$LiveSnapshot,
         [switch]$NoDisplay
     )
 
@@ -12821,6 +12885,7 @@ function Invoke-BandwidthTest {
         $nextTick = $tick
         $nextOutputRetry = 0.0
         $nextCheckpoint = $CheckpointSeconds
+        $nextSnapshot = 0.0
         $nextRender = 0.0
         $lastSize = ''
         $running = $true
@@ -12848,6 +12913,10 @@ function Invoke-BandwidthTest {
             }
             if ($now -ge $nextTick -or ($null -ne $windowDeadline -and $now -ge $windowDeadline)) {
                 Invoke-BandwidthTestTick -State $state
+                if ($LiveSnapshot -and $now -ge $nextSnapshot) {
+                    Get-BandwidthTestLiveSnapshot $state
+                    $nextSnapshot = $now + 1
+                }
                 $nextTick = [Math]::Max($nextTick + $tick, $clock.Elapsed.TotalSeconds + 0.01)
             }
             if ($state.PlotJob) { Complete-BandwidthTestPlotCheckpoint $state }
@@ -12943,4 +13012,280 @@ Set-Alias -Name Send-InterfaceStimulus -Value Send-Stimulus
 Set-Alias -Name Invoke-BwMon -Value Invoke-BandwidthMonitor
 Set-Alias -Name Invoke-BWTest -Value Invoke-BandwidthTest
 
-Export-ModuleMember -Function Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
+function Start-NetworkToolsWebUI {
+    <#
+    .SYNOPSIS
+    Opens the Network Tools dashboard on the IPv4 loopback interface.
+    .DESCRIPTION
+    Each tool runs independently as the current user. The browser receives results, status changes,
+    and recording updates while the command is running. Press Ctrl+C to stop the server and its tools.
+    .PARAMETER Port
+    TCP port for the dashboard. Defaults to 8080.
+    .PARAMETER OutputPath
+    Directory for bandwidth recordings. Each test gets a new folder. Defaults to the current directory.
+    .PARAMETER NoBrowser
+    Print the local address without opening the default browser.
+    #>
+    [CmdletBinding()]
+    param ([ValidateRange(1, 65535)][int]$Port = 8080, [string]$OutputPath = '.', [switch]$NoBrowser)
+
+    $ErrorActionPreference = 'Stop'
+    $address = "http://127.0.0.1:$Port"
+    $authority = ([uri]$address).Authority
+    $assets = Join-Path $PSScriptRoot 'web'
+    $manifest = Join-Path $PSScriptRoot 'Network-Tools.psd1'
+    $catalog = Get-Content (Join-Path $assets 'tools.json') -Raw | ConvertFrom-Json -AsHashtable
+    $listener = [Net.HttpListener]::new()
+    $listener.Prefixes.Add("$address/")
+    $clients = [Collections.Generic.List[object]]::new()
+    $runs = @{}
+    $monitorTabs = [Collections.Generic.List[string]]::new()
+    $monitorTabs.Add('monitor')
+    $version = 0L
+    $folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+    $downloads = [Collections.Generic.List[object]]::new()
+    $worker = {
+        param ($module, $command, $arguments)
+        $ErrorActionPreference = 'Stop'
+        Import-Module $module -ErrorAction Stop
+        & ("Network-Tools\" + $command) @arguments
+    }
+
+    try {
+        $listener.Start()
+        Write-Host "Network Tools is listening at $address/  (Ctrl+C to stop)"
+        if (!$NoBrowser) {
+            try { [void][Diagnostics.Process]::Start([Diagnostics.ProcessStartInfo]@{ FileName = "$address/"; UseShellExecute = $true }) }
+            catch { Write-Warning "Open $address/ in a browser." }
+        }
+        $pending = $listener.GetContextAsync()
+        while ($listener.IsListening) {
+            foreach ($download in $downloads.ToArray()) {
+                if ($download.Copy.IsCompleted) {
+                    try { [void]$download.Copy.GetAwaiter().GetResult(); $download.Response.Close() } catch { $download.Response.Abort() }
+                    $download.File.Dispose()
+                    [void]$downloads.Remove($download)
+                }
+            }
+            foreach ($run in @($runs.Values)) {
+                $before = $version
+                if (!$run.Job) { continue }
+                $job = $run.Job
+                $warnings = @()
+                $errorsSeen = @()
+                $complete = $job.State -in 'Failed','Stopped','Completed'
+                $records = @(Receive-Job $job -ErrorAction SilentlyContinue -ErrorVariable errorsSeen -WarningAction SilentlyContinue -WarningVariable warnings)
+                foreach ($msg in @($errorsSeen) + @($warnings)) {
+                    if ($msg) { $run.View.message = [string]$msg; $version++ }
+                }
+                foreach ($record in $records) {
+                    if ($run.View.tool -eq 'monitor') {
+                        $run.View.monitor = $record
+                    } elseif ($record.PSObject.TypeNames -contains 'NetworkTools.BandwidthTestSnapshot') {
+                        $run.View.live = $record
+                    } else {
+                        if ($run.View.rows.Count -eq 2000) { [void]$run.View.rows.Dequeue(); $run.View.omitted++ }
+                        $run.View.rows.Enqueue($record)
+                    }
+                    $version++
+                }
+                if ($run.Plot) {
+                    $file = [IO.FileInfo]::new($run.Plot)
+                    if ($file.Exists -and $file.LastWriteTimeUtc.Ticks -ne $run.Stamp) {
+                        $run.Stamp = $file.LastWriteTimeUtc.Ticks
+                        $run.View.plot = "/recordings/$($run.View.id)/plot.svg?v=$($run.Stamp)"
+                        $version++
+                    }
+                }
+                if ($complete) {
+                    if ($job.State -eq 'Failed' -and $job.JobStateInfo.Reason) { $run.View.message = $job.JobStateInfo.Reason.Message }
+                    $run.View.status = $job.State.ToString()
+                    $run.Job = $null
+                    Remove-Job $job -Force
+                    if ($run.Closing) { $runs.Remove($run.View.slot) }
+                    $version++
+                }
+                if ($version -ne $before) { $run.Version = $version }
+            }
+
+            foreach ($client in $clients.ToArray()) {
+                try {
+                    if ($client.Write -and !$client.Write.IsCompleted) {
+                        if (([datetime]::UtcNow - $client.Last).TotalSeconds -gt 15) { throw 'Client write timed out' }
+                        continue
+                    }
+                    if ($client.Write) { [void]$client.Write.GetAwaiter().GetResult(); $client.Write = $null }
+                    if ($client.Version -ne $version) {
+                        $views = @(foreach ($r in $runs.Values) { if (!$r.Closing -and $r.Version -gt $client.Version) { $r.View } })
+                        $json = ConvertTo-Json -InputObject @{ reset = ($client.Version -lt 0); monitors = $monitorTabs.ToArray(); runs = $views } -Depth 6 -Compress
+                        $packet = "data: $json`n`n"
+                    } elseif (([datetime]::UtcNow - $client.Last).TotalSeconds -ge 10) {
+                        $packet = ": keepalive`n`n"
+                    } else { continue }
+                    $bytes = [Text.Encoding]::UTF8.GetBytes($packet)
+                    $client.Write = $client.Response.OutputStream.WriteAsync($bytes, 0, $bytes.Length)
+                    $client.Last = [datetime]::UtcNow
+                    $client.Version = $version
+                } catch {
+                    $client.Response.Abort()
+                    [void]$clients.Remove($client)
+                }
+            }
+
+            if (!$pending.Wait(100)) { continue }
+            $context = $pending.GetAwaiter().GetResult()
+            $pending = $listener.GetContextAsync()
+            $request = $context.Request
+            $response = $context.Response
+            $isStream = $false
+            try {
+                $response.Headers['Cache-Control'] = 'no-store'
+                $response.Headers['X-Content-Type-Options'] = 'nosniff'
+                $response.Headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+                if ($request.Headers['Host'] -cnotin $authority,"127.0.0.1:$Port" -or
+                    ($request.Headers['Origin'] -and $request.Headers['Origin'] -cnotin "http://$authority",$address) -or
+                    $request.Headers['Sec-Fetch-Site'] -eq 'cross-site') {
+                    $response.StatusCode = 403
+                    continue
+                }
+                $path = $request.Url.AbsolutePath
+                if ($request.HttpMethod -eq 'GET') {
+                    if ($path -eq '/events') {
+                        if ($clients.Count -ge 16) { $response.StatusCode = 503; continue }
+                        $response.ContentType = 'text/event-stream; charset=utf-8'
+                        $response.SendChunked = $true
+                        $clients.Add(@{ Response = $response; Version = -1; Write = $null; Last = [datetime]::UtcNow })
+                        $isStream = $true
+                        continue
+                    }
+                    $static = @{ '/'='index.html'; '/app.js'='app.js'; '/app.css'='app.css'; '/tools.json'='tools.json' }
+                    if ($static.ContainsKey($path)) {
+                        $filePath = Join-Path $assets $static[$path]
+                    } elseif ($path -cmatch '^/recordings/([a-f0-9]{32})/(plot\.svg|samples\.csv)$' -and
+                              $runs.bandwidth -and $runs.bandwidth.View.id -ceq $Matches[1]) {
+                        $filePath = Join-Path $runs.bandwidth.Folder $Matches[2]
+                    } else { $response.StatusCode = 404; continue }
+                    if (![IO.File]::Exists($filePath)) { $response.StatusCode = 404; continue }
+                    $response.ContentType = switch ([IO.Path]::GetExtension($filePath)) {
+                        '.html' {'text/html; charset=utf-8'} '.js' {'text/javascript; charset=utf-8'}
+                        '.css' {'text/css; charset=utf-8'} '.json' {'application/json'} '.svg' {'image/svg+xml'} '.csv' {'text/csv'}
+                    }
+                    if ($downloads.Count -ge 32) { $response.StatusCode = 503; continue }
+                    $file = [IO.FileStream]::new($filePath,'Open','Read',([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                    try {
+                        $response.SendChunked = $true
+                        $downloads.Add(@{ File = $file; Response = $response; Copy = $file.CopyToAsync($response.OutputStream) })
+                        $isStream = $true
+                    } catch { $file.Dispose(); throw }
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/(m-[a-f0-9]{32}))?/(start|stop|add|close)$') {
+                    $id = $Matches[1]
+                    $slot = if ($Matches[2]) { $Matches[2] } else { $id }
+                    $action = $Matches[3]
+                    $tool = $catalog.tools.Where({ $_.id -ceq $id }) | Select-Object -First 1
+                    if (!$tool) { $response.StatusCode = 404; continue }
+                    if ($request.Headers['X-Network-Tools'] -cne '1' -or $request.ContentType -notmatch '^application/json(;|$)') {
+                        $response.StatusCode = 403; continue
+                    }
+                    if ($id -ne 'monitor' -and ($slot -ne $id -or $action -in 'add','close')) { $response.StatusCode = 404; continue }
+                    if ($id -eq 'monitor' -and $action -ne 'add' -and !$monitorTabs.Contains($slot)) { $response.StatusCode = 404; continue }
+                    if ($action -eq 'add') {
+                        if ($slot -ne 'monitor') { $response.StatusCode = 404; continue }
+                        if ($monitorTabs.Count -ge 9) { throw 'Nine monitors are already open.' }
+                        $newSlot = 'm-' + [guid]::NewGuid().ToString('N')
+                        $monitorTabs.Add($newSlot)
+                        $version++
+                        $response.ContentType = 'application/json'
+                        $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json @{ slot=$newSlot } -Compress))
+                        $response.OutputStream.Write($bytes,0,$bytes.Length)
+                        continue
+                    }
+                    $run = $runs[$slot]
+                    if ($action -eq 'close') {
+                        if ($run.Job) {
+                            $run.Closing = $true
+                            if ($run.Job.State -in 'Running','NotStarted') { $run.Job.StopJobAsync() }
+                        } else { $runs.Remove($slot) }
+                        [void]$monitorTabs.Remove($slot)
+                        if (!$monitorTabs.Count) { $monitorTabs.Add('m-' + [guid]::NewGuid().ToString('N')) }
+                        $version++
+                        $response.StatusCode = 204
+                        continue
+                    }
+                    if ($action -eq 'stop') {
+                        if ($run.Job -and $run.Job.State -in 'Running','NotStarted') {
+                            $run.View.status = 'Stopping'
+                            $run.Job.StopJobAsync()
+                            $version++
+                            $run.Version = $version
+                        }
+                    } else {
+                        if ($run.Job) { $response.StatusCode = 409; continue }
+                        if ($request.ContentLength64 -lt 2 -or $request.ContentLength64 -gt 16384) { $response.StatusCode = 400; continue }
+                        $reader = [IO.StreamReader]::new($request.InputStream,[Text.Encoding]::UTF8)
+                        try {
+                            $read = $reader.ReadToEndAsync()
+                            if (!$read.Wait(2000)) { $response.StatusCode = 408; continue }
+                            $argsMap = ConvertFrom-Json -InputObject $read.Result -AsHashtable -Depth 4
+                        } finally { $reader.Dispose() }
+                        if ($argsMap -isnot [Collections.IDictionary]) { throw 'Expected a JSON object.' }
+                        foreach ($key in $argsMap.Keys) {
+                            if ($key -cnotin $tool.fields) { throw "Unknown field: $key" }
+                            $field = if ($tool.overrides -and $tool.overrides[$key]) { $tool.overrides[$key] } else { $catalog.fields[$key] }
+                            $v = $argsMap[$key]
+                            switch ($field.type) {
+                                'list' { if ($v -isnot [array] -or !$v.Count -or @($v.Where({ $_ -isnot [string] -or !$_ })).Count) { throw "Invalid list: $key" } }
+                                'switch' { if ($v -isnot [bool]) { throw "Invalid switch: $key" } }
+                                'number' { if ($v -isnot [long] -and $v -isnot [int] -and $v -isnot [double]) { throw "Invalid number: $key" } }
+                                default { if ($v -isnot [string]) { throw "Invalid text: $key" } }
+                            }
+                        }
+                        foreach ($key in $tool.required) { if (!$argsMap[$key]) { throw "Missing field: $key" } }
+                        $runId = [guid]::NewGuid().ToString('N')
+                        $dir = Join-Path $folder ("bwtest-" + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + $runId.Substring(0,8))
+                        if ($id -eq 'bandwidth') {
+                            if ((!$argsMap.Peer) -eq (!$argsMap.Multicast)) { throw 'Specify peers or one multicast group.' }
+                            [void][IO.Directory]::CreateDirectory($dir)
+                            $argsMap.LiveSnapshot = $true
+                            $argsMap.NoDisplay = $true
+                            $argsMap.OutputPath = $dir
+                            $argsMap.PlotFile = 'plot.svg'
+                            $argsMap.CsvFile = 'samples.csv'
+                            $argsMap.Csv = $true
+                            $argsMap.CheckpointSeconds = 3
+                        }
+                        $settings = @{}
+                        if ($id -eq 'monitor') {
+                            foreach ($key in $argsMap.Keys) {
+                                if ($catalog.fields[$key].type -ne 'password') { $settings[$key] = $argsMap[$key] }
+                            }
+                            $argsMap.AsObject = $true
+                        }
+                        $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,$tool.command,$argsMap -ThrottleLimit 16
+                        $runs[$slot] = @{
+                            Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($id -eq 'bandwidth') { Join-Path $dir 'plot.svg' }
+                            View = @{ id=$runId; tool=$id; slot=$slot; settings=$settings; status='Running'; started=[datetime]::UtcNow.ToString('o')
+                                rows=[Collections.Generic.Queue[object]]::new(); omitted=0; message=''; monitor=$null; plot=$null }
+                        }
+                        $version++
+                    }
+                    $response.StatusCode = 202
+                } else { $response.StatusCode = 404 }
+
+            } catch {
+                try {
+                    $response.StatusCode = 400
+                    $body = [Text.Encoding]::UTF8.GetBytes($_.Exception.Message)
+                    $response.OutputStream.Write($body,0,$body.Length)
+                } catch {}
+            } finally {
+                if (!$isStream) { try { $response.Close() } catch {} }
+            }
+        }
+    } finally {
+        $listener.Close()
+        foreach ($r in $runs.Values) { if ($r.Job) { Remove-Job $r.Job -Force -ErrorAction SilentlyContinue } }
+        foreach ($download in $downloads) { $download.Response.Abort(); $download.File.Dispose() }
+    }
+}
+
+Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest

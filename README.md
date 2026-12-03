@@ -4,7 +4,7 @@ This is a small PowerShell module for everyday network checks and lab tasks.
 
 It is built to run cross platform on Windows and Linux with PowerShell 7.
 
-It currently includes eight commands:
+It currently includes nine commands:
 
 - Send-Stimulus: sends UDP broadcast traffic from a chosen local interface and source port.
 - Test-TcpPort: tests TCP connectivity to one or more ports with timeout and latency details.
@@ -14,6 +14,7 @@ It currently includes eight commands:
 - Get-SnmpInterface: reads interface inventory plus traffic, error, and discard counters over SNMP v1/v2c/v3, optionally sampling rates.
 - Invoke-BandwidthMonitor (alias Invoke-BwMon): a live, htop-style SNMP bandwidth and error-counter monitor for every interface on a device.
 - Invoke-BandwidthTest (alias Invoke-BWTest): measures sustainable throughput between peers in both directions, along with packet loss, round-trip time, and jitter.
+- Start-NetworkToolsWebUI: opens a local browser dashboard for the eight network tools.
 
 ## Requirements
 
@@ -27,6 +28,21 @@ Import the module from this folder:
 ```powershell
 Import-Module .\Network-Tools.psm1 -Force
 ```
+
+## Web dashboard
+
+```powershell
+Import-Module ./Network-Tools.psd1
+Start-NetworkToolsWebUI
+```
+
+Open `http://127.0.0.1:8080/` on the machine running PowerShell. Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is recording and the SNMP monitor is polling. Switching tools or refreshing the browser keeps those runs alive. Closing the PowerShell server stops them all.
+
+On the bandwidth monitor page, use **+** to open another monitor and **×** to close it. Each tab polls its own device. **Download table CSV** exports the displayed columns and rows in their current order, including any interface filter.
+
+The bandwidth test shows each peer’s inbound and outbound rates on a shared meter. The center mark indicates an even split. Loss, RTT, jitter, and stream counts update once per second. The SVG refreshes every three seconds. Open it for tooltips, or download the SVG and the full recording CSV. Each test saves both files in its own folder under the current directory. Use `-OutputPath` to choose another directory.
+
+Use `-Port` to change the dashboard port or `-NoBrowser` to print the URL without opening a browser. The server binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the dashboard's origin can control the same runs.
 
 ## Examples
 
