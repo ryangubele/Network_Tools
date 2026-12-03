@@ -4451,6 +4451,45 @@ Describe 'Bandwidth test connection admission' {
         }
     }
 
+    It 'reserves one receive slot for a reverse request and rejects duplicates' {
+        InModuleScope Network-Tools {
+            $remote = [ipaddress]::Loopback
+            $notices = [Collections.Generic.List[string]]::new()
+            $channel = [pscustomobject]@{ Closed = $false; Notices = $notices }
+            $channel | Add-Member ScriptMethod Send { param ($Line); $this.Notices.Add($Line); return $true }
+            $wrapper = @{ Channel = $channel; Inbound = $false; Key = [uint64]7; Token = [uint64]8
+                Hello = @{ id = 'remote'; reverse_tcp = 1 } }
+            $peer = @{ Up = $true; ExpectTcpIn = $true; PeerId = 'remote'; PeerKey = [uint64]7; PeerToken = [uint64]8
+                Endpoint = [net.IPEndPoint]::new($remote, 5501); ReverseLastFlow = 0
+                Pumps = @(); Sinks = @(); ReverseDials = @{}; ReverseRequests = @{} }
+            $state = @{ InstanceId = 'local'; Mode = 'Paced'; Port = 5502; Key = [uint64]9
+                MaxStreams = 1; MaxPerPeer = 1; Peers = @($peer) }
+            Mock New-BandwidthTestReverseDial { @{} }
+
+            $message = @{ type = 'reverse_open'; flow = 1; rid = '1' * 32 }
+            $wrapper.Token = [uint64]6
+            Update-BandwidthTestReverseControl $state $peer $wrapper $message 1
+            $peer.ReverseDials.Count | Should -Be 0
+            $wrapper.Token = $peer.PeerToken
+            Update-BandwidthTestReverseControl $state $peer $wrapper $message 2
+            Update-BandwidthTestReverseControl $state $peer $wrapper $message 3
+            $message.flow = 2
+            Update-BandwidthTestReverseControl $state $peer $wrapper $message 4
+            $peer.ReverseDials.Count | Should -Be 1
+            $peer.ReverseDials[$message.rid].Flow | Should -Be 1
+            Get-BandwidthTestStreamRoom $state $peer | Should -Be 0
+            $notices.Count | Should -Be 0
+
+            $message.rid = '2' * 32
+            Update-BandwidthTestReverseControl $state $peer $wrapper $message 5
+            $notice = $notices[0] | ConvertFrom-Json
+            $notice.type | Should -Be 'reverse_failed'
+            $notice.reason | Should -Be 'busy'
+            $notice.flow | Should -Be 2
+            Should -Invoke New-BandwidthTestReverseDial -Exactly -Times 1
+        }
+    }
+
     It 'removes the authenticated refused send and waits for a newer report with room' {
         InModuleScope Network-Tools {
             [void](Initialize-BandwidthTestEngine)
@@ -5633,7 +5672,8 @@ Describe 'Invoke-BandwidthTest on loopback' {
         }
 
         function Start-TestInstance ([hashtable]$Parameters, [switch]$DropUdp, [int]$FlowBitsPerSecond, [switch]$TrackStreams,
-            [hashtable]$ResolvedAddresses, [switch]$InboundControlOnly, [double]$RejectTcpDataSeconds) {
+            [hashtable]$ResolvedAddresses, [switch]$InboundControlOnly, [double]$RejectTcpDataSeconds,
+            [int]$FailedDirectPort, [int]$FailedReversePort, [switch]$LegacyTcp) {
             if (-not ($Parameters.PacketRate -or $Parameters.Bandwidth -or $Parameters.Direction -eq 'Receive')) {
                 $maximum = if ($Parameters.Streams) { $Parameters.Streams } else { $Parameters.MaxStreams }
                 if ($FlowBitsPerSecond -lt 1 -or $FlowBitsPerSecond -gt 1200000 -or $maximum -lt 1 -or $maximum -gt 8) {
@@ -5645,9 +5685,42 @@ Describe 'Invoke-BandwidthTest on loopback' {
             $latest = [hashtable]::Synchronized(@{})
             [void]$shell.AddScript({
                     param ($ModulePath, $Parameters, $DropUdp, $FlowBitsPerSecond, $Metrics, $TrackStreams, $Latest,
-                        $ResolvedAddresses, $InboundControlOnly, $RejectTcpDataSeconds)
+                        $ResolvedAddresses, $InboundControlOnly, $RejectTcpDataSeconds, $FailedDirectPort, $FailedReversePort, $LegacyTcp)
                     $ErrorActionPreference = 'Stop'
                     $module = Import-Module $ModulePath -Force -PassThru
+                    if ($FailedDirectPort -or $FailedReversePort -or $LegacyTcp) {
+                        & $module {
+                            param ($DirectPort, $ReversePort, $Legacy)
+                            if ($DirectPort) {
+                                $script:FailedDirectPort = $DirectPort
+                                function script:Update-BandwidthTestConnect {}
+                                function script:New-BandwidthTestTcpPump {
+                                    param ($State, $Peer, $Id, $Hello)
+                                    $target = [net.IPEndPoint]::new($Peer.Endpoint.Address, $script:FailedDirectPort)
+                                    return $State.Engine.TcpPump::new($target, $Hello, $Peer.TcpTxCounter, $Peer.Limiter,
+                                        $State.LocalAddress, $Id, $Peer.Transport, $State.PacketObserver, $Peer.Name)
+                                }
+                            }
+                            if ($ReversePort) {
+                                $script:FailedReversePort = $ReversePort
+                                $script:OriginalReverseDial = ${function:New-BandwidthTestReverseDial}
+                                function script:New-BandwidthTestReverseDial {
+                                    param ($State, $Endpoint, $Header)
+                                    $target = [net.IPEndPoint]::new($Endpoint.Address, $script:FailedReversePort)
+                                    & $script:OriginalReverseDial $State $target $Header
+                                }
+                            }
+                            if ($Legacy) {
+                                $script:OriginalHello = ${function:New-BandwidthTestHello}
+                                function script:New-BandwidthTestHello {
+                                    param ($State)
+                                    $hello = (& $script:OriginalHello $State) | ConvertFrom-Json -AsHashtable
+                                    $hello.Remove('reverse_tcp')
+                                    $hello | ConvertTo-Json -Compress
+                                }
+                            }
+                        } $FailedDirectPort $FailedReversePort $LegacyTcp
+                    }
                     if ($RejectTcpDataSeconds) {
                         & $module {
                             param ($Seconds)
@@ -5740,7 +5813,8 @@ Describe 'Invoke-BandwidthTest on loopback' {
                     Invoke-BandwidthTest @Parameters -NoDisplay
                 }).AddArgument($modulePath).AddArgument($Parameters).AddArgument([bool]$DropUdp).
                     AddArgument($FlowBitsPerSecond).AddArgument($metrics).AddArgument([bool]$TrackStreams).AddArgument($latest).
-                    AddArgument($ResolvedAddresses).AddArgument([bool]$InboundControlOnly).AddArgument($RejectTcpDataSeconds)
+                    AddArgument($ResolvedAddresses).AddArgument([bool]$InboundControlOnly).AddArgument($RejectTcpDataSeconds).
+                    AddArgument($FailedDirectPort).AddArgument($FailedReversePort).AddArgument([bool]$LegacyTcp)
             $inputBuffer = [Management.Automation.PSDataCollection[psobject]]::new()
             $inputBuffer.Complete()
             $output = [Management.Automation.PSDataCollection[psobject]]::new()
@@ -6249,6 +6323,51 @@ Describe 'Invoke-BandwidthTest on loopback' {
             $a.Warnings[0] | Should -Match '^127\.0\.0\.1:\d+ TCP out data never came up\. \S'
             $b.Warnings.Count | Should -Be 1
             $b.Warnings[0] | Should -Match '^127\.0\.0\.1:\d+ TCP in data never came up$'
+        }
+    }
+
+    It 'reports <Case> when one TCP peer cannot dial' -ForEach @(
+        @{ Case = 'bidirectional delivery after reverse setup'; ReverseFails = $false; Legacy = $false }
+        @{ Case = 'the reverse dial failure'; ReverseFails = $true; Legacy = $false }
+        @{ Case = 'the direct dial failure with an older peer'; ReverseFails = $false; Legacy = $true }
+    ) {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $refusedPort = Get-FreeTestPort
+        $common = @{ Bandwidth = '500k'; Streams = 2; MaxStreams = 4; MaxPerPeer = 4; Duration = 6; NoPlot = $true; LiveSnapshot = $true }
+        $reversePort = if ($ReverseFails) { $refusedPort } else { 0 }
+        if ($ReverseFails) { $common.Duration = 16 }
+        $a = Start-TestInstance (@{ Peer = "127.0.0.1:$portB"; Port = $portA } + $common) -FailedReversePort $reversePort -LegacyTcp:$Legacy
+        $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB } + $common) -FailedDirectPort $refusedPort -TrackStreams
+        $recordsA = Wait-TestInstance $a
+        $recordsB = Wait-TestInstance $b
+        $resultA = $recordsA.Where({ $_.Peer -eq "127.0.0.1:$portB" })[0]
+        $resultB = $recordsB.Where({ $_.Peer -eq "127.0.0.1:$portA" })[0]
+        $snapshotsA = @($recordsA.Rows | Where-Object { $_.Kind -eq 'Peer' -and $_.Status -eq 'Up' })
+        $snapshotsB = @($recordsB.Rows | Where-Object { $_.Kind -eq 'Peer' -and $_.Status -eq 'Up' })
+        $resultA.OutAvgBps | Should -BeGreaterThan 2e5
+        $resultB.InAvgBps | Should -BeGreaterThan 2e5
+        if ($Legacy -or $ReverseFails) {
+            $b.Warnings.Count | Should -Be 1
+            $b.Warnings[0] | Should -Match 'TCP out data never came up\. '
+            $resultA.InAvgBps | Should -BeLessThan 5e4
+            if ($ReverseFails) {
+                $b.Warnings[0] | Should -Match 'Reverse TCP failed: peer could not open the data socket'
+                $a.Warnings[0] | Should -Match 'TCP in data never came up\. Reverse TCP could not open the data socket'
+                $snapshotsB[-1].TcpStatus | Should -Match 'Reverse TCP failed'
+                $snapshotsA[-1].TcpStatus | Should -Match 'Reverse TCP could not open the data socket'
+            } else {
+                $b.Warnings[0] | Should -Not -Match 'Reverse TCP'
+            }
+        } else {
+            $resultA.InAvgBps | Should -BeGreaterThan 2e5
+            $resultB.OutAvgBps | Should -BeGreaterThan 2e5
+            $b.Metrics.Keys | Should -Contain '2/2/2'
+            foreach ($snapshots in @($snapshotsA, $snapshotsB)) {
+                $snapshots[0].TcpStatus | Should -Match '(waiting|retrying)'
+                $snapshots[-1].TcpStatus | Should -BeNullOrEmpty
+            }
+            @($a.Warnings + $b.Warnings) | Should -BeNullOrEmpty
         }
     }
 

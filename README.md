@@ -219,6 +219,8 @@ Invoke-BWTest -Peer 192.0.2.10
 
 The default test drives traffic in both directions until you press Ctrl+C. Each sender adjusts its own TCP stream count, so an asymmetric link can settle at different rates and counts in each direction. The throughput graph draws the local sender's stream count alongside the rates. **Adapting** means the sender is evaluating the count. **Steady** means it has settled on a count and is watching for changes. Packet loss, round-trip time, and jitter come from UDP probes. When the packet counts needed to measure loss are unavailable, the dashboard shows `N/A`, CSV fields are blank, and the SVG has a gap. Incoming probe sequence numbers can still reveal inbound loss while peer reports are missing.
 
+If both peers support reverse TCP, a sender that cannot open a data connection can ask the other peer to open it over the existing control channel. One host must be able to open new TCP connections to the other host's configured test port. The dashboard shows any expected TCP direction that is still waiting, and the test warns at exit if that direction never came up. Allow time for the initial connection attempt and any reverse retries when setting a short duration. UDP probes still require their own network path.
+
 Automatic stream selection is experimental. On lossy paths it can report **steady** even when more streams would deliver higher throughput. After conditions improve, it can also keep more streams than the link needs. PRs that improve either behavior are welcome. A comparison of automatic mode and a fixed `-Streams` count on the same path is especially useful.
 
 The minimum supported link speed is 64 kbit/s. We hope to support slower links in a future release.
