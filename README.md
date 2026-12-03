@@ -36,11 +36,15 @@ Import-Module ./Network-Tools.psd1
 Start-NetworkToolsWebUI
 ```
 
-Open `http://127.0.0.1:8080/` on the machine running PowerShell. Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is recording and the SNMP monitor is polling. Switching tools or refreshing the browser keeps those runs alive. Closing the PowerShell server stops them all.
+Open `http://127.0.0.1:8080/` on the machine running PowerShell. Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is running and the SNMP monitor is polling. Switching tools or refreshing the browser keeps those runs alive. Closing the PowerShell server stops them all.
 
 On the bandwidth monitor page, use **+** to open another monitor and **×** to close it. Each tab polls its own device. **Download table CSV** exports the displayed columns and rows in their current order, including any interface filter.
 
-The bandwidth test shows each peer’s inbound and outbound rates on a shared meter. The center mark indicates an even split. Loss, RTT, jitter, and stream counts update once per second. The SVG refreshes every three seconds. Open it for tooltips, or download the SVG and the full recording CSV. Each test saves both files in its own folder under the current directory. Use `-OutputPath` to choose another directory.
+The bandwidth test shows each peer’s inbound and outbound rates on a shared meter. The center mark indicates an even split. Loss, RTT, jitter, and stream counts update once per second. The live SVG refreshes every three seconds.
+
+Download the SVG and CSV from the results after the test finishes or you click **Stop**. These downloads are available until you start another bandwidth test or close the dashboard server.
+
+To also keep copies on disk, check **Save SVG and CSV to disk** under **More options** before starting the test. The dashboard saves both files in a new folder under the current directory. Use `-OutputPath` to choose another directory.
 
 Use `-Port` to change the dashboard port or `-NoBrowser` to print the URL without opening a browser. The server binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the dashboard's origin can control the same runs.
 

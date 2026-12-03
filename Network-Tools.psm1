@@ -12141,7 +12141,8 @@ function Invoke-BandwidthTestTick {
     foreach ($output in $State.Outputs) {
         foreach ($entry in $samples.GetEnumerator()) {
             if ($output.Plot -and $entry.Value.StreamState) {
-                $allow = -not $output.PlotError -or $State.BufferedBytes + 128 -le $State.OutputLimit
+                $bounded = $State.MemoryRecording -or $output.PlotError
+                $allow = -not $bounded -or $State.BufferedBytes + 128 -le $State.OutputLimit
                 $series = if ($allow) { Get-BandwidthTestPlotSeries $output.Plot $entry.Key }
                     else { $output.Plot.Series[(ConvertTo-BandwidthTestSeriesName $entry.Key)] }
                 $added = -1
@@ -12150,7 +12151,7 @@ function Invoke-BandwidthTestTick {
                     catch { $State.LastError = "$($output.Plot.Path): $($_.Exception.GetBaseException().Message)" }
                 }
                 if ($added -lt 0) { Add-BandwidthTestOmission $State $output.Plot.Path }
-                elseif ($output.PlotError -and $added) {
+                elseif ($bounded -and $added) {
                     $output.PlotBufferedBytes += 128L
                     $State.BufferedBytes += 128L
                 }
@@ -12168,7 +12169,7 @@ function Add-BandwidthTestOmission {
 
     $State.Omitted++
     if ($State.Omitted -eq 1 -and $State.Interactive -eq $false) {
-        Write-Warning "Output records are being omitted. First affected file: $Path"
+        Write-Warning "Output records are being omitted. First affected output: $Path"
     }
 }
 
@@ -12197,6 +12198,17 @@ function Restore-BandwidthTestCsv {
 function Write-BandwidthTestCsvRow {
     param ($State, $Output, [string]$Line)
 
+    if ($State.MemoryRecording) {
+        $bytes = 64L + 2L * $Line.Length
+        if ($State.BufferedBytes + $bytes -gt $State.OutputLimit) {
+            Add-BandwidthTestOmission $State $Output.CsvPath
+            return
+        }
+        [Threading.Monitor]::Enter($Output.Csv)
+        try { $Output.Csv.WriteLine($Line) } finally { [Threading.Monitor]::Exit($Output.Csv) }
+        $State.BufferedBytes += $bytes
+        return
+    }
     if (-not $Output.CsvError) {
         try {
             $Output.Csv.WriteLine($Line)
@@ -12232,12 +12244,13 @@ function Write-BandwidthTestRow {
 
     if ($Output.Plot) {
         $bytes = 512L + 2L * $Row.Entity.Length
-        if ($Output.PlotError -and $State.BufferedBytes + $bytes -gt $State.OutputLimit) {
+        $bounded = $State.MemoryRecording -or $Output.PlotError
+        if ($bounded -and $State.BufferedBytes + $bytes -gt $State.OutputLimit) {
             Add-BandwidthTestOmission $State $Output.Plot.Path
         } else {
             try {
                 Add-BandwidthTestPlotRow -Store $Output.Plot -Row $Row
-                if ($Output.PlotError) {
+                if ($bounded) {
                     $Output.PlotBufferedBytes += $bytes
                     $State.BufferedBytes += $bytes
                 }
@@ -12271,8 +12284,10 @@ function Set-BandwidthTestPlotError {
         $Output.PlotError = $Message
         $Output.PlotRetry = $State.Clock.Elapsed.TotalSeconds + 2
     } else {
-        $State.BufferedBytes -= [long]$Output.PlotBufferedBytes
-        $Output.PlotBufferedBytes = 0L
+        if (!$State.MemoryRecording) {
+            $State.BufferedBytes -= [long]$Output.PlotBufferedBytes
+            $Output.PlotBufferedBytes = 0L
+        }
         $Output.PlotError = $null
     }
 }
@@ -12303,24 +12318,29 @@ function Start-BandwidthTestPlotCheckpoint {
     $shell = [powershell]::Create()
     try {
         [void]$shell.AddScript({
-                param ($ModulePath, $Plots, $Title)
+                param ($ModulePath, $Plots, $Title, $MemoryRecording)
 
                 $module = Import-Module $ModulePath -PassThru -ErrorAction Stop
                 & $module {
-                    param ($Plots, $Title)
+                    param ($Plots, $Title, $MemoryRecording)
                     foreach ($plot in $Plots) {
                         try {
                             foreach ($name in @($plot.Series.Keys)) {
                                 $plot.Series[$name] = $plot.Series[$name].Copy()
                             }
-                            Save-BandwidthTestPlot $plot $Title
-                            @{ Path = $plot.Path; Error = $null }
+                            if ($MemoryRecording) {
+                                $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-BandwidthTestSvg $plot $Title))
+                                @{ Path = $plot.Path; Error = $null; Bytes = $bytes }
+                            } else {
+                                Save-BandwidthTestPlot $plot $Title
+                                @{ Path = $plot.Path; Error = $null }
+                            }
                         } catch {
                             @{ Path = $plot.Path; Error = $_.Exception.GetBaseException().Message }
                         }
                     }
-                } $Plots $Title
-            }).AddArgument($ExecutionContext.SessionState.Module.Path).AddArgument($plots).AddArgument($State.PlotTitle)
+                } $Plots $Title $MemoryRecording
+            }).AddArgument($ExecutionContext.SessionState.Module.Path).AddArgument($plots).AddArgument($State.PlotTitle).AddArgument($State.MemoryRecording)
         $State.PlotJob = @{ Shell = $shell; Handle = $shell.BeginInvoke(); Targets = $targets }
     } catch {
         $shell.Dispose()
@@ -12338,6 +12358,9 @@ function Complete-BandwidthTestPlotCheckpoint {
         if ($job.Shell.Streams.Error.Count) { throw $job.Shell.Streams.Error[0] }
         foreach ($result in $results) {
             Set-BandwidthTestPlotError $State $job.Targets[$result.Path] $result.Error
+            if ($result.Bytes) {
+                [pscustomobject]@{ PSTypeName = 'NetworkTools.BandwidthTestRecording'; Files = @{ 'plot.svg' = $result.Bytes } }
+            }
         }
         if (-not @($job.Targets.Values | Where-Object PlotError).Count) { $State.LastSave = $State.Clock.Elapsed.TotalSeconds }
     } catch {
@@ -12355,7 +12378,7 @@ function Save-BandwidthTestOutputs {
         Start-BandwidthTestPlotCheckpoint $State
         return
     }
-    Complete-BandwidthTestPlotCheckpoint $State -Wait
+    Complete-BandwidthTestPlotCheckpoint $State -Wait | Out-Null
     $failures = @()
     foreach ($output in $State.Outputs) {
         foreach ($row in (Complete-BandwidthTestAggregator -Aggregator $output.Aggregator)) {
@@ -12371,7 +12394,7 @@ function Save-BandwidthTestOutputs {
             Restore-BandwidthTestCsv $State $output -Final
             if ($output.CsvError) { $failures += "$($output.CsvPath): $($output.CsvError) ($($output.PendingCsv.Count) unsaved rows)" }
         }
-        if ($output.Plot -and $output.Plot.Series.Count -gt 0) {
+        if (!$State.MemoryRecording -and $output.Plot -and $output.Plot.Series.Count -gt 0) {
             try {
                 Save-BandwidthTestPlot -Store $output.Plot -Title $State.PlotTitle
                 Set-BandwidthTestPlotError $State $output $null
@@ -12884,9 +12907,14 @@ function Invoke-BandwidthTest {
 
         [switch]$NoColor,
         [switch]$LiveSnapshot,
-        [switch]$NoDisplay
+        [switch]$NoDisplay,
+        [Parameter(DontShow)]
+        [IO.StringWriter]$MemoryCsv,
+        [Parameter(DontShow)]
+        [System.Threading.CancellationToken]$StopToken = [System.Threading.CancellationToken]::None
     )
 
+    $MemoryRecording = $null -ne $MemoryCsv
     $bandwidthBps = $null
     if ($PSBoundParameters.ContainsKey('Bandwidth')) {
         $bandwidthBps = ConvertFrom-BandwidthTestRate -Value $Bandwidth -Name 'Bandwidth'
@@ -13025,32 +13053,35 @@ function Invoke-BandwidthTest {
     }
 
     $outputs = [System.Collections.Generic.List[object]]::new()
-    if ($plotIntervals.Count -or $csvIntervals.Count) {
+    if (!$MemoryRecording -and ($plotIntervals.Count -or $csvIntervals.Count)) {
         [void](New-Item -ItemType Directory -Path $outputDirectory -Force)
     }
     try {
         $recordingStart = [DateTimeOffset]::UtcNow
         $recordings = @{}
         $namedPlot = $null
-        if ($PlotFile) {
+        if (!$MemoryRecording -and $PlotFile) {
             $plotPath = [IO.Path]::GetFullPath($PlotFile, $outputDirectory)
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($plotPath))
             $requested = if ($PSBoundParameters.ContainsKey('PlotInterval')) { $PlotInterval[0] } else { [double]::NaN }
             $namedPlot = Open-BandwidthTestPlot $requested $plotPath ($recordingStart.ToUnixTimeMilliseconds() / 1000.0)
             $plotIntervals = @($namedPlot.Interval)
         }
-        $suffixes = @(
-            if (!$PlotFile) { foreach ($i in $plotIntervals) { "$(Format-BandwidthTestInterval $i).svg" } }
-            if (!$CsvFile) { foreach ($i in $csvIntervals) { "$(Format-BandwidthTestInterval $i).csv" } }
-        )
-        $recordings = New-BandwidthTestRecordings $outputDirectory $OutputPrefix $suffixes $recordingStart
+        if (!$MemoryRecording) {
+            $suffixes = @(
+                if (!$PlotFile) { foreach ($i in $plotIntervals) { "$(Format-BandwidthTestInterval $i).svg" } }
+                if (!$CsvFile) { foreach ($i in $csvIntervals) { "$(Format-BandwidthTestInterval $i).csv" } }
+            )
+            $recordings = New-BandwidthTestRecordings $outputDirectory $OutputPrefix $suffixes $recordingStart
+        }
         $intervals = @($plotIntervals) + @($csvIntervals) + @(1.0) | Sort-Object -Unique
         foreach ($interval in $intervals) {
             $label = Format-BandwidthTestInterval $interval
             $output = @{ Interval = $interval; Aggregator = (New-BandwidthTestAggregator $interval); Plot = $null; Csv = $null; Summary = ($interval -eq 1.0) }
             $outputs.Add($output)
             if ($plotIntervals -contains $interval) {
-                if ($namedPlot) { $output.Plot = $namedPlot; $namedPlot = $null }
+                if ($MemoryRecording) { $output.Plot = New-BandwidthTestPlotStore $interval 'plot.svg' }
+                elseif ($namedPlot) { $output.Plot = $namedPlot; $namedPlot = $null }
                 else {
                     $file = $recordings["$label.svg"]
                     $output.Plot = New-BandwidthTestPlotStore $interval $file.Path
@@ -13060,7 +13091,9 @@ function Invoke-BandwidthTest {
                 $output.Plot.Goodput = $output.Plot.Goodput -or $Goodput
             }
             if ($csvIntervals -contains $interval) {
-                if ($CsvFile) {
+                if ($MemoryRecording) {
+                    $output.Csv = $MemoryCsv
+                } elseif ($CsvFile) {
                     $csvPath = [IO.Path]::GetFullPath($CsvFile, $outputDirectory)
                     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($csvPath))
                     $output.Csv = Open-BandwidthTestCsv $csvPath
@@ -13069,7 +13102,7 @@ function Invoke-BandwidthTest {
                     $output.Csv = $engine.CsvFile::new($file.Path, $script:BandwidthTestCsvHeader, $file.Lock)
                     $recordings.Remove("$label.csv")
                 }
-                $output.CsvPath = $output.Csv.FilePath
+                $output.CsvPath = if ($MemoryRecording) { 'samples.csv' } else { $output.Csv.FilePath }
             }
         }
     } catch {
@@ -13127,6 +13160,7 @@ function Invoke-BandwidthTest {
         PlotJob         = $null
         LastSave        = $null
         OutputLimit     = [long]([GC]::GetGCMemoryInfo().TotalAvailableMemoryBytes / 50)
+        MemoryRecording = $MemoryRecording
         BufferedBytes   = 0L
         Omitted         = 0L
         Interactive     = $interactive
@@ -13212,7 +13246,7 @@ function Invoke-BandwidthTest {
         $nextRender = 0.0
         $lastSize = ''
         $running = $true
-        while ($running) {
+        while ($running -and !$StopToken.IsCancellationRequested) {
             if ($interactive) {
                 while ([Console]::KeyAvailable) {
                     $running = Invoke-BandwidthTestKey -State $state -Key ([Console]::ReadKey($true))
@@ -13281,6 +13315,7 @@ function Invoke-BandwidthTest {
             }
             Start-Sleep -Milliseconds 10
         }
+        if ($StopToken.IsCancellationRequested) { Invoke-BandwidthTestTick -State $state }
         $completed = $true
     } finally {
         foreach ($entry in $peers) {
@@ -13329,8 +13364,19 @@ function Invoke-BandwidthTest {
             if ($tcpStatus) { Write-Warning "$($entry.Name) $tcpStatus" }
         }
         if ($state.RunWindow) { Write-BandwidthTestRunNotice $state.RunWindow }
-        foreach ($path in @($outputs | Where-Object { $_.Plot } | ForEach-Object { $_.Plot.Path })) {
-            Write-Verbose "Plot: $path"
+        if ($MemoryRecording) {
+            $files = @{}
+            foreach ($output in $outputs) {
+                if ($output.Plot) {
+                    try { $files['plot.svg'] = [Text.Encoding]::UTF8.GetBytes((ConvertTo-BandwidthTestSvg $output.Plot $state.PlotTitle)) }
+                    catch { Write-Warning "Couldn't render the SVG download: $($_.Exception.Message)" }
+                }
+            }
+            [pscustomobject]@{ PSTypeName = 'NetworkTools.BandwidthTestRecording'; Files = $files }
+        } else {
+            foreach ($output in $outputs) {
+                if ($output.Plot) { Write-Verbose "Plot: $($output.Plot.Path)" }
+            }
         }
         Get-BandwidthTestSummary -State $state
     }
@@ -13350,7 +13396,7 @@ function Start-NetworkToolsWebUI {
     .PARAMETER Port
     TCP port for the dashboard. Defaults to 8080.
     .PARAMETER OutputPath
-    Directory for bandwidth recordings. Each test gets a new folder. Defaults to the current directory.
+    Directory for bandwidth recordings. Each test with recording enabled gets a new folder. Defaults to the current directory.
     .PARAMETER NoBrowser
     Print the local address without opening the default browser.
     #>
@@ -13411,6 +13457,15 @@ function Start-NetworkToolsWebUI {
                         $run.View.monitor = $record
                     } elseif ($record.PSObject.TypeNames -contains 'NetworkTools.BandwidthTestSnapshot') {
                         $run.View.live = $record
+                    } elseif ($record.PSObject.TypeNames -contains 'NetworkTools.BandwidthTestRecording') {
+                        foreach ($name in $record.Files.Keys) {
+                            $run.Recording[$name] = $record.Files[$name]
+                            if ($name -notin $run.View.files) { $run.View.files += $name }
+                        }
+                        if ($record.Files.ContainsKey('plot.svg')) {
+                            $run.Stamp++
+                            $run.View.plot = "/recordings/$($run.View.id)/plot.svg?v=$($run.Stamp)"
+                        }
                     } else {
                         if ($run.View.rows.Count -eq 2000) { [void]$run.View.rows.Dequeue(); $run.View.omitted++ }
                         $run.View.rows.Enqueue($record)
@@ -13425,9 +13480,17 @@ function Start-NetworkToolsWebUI {
                         $version++
                     }
                 }
+                if ($run.View.live -and 'samples.csv' -notin $run.View.files -and
+                    ($run.MemoryCsv -or ($run.Folder -and [IO.File]::Exists((Join-Path $run.Folder 'samples.csv'))))) {
+                    $run.View.files += 'samples.csv'
+                    $version++
+                }
                 if ($complete) {
                     if ($job.State -eq 'Failed' -and $job.JobStateInfo.Reason) { $run.View.message = $job.JobStateInfo.Reason.Message }
-                    $run.View.status = $job.State.ToString()
+                    $run.View.status = if ($run.StopSource -and $run.StopSource.IsCancellationRequested -and $job.State -eq 'Completed') {
+                        'Stopped'
+                    } else { $job.State.ToString() }
+                    if ($run.StopSource) { $run.StopSource.Dispose(); $run.StopSource = $null }
                     $run.Job = $null
                     Remove-Job $job -Force
                     if ($run.Closing) { $runs.Remove($run.View.slot) }
@@ -13487,19 +13550,31 @@ function Start-NetworkToolsWebUI {
                         continue
                     }
                     $static = @{ '/'='index.html'; '/app.js'='app.js'; '/app.css'='app.css'; '/tools.json'='tools.json' }
+                    if ($downloads.Count -ge 32) { $response.StatusCode = 503; continue }
+                    $filePath = $null
+                    $recording = $null
                     if ($static.ContainsKey($path)) {
-                        $filePath = Join-Path $assets $static[$path]
+                        $name = $static[$path]
+                        $filePath = Join-Path $assets $name
                     } elseif ($path -cmatch '^/recordings/([a-f0-9]{32})/(plot\.svg|samples\.csv)$' -and
                               $runs.bandwidth -and $runs.bandwidth.View.id -ceq $Matches[1]) {
-                        $filePath = Join-Path $runs.bandwidth.Folder $Matches[2]
+                        $name = $Matches[2]
+                        if ($runs.bandwidth.Folder) { $filePath = Join-Path $runs.bandwidth.Folder $name }
+                        elseif ($name -eq 'samples.csv') {
+                            $writer = $runs.bandwidth.MemoryCsv
+                            [Threading.Monitor]::Enter($writer)
+                            try { $csvText = $writer.ToString() } finally { [Threading.Monitor]::Exit($writer) }
+                            $recording = [Text.Encoding]::UTF8.GetBytes($csvText)
+                        }
+                        else { $recording = $runs.bandwidth.Recording[$name] }
                     } else { $response.StatusCode = 404; continue }
-                    if (![IO.File]::Exists($filePath)) { $response.StatusCode = 404; continue }
-                    $response.ContentType = switch ([IO.Path]::GetExtension($filePath)) {
+                    if ($null -eq $recording -and ![IO.File]::Exists($filePath)) { $response.StatusCode = 404; continue }
+                    $response.ContentType = switch ([IO.Path]::GetExtension($name)) {
                         '.html' {'text/html; charset=utf-8'} '.js' {'text/javascript; charset=utf-8'}
                         '.css' {'text/css; charset=utf-8'} '.json' {'application/json'} '.svg' {'image/svg+xml'} '.csv' {'text/csv'}
                     }
-                    if ($downloads.Count -ge 32) { $response.StatusCode = 503; continue }
-                    $file = [IO.FileStream]::new($filePath,'Open','Read',([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                    $file = if ($null -ne $recording) { [IO.MemoryStream]::new($recording, $false) }
+                        else { [IO.FileStream]::new($filePath,'Open','Read',([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)) }
                     try {
                         $response.SendChunked = $true
                         $downloads.Add(@{ File = $file; Response = $response; Copy = $file.CopyToAsync($response.OutputStream) })
@@ -13540,9 +13615,10 @@ function Start-NetworkToolsWebUI {
                         continue
                     }
                     if ($action -eq 'stop') {
-                        if ($run.Job -and $run.Job.State -in 'Running','NotStarted') {
+                        if ($run.Job -and $run.View.status -ne 'Stopping' -and $run.Job.State -in 'Running','NotStarted') {
                             $run.View.status = 'Stopping'
-                            $run.Job.StopJobAsync()
+                            if ($run.StopSource) { $run.StopSource.Cancel() }
+                            else { $run.Job.StopJobAsync() }
                             $version++
                             $run.Version = $version
                         }
@@ -13569,17 +13645,30 @@ function Start-NetworkToolsWebUI {
                         }
                         foreach ($key in $tool.required) { if (!$argsMap[$key]) { throw "Missing field: $key" } }
                         $runId = [guid]::NewGuid().ToString('N')
-                        $dir = Join-Path $folder ("bwtest-" + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + $runId.Substring(0,8))
+                        $dir = $null
+                        $stopSource = $null
+                        $memoryCsv = $null
                         if ($id -eq 'bandwidth') {
                             if ((!$argsMap.Peer) -eq (!$argsMap.Multicast)) { throw 'Specify peers or one multicast group.' }
-                            [void][IO.Directory]::CreateDirectory($dir)
+                            $stopSource = [System.Threading.CancellationTokenSource]::new()
+                            $argsMap.StopToken = $stopSource.Token
                             $argsMap.LiveSnapshot = $true
                             $argsMap.NoDisplay = $true
-                            $argsMap.OutputPath = $dir
-                            $argsMap.PlotFile = 'plot.svg'
-                            $argsMap.CsvFile = 'samples.csv'
                             $argsMap.Csv = $true
                             $argsMap.CheckpointSeconds = 3
+                            if ($argsMap.SaveRecordings) {
+                                $dir = Join-Path $folder ("bwtest-" + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + $runId.Substring(0,8))
+                                [void][IO.Directory]::CreateDirectory($dir)
+                                $argsMap.OutputPath = $dir
+                                $argsMap.PlotFile = 'plot.svg'
+                                $argsMap.CsvFile = 'samples.csv'
+                            } else {
+                                $memoryCsv = [IO.StringWriter]::new()
+                                $memoryCsv.NewLine = "`n"
+                                $memoryCsv.WriteLine($script:BandwidthTestCsvHeader)
+                                $argsMap.MemoryCsv = $memoryCsv
+                            }
+                            [void]$argsMap.Remove('SaveRecordings')
                         }
                         $settings = @{}
                         if ($id -eq 'monitor') {
@@ -13590,9 +13679,10 @@ function Start-NetworkToolsWebUI {
                         }
                         $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,$tool.command,$argsMap -ThrottleLimit 16
                         $runs[$slot] = @{
-                            Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($id -eq 'bandwidth') { Join-Path $dir 'plot.svg' }
+                            Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($dir) { Join-Path $dir 'plot.svg' }
+                            StopSource = $stopSource; Recording = @{}; MemoryCsv = $memoryCsv
                             View = @{ id=$runId; tool=$id; slot=$slot; settings=$settings; status='Running'; started=[datetime]::UtcNow.ToString('o')
-                                rows=[Collections.Generic.Queue[object]]::new(); omitted=0; message=''; monitor=$null; plot=$null }
+                                rows=[Collections.Generic.Queue[object]]::new(); omitted=0; message=''; monitor=$null; plot=$null; files=@() }
                         }
                         $version++
                     }
@@ -13611,7 +13701,10 @@ function Start-NetworkToolsWebUI {
         }
     } finally {
         $listener.Close()
-        foreach ($r in $runs.Values) { if ($r.Job) { Remove-Job $r.Job -Force -ErrorAction SilentlyContinue } }
+        foreach ($r in $runs.Values) {
+            if ($r.Job) { Remove-Job $r.Job -Force -ErrorAction SilentlyContinue }
+            if ($r.StopSource) { $r.StopSource.Dispose() }
+        }
         foreach ($download in $downloads) { $download.Response.Abort(); $download.File.Dispose() }
     }
 }
