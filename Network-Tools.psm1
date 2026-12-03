@@ -13389,12 +13389,12 @@ Set-Alias -Name Invoke-BWTest -Value Invoke-BandwidthTest
 function Start-NetworkToolsWebUI {
     <#
     .SYNOPSIS
-    Opens the Network Tools dashboard on the IPv4 loopback interface.
+    Opens the Network Tools web UI on the IPv4 loopback interface.
     .DESCRIPTION
     Each tool runs independently as the current user. The browser receives results, status changes,
     and recording updates while the command is running. Press Ctrl+C to stop the server and its tools.
     .PARAMETER Port
-    TCP port for the dashboard. Defaults to 8080.
+    Use this exact TCP port. By default, the web UI tries port 8080 and looks for another if it is busy.
     .PARAMETER OutputPath
     Directory for bandwidth recordings. Each test with recording enabled gets a new folder. Defaults to the current directory.
     .PARAMETER NoBrowser
@@ -13404,13 +13404,15 @@ function Start-NetworkToolsWebUI {
     param ([ValidateRange(1, 65535)][int]$Port = 8080, [string]$OutputPath = '.', [switch]$NoBrowser)
 
     $ErrorActionPreference = 'Stop'
-    $address = "http://127.0.0.1:$Port"
-    $authority = ([uri]$address).Authority
+    $explicitPort = $PSBoundParameters.ContainsKey('Port')
+    $maxAttempts = if ($explicitPort) { 1 } else { 21 }
+    # HTTP.sys reports a duplicate registration or a sharing violation. On Linux,
+    # HttpListener reports 400 for a duplicate prefix or EADDRINUSE for a busy socket.
+    $portConflictCodes = if ($IsWindows) { 183, 32, 10048 } else { 400, 98 }
     $assets = Join-Path $PSScriptRoot 'web'
     $manifest = Join-Path $PSScriptRoot 'Network-Tools.psd1'
     $catalog = Get-Content (Join-Path $assets 'tools.json') -Raw | ConvertFrom-Json -AsHashtable
-    $listener = [Net.HttpListener]::new()
-    $listener.Prefixes.Add("$address/")
+    $listener = $null
     $clients = [Collections.Generic.List[object]]::new()
     $runs = @{}
     $monitorTabs = [Collections.Generic.List[string]]::new()
@@ -13426,7 +13428,35 @@ function Start-NetworkToolsWebUI {
     }
 
     try {
-        $listener.Start()
+        for ($attempt = 0; $attempt -lt $maxAttempts; $attempt++) {
+            $listenPort = $Port + $attempt
+            if ($listenPort -gt 8090 -and !$explicitPort) {
+                # HttpListener requires a concrete port, so ask a temporary TCP socket
+                # for an OS-assigned port and let the HTTP bind detect any race.
+                $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+                try {
+                    $probe.Start()
+                    $listenPort = $probe.LocalEndpoint.Port
+                } finally {
+                    $probe.Stop()
+                }
+            }
+            $address = "http://127.0.0.1:$listenPort"
+            $listener = [Net.HttpListener]::new()
+            $listener.Prefixes.Add("$address/")
+            try {
+                $listener.Start()
+                break
+            } catch [Net.HttpListenerException] {
+                $code = $_.Exception.GetBaseException().NativeErrorCode
+                if ($explicitPort -or $code -notin $portConflictCodes) { throw }
+                if ($attempt -eq $maxAttempts - 1) {
+                    throw 'Could not find an available port for the web UI. Specify a port with -Port.'
+                }
+                $listener.Close()
+            }
+        }
+        $authority = ([uri]$address).Authority
         Write-Host "Network Tools is listening at $address/  (Ctrl+C to stop)"
         if (!$NoBrowser) {
             try { [void][Diagnostics.Process]::Start([Diagnostics.ProcessStartInfo]@{ FileName = "$address/"; UseShellExecute = $true }) }
@@ -13533,7 +13563,7 @@ function Start-NetworkToolsWebUI {
                 $response.Headers['Cache-Control'] = 'no-store'
                 $response.Headers['X-Content-Type-Options'] = 'nosniff'
                 $response.Headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
-                if ($request.Headers['Host'] -cnotin $authority,"127.0.0.1:$Port" -or
+                if ($request.Headers['Host'] -cnotin $authority,"127.0.0.1:$listenPort" -or
                     ($request.Headers['Origin'] -and $request.Headers['Origin'] -cnotin "http://$authority",$address) -or
                     $request.Headers['Sec-Fetch-Site'] -eq 'cross-site') {
                     $response.StatusCode = 403
@@ -13700,7 +13730,7 @@ function Start-NetworkToolsWebUI {
             }
         }
     } finally {
-        $listener.Close()
+        if ($listener) { $listener.Close() }
         foreach ($r in $runs.Values) {
             if ($r.Job) { Remove-Job $r.Job -Force -ErrorAction SilentlyContinue }
             if ($r.StopSource) { $r.StopSource.Dispose() }
