@@ -2,7 +2,8 @@ name: Bandwidth smoke tests
 
 on:
   pull_request:
-  push:
+    branches: [main]
+  workflow_dispatch:
 
 jobs:
   controller:
