@@ -5042,6 +5042,17 @@ namespace NetworkTools.BandwidthTest
             }
         }
 
+        public static async Task ConnectAndSendAsync(Socket socket, IPEndPoint target, byte[] header)
+        {
+            await socket.ConnectAsync(target).ConfigureAwait(false);
+            for (int sent = 0; sent < header.Length;)
+            {
+                int size = await socket.SendAsync(header.AsMemory(sent), SocketFlags.None).ConfigureAwait(false);
+                if (size <= 0) { throw new SocketException(); }
+                sent += size;
+            }
+        }
+
         public static bool TokensEqual(ulong expected, ulong actual)
         {
             Span<byte> expectedBytes = stackalloc byte[sizeof(ulong)];
@@ -6482,6 +6493,7 @@ namespace NetworkTools.BandwidthTest
         private volatile Socket _socket;
         private volatile string _state = "Connecting";
         private volatile string _error;
+        private volatile bool _connectFailed;
         private Thread _thread;
         private readonly RateLimiter _calibration = new RateLimiter(0);
         public double CalibrationBytesPerSecond
@@ -6506,6 +6518,13 @@ namespace NetworkTools.BandwidthTest
             Id = id;
         }
 
+        public TcpPump(Socket socket, byte[] hello, Counter sent, RateLimiter limiter, int id,
+            TransportMeter meter = null, PacketObservation observer = null, string owner = null)
+            : this(null, hello, sent, limiter, null, id, meter, observer, owner)
+        {
+            _socket = socket;
+        }
+
         public int Id { get; private set; }
         public int LocalPort
         {
@@ -6519,6 +6538,7 @@ namespace NetworkTools.BandwidthTest
         }
         public string State { get { return _state; } }
         public string Error { get { return _error; } }
+        public bool ConnectFailed { get { return _connectFailed; } }
         public TcpPathSample ReadPath() { return TcpPathSample.Read(_socket); }
 
         public void Start()
@@ -6531,14 +6551,26 @@ namespace NetworkTools.BandwidthTest
         {
             try
             {
-                var socket = Wire.NewTcpSocket(_target.AddressFamily, _localAddress);
-                lock (_socketGate)
+                var socket = _socket;
+                if (socket == null)
                 {
-                    if (_cancel.IsCancellationRequested) { socket.Dispose(); return; }
-                    _socket = socket;
+                    try
+                    {
+                        socket = Wire.NewTcpSocket(_target.AddressFamily, _localAddress);
+                        lock (_socketGate)
+                        {
+                            if (_cancel.IsCancellationRequested) { socket.Dispose(); return; }
+                            _socket = socket;
+                        }
+                        var connect = socket.ConnectAsync(_target);
+                        if (!connect.Wait(5000, _cancel.Token)) { throw new TimeoutException("connect timed out"); }
+                    }
+                    catch
+                    {
+                        _connectFailed = !_cancel.IsCancellationRequested;
+                        throw;
+                    }
                 }
-                var connect = socket.ConnectAsync(_target);
-                if (!connect.Wait(5000, _cancel.Token)) { throw new TimeoutException("connect timed out"); }
                 lock (_socketGate)
                 {
                     if (_cancel.IsCancellationRequested) { return; }
@@ -8022,6 +8054,9 @@ $script:BandwidthTestReportFreshSeconds = 5.0
 $script:BandwidthTestStabilitySeconds = 30.0
 
 $script:BandwidthTestDataIdleMilliseconds = 30000
+$script:BandwidthTestReverseBatchSize = 4
+$script:BandwidthTestReverseDialSeconds = 8.0
+$script:BandwidthTestReverseRequestSeconds = 10.0
 
 $script:BandwidthTestMaxControlChannels = 128
 
@@ -10190,6 +10225,8 @@ function Get-BandwidthTestTcpStatus {
         $message += '. ' + ($Peer.PumpError -replace '\p{Cc}', ' ')
     } elseif ($missingOut -and $Peer.BudgetBlocked) {
         $message += '. No outbound stream slot'
+    } elseif ($missingIn -and $Peer.ReverseInError) {
+        $message += '. ' + $Peer.ReverseInError
     }
     return $message
 }
@@ -10295,6 +10332,9 @@ function Get-BandwidthTestLiveSnapshot {
     $rows = foreach ($view in $State.Views.Values) {
         $status = Get-BandwidthTestPeerStatus $view
         $row = [ordered]@{ Peer = $view.Name; Kind = $view.Kind; Status = $status }
+        if ($status -eq 'Up' -and $view.Peer) {
+            $row.TcpStatus = Get-BandwidthTestTcpStatus $view.Peer
+        }
         if ($status -eq 'Up' -and $view.Recent.Count) {
             $rates = Get-BandwidthTestViewRates $view
             $loss = Get-BandwidthTestViewLoss $view
@@ -10496,7 +10536,7 @@ function ConvertFrom-BandwidthTestMessage {
         return $null
     }
     if ($message -isnot [PSCustomObject] -or $message.type -isnot [string] -or
-        $message.type -cnotmatch '\A(?:hello|data|stats|stream_reject|peer_busy|bye)\z') {
+        $message.type -cnotmatch '\A(?:hello|data|stats|stream_reject|peer_busy|bye|reverse_open|reverse_data|reverse_ready|reverse_failed)\z') {
         return $null
     }
     return $message
@@ -10528,6 +10568,7 @@ function New-BandwidthTestHello {
         direction = $State.Direction ?? 'Both'
         transport = if ($State.Mode -eq 'Udp') { 'udp' } else { 'tcp' }
         steer     = 1
+        reverse_tcp = 1
         stream_limit = $limit
         stream_want = if ($State.Direction -eq 'Receive' -or $State.Mode -eq 'Udp') { 0 } elseif ($State.Streams) {
             [Math]::Min($State.Streams, $limit)
@@ -10647,9 +10688,10 @@ function Get-BandwidthTestStreamRoom {
 
     $used = 0L
     foreach ($other in $State.Peers) {
-        $used += $other.Pumps.Count + $other.Sinks.Count
+        $used += $other.Pumps.Count + $other.Sinks.Count + $other.ReverseRequests.Count + $other.ReverseDials.Count
     }
-    $pairRoom = [long]($Peer.PairBudget ?? $State.MaxPerPeer) - $Peer.Pumps.Count - $Peer.Sinks.Count
+    $pairRoom = [long]($Peer.PairBudget ?? $State.MaxPerPeer) - $Peer.Pumps.Count - $Peer.Sinks.Count -
+        $Peer.ReverseRequests.Count - $Peer.ReverseDials.Count
     return [int][Math]::Max(0L, [Math]::Min(([long]$State.MaxStreams - $used), $pairRoom))
 }
 
@@ -10657,8 +10699,8 @@ function Get-BandwidthTestPumpLimit {
     param ($State, $Peer)
 
     $room = Get-BandwidthTestStreamRoom $State $Peer
-    $sending = $Peer.Pumps.Count
-    $receiving = $Peer.Sinks.Count
+    $sending = $Peer.Pumps.Count + $Peer.ReverseRequests.Count
+    $receiving = $Peer.Sinks.Count + $Peer.ReverseDials.Count
     $capacity = [long]($Peer.PairBudget ?? ($sending + $receiving + $room))
     if ($null -ne $Peer.RemoteStreamLimit) { $capacity = [Math]::Min($capacity, [long]$Peer.RemoteStreamLimit) }
     $stats = $Peer.RemoteStats
@@ -10785,6 +10827,7 @@ function Add-BandwidthTestControlChannel {
         Key              = ConvertFrom-BandwidthTestHex $Hello.key
 
         Preferred        = $Hello -and [string]::CompareOrdinal($State.InstanceId, $Hello.id) -gt 0
+        Inbound          = $null -ne $Hello
         LastValidMessage = $Now
         RemoteStats      = $null
     }
@@ -10839,6 +10882,20 @@ function Test-BandwidthTestConnectionReset {
     return ($cause -is [Net.Sockets.SocketException] -and $cause.SocketErrorCode -in 'ConnectionAborted', 'ConnectionReset')
 }
 
+function Add-BandwidthTestTcpSink {
+    param ($State, $Peer, [System.Net.Sockets.Socket]$Socket, [int]$Flow, [uint64]$Key)
+
+    $sink = $State.Engine.TcpSink::new($Socket, $Peer.RxCounter, $script:BandwidthTestDataIdleMilliseconds, $Flow,
+        $Peer.Transport, $State.PacketObserver, $Peer.Name)
+    try { $sink.Start() } catch {
+        $sink.Dispose()
+        throw
+    }
+    $Peer.Sinks.Add(@{ Sink = $sink; Key = $Key })
+    $Peer.TcpInEverUp = $true
+    $Peer.ReverseInError = $null
+}
+
 function Receive-BandwidthTestConnection {
 
     param ($State, [System.Net.Sockets.Socket]$Socket, [string]$Line, [double]$Now)
@@ -10866,14 +10923,10 @@ function Receive-BandwidthTestConnection {
                 }
                 return
             }
-            $sink = $State.Engine.TcpSink::new($Socket, $target.RxCounter, $script:BandwidthTestDataIdleMilliseconds, [int]$message.flow, $target.Transport, $State.PacketObserver, $target.Name)
-            try { $sink.Start() } catch {
-                $sink.Dispose()
-                throw
-            }
-            $target.Sinks.Add(@{ Sink = $sink; Key = (ConvertFrom-BandwidthTestHex $message.key) })
-            $target.TcpInEverUp = $true
+            Add-BandwidthTestTcpSink $State $target $Socket $message.flow (ConvertFrom-BandwidthTestHex $message.key)
             $keep = $true
+        } elseif ($message.type -ceq 'reverse_data') {
+            $keep = Receive-BandwidthTestReverseData $State $target $Socket $message $Now
         }
     } finally {
         if (-not $keep) {
@@ -10933,6 +10986,162 @@ function New-BandwidthTestTcpPump {
     return $pumpType::new($Peer.Endpoint, $Hello, $Peer.TcpTxCounter, $Peer.Limiter, $State.LocalAddress, $Id, $Peer.Transport, $State.PacketObserver, $Peer.Name)
 }
 
+function Test-BandwidthTestReverseFrame {
+    param ($Message)
+
+    return ($Message.rid -is [string] -and $Message.rid -cmatch '\A[0-9a-f]{32}\z' -and
+        (Test-BandwidthTestInteger $Message.flow) -and $Message.flow -gt 0 -and $Message.flow -le [int]::MaxValue)
+}
+
+function Test-BandwidthTestReverseChannel {
+    param ($Peer, $Wrapper)
+
+    return ($Peer.Up -and $Wrapper.Hello.id -ceq $Peer.PeerId -and -not $Wrapper.Channel.Closed -and
+        $Wrapper.Key -eq $Peer.PeerKey -and $Wrapper.Token -eq $Peer.PeerToken -and
+        (Test-BandwidthTestInteger $Wrapper.Hello.reverse_tcp) -and $Wrapper.Hello.reverse_tcp -eq 1)
+}
+
+function Get-BandwidthTestReverseChannel {
+    param ($Peer)
+
+    foreach ($wrapper in $Peer.Channels) {
+        if ($wrapper.Inbound -and (Test-BandwidthTestReverseChannel $Peer $wrapper)) { return $wrapper }
+    }
+}
+
+function Receive-BandwidthTestReverseData {
+    param ($State, $Peer, [System.Net.Sockets.Socket]$Socket, $Message, [double]$Now)
+
+    if (-not $Peer.Up -or -not $Peer.ReverseMode -or
+        -not (Test-BandwidthTestHelloHeader $Message 'reverse_data' $Peer.Port) -or
+        -not (Test-BandwidthTestReverseFrame $Message) -or $Message.id -cne $Peer.PeerId -or
+        (ConvertFrom-BandwidthTestHex $Message.key) -ne $Peer.PeerKey) { return $false }
+    $token = ConvertFrom-BandwidthTestHex $Message.token
+    if ($null -eq $token -or -not $State.Engine.Wire::TokensEqual($State.Token, $token)) { return $false }
+    $request = $Peer.ReverseRequests[$Message.rid]
+    if (-not $request -or $request.Flow -ne $Message.flow -or $Now -ge $request.Deadline) { return $false }
+
+    $Peer.ReverseRequests.Remove($Message.rid)
+    $ready = @{ type = 'reverse_ready'; rid = $Message.rid; flow = $request.Flow } | ConvertTo-Json -Compress
+    $header = [Text.Encoding]::UTF8.GetBytes($ready + [char]10)
+    $pump = $State.Engine.TcpPump::new($Socket, $header, $Peer.TcpTxCounter, $Peer.Limiter, $request.Flow,
+        $Peer.Transport, $State.PacketObserver, $Peer.Name)
+    try { $pump.Start() } catch {
+        $pump.Dispose()
+        throw
+    }
+    $Peer.Pumps.Add($pump)
+    return $true
+}
+
+function New-BandwidthTestReverseDial {
+    param ($State, [net.IPEndPoint]$Endpoint, [byte[]]$Header)
+
+    $socket = $State.Engine.Wire::NewTcpSocket($Endpoint.AddressFamily, $State.LocalAddress)
+    try {
+        return @{ Socket = $socket; Task = $State.Engine.Wire::ConnectAndSendAsync($socket, $Endpoint, $Header)
+            Reader = $State.Engine.LineReader::new($State.Engine.Wire::MaxControlLineBytes) }
+    } catch {
+        $socket.Dispose()
+        throw
+    }
+}
+
+function Send-BandwidthTestReverseFailure {
+    param ($Wrapper, [string]$RequestId, [int]$Flow, [string]$Reason)
+
+    if ($Wrapper) {
+        $notice = @{ type = 'reverse_failed'; rid = $RequestId; flow = $Flow; reason = $Reason }
+        [void]$Wrapper.Channel.Send(($notice | ConvertTo-Json -Compress))
+    }
+}
+
+function Update-BandwidthTestReverseControl {
+    param ($State, $Peer, $Wrapper, $Message, [double]$Now)
+
+    if (-not (Test-BandwidthTestReverseChannel $Peer $Wrapper) -or
+        -not (Test-BandwidthTestReverseFrame $Message)) { return }
+
+    if ($Message.type -ceq 'reverse_failed') {
+        if ($Message.reason -isnot [string]) { return }
+        $request = $Peer.ReverseRequests[$Message.rid]
+        $reason = switch -CaseSensitive ($Message.reason) {
+            'busy' { 'peer has no receive stream slot' }
+            'connect' { 'peer could not open the data socket' }
+            'handshake' { 'data socket setup did not complete' }
+        }
+        if ($request -and $request.Flow -eq $Message.flow -and $reason) {
+            $Peer.ReverseRequests.Remove($Message.rid)
+            $Peer.PumpError = "Reverse TCP failed: $reason"
+            $Peer.NextPump = $Now + 1 + 0.5 * [Random]::Shared.NextDouble()
+            $Wrapper.LastValidMessage = $Now
+        }
+        return
+    }
+    if ($Wrapper.Inbound -or $State.Mode -eq 'Udp' -or -not $Peer.ExpectTcpIn -or
+        $Message.flow -le $Peer.ReverseLastFlow -or $Peer.ReverseDials.ContainsKey($Message.rid)) { return }
+    $Peer.ReverseLastFlow = $Message.flow
+    $Wrapper.LastValidMessage = $Now
+    if ($Peer.ReverseDials.Count -ge $script:BandwidthTestReverseBatchSize -or
+        (Get-BandwidthTestStreamRoom $State $Peer) -eq 0) {
+        Send-BandwidthTestReverseFailure $Wrapper $Message.rid $Message.flow 'busy'
+        return
+    }
+    foreach ($entry in $Peer.Sinks) {
+        if ($entry.Sink.Alive -and $entry.Sink.Id -eq $Message.flow) { return }
+    }
+
+    $hello = @{ type = 'reverse_data'; v = $script:BandwidthTestProtocolVersion; id = $State.InstanceId
+        token = $Peer.PeerToken.ToString('x16'); key = $State.Key.ToString('x16'); port = $State.Port
+        rid = $Message.rid; flow = $Message.flow } | ConvertTo-Json -Compress
+    try {
+        $attempt = New-BandwidthTestReverseDial $State $Peer.Endpoint ([Text.Encoding]::UTF8.GetBytes($hello + [char]10))
+    } catch [Net.Sockets.SocketException] {
+        $Peer.ReverseInError = 'Reverse TCP could not open the data socket'
+        Send-BandwidthTestReverseFailure $Wrapper $Message.rid $Message.flow 'connect'
+        return
+    }
+    $attempt.Flow = $Message.flow
+    $attempt.Deadline = $Now + $script:BandwidthTestReverseDialSeconds
+    $Peer.ReverseDials[$Message.rid] = $attempt
+}
+
+function Update-BandwidthTestReverseDials {
+    param ($State, $Peer, $Live, [double]$Now)
+
+    foreach ($requestId in @($Peer.ReverseDials.Keys)) {
+        $attempt = $Peer.ReverseDials[$requestId]
+        $failure = $null
+        if ($attempt.Task.IsFaulted -or $attempt.Task.IsCanceled) {
+            if ($attempt.Task.IsFaulted) { $null = $attempt.Task.Exception }
+            $failure = 'connect'
+        } elseif ($Now -ge $attempt.Deadline) {
+            $failure = if ($attempt.Task.IsCompletedSuccessfully) { 'handshake' } else { 'connect' }
+        } elseif ($attempt.Task.IsCompletedSuccessfully -and $attempt.Reader.Poll($attempt.Socket)) {
+            $ready = ConvertFrom-BandwidthTestMessage $attempt.Reader.Line
+            if ($ready.type -ceq 'reverse_ready' -and $ready.rid -ceq $requestId -and
+                (Test-BandwidthTestReverseFrame $ready) -and $ready.flow -eq $attempt.Flow) {
+                $Peer.ReverseDials.Remove($requestId)
+                try { Add-BandwidthTestTcpSink $State $Peer $attempt.Socket $attempt.Flow $Peer.PeerKey } catch {
+                    $attempt.Socket.Dispose()
+                    throw
+                }
+                continue
+            }
+            $failure = 'handshake'
+        } elseif ($attempt.Reader.Failed) {
+            $failure = 'handshake'
+        }
+        if ($failure) {
+            $Peer.ReverseDials.Remove($requestId)
+            $attempt.Socket.Dispose()
+            $Peer.ReverseInError = if ($failure -eq 'connect') { 'Reverse TCP could not open the data socket' }
+                else { 'Reverse TCP data socket setup did not complete' }
+            Send-BandwidthTestReverseFailure $Live $requestId $attempt.Flow $failure
+        }
+    }
+}
+
 function Set-BandwidthTestPumpCount {
     param ($State, $Peer, [int]$Count, [double]$Now)
 
@@ -10941,12 +11150,28 @@ function Set-BandwidthTestPumpCount {
     foreach ($pump in @($Peer.Pumps)) {
         if ($pump.State -eq 'Failed' -or $pump.State -eq 'Stopped') {
             if ($pump.Error) {
-                $Peer.PumpError = $pump.Error
+                $Peer.PumpError = if ($Peer.ReverseMode) { "Reverse TCP failed: $($pump.Error)" } else { $pump.Error }
             }
+            if ($pump.ConnectFailed) { $Peer.DirectConnectFailed = $true }
             $pump.Dispose()
             [void]$Peer.Pumps.Remove($pump)
             $Peer.NextPump = $Now + 1
             $failed = $true
+        }
+    }
+    $reverseChannel = if ($Peer.RemoteDataTransport -ceq 'tcp' -and $Peer.DirectConnectFailed) {
+        Get-BandwidthTestReverseChannel $Peer
+    }
+    if (-not $Peer.ReverseMode -and $reverseChannel -and $Peer.Pumps.Count -eq 0) {
+        $Peer.ReverseMode = $true
+        $Peer.PumpError = "Trying reverse TCP. $($Peer.PumpError)"
+    }
+    if ($Peer.ReverseMode) {
+        foreach ($requestId in @($Peer.ReverseRequests.Keys)) {
+            if ($Now -lt $Peer.ReverseRequests[$requestId].Deadline) { continue }
+            $Peer.ReverseRequests.Remove($requestId)
+            $Peer.PumpError = 'Reverse TCP failed: request timed out'
+            $Peer.NextPump = $Now + 1 + 0.5 * [Random]::Shared.NextDouble()
         }
     }
     if ($failed -and $Peer.Up -and $null -eq $Peer.RemoteStreamLimit) {
@@ -10969,12 +11194,39 @@ function Set-BandwidthTestPumpCount {
         $Peer.NextBudgetRelease = $Now + $script:BandwidthTestStatsInterval
         $target = [Math]::Max($target, $Peer.Pumps.Count - 1)
     }
+    if ($Peer.ReverseRequests.Count) {
+        foreach ($requestId in @($Peer.ReverseRequests.Keys)) {
+            if ($Peer.Pumps.Count + $Peer.ReverseRequests.Count -le $target) { break }
+            $Peer.ReverseRequests.Remove($requestId)
+        }
+    }
     while ($Peer.Pumps.Count -gt $target) {
         $index = $Peer.Pumps.Count - 1
         $Peer.Pumps[$index].Dispose()
         $Peer.Pumps.RemoveAt($index)
     }
     if ($Peer.Pumps.Count -ge $target -or $Now -lt $Peer.NextPump) { return }
+    if ($Peer.ReverseMode) {
+        if (-not $reverseChannel) { return }
+        if ($Peer.NextFlowId -eq [int]::MaxValue) {
+            $Peer.PumpError = 'Reverse TCP failed: flow ID limit reached'
+            return
+        }
+        $pending = $Peer.ReverseRequests.Count
+        $limit = if ($Peer.Pumps.Count) { $script:BandwidthTestReverseBatchSize } else { 1 }
+        $batch = [Math]::Min($limit - $pending, $target - $Peer.Pumps.Count - $pending)
+        for ($i = 0; $i -lt $batch -and $Peer.NextFlowId -lt [int]::MaxValue; $i++) {
+            $id = ++$Peer.NextFlowId
+            $requestId = [guid]::NewGuid().ToString('N')
+            $request = @{ type = 'reverse_open'; rid = $requestId; flow = $id }
+            $Peer.ReverseRequests[$requestId] = @{ Flow = $id; Deadline = $Now + $script:BandwidthTestReverseRequestSeconds }
+            if (-not $reverseChannel.Channel.Send(($request | ConvertTo-Json -Compress))) {
+                $Peer.ReverseRequests.Remove($requestId)
+                break
+            }
+        }
+        return
+    }
     $Peer.RampPending = $Peer.Plan.Fixed -and $target - $Peer.Pumps.Count -gt 16
     $batch = [Math]::Min(16, $target - $Peer.Pumps.Count)
     for ($i = 0; $i -lt $batch; $i++) {
@@ -11097,6 +11349,11 @@ function Stop-BandwidthTestPeerTraffic {
         $pump.Dispose()
     }
     $Peer.Pumps.Clear()
+    foreach ($attempt in $Peer.ReverseDials.Values) { $attempt.Socket.Dispose() }
+    if ($Peer.ReverseDials) { $Peer.ReverseDials.Clear() }
+    if ($Peer.ReverseRequests) { $Peer.ReverseRequests.Clear() }
+    $Peer.DirectConnectFailed = $false
+    $Peer.ReverseMode = $false
     if ($Peer.UdpSender) {
         $Peer.UdpSender.Dispose()
         $Peer.UdpSequence = $Peer.UdpSender.NextSequence
@@ -11139,6 +11396,8 @@ function Update-BandwidthTestControlChannel {
             $Wrapper.Key = ConvertFrom-BandwidthTestHex $message.key
             $Wrapper.Preferred = [string]::CompareOrdinal($State.InstanceId, $message.id) -lt 0
             $Wrapper.LastValidMessage = $Now
+        } elseif ($message.type -cin 'reverse_open', 'reverse_failed') {
+            Update-BandwidthTestReverseControl $State $Peer $Wrapper $message $Now
         } elseif ($message.type -ceq 'stream_reject' -and $Peer.Up -and $Wrapper.Hello -and
             $message.id -ceq $Peer.PeerId -and $Wrapper.Hello.id -ceq $Peer.PeerId -and
             $Wrapper.Key -eq $Peer.PeerKey -and (ConvertFrom-BandwidthTestHex $message.key) -eq $Peer.PeerKey -and
@@ -11299,16 +11558,16 @@ function Update-BandwidthTestPeer {
             break
         }
     }
+    $hello = $live.Hello
+    $newSession = $live -and ($Peer.PeerId -ne $hello.id -or $Peer.PeerToken -ne $live.Token -or $Peer.PeerKey -ne $live.Key)
     foreach ($entry in @($Peer.Sinks)) {
-        if (-not $entry.Sink.Alive -or -not $live -or $entry.Key -ne $live.Key) {
+        if (-not $entry.Sink.Alive -or -not $live -or ($Peer.Up -and $newSession) -or $entry.Key -ne $live.Key) {
             $entry.Sink.Dispose()
             [void]$Peer.Sinks.Remove($entry)
         }
     }
 
     if ($live) {
-        $hello = $live.Hello
-        $newSession = $Peer.PeerId -ne $hello.id -or $Peer.PeerToken -ne $live.Token -or $Peer.PeerKey -ne $live.Key
         if (-not $Peer.Up -or $newSession) {
             if ($Peer.Up) {
                 Stop-BandwidthTestPeerTraffic -Peer $Peer
@@ -11323,6 +11582,7 @@ function Update-BandwidthTestPeer {
                 $Peer.RemoteStats = $null
                 $Peer.ReportStart = $Now
                 $Peer.RxStream = $null
+                $Peer.ReverseLastFlow = 0
                 if ($Peer.Last) {
                     foreach ($field in 'InUdpBytes', 'InExpected', 'InReceived', 'OutExpected', 'OutReceived') { $Peer.Last[$field] = $null }
                 }
@@ -11360,6 +11620,7 @@ function Update-BandwidthTestPeer {
             $Peer.ExpectTcpOut = $State.Mode -ne 'Udp' -and $State.Direction -ne 'Receive' -and $Peer.Direction -ne 'Send'
             $Peer.TcpOutUp = $false
             $Peer.PumpError = $null
+            $Peer.ReverseInError = $null
             $Peer.Goodput = @{}
             if ($Peer.ReceiveData) {
                 $Peer.RxStream = $State.Receiver.RegisterPeer($Peer.PeerKey, $Peer.Endpoint.Address, $Peer.Port, $Peer.RxStream)
@@ -11384,6 +11645,7 @@ function Update-BandwidthTestPeer {
             }
         }
         if ($report -and $report -ne $Peer.RemoteStats) { Set-BandwidthTestRemoteReport $Peer $report }
+        if ($Peer.ReverseDials.Count) { Update-BandwidthTestReverseDials $State $Peer $live $Now }
         if ($Peer.RampPending) {
             Set-BandwidthTestPumpCount $State $Peer $Peer.Plan.Count $Now
         }
@@ -12680,6 +12942,9 @@ function Invoke-BandwidthTest {
                 NextPump     = 0.0
                 NextFlowId   = 0
                 PumpError    = $null
+                ReverseDials = @{}
+                ReverseRequests = @{}
+                ReverseLastFlow = 0
                 Plan         = $null
                 DataHello    = $null
                 UdpSender    = $null

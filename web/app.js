@@ -283,6 +283,7 @@ function bandwidthReadings(snap,active) {
         const heading = el('div',undefined,'flow-heading');
         heading.append(el('h3',r.Peer),el('span',[r.Status,r.Layer].filter(Boolean).join(' · ')));
         card.append(heading);
+        if (r.TcpStatus) card.append(el('p',r.TcpStatus,'flow-event'));
         if (r.Status === 'Up') {
             const numbers = el('div',undefined,'flow-rates');
             for (const [direction,bps] of [['Inbound',r.InBps],['Outbound',r.OutBps]]) {
