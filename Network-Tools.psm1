@@ -8224,6 +8224,7 @@ function New-BandwidthTestSample {
         [decimal]$InReceived = 0,
         $OutExpected = $null,
         $OutReceived = $null,
+        [switch]$InLossUnknown,
         [int]$Streams = 0,
         $Timing,
         [string]$StreamState,
@@ -8237,6 +8238,7 @@ function New-BandwidthTestSample {
         OutBytes    = $OutBytes
         InExpected  = $InExpected
         InReceived  = $InReceived
+        InLossKnown = -not $InLossUnknown
         OutExpected = $OutExpected
         OutReceived = $OutReceived
         Streams     = $Streams
@@ -8338,7 +8340,7 @@ function Complete-BandwidthTestBucket {
         OutAvg     = if ($Bucket.OutKnown) { $Bucket.OutBytes * 8.0 / $seconds } else { $null }
         OutMax     = $Bucket.OutMax
         InLossMin  = $Bucket.InLossMin
-        InLossAvg  = Get-BandwidthTestLossPercent $Bucket.InExpected $Bucket.InReceived
+        InLossAvg  = if ($Bucket.InLossKnown) { Get-BandwidthTestLossPercent $Bucket.InExpected $Bucket.InReceived } else { $null }
         InLossMax  = $Bucket.InLossMax
         OutLossMin = $Bucket.OutLossMin
         OutLossAvg = if ($Bucket.OutLossKnown) { Get-BandwidthTestLossPercent $Bucket.OutExpected $Bucket.OutReceived } else { $null }
@@ -8348,8 +8350,8 @@ function Complete-BandwidthTestBucket {
         RttMsMax   = $Bucket.Timing.RttMsMax
         InJitterMs = Get-BandwidthTestJitterAverage $Bucket.Timing In
         OutJitterMs = Get-BandwidthTestJitterAverage $Bucket.Timing Out
-        InPackets  = $Bucket.InExpected
-        InLost     = [Math]::Max([decimal]0, $Bucket.InExpected - $Bucket.InReceived)
+        InPackets  = if ($Bucket.InLossKnown) { $Bucket.InExpected } else { $null }
+        InLost     = if ($Bucket.InLossKnown) { [Math]::Max([decimal]0, $Bucket.InExpected - $Bucket.InReceived) } else { $null }
         OutPackets = if ($Bucket.OutLossKnown) { $Bucket.OutExpected } else { $null }
         OutLost    = if ($Bucket.OutLossKnown) { [Math]::Max([decimal]0, $Bucket.OutExpected - $Bucket.OutReceived) } else { $null }
         Streams    = $Bucket.Streams
@@ -8381,7 +8383,7 @@ function Add-BandwidthTestSample {
         $bucket = @{
             Index = $index; SampleStart = $Time; Seconds = 0.0; Streams = 0
             InBytes = 0.0; OutBytes = 0.0; OutKnown = $false
-            InExpected = [decimal]0; InReceived = [decimal]0; OutExpected = [decimal]0; OutReceived = [decimal]0; OutLossKnown = $false
+            InExpected = [decimal]0; InReceived = [decimal]0; OutExpected = [decimal]0; OutReceived = [decimal]0; InLossKnown = $false; OutLossKnown = $false
             InMin = $null; InMax = $null; OutMin = $null; OutMax = $null
             InLossMin = $null; InLossMax = $null; OutLossMin = $null; OutLossMax = $null
             Timing = @{}
@@ -8410,10 +8412,13 @@ function Add-BandwidthTestSample {
         $bucket.OutBytes += $Sample.OutBytes
         Update-BandwidthTestRange $bucket 'Out' ($Sample.OutBytes * 8.0 / $Sample.Dt)
     }
-    $bucket.InExpected += $Sample.InExpected
-    $bucket.InReceived += $Sample.InReceived
-    if ($Sample.InExpected -gt 0) {
-        Update-BandwidthTestRange $bucket 'InLoss' (Get-BandwidthTestLossPercent $Sample.InExpected $Sample.InReceived)
+    if ($Sample.InLossKnown -ne $false) {
+        $bucket.InLossKnown = $true
+        $bucket.InExpected += $Sample.InExpected
+        $bucket.InReceived += $Sample.InReceived
+        if ($Sample.InExpected -gt 0) {
+            Update-BandwidthTestRange $bucket 'InLoss' (Get-BandwidthTestLossPercent $Sample.InExpected $Sample.InReceived)
+        }
     }
     if ($null -ne $Sample.OutExpected) {
         $bucket.OutLossKnown = $true
@@ -9722,6 +9727,8 @@ function Add-BandwidthTestSvgPanel {
                 default { Format-SnmpBitRateShort $peak }
             }
             $label += ", peak $valueText"
+        } elseif ($Kind -eq 'Loss' -and -not $Series.HasData($direction.Column[1])) {
+            $label += ', N/A'
         }
         [void]$Builder.Append("<path d=`"M $(Format-BandwidthTestSvgNumber $legendX) $(Format-BandwidthTestSvgNumber ($Top - 14)) h $swatchWidth`" stroke=`"$($direction.Color)`" stroke-width=`"2`"/>")
         [void]$Builder.Append("<text x=`"$(Format-BandwidthTestSvgNumber ($legendX + $swatchWidth + 4))`" y=`"$(Format-BandwidthTestSvgNumber ($Top - 9))`">$label</text>")
@@ -10074,6 +10081,7 @@ function New-BandwidthTestView {
         InReceived  = [decimal]0
         OutExpected = [decimal]0
         OutReceived = [decimal]0
+        InLossKnown = $false
         OutLossKnown = $false
         PeakIn1s    = 0.0
         PeakOut1s   = 0.0
@@ -10109,8 +10117,11 @@ function Add-BandwidthTestViewTotals {
     $View.Seconds += $Sample.Dt
     Add-BandwidthTestTiming $View.Timing $Sample.Timing $Sample.Dt
     $View.InBytes += $Sample.InBytes
-    $View.InExpected += $Sample.InExpected
-    $View.InReceived += $Sample.InReceived
+    if ($Sample.InLossKnown -ne $false) {
+        $View.InLossKnown = $true
+        $View.InExpected += $Sample.InExpected
+        $View.InReceived += $Sample.InReceived
+    }
     if ($null -ne $Sample.OutBytes) {
         $View.OutKnown = $true
         $View.OutBytes += $Sample.OutBytes
@@ -10163,18 +10174,30 @@ function Get-BandwidthTestViewLoss {
     $inReceived = [decimal]0
     $outExpected = [decimal]0
     $outReceived = [decimal]0
+    $inKnown = $false
     $outKnown = $false
     foreach ($item in $View.Recent) {
-        $inExpected += $item.InExpected
-        $inReceived += $item.InReceived
+        if ($item.InLossKnown -ne $false) {
+            $inKnown = $true
+            $inExpected += $item.InExpected
+            $inReceived += $item.InReceived
+        }
         if ($null -ne $item.OutExpected) {
             $outKnown = $true
             $outExpected += $item.OutExpected
             $outReceived += $item.OutReceived
         }
     }
+    # When the newest sample carries no loss data (no fresh report from the peer), the current
+    # loss is unknown. Do not show an older, healthy-looking window as if it were current.
+    $newest = $null
+    foreach ($item in $View.Recent) { $newest = $item }
+    if ($newest) {
+        if ($newest.InLossKnown -eq $false) { $inKnown = $false }
+        if ($outKnown -and $null -eq $newest.OutExpected) { $outKnown = $false }
+    }
     @{
-        In  = Get-BandwidthTestLossPercent $inExpected $inReceived
+        In  = if ($inKnown) { Get-BandwidthTestLossPercent $inExpected $inReceived } else { $null }
         Out = if ($outKnown) { Get-BandwidthTestLossPercent $outExpected $outReceived } else { $null }
     }
 }
@@ -10182,7 +10205,7 @@ function Get-BandwidthTestViewLoss {
 function Format-BandwidthTestLoss {
     param ($Percent)
 
-    if ($null -eq $Percent) { return '-' }
+    if ($null -eq $Percent) { return 'N/A' }
     if ($Percent -le 0) { return '0%' }
     if ($Percent -lt 0.01) { return '<0.01%' }
     if ($Percent -lt 10) { return ('{0:0.00}%' -f $Percent) }
@@ -11505,11 +11528,17 @@ function Set-BandwidthTestRemoteReport {
         if ($Report[$field] -gt $sessionLimit -or [decimal]$Report[$field] - [decimal]$previous.$field -gt $advance) { return }
     }
     if ($previous) {
-        $older = if ($Report.GoodputTime -and $previous.GoodputTime) {
+        $hasReportClock = $Report.GoodputTime -and $previous.GoodputTime
+        $older = if ($hasReportClock) {
             $Report.GoodputTime -le $previous.GoodputTime
         } else { $Report.Time -lt $previous.Time }
         if ($older -or $Report.Sent -lt $previous.Sent -or $Report.Expected -lt $previous.Expected -or
             $Report.Received -lt $previous.Received) { return }
+        # Latch the gap before replacing the report, even when no tick saw it go stale.
+        if ($Report.Time - $previous.Time -gt $script:BandwidthTestReportFreshSeconds -or
+            ($hasReportClock -and ($Report.GoodputTime - $previous.GoodputTime) / 1e6 -gt $script:BandwidthTestReportFreshSeconds)) {
+            $Peer.LossResync = $true
+        }
     }
     if ($Report.TcpMeasurement) { Set-BandwidthTestMeasurementEpoch $Report.TcpMeasurement $previous.TcpMeasurement }
     $Peer.RemoteStats = $Report
@@ -11579,6 +11608,8 @@ function Update-BandwidthTestPeer {
                 $Peer.RampPending = $false
                 $Peer.UdpSequence = [long]0
                 $Peer.InExpected = [long]0
+                $Peer.LossSeen = $false
+                $Peer.LossResync = $false
                 $Peer.RemoteStats = $null
                 $Peer.ReportStart = $Now
                 $Peer.RxStream = $null
@@ -11702,6 +11733,21 @@ function Measure-BandwidthTestGoodput {
             return $current.Measurement
         }
     }
+}
+
+function Update-BandwidthTestLossGate {
+    param ($Peer, [bool]$StatsFresh)
+
+    if (-not $StatsFresh) {
+        if ($Peer.LossSeen) { $Peer.LossResync = $true }
+        return $false
+    }
+    if ($Peer.LossResync) {
+        $Peer.LossResync = $false
+        return $false
+    }
+    $Peer.LossSeen = $true
+    return $true
 }
 
 function Get-BandwidthTestExpectedCount {
@@ -11869,8 +11915,9 @@ function Invoke-BandwidthTestTick {
         foreach ($entry in $State.Peers) {
             $snapshot = if ($entry.RxStream) { $entry.RxStream.TakeSnapshot() } else { $null }
             $stats = $entry.RemoteStats
+            $statsFresh = [bool]($stats -and $monotonic - $stats.Time -le $script:BandwidthTestReportFreshSeconds)
             $timing = if ($entry.Up) {
-                $outJitter = if ($stats -and $monotonic - $stats.Time -le $script:BandwidthTestReportFreshSeconds) { $stats.JitterMs }
+                $outJitter = if ($statsFresh) { $stats.JitterMs }
                 Get-BandwidthTestTimingSample $snapshot $nowUs $outJitter
             }
             $expected = if ($State.Direction -ne 'Send') {
@@ -11952,6 +11999,7 @@ function Invoke-BandwidthTestTick {
                 }
             }
             $transport = $entry.Transport.Read()
+            $lossUsable = Update-BandwidthTestLossGate $entry $statsFresh
             $current = @{
                 InTcpBytes  = $transport.RxBytes
                 InUdpBytes  = if ($snapshot) { $snapshot.Bytes + 8L * $snapshot.Datagrams } else { 0L }
@@ -11959,16 +12007,28 @@ function Invoke-BandwidthTestTick {
                 Capture     = $packets
                 InExpected  = $entry.InExpected
                 InReceived  = if ($snapshot) { $snapshot.Received } else { [long]0 }
-                OutExpected = if ($entry.RemoteStats) { $entry.RemoteStats.Expected } else { $null }
-                OutReceived = if ($entry.RemoteStats) { $entry.RemoteStats.Received } else { $null }
+                OutExpected = if ($statsFresh) { $stats.Expected } else { $null }
+                OutReceived = if ($statsFresh) { $stats.Received } else { $null }
+            }
+            $inLossKnown = $lossUsable
+            $inExpected = 0L
+            $inReceived = 0L
+            if ($lossUsable) {
+                $inExpected = Get-BandwidthTestDelta $entry.Last $current 'InExpected'
+                $inReceived = Get-BandwidthTestDelta $entry.Last $current 'InReceived'
+            } elseif (-not $statsFresh -and $snapshot) {
+                # Sequences can extend the known span without a report. The prior expected count
+                # already includes any packets accounted for by earlier reports.
+                $inExpected = [Math]::Max(0L, $snapshot.Expected - [long]$entry.Last.InExpected)
+                $inReceived = Get-BandwidthTestDelta $entry.Last $current 'InReceived'
+                $inLossKnown = $inExpected -gt 0 -or $inReceived -gt 0
             }
             $samples[$entry.Name] = New-BandwidthTestSample -Dt $dt `
                 -InBytes (Get-BandwidthTestReceivedBytesDelta $entry.Last $current) `
                 -OutBytes (Get-BandwidthTestDelta $entry.Last $current 'OutBytes') `
-                -InExpected (Get-BandwidthTestDelta $entry.Last $current 'InExpected') `
-                -InReceived (Get-BandwidthTestDelta $entry.Last $current 'InReceived') `
-                -OutExpected (Get-BandwidthTestDelta $entry.Last $current 'OutExpected') `
-                -OutReceived (Get-BandwidthTestDelta $entry.Last $current 'OutReceived') `
+                -InExpected $inExpected -InReceived $inReceived -InLossUnknown:(-not $inLossKnown) `
+                -OutExpected $(if ($lossUsable) { Get-BandwidthTestDelta $entry.Last $current 'OutExpected' } else { $null }) `
+                -OutReceived $(if ($lossUsable) { Get-BandwidthTestDelta $entry.Last $current 'OutReceived' } else { $null }) `
                 -Streams $streams -Timing $timing -StreamState $streamState
             $sample = $samples[$entry.Name]
             if (Test-BandwidthTestPacketInterval $entry.Last.Capture $packets) {
@@ -12009,14 +12069,17 @@ function Invoke-BandwidthTestTick {
         }
     }
 
-    $total = New-BandwidthTestSample -Dt $dt -OutBytes $null -Timing @{}
+    $total = New-BandwidthTestSample -Dt $dt -OutBytes $null -Timing @{} -InLossUnknown
     $goodputTotals = @{}
     foreach ($sample in @($samples.GetEnumerator() | Where-Object { $counted[$_.Key] } | ForEach-Object { $_.Value })) {
         $total.InLayer = Merge-BandwidthTestLayer $total.InLayer $sample.InLayer
         $total.OutLayer = Merge-BandwidthTestLayer $total.OutLayer $sample.OutLayer
         $total.InBytes += $sample.InBytes
-        $total.InExpected += $sample.InExpected
-        $total.InReceived += $sample.InReceived
+        if ($sample.InLossKnown -ne $false) {
+            $total.InLossKnown = $true
+            $total.InExpected += $sample.InExpected
+            $total.InReceived += $sample.InReceived
+        }
         $total.Streams += $sample.Streams
         if ($sample.StreamState -and $total.StreamState -ne 'adapting') { $total.StreamState = $sample.StreamState }
         Add-BandwidthTestTiming $total.Timing $sample.Timing 1.0
@@ -12575,7 +12638,7 @@ function Get-BandwidthTestSummary {
             OutAvgBps  = if ($view.OutKnown) { [Math]::Round($view.OutBytes * 8 / $view.Seconds) } else { $null }
             InPeakBps  = [Math]::Round($inPeak)
             OutPeakBps = if ($view.OutKnown) { [Math]::Round($outPeak) } else { $null }
-            InLossPct  = Get-BandwidthTestLossPercent $view.InExpected $view.InReceived
+            InLossPct  = if ($view.InLossKnown) { Get-BandwidthTestLossPercent $view.InExpected $view.InReceived } else { $null }
             OutLossPct = if ($view.OutLossKnown) { Get-BandwidthTestLossPercent $view.OutExpected $view.OutReceived } else { $null }
             RttMsMin   = $view.Timing.RttMsMin
             RttMsAvg   = if ($view.Timing.RttCount -gt 0) { $view.Timing.RttSumMs / $view.Timing.RttCount } else { $null }
@@ -12583,8 +12646,8 @@ function Get-BandwidthTestSummary {
             InJitterMs = Get-BandwidthTestJitterAverage $view.Timing In
             OutJitterMs = Get-BandwidthTestJitterAverage $view.Timing Out
             ClockDriftPpm = $view.Timing.ClockDriftPpm
-            InPackets  = ConvertTo-BandwidthTestSummaryCount $view.InExpected
-            InLost     = ConvertTo-BandwidthTestSummaryCount ([Math]::Max([decimal]0, $view.InExpected - $view.InReceived))
+            InPackets  = if ($view.InLossKnown) { ConvertTo-BandwidthTestSummaryCount $view.InExpected } else { $null }
+            InLost     = if ($view.InLossKnown) { ConvertTo-BandwidthTestSummaryCount ([Math]::Max([decimal]0, $view.InExpected - $view.InReceived)) } else { $null }
             OutPackets = if ($view.OutLossKnown) { ConvertTo-BandwidthTestSummaryCount $view.OutExpected } else { $null }
             OutLost    = if ($view.OutLossKnown) { ConvertTo-BandwidthTestSummaryCount ([Math]::Max([decimal]0, $view.OutExpected - $view.OutReceived)) } else { $null }
         }
@@ -12951,6 +13014,8 @@ function Invoke-BandwidthTest {
                 DeliveryTracker = @{}
                 UdpSequence  = [long]0
                 InExpected   = [long]0
+                LossSeen     = $false
+                LossResync   = $false
                 Last         = $null
             })
     }
