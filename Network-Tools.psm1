@@ -10164,7 +10164,7 @@ function Get-BandwidthTestLossCode {
 }
 
 function Get-BandwidthTestPeerStatus {
-    param ($View, [double]$Now)
+    param ($View)
 
     if (-not $View.Peer) { return 'Up' }
     if ($View.Peer.DuplicateOf) { return 'Duplicate' }
@@ -10173,12 +10173,34 @@ function Get-BandwidthTestPeerStatus {
     return 'Connecting'
 }
 
+function Get-BandwidthTestTcpStatus {
+    param ($Peer, [switch]$Final)
+
+    $missingIn = $Peer.ExpectTcpIn -and $(if ($Final) { -not $Peer.TcpInEverUp }
+        else { -not ($Peer.Sinks | Where-Object { $_.Sink.Alive } | Select-Object -First 1) })
+    $missingOut = $Peer.ExpectTcpOut -and $(if ($Final) { -not $Peer.TcpOutEverUp } else { -not $Peer.TcpOutUp })
+    if (-not ($missingIn -or $missingOut)) { return }
+
+    $direction = if ($missingIn -and $missingOut) { 'in/out' } elseif ($missingIn) { 'in' } else { 'out' }
+    $message = if ($Final) { "TCP $direction data never came up" } else { "TCP $direction waiting" }
+    if ($missingOut -and $Peer.PumpError) {
+        if (-not $Final) {
+            $message = if ($missingIn) { 'TCP in waiting, out retrying' } else { 'TCP out retrying' }
+        }
+        $message += '. ' + ($Peer.PumpError -replace '\p{Cc}', ' ')
+    } elseif ($missingOut -and $Peer.BudgetBlocked) {
+        $message += '. No outbound stream slot'
+    }
+    return $message
+}
+
 function Format-BandwidthTestRow {
     param ($State, $View, [int]$Width, [int]$LabelWidth, [int]$BarWidth, $Columns, [string]$Gap, [switch]$NoColor)
 
     if ($Width -lt 12) { return (Get-SnmpFitText -Text $View.Name -Width $Width) }
     $escape = [char]27
     $status = Get-BandwidthTestPeerStatus -View $View
+    $tcpStatus = if ($status -eq 'Up') { Get-BandwidthTestTcpStatus $View.Peer }
     $rates = Get-BandwidthTestViewRates $View
     $loss = Get-BandwidthTestViewLoss $View
     $label = (Format-SnmpInterfaceLabel -Name $View.Name -Width $LabelWidth).PadRight($LabelWidth)
@@ -10188,6 +10210,15 @@ function Format-BandwidthTestRow {
         $inText = Format-SnmpBitRateShort $rates.In
         if ($View.Kind -ne 'Source') {
             $outText = Format-SnmpBitRateShort $rates.Out
+        }
+    }
+    if ($tcpStatus) {
+        $rateWidth = $LabelWidth + $BarWidth + 15 + $Gap.Length
+        if ($BarWidth -le 0 -or $rateWidth + $tcpStatus.Length -ge $Width) {
+            $statusLabel = Format-SnmpInterfaceLabel -Name $View.Name -Width ([Math]::Min($LabelWidth, [Math]::Max(1, $Width - 30)))
+            $message = (Get-SnmpFitText $tcpStatus ($Width - $statusLabel.Length - 2)).TrimEnd()
+            if (-not $NoColor) { $message = "$escape[33m$message$escape[0m" }
+            return "$statusLabel $message"
         }
     }
     if ($BarWidth -le 0) {
@@ -10213,6 +10244,9 @@ function Format-BandwidthTestRow {
     $open = if ($NoColor -or -not $bracketCode) { '[' } else { "$escape[0;${bracketCode}m[$escape[0m" }
     $close = if ($NoColor -or -not $bracketCode) { ']' } else { "$escape[0;${bracketCode}m]$escape[0m" }
     $line = "$label $($inText.PadLeft(5)) $open$bar$close $($outText.PadRight(5))"
+    if ($tcpStatus) {
+        return $line + $Gap + $(if ($NoColor) { $tcpStatus } else { "$escape[33m$tcpStatus$escape[0m" })
+    }
     if (-not $Columns.Count) {
         return $line
     }
@@ -10345,7 +10379,7 @@ function Format-BandwidthTestFrame {
         $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart "senders $sources")) -Priority 3
     } else {
         $up = @($State.Peers | Where-Object { $_.Up }).Count
-        $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart "peers up $up/$($State.Peers.Count)" $(if ($up -lt $State.Peers.Count) { '33' } else { '' }))) -Priority 2
+        $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart "control up $up/$($State.Peers.Count)" $(if ($up -lt $State.Peers.Count) { '33' } else { '' }))) -Priority 2
     }
     $right2 = @()
     $recent = @($State.Events | Where-Object { $now - $_.Time -lt 30 })
@@ -10838,6 +10872,7 @@ function Receive-BandwidthTestConnection {
                 throw
             }
             $target.Sinks.Add(@{ Sink = $sink; Key = (ConvertFrom-BandwidthTestHex $message.key) })
+            $target.TcpInEverUp = $true
             $keep = $true
         }
     } finally {
@@ -11219,6 +11254,12 @@ function Set-BandwidthTestRemoteReport {
     }
     if ($Report.TcpMeasurement) { Set-BandwidthTestMeasurementEpoch $Report.TcpMeasurement $previous.TcpMeasurement }
     $Peer.RemoteStats = $Report
+    if ($Peer.ExpectTcpOut -and ($Report.TcpMeasurement.Streams -gt 0 -or $Report.GoodputTcpBytes -gt 0)) {
+        $Peer.TcpOutEverUp = $true
+    }
+    if (-not $Peer.RemoteDataTransport -and $Report.StreamWant -gt 0 -and $Peer.ReceiveData) {
+        $Peer.ExpectTcpIn = $true
+    }
 }
 
 function Update-BandwidthTestPeer {
@@ -11313,13 +11354,19 @@ function Update-BandwidthTestPeer {
             $Peer.PeerName = [string]$hello.name
             $Peer.Direction = $hello.direction ?? 'Both'
             $Peer.RemoteDataTransport = if ($hello.transport -is [string] -and $hello.transport -cin 'tcp', 'udp') { $hello.transport }
+            $Peer.ReceiveData = $State.Direction -ne 'Send' -and $Peer.Direction -ne 'Receive'
+            $Peer.ExpectTcpIn = $Peer.ReceiveData -and ($Peer.RemoteDataTransport -eq 'tcp' -or
+                (-not $Peer.RemoteDataTransport -and $Peer.RemoteStreamWant -gt 0))
+            $Peer.ExpectTcpOut = $State.Mode -ne 'Udp' -and $State.Direction -ne 'Receive' -and $Peer.Direction -ne 'Send'
+            $Peer.TcpOutUp = $false
+            $Peer.PumpError = $null
             $Peer.Goodput = @{}
-            if ($State.Direction -ne 'Send' -and $Peer.Direction -ne 'Receive') {
+            if ($Peer.ReceiveData) {
                 $Peer.RxStream = $State.Receiver.RegisterPeer($Peer.PeerKey, $Peer.Endpoint.Address, $Peer.Port, $Peer.RxStream)
             }
             $Peer.Up = $true
             $Peer.EverUp = $true
-            Add-BandwidthTestEvent $State "$($Peer.Name) up" '32'
+            Add-BandwidthTestEvent $State "$($Peer.Name) control up" '32'
             Start-BandwidthTestPeerTraffic -State $State -Peer $Peer -Now $Now
         }
         $report = Get-BandwidthTestLatestReport $Peer $live
@@ -11631,6 +11678,16 @@ function Invoke-BandwidthTestTick {
             }
             if (-not $entry.EverUp) {
                 continue
+            }
+            if ($entry.Up -and $entry.ExpectTcpOut) {
+                # A pump can connect before the peer accepts its data hello.
+                $entry.TcpOutUp = $streams -gt 0 -and $stats -and
+                    $monotonic - $stats.Time -le $script:BandwidthTestReportFreshSeconds -and
+                    (-not $stats.TcpMeasurement -or $stats.TcpMeasurement.Streams -gt 0)
+                if ($entry.TcpOutUp) {
+                    $entry.TcpOutEverUp = $true
+                    $entry.PumpError = $null
+                }
             }
             $transport = $entry.Transport.Read()
             $current = @{
@@ -12935,6 +12992,11 @@ function Invoke-BandwidthTest {
     }
 
     if ($completed) {
+        foreach ($entry in $peers) {
+            if ($entry.DuplicateOf) { continue }
+            $tcpStatus = Get-BandwidthTestTcpStatus $entry -Final
+            if ($tcpStatus) { Write-Warning "$($entry.Name) $tcpStatus" }
+        }
         if ($state.RunWindow) { Write-BandwidthTestRunNotice $state.RunWindow }
         foreach ($path in @($outputs | Where-Object { $_.Plot } | ForEach-Object { $_.Plot.Path })) {
             Write-Verbose "Plot: $path"
