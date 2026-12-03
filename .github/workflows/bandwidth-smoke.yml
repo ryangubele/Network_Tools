@@ -8,7 +8,7 @@ jobs:
   controller:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run deterministic controller scenarios
         shell: pwsh
         run: ./tests/development/Test-StreamControllerEstimate.ps1
@@ -24,7 +24,7 @@ jobs:
       matrix:
         scenario: [accounting, per-flow, reverse-demand]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run controlled link scenario
         env:
           BW_SCENARIO: ${{ matrix.scenario }}
@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install traffic control tools
         run: |
           if ! command -v ethtool || ! command -v tc; then
@@ -48,7 +48,7 @@ jobs:
         run: sudo env "PATH=$PATH" pwsh -NoProfile -File tests/bandwidth/Invoke-BandwidthMatrix.ps1 -OutputDirectory "$RUNNER_TEMP/bwtest-ci"
       - name: Keep failed measurements
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bandwidth-smoke
           path: ${{ runner.temp }}/bwtest-ci
