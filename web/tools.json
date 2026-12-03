@@ -205,6 +205,10 @@
       "type": "number",
       "min": 1
     },
+    "SaveRecordings": {
+      "label": "Save SVG and CSV to disk",
+      "type": "switch"
+    },
     "Goodput": {
       "label": "Plot payload goodput",
       "type": "switch"
@@ -252,6 +256,7 @@
         "PacketRate",
         "PacketSize",
         "ProbeRate",
+        "SaveRecordings",
         "Goodput",
         "Multicast",
         "MulticastTtl"

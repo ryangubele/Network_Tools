@@ -15,7 +15,7 @@ const labels = {
     InLossPct:'In loss (%)', OutLossPct:'Out loss (%)', RttMsAvg:'RTT (ms)', PayloadSize:'Payload (bytes)'
 };
 const emptyMessages = {
-    bandwidth:'The live recording appears after the first checkpoint.',
+    bandwidth:'Start a bandwidth test to see live readings.',
     monitor:'Start monitoring to see interface traffic and errors.',
     scan:'Discovered hosts appear here as they reply.',
     interfaces:'Read a device to see its interfaces and counters.',
@@ -363,13 +363,17 @@ function render() {
         }
     } else {
         if (run?.live) nodes.push(bandwidthReadings(run.live,running(run)));
+        const actions = el('div',undefined,'downloads');
+        if (run?.plot) actions.append(link('Open SVG',run.plot),link('Download SVG',run.plot,'plot.svg'));
+        if (run?.files?.includes('samples.csv')) {
+            actions.append(link('Download recording CSV','/recordings/' + run.id + '/samples.csv','samples.csv'));
+        }
+        if (actions.childNodes.length) nodes.push(actions);
         if (run?.plot) {
             const img = oldImg || el('img',undefined,'recording');
             img.alt = 'Bandwidth, loss, stream count, RTT and jitter over time';
             if (img.getAttribute('src') !== run.plot) img.src = run.plot;
-            const actions = el('div',undefined,'downloads');
-            actions.append(link('Open SVG',run.plot),link('Download SVG',run.plot,'plot.svg'),link('Download recording CSV','/recordings/' + run.id + '/samples.csv','samples.csv'));
-            nodes.push(actions,img);
+            nodes.push(img);
         }
         if (run?.rows?.length) {
             byId('updated').textContent = (run.rows.length + run.omitted).toLocaleString() + ' results';
@@ -386,7 +390,7 @@ function render() {
     }
     if (!nodes.length) {
         const text = run?.status === 'Completed' ? 'Completed with no results.' : run?.status === 'Failed' ? 'Run failed.' :
-            run?.status === 'Stopped' ? 'Run stopped.' : running(run) && tool.id !== 'bandwidth' ? 'Waiting for results…' : emptyMessages[tool.id];
+            run?.status === 'Stopped' ? 'Run stopped.' : running(run) ? 'Waiting for results…' : emptyMessages[tool.id];
         nodes.push(el('div',text,'empty'));
     }
     box.replaceChildren(...nodes);
