@@ -6347,3 +6347,109 @@ Describe 'Bandwidth matrix profiles' {
         }
     }
 }
+
+Describe 'Network Tools web dashboard' -Tag 'WebUI' {
+    BeforeAll {
+        function Get-WebTestPort {
+            $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+            $probe.Start()
+            try { $probe.LocalEndpoint.Port } finally { $probe.Stop() }
+        }
+        function Send-WebToolRequest($path,$values) {
+            Invoke-RestMethod "$base/tools/$path" -Method Post -ContentType application/json -Headers @{'X-Network-Tools'='1'} -Body (ConvertTo-Json -InputObject $values)
+        }
+        function Wait-WebTool($id,$condition) {
+            $deadline = [datetime]::UtcNow.AddSeconds(25)
+            while ([datetime]::UtcNow -lt $deadline) {
+                if ($observed.ContainsKey($id) -and (& $condition $observed[$id])) { return $observed[$id] }
+                $line = $reader.ReadLineAsync()
+                if (!$line.Wait([timespan]::FromSeconds(12)) -or $null -eq $line.Result) { throw 'Event stream stopped.' }
+                if (!$line.Result.StartsWith('data: ')) { continue }
+                $event = $line.Result.Substring(6) | ConvertFrom-Json
+                if ($event.reset) { $observed.Clear() }
+                foreach ($run in $event.runs) { $observed[$run.slot] = $run }
+            }
+            throw "Timed out waiting for $id. Last update: $($observed[$id] | ConvertTo-Json -Depth 2 -Compress)"
+        }
+        $port = Get-WebTestPort
+        $base = "http://127.0.0.1:$port"
+        $manifest = (Resolve-Path $modulePath).Path
+        $server = Start-ThreadJob { param($manifest,$port,$folder)
+            Import-Module $manifest
+            Start-NetworkToolsWebUI -Port $port -NoBrowser -OutputPath $folder
+        } -ArgumentList $manifest,$port,$TestDrive
+        $http = [Net.Http.HttpClient]::new()
+        $observed = @{}
+        for ($i = 0; $i -lt 60; $i++) {
+            try { $catalog = $http.GetStringAsync("$base/tools.json").GetAwaiter().GetResult() | ConvertFrom-Json; break }
+            catch { if ($server.State -eq 'Failed') { Receive-Job $server -ErrorAction Stop }; Start-Sleep -Milliseconds 100 }
+        }
+        $reader = [IO.StreamReader]::new($http.GetStreamAsync("$base/events").GetAwaiter().GetResult())
+    }
+    AfterAll {
+        if ($reader) { $reader.Dispose() }
+        if ($http) { $http.Dispose() }
+        if ($server) { Stop-Job $server; Remove-Job $server -Force }
+    }
+
+    It 'serves all eight tools and refuses cross-origin starts and unknown arguments' {
+        $catalog.tools.Count | Should -Be 8
+        $catalog.tools.command | Should -Contain 'Invoke-BandwidthTest'
+        $r = Invoke-WebRequest "$base/tools/cidr/start" -Method Post -ContentType application/json -Body '{"Cidr":"10.0.0.1/8"}' -Headers @{'X-Network-Tools'='1'; Origin='http://other.invalid'} -SkipHttpErrorCheck
+        $r.StatusCode | Should -Be 403
+        $r = Invoke-WebRequest "$base/tools/cidr/start" -Method Post -ContentType application/json -Body '{"Cidr":"10.0.0.1/8","OutputPath":"invalid"}' -Headers @{'X-Network-Tools'='1'} -SkipHttpErrorCheck
+        $r.StatusCode | Should -Be 400
+    }
+
+    It 'pushes live interface rates while another command completes and stops only the selected tool' {
+        $agent = Start-SnmpTestAgent -ModulePath $manifest -Mib (New-SnmpTestMib)
+        try {
+            Send-WebToolRequest 'monitor/start' @{ ComputerName='127.0.0.1'; Port=$agent.Port; IntervalSeconds=0.25 }
+            Send-WebToolRequest 'cidr/start' @{ Cidr='10.2.3.4/20' }
+            $cidr = Wait-WebTool cidr { param($r) $r.status -eq 'Completed' }
+            $cidr.rows[0].SubnetMask | Should -Be '255.255.240.0'
+            $monitor = Wait-WebTool monitor { param($r) $r.monitor -and $null -ne $r.monitor.Rows[0].InBps }
+            $monitor.status | Should -Be 'Running'
+            $monitor.monitor.Device | Should -Be 'test-agent'
+            $monitor.monitor.Rows.Count | Should -BeGreaterThan 1
+            $otherSlot = (Send-WebToolRequest 'monitor/add' @{}).slot
+            $otherSlot | Should -Match '^m-[a-f0-9]{32}$'
+            Send-WebToolRequest "monitor/$otherSlot/start" @{ ComputerName='127.0.0.1'; Community='public'; Port=$agent.Port; IntervalSeconds=0.5 }
+            $other = Wait-WebTool $otherSlot { param($r) $r.monitor }
+            $other.id | Should -Not -Be $monitor.id
+            $other.monitor.Device | Should -Be 'test-agent'
+            $other.settings.Port | Should -Be $agent.Port
+            $other.settings.PSObject.Properties.Name | Should -Not -Contain 'Community'
+            Send-WebToolRequest "monitor/$otherSlot/close" @{}
+            $gone = Invoke-WebRequest "$base/tools/monitor/$otherSlot/start" -Method Post -ContentType application/json -Headers @{'X-Network-Tools'='1'} -Body '{}' -SkipHttpErrorCheck
+            $gone.StatusCode | Should -Be 404
+            $stillRunning = Wait-WebTool monitor { param($r) $r.monitor.Time -gt $monitor.monitor.Time }
+            $stillRunning.status | Should -Be 'Running'
+            Send-WebToolRequest 'monitor/stop' @{}
+            (Wait-WebTool monitor {param($r) $r.status -eq 'Stopped'}).status | Should -Be 'Stopped'
+        } finally { Stop-SnmpTestAgent $agent }
+    }
+
+    It 'publishes successive valid bandwidth SVG checkpoints and a downloadable CSV before completion' {
+        $a = Get-WebTestPort
+        $b = Get-WebTestPort
+        $other = Start-ThreadJob { param($manifest,$a,$b)
+            Import-Module $manifest
+            Invoke-BandwidthTest -LocalAddress 127.0.0.1 -Port $b -Peer "127.0.0.1:$a" -PacketRate 10 -NoPlot -NoDisplay -Duration 25
+        } -ArgumentList $manifest,$a,$b
+        try {
+            Send-WebToolRequest 'bandwidth/start' @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10; Duration=18 }
+            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 -and $_.OutBps -gt 0 }).Count }
+            $live.rows.Count | Should -Be 0
+            $live.live.Rows.Where({ $_.Kind -eq 'Peer' })[0].Status | Should -Be 'Up'
+            $first = Wait-WebTool bandwidth {param($r) $r.plot}
+            $next = Wait-WebTool bandwidth {param($r) $r.plot -and $r.plot -ne $first.plot}
+            $next.status | Should -Be 'Running'
+            ([xml]$http.GetStringAsync("$base$($next.plot)").GetAwaiter().GetResult()).DocumentElement.LocalName | Should -Be 'svg'
+            $csv = $http.GetStringAsync("$base/recordings/$($next.id)/samples.csv").GetAwaiter().GetResult()
+            $csv | Should -Match 'InBpsAvg'
+            $done = Wait-WebTool bandwidth {param($r) $r.status -eq 'Completed'}
+            $done.rows[0].InAvgBps | Should -BeGreaterThan 0
+        } finally { Stop-Job $other; Remove-Job $other -Force }
+    }
+}

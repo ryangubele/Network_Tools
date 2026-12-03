@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Network Tools</title>
+<link rel="stylesheet" href="/app.css"><script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+<a href="#bandwidth" class="brand"><span class="brandmark" aria-hidden="true">⇄</span>Network Tools</a>
+<div class="heading"><div><h1 id="title"></h1><code id="command"></code></div><span id="state"></span></div>
+<span id="connection" role="status">Connecting…</span>
+</header>
+<div class="layout"><aside><nav id="nav" aria-label="Tools"></nav></aside>
+<main>
+<div id="monitor-tabs" aria-label="Monitor instances" hidden></div>
+<div class="workspace">
+<section class="card settings"><h2>Configuration</h2><form id="settings"></form></section>
+<section class="card output"><div class="section-head"><h2 id="result-title">Results</h2><span id="updated"></span></div>
+<div id="problem" role="status"></div><div id="results"></div></section>
+</div></main></div>
+<noscript>Enable JavaScript to use the live dashboard.</noscript>
+</body></html>

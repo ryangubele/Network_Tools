@@ -21,7 +21,8 @@ Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams resul
         'Invoke-NetworkScan',
         'Get-SnmpInterface',
         'Invoke-BandwidthMonitor',
-        'Invoke-BandwidthTest'
+        'Invoke-BandwidthTest',
+        'Start-NetworkToolsWebUI'
     )
 
     AliasesToExport = @(
