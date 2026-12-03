@@ -14,7 +14,7 @@ It currently includes nine commands:
 - Get-SnmpInterface: reads interface inventory plus traffic, error, and discard counters over SNMP v1/v2c/v3, optionally sampling rates.
 - Invoke-BandwidthMonitor (alias Invoke-BwMon): a live, htop-style SNMP bandwidth and error-counter monitor for every interface on a device.
 - Invoke-BandwidthTest (alias Invoke-BWTest): measures sustainable throughput between peers in both directions, along with packet loss, round-trip time, and jitter.
-- Start-NetworkToolsWebUI: opens a local browser dashboard for the eight network tools.
+- Start-NetworkToolsWebUI: provides a browser alternative to the terminal for the eight network tools.
 
 ## Requirements
 
@@ -29,14 +29,16 @@ Import the module from this folder:
 Import-Module .\Network-Tools.psm1 -Force
 ```
 
-## Web dashboard
+## Web UI
 
 ```powershell
 Import-Module ./Network-Tools.psd1
 Start-NetworkToolsWebUI
 ```
 
-Open `http://127.0.0.1:8080/` on the machine running PowerShell. Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is running and the SNMP monitor is polling. Switching tools or refreshing the browser keeps those runs alive. Closing the PowerShell server stops them all.
+The web UI tries port 8080 by default and looks for another if it's busy. Use `-Port` to choose your own. The command prints the URL it uses.
+
+Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is running and the SNMP monitor is polling. Switching tools or refreshing the browser keeps those runs alive. Closing the PowerShell server stops them all.
 
 On the bandwidth monitor page, use **+** to open another monitor and **×** to close it. Each tab polls its own device. **Download table CSV** exports the displayed columns and rows in their current order, including any interface filter.
 
@@ -46,7 +48,7 @@ Download the SVG and CSV from the results after the test finishes or you click *
 
 To also keep copies on disk, check **Save SVG and CSV to disk** under **More options** before starting the test. The dashboard saves both files in a new folder under the current directory. Use `-OutputPath` to choose another directory.
 
-Use `-Port` to change the dashboard port or `-NoBrowser` to print the URL without opening a browser. The server binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the dashboard's origin can control the same runs.
+Use `-NoBrowser` to print the URL without opening a browser. The server binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the web UI's origin can control the same runs.
 
 ## Examples
 

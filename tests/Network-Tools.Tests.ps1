@@ -6794,7 +6794,7 @@ Describe 'Bandwidth matrix profiles' {
     }
 }
 
-Describe 'Network Tools web dashboard' -Tag 'WebUI' {
+Describe 'Network Tools web UI' -Tag 'WebUI' {
     BeforeAll {
         function Get-WebTestPort {
             $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
@@ -6836,6 +6836,62 @@ Describe 'Network Tools web dashboard' -Tag 'WebUI' {
         if ($reader) { $reader.Dispose() }
         if ($http) { $http.Dispose() }
         if ($server) { Stop-Job $server; Remove-Job $server -Force }
+    }
+
+    It 'serves the web UI on an OS-assigned port when all default ports are busy' {
+        $blockers = @()
+        $fallbackServer = $null
+        try {
+            foreach ($blockedPort in 8080..8090) {
+                $blocker = [Net.HttpListener]::new()
+                $blockers += $blocker
+                $blocker.Prefixes.Add("http://127.0.0.1:$blockedPort/")
+                try {
+                    $blocker.Start()
+                } catch [Net.HttpListenerException] {
+                    if ($_.Exception.GetBaseException().NativeErrorCode -notin 183, 32, 10048, 400, 98) { throw }
+                }
+            }
+            $fallbackServer = Start-ThreadJob -ArgumentList $manifest,$TestDrive {
+                param($manifest,$folder)
+                Import-Module $manifest -ErrorAction Stop
+                Start-NetworkToolsWebUI -NoBrowser -OutputPath $folder
+            }
+            for ($i = 0; $i -lt 60; $i++) {
+                $messages = @()
+                Receive-Job $fallbackServer -InformationVariable messages -InformationAction SilentlyContinue -ErrorAction Stop
+                $startup = [regex]::Match(($messages -join ' '), 'listening at (http://127\.0\.0\.1:\d+)/')
+                if ($startup.Success) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            $startup.Success | Should -BeTrue
+            $fallbackBase = [uri]$startup.Groups[1].Value
+            ($fallbackBase.Port -in 8080..8090) | Should -BeFalse
+            $fallbackCatalog = Invoke-RestMethod ([uri]::new($fallbackBase, 'tools.json')) -TimeoutSec 5
+            $fallbackCatalog.tools.Count | Should -Be 8
+            $request = Invoke-WebRequest ([uri]::new($fallbackBase, 'tools/cidr/start')) -Method Post -ContentType application/json `
+                -Headers @{'X-Network-Tools'='1'; Origin=$fallbackBase.GetLeftPart([UriPartial]::Authority)} -Body '{"Cidr":"10.2.3.4/20"}' -TimeoutSec 5
+            $request.StatusCode | Should -Be 202
+        } finally {
+            if ($fallbackServer) { Remove-Job $fallbackServer -Force }
+            foreach ($blocker in $blockers) { $blocker.Close() }
+        }
+    }
+
+    It 'reports a listener conflict for an explicitly requested busy port' {
+        $duplicate = Start-ThreadJob -ArgumentList $manifest,$port,$TestDrive {
+            param($manifest,$port,$folder)
+            Import-Module $manifest -ErrorAction Stop
+            Start-NetworkToolsWebUI -Port $port -NoBrowser -OutputPath $folder
+        }
+        try {
+            $null = Wait-Job $duplicate -Timeout 6
+            $duplicate.State | Should -Be 'Failed'
+            $listenerError = try { Receive-Job $duplicate -ErrorAction Stop } catch { $_.Exception.GetBaseException() }
+            $listenerError | Should -BeOfType ([Net.HttpListenerException])
+        } finally {
+            Remove-Job $duplicate -Force
+        }
     }
 
     It 'serves all eight tools and refuses cross-origin starts and unknown arguments' {
