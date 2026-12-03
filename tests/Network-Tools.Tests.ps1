@@ -6624,6 +6624,122 @@ Describe 'Invoke-BandwidthTest on loopback' {
     }
 }
 
+Describe 'Invoke-BandwidthTest interoperability on loopback' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'Test-LegacyBandwidthInterop.ps1') -SkipIperf2 -FixtureOnly
+        InModuleScope Network-Tools { [void](Initialize-BandwidthTestEngine) }
+    }
+
+    BeforeDiscovery {
+        $interopCases = @(foreach ($protocol in 'iperf3', 'iperf2', 'btest') {
+            foreach ($transport in 'TCP', 'UDP') {
+                foreach ($direction in 'Send', 'Receive', 'Both') {
+                    @{ Protocol = $protocol; Transport = $transport; Direction = $direction }
+                }
+            }
+        })
+    }
+
+    It '<Protocol> <Transport> transfers payload for <Direction>' -ForEach $interopCases {
+        $port = Get-LegacyTestPort
+        $udp = $Transport -eq 'UDP'
+        $portOption = if ($Protocol -eq 'btest') { '-P' } else { '-p' }
+        $serverArguments = @('-s', '-1', '-B', '127.0.0.1', $portOption, "$port")
+        if ($Protocol -eq 'iperf2' -and $udp) { $serverArguments += '-u' }
+
+        $clientArguments = @('-c', '127.0.0.1', $portOption, "$port", '-b', '2M')
+        if ($udp) { $clientArguments += @('-u', '-l', '1200') }
+        else { $clientArguments += @('-l', '4K') }
+        if ($Protocol -eq 'btest') {
+            $clientArguments += @('-d', '1')
+            if ($Direction -in 'Send', 'Both') { $clientArguments += '-t' }
+            if ($Direction -in 'Receive', 'Both') { $clientArguments += '-r' }
+        } else {
+            $clientArguments += @('-t', '1')
+            if ($Direction -eq 'Receive') { $clientArguments += '-R' }
+            if ($Direction -eq 'Both') {
+                $clientArguments += if ($Protocol -eq 'iperf2') { '--full-duplex' } else { '--bidir' }
+            }
+        }
+
+        $job = Start-LegacyModuleServer $Protocol $serverArguments
+        try {
+            Wait-LegacyListener $port ($Protocol -eq 'iperf2' -and $udp) { $job.State -in 'Completed', 'Failed', 'Stopped' }
+            $clientOptions = @{ Interop = $Protocol; InteropArgs = $clientArguments; NoDisplay = $true; LiveSnapshot = $true }
+            $record = $udp -and $Direction -eq 'Send'
+            if ($record) {
+                $clientOptions.OutputPath = $TestDrive
+                $clientOptions.PlotFile = "$Protocol.svg"
+                $clientOptions.CsvFile = "$Protocol.csv"
+                $clientOptions.CsvInterval = 0.2
+            } else {
+                $clientOptions.NoPlot = $true
+            }
+            $clientRecords = @(Invoke-BWTest @clientOptions)
+            $peerReport = $udp -and $Protocol -ne 'btest' -and $Direction -in 'Send', 'Both'
+            $clientResult = Assert-LegacyResult $clientRecords $Direction $udp 'client' $peerReport
+
+            Wait-Job $job -Timeout 12 | Should -Not -BeNullOrEmpty
+            $serverRecords = @(Receive-Job $job -ErrorAction Stop)
+            $job.State | Should -Be 'Completed'
+            $serverDirection = switch ($Direction) { 'Send' { 'Receive' } 'Receive' { 'Send' } default { 'Both' } }
+            $serverResult = Assert-LegacyResult $serverRecords $serverDirection $udp 'server' $false
+
+            if ($Direction -eq 'Send') { $clientResult.InBps | Should -Be 0 }
+            if ($Direction -eq 'Receive') { $serverResult.InBps | Should -Be 0 }
+            if ($record) {
+                $csv = Import-Csv (Join-Path $TestDrive "$Protocol.csv")
+                $csv | Where-Object { [double]$_.OutBpsAvg -gt 0 } | Should -Not -BeNullOrEmpty
+                [xml]$plot = Get-Content (Join-Path $TestDrive "$Protocol.svg") -Raw
+                $plot.SelectSingleNode('//*[@id="bwtest-data"]') | Should -Not -BeNullOrEmpty
+            }
+        } finally {
+            Remove-Job $job -Force
+        }
+    }
+
+    It 'btest rejects a wrong password and accepts the next client using <Auth>' -TestCases @(
+        @{ Auth = 'MD5'; ServerOptions = @('--md5-auth') }
+        @{ Auth = 'EC-SRP5'; ServerOptions = @() }
+    ) {
+        param ($Auth, $ServerOptions)
+        $port = Get-LegacyTestPort
+        $good = [pscredential]::new('bwtest-fixture', (ConvertTo-SecureString 'fixture-password' -AsPlainText -Force))
+        $bad = [pscredential]::new($good.UserName, (ConvertTo-SecureString 'wrong-fixture-password' -AsPlainText -Force))
+        $job = Start-LegacyModuleServer btest (@('-s', '-1', '-B', '127.0.0.1', '-P', "$port") + $ServerOptions) $good
+        try {
+            Wait-LegacyListener $port $false { $job.State -in 'Completed', 'Failed', 'Stopped' }
+            $options = @{
+                Interop = 'btest'; InteropArgs = @('-c', '127.0.0.1', '-P', "$port", '-d', '1', '-b', '2M', '-t')
+                NoDisplay = $true; NoPlot = $true; LiveSnapshot = $true
+            }
+            { Invoke-BWTest @options -InteropCredential $bad } | Should -Throw '*authentication*'
+            $records = @(Invoke-BWTest @options -InteropCredential $good)
+            [void](Assert-LegacyResult $records Send $false 'authenticated client' $false)
+            Wait-Job $job -Timeout 12 | Should -Not -BeNullOrEmpty
+            $job.State | Should -Be 'Completed'
+        } finally {
+            Remove-Job $job -Force
+        }
+    }
+
+    It 'passes arguments after -- to the selected interop protocol' {
+        { Invoke-BWTest -Interop iperf3 -NoDisplay -NoPlot -- -c 127.0.0.1 -t 1 -n 64K } | Should -Throw '*mutually exclusive*'
+    }
+
+    It '<Protocol> validates <Setting> before running a test' -TestCases @(
+        @{ Protocol = 'iperf3'; Setting = 'conflicting traffic limits'; Cli = @('-c', '127.0.0.1', '-t', '1', '-n', '64K'); Message = '*mutually exclusive*' }
+        @{ Protocol = 'iperf3'; Setting = 'UDP counters on TCP'; Cli = @('-c', '127.0.0.1', '--udp-counters-64bit'); Message = '*iperf3*' }
+        @{ Protocol = 'iperf2'; Setting = 'parallel UDP'; Cli = @('-c', '127.0.0.1', '-u', '-P', '2'); Message = '*one stream per direction*' }
+        @{ Protocol = 'iperf2'; Setting = 'callback port without callback mode'; Cli = @('-c', '127.0.0.1', '-L', '61234'); Message = '*return-connection mode*' }
+        @{ Protocol = 'btest'; Setting = 'NAT probing over TCP'; Cli = @('-c', '127.0.0.1', '-n'); Message = '*requires UDP*' }
+        @{ Protocol = 'btest'; Setting = 'MD5 listener without credentials'; Cli = @('-s', '--md5-auth'); Message = '*requires -InteropCredential*' }
+    ) {
+        param ($Protocol, $Setting, $Cli, $Message)
+        { Invoke-BWTest -Interop $Protocol -InteropArgs $Cli -NoDisplay -NoPlot } | Should -Throw $Message
+    }
+}
+
 Describe 'Bandwidth link acceptance checker' {
     It 'checks simultaneous stream counts and receiver gains on a slow runner (<Case>, <Fault>)' -ForEach @(
         @{ Case = 'per-flow'; Fault = 'none' }

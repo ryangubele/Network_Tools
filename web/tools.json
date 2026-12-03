@@ -217,6 +217,23 @@
       "label": "Multicast group",
       "type": "text"
     },
+    "Interop": {
+      "label": "Protocol",
+      "type": "select",
+      "options": ["iperf3", "iperf2", "btest"]
+    },
+    "InteropArgs": {
+      "label": "Protocol arguments",
+      "type": "list"
+    },
+    "InteropUsername": {
+      "label": "btest username",
+      "type": "string"
+    },
+    "InteropPassword": {
+      "label": "btest password",
+      "type": "password"
+    },
     "MulticastTtl": {
       "label": "Multicast TTL",
       "type": "number",
@@ -244,6 +261,8 @@
       "group": "Measure",
       "action": "Start test",
       "fields": [
+        "Interop",
+        "InteropArgs",
         "Peer",
         "Duration",
         "Port",
@@ -259,7 +278,9 @@
         "SaveRecordings",
         "Goodput",
         "Multicast",
-        "MulticastTtl"
+        "MulticastTtl",
+        "InteropUsername",
+        "InteropPassword"
       ],
       "required": [],
       "columns": [
@@ -281,9 +302,11 @@
         "InLost",
         "OutLost",
         "InLayer",
-        "OutLayer"
+        "OutLayer",
+        "RemoteSentBytes",
+        "RemoteReceivedBytes"
       ],
-      "advanced": 3
+      "advanced": 5
     },
     {
       "id": "monitor",
