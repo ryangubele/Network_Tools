@@ -15,7 +15,7 @@ const labels = {
     InLossPct:'In loss (%)', OutLossPct:'Out loss (%)', RttMsAvg:'RTT (ms)', PayloadSize:'Payload (bytes)'
 };
 const emptyMessages = {
-    bandwidth:'The live recording appears after the first checkpoint.',
+    bandwidth:'Start a bandwidth test to see live readings.',
     monitor:'Start monitoring to see interface traffic and errors.',
     scan:'Discovered hosts appear here as they reply.',
     interfaces:'Read a device to see its interfaces and counters.',
@@ -101,7 +101,14 @@ function buildForm(t,slot) {
     }
     if (advanced.children.length > 1) form.append(advanced);
     if (t.id === 'stimulus') form.append(el('p','Sends UDP broadcasts to port 9 from the selected local interface.','field-note'));
-    if (t.id === 'bandwidth') form.append(el('p','Start a bandwidth test on each endpoint and list the other endpoint as its peer.','field-note'));
+    if (t.id === 'bandwidth') {
+        const save = form.elements.namedItem('SaveRecordings');
+        const goodput = form.elements.namedItem('Goodput');
+        const updateGoodput = () => { goodput.disabled = !save.checked; };
+        save.addEventListener('change',updateGoodput);
+        updateGoodput();
+        form.append(el('p','Start a bandwidth test on each endpoint and list the other endpoint as its peer.','field-note'));
+    }
     const buttons = el('div',undefined,'actions');
     const start = el('button',t.action,'primary');
     start.type = 'submit';
@@ -115,7 +122,7 @@ function buildForm(t,slot) {
         const args = {};
         for (const key of t.fields) {
             const input = form.elements.namedItem(key), type = fieldDef(t,key).type;
-            if (type === 'switch') { if (input.checked) args[key] = true; }
+            if (type === 'switch') { if (input.checked && !input.disabled) args[key] = true; }
             else if (input.value.trim()) {
                 if (type === 'list') args[key] = input.value.trim().split(/[\s,]+/).filter(Boolean);
                 else if (type === 'number') args[key] = Number(input.value);
@@ -385,7 +392,7 @@ function render() {
     }
     if (!nodes.length) {
         const text = run?.status === 'Completed' ? 'Completed with no results.' : run?.status === 'Failed' ? 'Run failed.' :
-            run?.status === 'Stopped' ? 'Run stopped.' : running(run) && tool.id !== 'bandwidth' ? 'Waiting for results…' : emptyMessages[tool.id];
+            run?.status === 'Stopped' ? 'Run stopped.' : running(run) ? 'Waiting for results…' : emptyMessages[tool.id];
         nodes.push(el('div',text,'empty'));
     }
     box.replaceChildren(...nodes);

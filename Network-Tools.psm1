@@ -12957,7 +12957,7 @@ function Start-NetworkToolsWebUI {
     .PARAMETER Port
     TCP port for the dashboard. Defaults to 8080.
     .PARAMETER OutputPath
-    Directory for bandwidth recordings. Each test gets a new folder. Defaults to the current directory.
+    Directory for bandwidth recordings. Each test with recording enabled gets a new folder. Defaults to the current directory.
     .PARAMETER NoBrowser
     Print the local address without opening the default browser.
     #>
@@ -13097,7 +13097,7 @@ function Start-NetworkToolsWebUI {
                     if ($static.ContainsKey($path)) {
                         $filePath = Join-Path $assets $static[$path]
                     } elseif ($path -cmatch '^/recordings/([a-f0-9]{32})/(plot\.svg|samples\.csv)$' -and
-                              $runs.bandwidth -and $runs.bandwidth.View.id -ceq $Matches[1]) {
+                              $runs.bandwidth.Folder -and $runs.bandwidth.View.id -ceq $Matches[1]) {
                         $filePath = Join-Path $runs.bandwidth.Folder $Matches[2]
                     } else { $response.StatusCode = 404; continue }
                     if (![IO.File]::Exists($filePath)) { $response.StatusCode = 404; continue }
@@ -13176,17 +13176,23 @@ function Start-NetworkToolsWebUI {
                         }
                         foreach ($key in $tool.required) { if (!$argsMap[$key]) { throw "Missing field: $key" } }
                         $runId = [guid]::NewGuid().ToString('N')
-                        $dir = Join-Path $folder ("bwtest-" + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + $runId.Substring(0,8))
+                        $dir = $null
                         if ($id -eq 'bandwidth') {
                             if ((!$argsMap.Peer) -eq (!$argsMap.Multicast)) { throw 'Specify peers or one multicast group.' }
-                            [void][IO.Directory]::CreateDirectory($dir)
                             $argsMap.LiveSnapshot = $true
                             $argsMap.NoDisplay = $true
-                            $argsMap.OutputPath = $dir
-                            $argsMap.PlotFile = 'plot.svg'
-                            $argsMap.CsvFile = 'samples.csv'
-                            $argsMap.Csv = $true
-                            $argsMap.CheckpointSeconds = 3
+                            if ($argsMap.SaveRecordings) {
+                                $dir = Join-Path $folder ("bwtest-" + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + $runId.Substring(0,8))
+                                [void][IO.Directory]::CreateDirectory($dir)
+                                $argsMap.OutputPath = $dir
+                                $argsMap.PlotFile = 'plot.svg'
+                                $argsMap.CsvFile = 'samples.csv'
+                                $argsMap.Csv = $true
+                                $argsMap.CheckpointSeconds = 3
+                            } else {
+                                $argsMap.NoPlot = $true
+                            }
+                            [void]$argsMap.Remove('SaveRecordings')
                         }
                         $settings = @{}
                         if ($id -eq 'monitor') {
@@ -13197,7 +13203,7 @@ function Start-NetworkToolsWebUI {
                         }
                         $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,$tool.command,$argsMap -ThrottleLimit 16
                         $runs[$slot] = @{
-                            Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($id -eq 'bandwidth') { Join-Path $dir 'plot.svg' }
+                            Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($dir) { Join-Path $dir 'plot.svg' }
                             View = @{ id=$runId; tool=$id; slot=$slot; settings=$settings; status='Running'; started=[datetime]::UtcNow.ToString('o')
                                 rows=[Collections.Generic.Queue[object]]::new(); omitted=0; message=''; monitor=$null; plot=$null }
                         }

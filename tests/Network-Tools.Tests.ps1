@@ -6430,7 +6430,29 @@ Describe 'Network Tools web dashboard' -Tag 'WebUI' {
         } finally { Stop-SnmpTestAgent $agent }
     }
 
-    It 'publishes successive valid bandwidth SVG checkpoints and a downloadable CSV before completion' {
+    It 'streams live bandwidth readings and a summary without saving recordings by default' {
+        $a = Get-WebTestPort
+        $b = Get-WebTestPort
+        $other = Start-ThreadJob { param($manifest,$a,$b)
+            Import-Module $manifest
+            Invoke-BandwidthTest -LocalAddress 127.0.0.1 -Port $b -Peer "127.0.0.1:$a" -PacketRate 10 -NoPlot -NoDisplay -Duration 20
+        } -ArgumentList $manifest,$a,$b
+        try {
+            Send-WebToolRequest 'bandwidth/start' @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10; Duration=12 }
+            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 }).Count }
+            $live.plot | Should -BeNullOrEmpty
+            $done = Wait-WebTool bandwidth {param($r) $r.status -eq 'Completed'}
+            $done.rows[0].InAvgBps | Should -BeGreaterThan 0
+            $done.plot | Should -BeNullOrEmpty
+            Get-ChildItem -LiteralPath $TestDrive -Filter 'bwtest-*' | Should -BeNullOrEmpty
+            foreach ($file in 'plot.svg','samples.csv') {
+                $response = Invoke-WebRequest "$base/recordings/$($done.id)/$file" -SkipHttpErrorCheck
+                $response.StatusCode | Should -Be 404
+            }
+        } finally { Stop-Job $other; Remove-Job $other -Force }
+    }
+
+    It 'publishes successive valid bandwidth SVG checkpoints and a downloadable CSV when saving is enabled' {
         $a = Get-WebTestPort
         $b = Get-WebTestPort
         $other = Start-ThreadJob { param($manifest,$a,$b)
@@ -6438,7 +6460,8 @@ Describe 'Network Tools web dashboard' -Tag 'WebUI' {
             Invoke-BandwidthTest -LocalAddress 127.0.0.1 -Port $b -Peer "127.0.0.1:$a" -PacketRate 10 -NoPlot -NoDisplay -Duration 25
         } -ArgumentList $manifest,$a,$b
         try {
-            Send-WebToolRequest 'bandwidth/start' @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10; Duration=18 }
+            [void]$observed.Remove('bandwidth')
+            Send-WebToolRequest 'bandwidth/start' @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10; Duration=18; SaveRecordings=$true }
             $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 -and $_.OutBps -gt 0 }).Count }
             $live.rows.Count | Should -Be 0
             $live.live.Rows.Where({ $_.Kind -eq 'Peer' })[0].Status | Should -Be 'Up'
