@@ -12780,9 +12780,10 @@ function Invoke-BandwidthTest {
     .PARAMETER CsvInterval
     Enables CSV recording at the specified bucket durations in seconds.
     .PARAMETER Csv
-    Writes CSV measurements. Defaults to five-second buckets.
+    Writes CSV measurements in one-second buckets by default.
     .PARAMETER CsvFile
     Filename for a single CSV interval. Appends to an existing compatible recording.
+    Defaults to one-second buckets when CsvInterval is omitted.
     .PARAMETER OutputPath
     Directory for recordings. Defaults to the current directory.
     .PARAMETER OutputPrefix
@@ -12959,7 +12960,7 @@ function Invoke-BandwidthTest {
         throw '-PlotFile requires an SVG filename and a single plot interval with plotting enabled.'
     }
     $plotIntervals = if ($NoPlot) { @() } else { @($PlotInterval | Sort-Object -Unique) }
-    $csvIntervals = if ($PSBoundParameters.ContainsKey('CsvInterval')) { @($CsvInterval | Sort-Object -Unique) } elseif ($Csv -or $CsvFile) { @(5.0) } else { @() }
+    $csvIntervals = if ($PSBoundParameters.ContainsKey('CsvInterval')) { @($CsvInterval | Sort-Object -Unique) } elseif ($Csv -or $CsvFile) { @(1.0) } else { @() }
     if ($CsvFile -and ($csvIntervals.Count -ne 1 -or [IO.Path]::GetExtension($CsvFile) -ne '.csv')) {
         throw '-CsvFile requires a CSV filename and a single CSV interval.'
     }

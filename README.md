@@ -241,12 +241,12 @@ In the SVG, solid blue and orange lines show inbound and outbound traffic. The s
 
 Each run starts a new SVG in the current directory. Its filename includes the UTC start time and sample interval, for example `bwtest-20261130T184512.037Z-1s.svg`. Use `-PlotFile name.svg` to continue a recording at its saved interval. A new named plot defaults to one-second samples. Relative plot filenames are resolved under `-OutputPath`.
 
-Add `-Csv` to start a fresh CSV with five-second samples, or use `-CsvInterval 1` for one-second rows. CSVs and SVGs from the same run share the timestamp. Use `-CsvFile name.csv` to append to a specific file under `-OutputPath`. Set `-CsvInterval` when appending if you want an interval other than five seconds. Each row's `IntervalSeconds` gives the elapsed time used to calculate its throughput.
+Add `-Csv` to start a fresh CSV with one-second samples. CSVs and SVGs from the same run share the timestamp. Use `-CsvFile name.csv` to append to a specific file under `-OutputPath`. Use `-CsvInterval 5` to record five-second samples, including when appending to an existing five-second CSV. Each row's `IntervalSeconds` gives the elapsed time used to calculate its throughput.
 
 For long runs, a larger `-PlotInterval` reduces the number of samples kept in memory. Use `-NoPlot -Csv` to record samples without retaining plot history.
 
 ```powershell
-Invoke-BWTest -Peer 192.0.2.20 -Goodput -CsvInterval 1 -OutputPath ./results -OutputPrefix vpn
+Invoke-BWTest -Peer 192.0.2.20 -Goodput -Csv -OutputPath ./results -OutputPrefix vpn
 ```
 
 ## Tests
