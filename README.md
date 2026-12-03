@@ -15,6 +15,10 @@ It currently includes eight commands:
 - Invoke-BandwidthMonitor (alias Invoke-BwMon): a live, htop-style SNMP bandwidth and error-counter monitor for every interface on a device.
 - Invoke-BandwidthTest (alias Invoke-BWTest): measures sustainable throughput between peers in both directions, along with packet loss, round-trip time, and jitter.
 
+## Credits
+
+Thank you to [Ryan Gubele](https://github.com/ryangubele) for writing the network bandwidth test, `Invoke-BandwidthTest`.
+
 ## Requirements
 
 - PowerShell 7+
