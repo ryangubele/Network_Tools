@@ -5514,6 +5514,28 @@ Describe 'Bandwidth test display' {
         }
     }
 
+    It 'shows TCP waiting and retry details despite a nonzero wire rate' {
+        InModuleScope Network-Tools {
+            $peer = @{ Up = $true; ExpectTcpIn = $true; ExpectTcpOut = $true; Sinks = @() }
+            $view = New-BandwidthTestView -Name 'remote-peer-with-a-long-name' -Peer $peer
+            Add-BandwidthTestViewSample $view (New-BandwidthTestSample -Dt 1 -InBytes 625 -OutBytes 625)
+            $state = @{ BarStyle = 'Ascii' }
+            $row = Format-BandwidthTestRow $state $view 32 28 10 @{} ' ' -NoColor
+            $row | Should -Match 'TCP in/out waiting'
+            $row.Length | Should -BeLessThan 32
+
+            $peer.Sinks = @(@{ Sink = @{ Alive = $true } })
+            $peer.PumpError = 'Connection refused'
+            $row = Format-BandwidthTestRow $state $view 120 28 10 @{} ' ' -NoColor
+            $row | Should -Match 'TCP out retrying\. Connection refused'
+            $row | Should -Match (Format-SnmpBitRateShort 5000)
+
+            $peer.TcpOutUp = $true
+            $row = Format-BandwidthTestRow $state $view 120 28 10 @{} ' ' -NoColor
+            $row | Should -Not -Match 'waiting|retrying|Connection refused'
+        }
+    }
+
     It 'divides the meter by directional rate and leaves idle meters empty' {
         InModuleScope Network-Tools {
             foreach ($case in @(
@@ -5611,7 +5633,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
         }
 
         function Start-TestInstance ([hashtable]$Parameters, [switch]$DropUdp, [int]$FlowBitsPerSecond, [switch]$TrackStreams,
-            [hashtable]$ResolvedAddresses, [switch]$InboundControlOnly) {
+            [hashtable]$ResolvedAddresses, [switch]$InboundControlOnly, [double]$RejectTcpDataSeconds) {
             if (-not ($Parameters.PacketRate -or $Parameters.Bandwidth -or $Parameters.Direction -eq 'Receive')) {
                 $maximum = if ($Parameters.Streams) { $Parameters.Streams } else { $Parameters.MaxStreams }
                 if ($FlowBitsPerSecond -lt 1 -or $FlowBitsPerSecond -gt 1200000 -or $maximum -lt 1 -or $maximum -gt 8) {
@@ -5623,9 +5645,21 @@ Describe 'Invoke-BandwidthTest on loopback' {
             $latest = [hashtable]::Synchronized(@{})
             [void]$shell.AddScript({
                     param ($ModulePath, $Parameters, $DropUdp, $FlowBitsPerSecond, $Metrics, $TrackStreams, $Latest,
-                        $ResolvedAddresses, $InboundControlOnly)
+                        $ResolvedAddresses, $InboundControlOnly, $RejectTcpDataSeconds)
                     $ErrorActionPreference = 'Stop'
                     $module = Import-Module $ModulePath -Force -PassThru
+                    if ($RejectTcpDataSeconds) {
+                        & $module {
+                            param ($Seconds)
+                            $script:RejectTcpDataUntil = $Seconds
+                            $script:OriginalTestDataHello = ${function:Test-BandwidthTestDataHello}
+                            function script:Test-BandwidthTestDataHello {
+                                param ($State, $Peer, $Message)
+                                if ($State.Clock.Elapsed.TotalSeconds -lt $script:RejectTcpDataUntil) { return $false }
+                                & $script:OriginalTestDataHello @PSBoundParameters
+                            }
+                        } $RejectTcpDataSeconds
+                    }
                     if ($ResolvedAddresses) {
                         & $module {
                             param ($Addresses, $InboundOnly)
@@ -5706,7 +5740,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
                     Invoke-BandwidthTest @Parameters -NoDisplay
                 }).AddArgument($modulePath).AddArgument($Parameters).AddArgument([bool]$DropUdp).
                     AddArgument($FlowBitsPerSecond).AddArgument($metrics).AddArgument([bool]$TrackStreams).AddArgument($latest).
-                    AddArgument($ResolvedAddresses).AddArgument([bool]$InboundControlOnly)
+                    AddArgument($ResolvedAddresses).AddArgument([bool]$InboundControlOnly).AddArgument($RejectTcpDataSeconds)
             $inputBuffer = [Management.Automation.PSDataCollection[psobject]]::new()
             $inputBuffer.Complete()
             $output = [Management.Automation.PSDataCollection[psobject]]::new()
@@ -5727,7 +5761,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
                 if (!$AllowErrors -and $Instance.Errors.Count) {
                     throw $Instance.Shell.Streams.Error[0]
                 }
-                $Instance.Warnings = @($Instance.Shell.Streams.Warning.Message)
+                $Instance.Warnings = @($Instance.Shell.Streams.Warning | ForEach-Object Message)
                 return , @($Instance.Output)
             } finally {
                 [void]$loopbackFixtures.Remove($Instance)
@@ -6076,6 +6110,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
         }
         $null = Wait-TestInstance $a
         $null = Wait-TestInstance $b
+        @($a.Warnings + $b.Warnings) | Should -BeNullOrEmpty
         $path = Join-Path $TestDrive 'mixed-goodput-1s.svg'
         $svg = Get-Content -LiteralPath $path -Raw
         $svg | Should -Match 'data-panel="Goodput"'
@@ -6182,6 +6217,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
         $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB } + $common)
         $sender = (Wait-TestInstance $a)[0]
         $receiver = (Wait-TestInstance $b)[0]
+        @($a.Warnings + $b.Warnings) | Should -BeNullOrEmpty
         $sender.InAvgBps | Should -BeGreaterThan 0
         $sender.InPackets | Should -Be 0
         $sender.OutAvgBps | Should -BeGreaterThan 1e6
@@ -6189,6 +6225,31 @@ Describe 'Invoke-BandwidthTest on loopback' {
         $receiver.InAvgBps | Should -BeGreaterThan 1e6
         $receiver.OutAvgBps | Should -BeGreaterThan 0
         $receiver.OutAvgBps | Should -BeLessThan $receiver.InAvgBps
+    }
+
+    It 'reports only TCP directions that never came up when data hellos are <Case>' -ForEach @(
+        @{ Case = 'rejected throughout'; RejectFor = 30; Recovers = $false }
+        @{ Case = 'accepted after retries'; RejectFor = 2; Recovers = $true }
+    ) {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $common = @{ Bandwidth = '500k'; Streams = 1; ProbeRate = 10; Duration = 5; NoPlot = $true }
+        $a = Start-TestInstance (@{ Peer = "127.0.0.1:$portB"; Port = $portA } + $common)
+        $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB } + $common) -RejectTcpDataSeconds $RejectFor
+        $dialer = (Wait-TestInstance $a)[0]
+        $receiver = (Wait-TestInstance $b)[0]
+        $dialer.InAvgBps | Should -BeGreaterThan 2e5
+        $dialer.OutAvgBps | Should -BeGreaterThan 0
+        if ($Recovers) {
+            $receiver.InAvgBps | Should -BeGreaterThan 5e4
+            @($a.Warnings + $b.Warnings) | Should -BeNullOrEmpty
+        } else {
+            $receiver.InAvgBps | Should -BeLessThan 5e4
+            $a.Warnings.Count | Should -Be 1
+            $a.Warnings[0] | Should -Match '^127\.0\.0\.1:\d+ TCP out data never came up\. \S'
+            $b.Warnings.Count | Should -Be 1
+            $b.Warnings[0] | Should -Match '^127\.0\.0\.1:\d+ TCP in data never came up$'
+        }
     }
 
     It 'measures UDP throughput and loss both ways at a fixed packet rate' {
@@ -6421,6 +6482,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
         $b = Start-TestInstance ($common + @{ NoPlot = $true })
         $resultA = Wait-TestInstance $a
         $resultB = Wait-TestInstance $b
+        @($a.Warnings + $b.Warnings) | Should -BeNullOrEmpty
         foreach ($result in $resultA, $resultB) {
             $sender = @($result | Where-Object Peer -ne 'Total')
             $sender.Count | Should -Be 1 -Because 'each instance should receive multicast traffic from the other sender'
