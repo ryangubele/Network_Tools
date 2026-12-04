@@ -4,7 +4,7 @@ This is a small PowerShell module for everyday network checks and lab tasks.
 
 It is built to run cross platform on Windows and Linux with PowerShell 7.
 
-It currently includes nine commands:
+The module includes these commands.
 
 - Send-Stimulus: sends UDP broadcast traffic from a chosen local interface and source port.
 - Test-TcpPort: tests TCP connectivity to one or more ports with timeout and latency details.
@@ -14,7 +14,8 @@ It currently includes nine commands:
 - Get-SnmpInterface: reads interface inventory plus traffic, error, and discard counters over SNMP v1/v2c/v3, optionally sampling rates.
 - Invoke-BandwidthMonitor (alias Invoke-BwMon): a live, htop-style SNMP bandwidth and error-counter monitor for every interface on a device.
 - Invoke-BandwidthTest (alias Invoke-BWTest): measures sustainable throughput between peers in both directions, along with packet loss, round-trip time, and jitter.
-- Start-NetworkToolsWebUI: provides a browser alternative to the terminal for the eight network tools.
+- [Invoke-DnsQuery](docs/tools/invoke-dnsquery.md) compares answers across DNS resolvers and traces delegations from the root servers.
+- Start-NetworkToolsWebUI opens the local web UI.
 
 ## Credits
 
@@ -48,11 +49,11 @@ On the bandwidth monitor page, use **+** to open another monitor and **×** to c
 
 The bandwidth test shows each peer’s inbound and outbound rates on a shared meter. The center mark indicates an even split. Loss, RTT, jitter, and stream counts update once per second. The live SVG refreshes every three seconds.
 
-Download the SVG and CSV from the results after the test finishes or you click **Stop**. These downloads are available until you start another bandwidth test or close the dashboard server.
+Download the SVG and CSV from the results after the test finishes or you click **Stop**. These downloads are available until you start another bandwidth test or close the web UI server.
 
-To also keep copies on disk, check **Save SVG and CSV to disk** under **More options** before starting the test. The dashboard saves both files in a new folder under the current directory. Use `-OutputPath` to choose another directory.
+To also keep copies on disk, check **Save SVG and CSV to disk** under **More options** before starting the test. The web UI saves both files in a new folder under the current directory. Use `-OutputPath` to choose another directory.
 
-Use `-NoBrowser` to print the URL without opening a browser. The server binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the web UI's origin can control the same runs.
+Use `-Port` to choose a port or `-NoBrowser` to print the URL without opening a browser. The server binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the web UI's origin can control the same runs.
 
 ## Examples
 

@@ -6910,6 +6910,309 @@ Describe 'Bandwidth matrix profiles' {
     }
 }
 
+Describe 'DNS client' -Tag 'Dns' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'DnsTestServer.ps1')
+        $dns = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 0, $true)
+        $dnsEndpoint = $dns.Endpoint.ToString()
+    }
+    AfterAll { if ($dns) { $dns.Dispose() } }
+
+    It 'decodes <Type> records from the loopback server' -ForEach @(
+        @{ Type='A'; Expected='192.0.2.7' }
+        @{ Type='AAAA'; Expected='2001:db8::7' }
+        @{ Type='CNAME'; Expected='target.example.test.' }
+        @{ Type='DNAME'; Expected='target.example.test.' }
+        @{ Type='MX'; Expected='10 mx.example.test.' }
+        @{ Type='NS'; Expected='ns.example.test.' }
+        @{ Type='TXT'; Expected='"v=sp" "f1 mx -all"' }
+        @{ Type='PTR'; Expected='ptr.example.test.' }
+        @{ Type='SOA'; Expected='ns.example.test. hostmaster.example.test. 23 3600 600 86400 19' }
+        @{ Type='SRV'; Expected='10 20 5060 sip.example.test.' }
+        @{ Type='CAA'; Expected='0 issue "ca.example.test"' }
+        @{ Type='NAPTR'; Expected='10 20 "S" "SIP+D2U" "" _sip._udp.example.test.' }
+        @{ Type='DS'; Expected='321 13 2 ABCD' }
+        @{ Type='CDS'; Expected='321 13 2 ABCD' }
+        @{ Type='DNSKEY'; Expected='257 3 13 AQID' }
+        @{ Type='CDNSKEY'; Expected='257 3 13 AQID' }
+        @{ Type='NSEC'; Expected='next.example.test. A NS' }
+        @{ Type='NSEC3'; Expected='\# 10 010000000001AF000140' }
+        @{ Type='NSEC3PARAM'; Expected='\# 5 0100000000' }
+        @{ Type='SSHFP'; Expected='1 2 ABCD' }
+        @{ Type='TLSA'; Expected='3 1 1 ABCD' }
+        @{ Type='HTTPS'; Expected='1 . alpn="h2" port=443' }
+        @{ Type='SVCB'; Expected='1 . alpn="h2" port=443' }
+        @{ Type='URI'; Expected='10 1 "https://example.test/"' }
+        @{ Type='ANY'; Expected='192.0.2.7' }
+        @{ Type='TYPE65280'; Expected='\# 3 010203' }
+    ) {
+        $snapshot = Invoke-DnsQuery EXAMPLE.test $Type -Server $dnsEndpoint -AsObject
+        $question = $snapshot.Queries[0]
+        $question.Name | Should -BeExactly 'example.test.'
+        $question.Type | Should -BeExactly $Type
+        $reply = $question.Responses[0]
+        $reply.Status | Should -Be 'NOERROR' -Because ($reply.Error ?? 'the test server answered')
+        $reply.Answer[0].Data | Should -BeExactly $Expected
+        $reply.Answer[0].Ttl | Should -Be 60
+        if ($Type -eq 'MX') {
+            $reply.Answer[0].Preference | Should -Be 10
+            $reply.Answer[0].Exchange | Should -Be 'mx.example.test.'
+        }
+    }
+
+    It 'requests the common bundle and shows validation alongside TXT and DMARC' {
+        $bundle = Invoke-DnsQuery example.test -Server $dnsEndpoint -AsObject
+        ($bundle.Queries.Request -join ',') | Should -Be 'A,AAAA,MX,NS,TXT,DMARC'
+        $bundle.Queries[4].Responses[0].Answer.Count | Should -Be 2
+        $bundle.Queries[4].Responses[0].Answer[0].TxtKind | Should -Be 'SPF'
+        $bundle.Queries[4].Responses[0].Checks[0] | Should -Match 'No issues found.*SPF'
+        $bundle.Queries[5].Name | Should -Be '_dmarc.example.test.'
+        $bundle.Queries[5].Responses[0].Answer[0].TxtKind | Should -Be 'DMARC'
+        $bundle.Queries[5].Responses[0].Checks[0] | Should -Match 'No issues found.*DMARC'
+        (Invoke-DnsQuery example.test MX -Server $dnsEndpoint) | Should -Match '10 mx.example.test\.'
+    }
+
+    It 'labels known verification tokens, marks heuristics, and keeps unrecognized TXT' {
+        $answer = (Invoke-DnsQuery classified.example.test TXT -Server $dnsEndpoint -AsObject).Queries[0].Responses[0].Answer
+        ($answer.Where({ $_.TxtKind -eq 'Domain verification' }).TxtLabel -join ',') |
+            Should -Be 'Google,Microsoft 365,Apple,Adobe,Meta,Docusign,Sophos,Arcules,Cisco Webex,OneTrust,OneTrust,GlobalSign,GlobalSign S/MIME,HubSpot,Zoom,Zoom'
+        ($answer.Where({ $_.TxtKind -eq 'Possible verification' }).Text -join ',') |
+            Should -Be 'acme-example-domain-verification=fixture,work-accounts-domain-verification=fixture'
+        $answer.Where({ $_.TxtKind -eq 'Other TXT' }).Count | Should -Be 3
+        $answer.Where({ $_.Text -eq 'v=spf10 -all' }).TxtKind | Should -Be 'Other TXT'
+    }
+
+    It 'recognizes <Kind> TXT at <Owner>' -ForEach @(
+        @{ Owner='s1._domainkey.example.test'; Kind='DKIM'; Label=$null }
+        @{ Owner='_mta-sts.example.test'; Kind='MTA-STS'; Label=$null }
+        @{ Owner='_smtp._tls.example.test'; Kind='SMTP TLS reporting'; Label=$null }
+        @{ Owner='default._bimi.example.test'; Kind='BIMI'; Label=$null }
+        @{ Owner='sending.test._report._dmarc.example.test'; Kind='DMARC reporting authorization'; Label=$null }
+        @{ Owner='_acme-challenge.example.test'; Kind='Domain verification'; Label='ACME DNS-01' }
+        @{ Owner='_github-pages-challenge-user.example.test'; Kind='Domain verification'; Label='GitHub Pages' }
+        @{ Owner='_amazonses.example.test'; Kind='Domain verification'; Label='Amazon SES' }
+    ) {
+        $record = (Invoke-DnsQuery $Owner TXT -Server $dnsEndpoint -AsObject).Queries[0].Responses[0].Answer[0]
+        $record.TxtKind | Should -Be $Kind
+        $record.TxtLabel | Should -Be $Label
+    }
+
+    It 'translates <Shortcut> into <WireType> at <Owner>' -ForEach @(
+        @{ Shortcut='SPF'; Choices=@{}; WireType='TXT'; Owner='example.test.' }
+        @{ Shortcut='DMARC'; Choices=@{}; WireType='TXT'; Owner='_dmarc.example.test.' }
+        @{ Shortcut='DKIM'; Choices=@{Selector='s1'}; WireType='TXT'; Owner='s1._domainkey.example.test.' }
+        @{ Shortcut='DKIM'; Choices=@{Selector='rsa'}; WireType='TXT'; Owner='rsa._domainkey.example.test.' }
+        @{ Shortcut='SRV'; Choices=@{Service='_sip'; Protocol='_udp'}; WireType='SRV'; Owner='_sip._udp.example.test.' }
+        @{ Shortcut='SRV'; Choices=@{Service='sip'}; WireType='SRV'; Owner='_sip._tcp.example.test.' }
+    ) {
+        $snapshot = Invoke-DnsQuery example.test $Shortcut @Choices -Server $dnsEndpoint -AsObject
+        $q = $snapshot.Queries[0]
+        $q.Name | Should -Be $Owner
+        $q.Type | Should -Be $WireType
+        $q.Explanation | Should -Not -BeNullOrEmpty
+        $q.Responses[0].Answer.Count | Should -Be 1
+        if ($Shortcut -ne 'SRV') { $q.Responses[0].Checks[0] | Should -Match "No issues found.*$Shortcut" }
+    }
+
+    It 'reports SPF mechanism and prefix errors, DKIM revocation, and invalid DMARC tags' {
+        $spf = (Invoke-DnsQuery invalid.example.test SPF -Server $dnsEndpoint -AsObject).Queries[0].Responses[0]
+        $spf.Checks -join ' ' | Should -Match 'Found 2 SPF records.*Invalid SPF address or prefix.*authorizes every sender.*unknown SPF mechanism'
+        $dkim = (Invoke-DnsQuery invalid.example.test -Selector s1 -Server $dnsEndpoint -AsObject).Queries[0].Responses[0]
+        $dkim.Checks -join ' ' | Should -Match 'revokes this DKIM key'
+        $dmarc = (Invoke-DnsQuery invalid.example.test DMARC -Server $dnsEndpoint -AsObject).Queries[0].Responses[0]
+        $dmarc.Checks -join ' ' | Should -Match 'must begin with v=DMARC1.*p must be none.*aspf must be r'
+        { Invoke-DnsQuery example.test DKIM -Server $dnsEndpoint } | Should -Throw '*DKIM selector*'
+    }
+
+    It 'follows SPF includes and redirects, shares repeated queries, and refreshes at the first dependency expiry' {
+        $before = $dns.Requests.Where({ $_.Name -eq 'spf-hop.example.test.' }).Count
+        $result = Invoke-DnsQuery spf-root.example.test SPF -Server $dnsEndpoint -AsObject
+        $reply = $result.Queries[0].Responses[0]
+        $refs = $reply.SpfReferences
+        $reply.Status | Should -Be 'NOERROR'
+        $refs.Where({ $_.Target -eq 'spf-hop.example.test.' }).Count | Should -Be 2
+        $dns.Requests.Where({ $_.Name -eq 'spf-hop.example.test.' }).Count | Should -Be ($before + 1)
+        $leaf = $refs.Where({ $_.Target -eq 'spf-leaf.example.test.' })[0]
+        $leaf.Depth | Should -Be 1
+        $leaf.Policies[0] | Should -BeExactly 'v=spf1 ip4:192.0.2.7 -all'
+        $leaf.Ttl | Should -Be 4
+        $result.RefreshAt | Should -Be $leaf.ExpiresAt
+        $refs.Where({ $_.Target -eq 'missing.example.test.' }).Status | Should -Be 'NXDOMAIN'
+        $refs.Where({ $_.Term -like 'include:%*' }).Status | Should -Be 'Macro'
+        $refs.Where({ $_.Target -eq 'spf-root.example.test.' }).Status | Should -Be 'Cycle'
+        $refs.Where({ $_.Term -like 'redirect=*' }).Policies | Should -Be 'v=spf1 ip6:2001:db8::7 -all'
+        (Invoke-DnsQuery spf-root.example.test SPF -Server $dnsEndpoint) | Should -Match 'SPF references[\s\S]*v=spf1 ip4:192\.0\.2\.7 -all'
+    }
+
+    It 'compares the referenced policies for both common and explicit TXT lookups' {
+        $variant = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 2, 0, 0, $false)
+        try {
+            $sources = @($dnsEndpoint, $variant.Endpoint.ToString())
+            $bundle = Invoke-DnsQuery spf-root.example.test -Server $sources -AsObject
+            $explicit = Invoke-DnsQuery spf-root.example.test TXT -Server $sources -AsObject
+            foreach ($q in $bundle.Queries[4], $explicit.Queries[0]) {
+                $q.Comparison | Should -Be 'Different'
+                $q.Responses[0].Answer[0].Data | Should -BeExactly $q.Responses[1].Answer[0].Data
+                $q.Responses[1].SpfReferences.Where({ $_.Target -eq 'spf-leaf.example.test.' }).Policies |
+                    Should -Be 'v=spf1 ip4:192.0.2.99 -all'
+            }
+        } finally { $variant.Dispose() }
+    }
+
+    It 'caps SPF lookups and skips references overridden by all' {
+        $limited = (Invoke-DnsQuery spf-limit.example.test SPF -Server $dnsEndpoint -AsObject).Queries[0].Responses[0]
+        $limited.SpfReferences.Where({ $_.Status -eq 'SPF found' }).Count | Should -Be 10
+        $limited.SpfReferences.Where({ $_.Status -eq 'Lookup limit' }).Count | Should -Be 2
+        $dns.Requests.Where({ $_.Name -like 'spfnode*.example.test.' }).Count | Should -Be 10
+        $ignored = (Invoke-DnsQuery spf-ignored.example.test SPF -Server $dnsEndpoint -AsObject).Queries[0].Responses[0]
+        $ignored.SpfReferences.Count | Should -Be 2
+        $ignored.SpfReferences.Status | Should -Not -Contain 'SPF found'
+        $dns.Requests.Where({ $_.Name -eq 'unqueried.example.test.' }).Count | Should -Be 0
+    }
+
+    It 'builds IPv4 and IPv6 reverse names and accepts a full SRV owner' {
+        (Invoke-DnsQuery 192.0.2.7 -Reverse -Server $dnsEndpoint -AsObject).Queries[0].Name | Should -Be '7.2.0.192.in-addr.arpa.'
+        (Invoke-DnsQuery 2001:db8::7 PTR -Server $dnsEndpoint -AsObject).Queries[0].Name | Should -Be '7.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.'
+        (Invoke-DnsQuery _sip._tcp.example.test SRV -Server $dnsEndpoint -AsObject).Queries[0].Name | Should -Be '_sip._tcp.example.test.'
+        (Invoke-DnsQuery bücher.example.test A -Server $dnsEndpoint -AsObject).Queries[0].Name | Should -Be 'xn--bcher-kva.example.test.'
+    }
+
+    It 'compares unordered answer sets independently of TTL and marks differing records' {
+        $same = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 1, 0, 0, $false)
+        $different = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 2, 0, 0, $false)
+        $servfail = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 3, 0, 0, $false)
+        try {
+            $names = @($dnsEndpoint, $same.Endpoint.ToString())
+            (Invoke-DnsQuery example.test A -Server $names -AsObject).Queries[0].Comparison | Should -Be 'Match'
+            $q = (Invoke-DnsQuery example.test A -Server ($names + $different.Endpoint.ToString()) -AsObject).Queries[0]
+            $q.Comparison | Should -Be 'Different'
+            $q.Responses[2].Answer.Where({$_.Different}).Data | Should -Be '192.0.2.99'
+            $q.Responses[0].Answer.Where({$_.Different}).Data | Should -Be '192.0.2.7'
+            $q = (Invoke-DnsQuery empty.example.test A -Server @($dnsEndpoint, $servfail.Endpoint.ToString()) -AsObject).Queries[0]
+            $q.Comparison | Should -Be 'Different'
+            $q.Responses[1].Status | Should -Be 'SERVFAIL'
+        } finally { $same.Dispose(); $different.Dispose(); $servfail.Dispose() }
+    }
+
+    It 'uses the SOA minimum for NXDOMAIN and NODATA refresh and keeps timed-out sources visible' {
+        foreach ($test in @{ 'missing.example.test'='NXDOMAIN'; 'empty.example.test'='NODATA' }.GetEnumerator()) {
+            $snap = Invoke-DnsQuery $test.Key A -Server $dnsEndpoint -AsObject
+            $r = $snap.Queries[0].Responses[0]
+            $r.Status | Should -Be $test.Value
+            $r.Ttl | Should -Be 19
+            $r.Authority[0].Ttl | Should -Be 40
+            $snap.RefreshAt | Should -Be $r.ExpiresAt
+        }
+        $silent = Invoke-DnsQuery silent.example.test A -Server $dnsEndpoint -TimeoutMs 200 -AsObject
+        $r = $silent.Queries[0]
+        $r.Responses[0].Status | Should -Be 'TIMEOUT'
+        $r.Comparison | Should -Be 'Unavailable'
+        $r.Missing | Should -Be 1
+        $silent.RefreshAt | Should -Be $silent.Time.AddSeconds(30)
+        $zero = Invoke-DnsQuery zero.example.test A -Server $dnsEndpoint -AsObject
+        $r = $zero.Queries[0].Responses[0]
+        $r.Ttl | Should -Be 0
+        ($zero.RefreshAt - $r.ReceivedAt).TotalSeconds | Should -Be 1
+    }
+
+    It 'matches the transaction and question, retries truncation over TCP, and supports forced TCP' {
+        $reply = (Invoke-DnsQuery mismatch.example.test A -Server $dnsEndpoint -AsObject).Queries[0].Responses[0]
+        $reply.Status | Should -Be 'NOERROR'
+        $reply = (Invoke-DnsQuery truncated.example.test A -Server $dnsEndpoint -AsObject).Queries[0].Responses[0]
+        $reply.Transport | Should -Be 'TCP'
+        ($dns.Requests.Where({$_.Name -eq 'truncated.example.test.'}).Transport -join ',') | Should -Be 'UDP,TCP'
+        (Invoke-DnsQuery example.test AAAA -Tcp -Server $dnsEndpoint -AsObject).Queries[0].Responses[0].Transport | Should -Be 'TCP'
+    }
+
+    It 'requests DNSSEC and presents the resolver AD bit and returned signatures' {
+        $r = (Invoke-DnsQuery example.test A -Dnssec -Server $dnsEndpoint -AsObject).Queries[0].Responses[0]
+        $r.AuthenticatedData | Should -BeTrue
+        $r.Flags | Should -Match '\bad\b'
+        $r.Answer.Where({$_.Type -eq 'RRSIG'}).Data | Should -Match '^A 13 2 60 .*321 example.test\. AQID$'
+        $direct = (Invoke-DnsQuery example.test RRSIG -Server $dnsEndpoint -AsObject).Queries[0].Responses[0]
+        $direct.Answer[0].Type | Should -Be 'RRSIG'
+        $dns.Requests.Where({$_.Type -eq 1})[-1].Dnssec | Should -BeTrue
+    }
+
+    It 'posts a wire-format DoH query over TLS and subtracts HTTP Age from TTL' {
+        $http = $dns.CreateDohClient()
+        try {
+            $module = Get-Module Network-Tools
+            $client = & $module { Initialize-DnsClient }
+            $r = $client::QueryDoh($http, 'Fixture DoH', $dns.DohUri, 'example.test.', 1, $true, 4000, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+            $r.Status | Should -Be 'NOERROR' -Because ($dns.TlsError ?? $r.Error ?? 'the TLS server answered')
+            $r.Transport | Should -Be 'DoH'
+            $r.Ttl | Should -Be 53
+            $r.Answer[0].Data | Should -Be '192.0.2.7'
+            $dns.Requests[-1].Dnssec | Should -BeTrue
+            $dns.Requests[-1].Transport | Should -Be 'DoH'
+        } finally { $http.Dispose() }
+    }
+
+    It 'traces referrals, aliases, and out-of-zone nameserver addresses without recursion desired' {
+        $root = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 1, $false)
+        try {
+            $tld = [NetworkTools.Tests.DnsServer]::new('127.0.0.2', $root.Endpoint.Port, 0, 0, 2, $false)
+            $leaf = [NetworkTools.Tests.DnsServer]::new('127.0.0.3', $root.Endpoint.Port, 0, 0, 3, $false)
+            $client = & (Get-Module Network-Tools) { Initialize-DnsClient }
+            $reply = $client::Trace('glueless.example.test.', 1, $false, $true, 4500, @($root.Endpoint), [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+            $reply.Status | Should -Be 'NOERROR' -Because ($reply.Error ?? 'the test authority answered')
+            $reply.Trace.Name | Should -Contain 'ns.other.net.'
+            $reply.Trace.Server | Should -Not -Contain "127.0.0.9:$($root.Endpoint.Port)"
+            $reply.Answer[0].Data | Should -Be '192.0.2.7'
+            $sibling = $client::Trace('sibling.example.test.', 1, $false, $false, 4500, @($root.Endpoint), [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+            $sibling.Trace.Count | Should -Be 3
+            $sibling.Answer[0].Data | Should -Be '192.0.2.7'
+            $alias = $client::Trace('alias.example.test.', 1, $false, $false, 4500, @($root.Endpoint), [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+            $alias.Answer.Type | Should -Contain 'CNAME'
+            $alias.Answer.Type | Should -Contain 'A'
+            $alias.Ttl | Should -BeLessOrEqual 17
+            $root.Requests.Rd | Should -Not -Contain $true
+            $root.Requests.Dnssec | Should -Contain $true
+        } finally {
+            $root.Dispose()
+            if ($tld) { $tld.Dispose() }
+            if ($leaf) { $leaf.Dispose() }
+        }
+    }
+
+    It 'chooses the three public sources alongside a single configured server' {
+        InModuleScope Network-Tools {
+            Mock Get-DnsLocalEndpoints { [Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 53) }
+            @(Get-DnsSources).Name -join ',' | Should -Be 'Local,Cloudflare,Google,Quad9'
+            @(Get-DnsSources -LocalOnly).Count | Should -Be 1
+        }
+    }
+
+    It 'queries every configured local DNS server as an independent source' {
+        InModuleScope Network-Tools {
+            $first = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 1, 0, $false)
+            $second = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 2, 0, 0, $false)
+            try {
+                $script:fixtureLocalDnsEndpoints = @($first.Endpoint, $second.Endpoint)
+                Mock Get-DnsLocalEndpoints { $script:fixtureLocalDnsEndpoints }
+                @(Get-DnsSources).Name -join ',' | Should -Be "Local ($($first.Endpoint)),Local ($($second.Endpoint)),Cloudflare,Google,Quad9"
+                $result = Invoke-DnsQuery example.test A -LocalOnly -AsObject
+                $query = $result.Queries[0]
+                $query.Comparison | Should -Be 'Different'
+                $query.Responses.Server -join ',' | Should -Be "$($first.Endpoint),$($second.Endpoint)"
+                $query.Responses[0].Answer[0].Data | Should -Be '192.0.2.7'
+                $query.Responses[1].Answer[0].Data | Should -Be '192.0.2.99'
+                $result.RefreshAt | Should -Be $query.Responses[0].ExpiresAt
+
+                $custom = Invoke-DnsQuery example.test A -Server @('local', $first.Endpoint.ToString()) -AsObject
+                $custom.Queries[0].Responses.Count | Should -Be 2
+                $first.Requests.Count | Should -Be 2
+                $second.Requests.Count | Should -Be 2
+            } finally {
+                Remove-Variable fixtureLocalDnsEndpoints -Scope Script -ErrorAction SilentlyContinue
+                $first.Dispose()
+                $second.Dispose()
+            }
+        }
+    }
+}
+
 Describe 'Network Tools web UI' -Tag 'WebUI' {
     BeforeAll {
         function Get-WebTestPort {
@@ -6920,8 +7223,8 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         function Send-WebToolRequest($path,$values) {
             Invoke-RestMethod "$base/tools/$path" -Method Post -ContentType application/json -Headers @{'X-Network-Tools'='1'} -Body (ConvertTo-Json -InputObject $values)
         }
-        function Wait-WebTool($id,$condition) {
-            $deadline = [datetime]::UtcNow.AddSeconds(25)
+        function Wait-WebTool($id,$condition,$timeoutSeconds = 25) {
+            $deadline = [datetime]::UtcNow.AddSeconds($timeoutSeconds)
             while ([datetime]::UtcNow -lt $deadline) {
                 if ($observed.ContainsKey($id) -and (& $condition $observed[$id])) { return $observed[$id] }
                 $line = $reader.ReadLineAsync()
@@ -6984,7 +7287,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $fallbackBase = [uri]$startup.Groups[1].Value
             ($fallbackBase.Port -in 8080..8090) | Should -BeFalse
             $fallbackCatalog = Invoke-RestMethod ([uri]::new($fallbackBase, 'tools.json')) -TimeoutSec 5
-            $fallbackCatalog.tools.Count | Should -Be 8
+            $fallbackCatalog.tools.Count | Should -Be 9
             $request = Invoke-WebRequest ([uri]::new($fallbackBase, 'tools/cidr/start')) -Method Post -ContentType application/json `
                 -Headers @{'X-Network-Tools'='1'; Origin=$fallbackBase.GetLeftPart([UriPartial]::Authority)} -Body '{"Cidr":"10.2.3.4/20"}' -TimeoutSec 5
             $request.StatusCode | Should -Be 202
@@ -7010,13 +7313,93 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         }
     }
 
-    It 'serves all eight tools and refuses cross-origin starts and unknown arguments' {
-        $catalog.tools.Count | Should -Be 8
+    It 'serves all nine tools and refuses cross-origin starts and unknown arguments' {
+        $catalog.tools.Count | Should -Be 9
         $catalog.tools.command | Should -Contain 'Invoke-BandwidthTest'
         $r = Invoke-WebRequest "$base/tools/cidr/start" -Method Post -ContentType application/json -Body '{"Cidr":"10.0.0.1/8"}' -Headers @{'X-Network-Tools'='1'; Origin='http://other.invalid'} -SkipHttpErrorCheck
         $r.StatusCode | Should -Be 403
         $r = Invoke-WebRequest "$base/tools/cidr/start" -Method Post -ContentType application/json -Body '{"Cidr":"10.0.0.1/8","OutputPath":"invalid"}' -Headers @{'X-Network-Tools'='1'} -SkipHttpErrorCheck
         $r.StatusCode | Should -Be 400
+    }
+
+    It 'refreshes every DNS source and question at the 30-second minimum without refreshing another tab' {
+        . (Join-Path $PSScriptRoot 'DnsTestServer.ps1')
+        $first = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 15, 0, $false)
+        $second = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 1, 0, 0, $false)
+        $withoutTtl = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 3, 0, 0, $false)
+        $slot = (Send-WebToolRequest 'dns/add' @{}).slot
+        try {
+            $slot | Should -Match '^d-[a-f0-9]{32}$'
+            $servers = @($first.Endpoint.ToString(), $second.Endpoint.ToString())
+            Send-WebToolRequest 'dns/start' @{ Name='example.test'; Server=$servers }
+            Send-WebToolRequest "dns/$slot/start" @{ Name='other.example.test'; Type='AAAA'; Server=($servers + $withoutTtl.Endpoint.ToString()) }
+            $initial = Wait-WebTool dns {param($r) $r.dns }
+            $initial.dns.Queries.Count | Should -Be 6
+            $initial.dns.Queries[0].Responses[0].Answer[0].Data | Should -Be '192.0.2.7'
+            $mx = $initial.dns.Queries[2].Responses[0]
+            $mx.Ttl | Should -Be 1
+            $mx.Answer[0].ExpiresAt | Should -Be $mx.ExpiresAt
+            $initial.dns.RefreshAt | Should -Be ([datetime]$initial.dns.Time).AddSeconds(30)
+            $initial.dns.RefreshAt | Should -BeGreaterThan $mx.ExpiresAt
+            $other = Wait-WebTool $slot {param($r) $r.dns }
+            $other.dns.Queries[0].Name | Should -Be 'other.example.test.'
+            $other.dns.Queries[0].Responses[2].Status | Should -Be 'SERVFAIL'
+            $other.dns.Queries[0].Responses[2].Ttl | Should -BeNullOrEmpty
+            $other.dns.RefreshAt | Should -Be $other.dns.Queries[0].Responses[0].ExpiresAt
+            ($other.dns.RefreshAt - $other.dns.Time).TotalSeconds | Should -BeGreaterThan 30
+            $next = Wait-WebTool dns {param($r) $r.dns -and $r.dns.Time -gt $initial.dns.Time } 45
+            $next.dns.Time | Should -BeGreaterOrEqual $initial.dns.RefreshAt
+            $next.status | Should -Be 'Running'
+            foreach ($fixture in $first,$second) {
+                foreach ($wireType in 1,28,15,2,16) {
+                    $fixture.Requests.Where({ $_.Type -eq $wireType -and $_.Name -eq 'example.test.' }).Count | Should -BeGreaterOrEqual 2
+                }
+                $fixture.Requests.Where({ $_.Name -eq '_dmarc.example.test.' }).Count | Should -BeGreaterOrEqual 2
+                $fixture.Requests.Where({ $_.Name -eq 'other.example.test.' }).Count | Should -Be 1
+            }
+            Send-WebToolRequest 'dns/stop' @{}
+            (Wait-WebTool dns {param($r) $r.status -eq 'Stopped'}).dns.Queries.Count | Should -Be 6
+            Send-WebToolRequest "dns/$slot/close" @{}
+            $gone = Invoke-WebRequest "$base/tools/dns/$slot/start" -Method Post -ContentType application/json -Headers @{'X-Network-Tools'='1'} -Body '{}' -SkipHttpErrorCheck
+            $gone.StatusCode | Should -Be 404
+        } finally { $first.Dispose(); $second.Dispose(); $withoutTtl.Dispose() }
+    }
+
+    It 'stops a DNS watch while its requests are waiting for a reply' {
+        . (Join-Path $PSScriptRoot 'DnsTestServer.ps1')
+        $fixture = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 0, $false)
+        $slot = (Send-WebToolRequest 'dns/add' @{}).slot
+        try {
+            Send-WebToolRequest "dns/$slot/start" @{ Name='silent.example.test'; Type='A'; Server=@($fixture.Endpoint.ToString()); TimeoutMs=30000 }
+            $deadline = [datetime]::UtcNow.AddSeconds(8)
+            while (!$fixture.Requests.Length -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
+            $fixture.Requests.Length | Should -Be 1
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            Send-WebToolRequest "dns/$slot/stop" @{}
+            (Wait-WebTool $slot {param($r) $r.status -eq 'Stopped'}).status | Should -Be 'Stopped'
+            $timer.Elapsed.TotalSeconds | Should -BeLessThan 5
+        } finally {
+            Send-WebToolRequest "dns/$slot/close" @{}
+            $fixture.Dispose()
+        }
+    }
+
+    It 'streams SPF references and uses their minimum TTL for a watch' {
+        . (Join-Path $PSScriptRoot 'DnsTestServer.ps1')
+        $fixture = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 0, $false)
+        $slot = (Send-WebToolRequest 'dns/add' @{}).slot
+        try {
+            Send-WebToolRequest "dns/$slot/start" @{ Name='spf-root.example.test'; Type='SPF'; Server=@($fixture.Endpoint.ToString()) }
+            $watch = Wait-WebTool $slot {param($r) $r.dns }
+            $reply = $watch.dns.Queries[0].Responses[0]
+            $leaf = $reply.SpfReferences.Where({ $_.Target -eq 'spf-leaf.example.test.' })[0]
+            $leaf.Policies[0] | Should -BeExactly 'v=spf1 ip4:192.0.2.7 -all'
+            $leaf.Ttl | Should -Be 4
+            $watch.dns.RefreshAt | Should -Be ([datetime]$watch.dns.Time).AddSeconds(30)
+        } finally {
+            Send-WebToolRequest "dns/$slot/close" @{}
+            $fixture.Dispose()
+        }
     }
 
     It 'pushes live interface rates while another command completes and stops only the selected tool' {
