@@ -4,7 +4,7 @@ Network Tools is a PowerShell 7 module for everyday network checks and lab tasks
 
 ## Commands
 
-The module exports eleven commands. Nine are network tools, one starts a browser UI for those nine, and one refreshes the DNS client's vendor list.
+The module exports twelve commands. Ten are network tools, one starts a browser UI for those ten, and one refreshes the DNS client's vendor list.
 
 | Command | Alias | Group | What it does | Guide |
 |---|---|---|---|---|
@@ -13,11 +13,12 @@ The module exports eleven commands. Nine are network tools, one starts a browser
 | `Get-SnmpInterface` | | Measure | Reads interface inventory plus traffic, error, and discard counters over SNMP v1/v2c/v3, optionally sampling rates. | [SNMP interfaces](tools/get-snmpinterface.md) |
 | `Invoke-NetworkScan` | | Discover | Parallel ping sweep that returns each host's IP address, MAC address, latency, and optional hostname and MAC vendor as soon as it is discovered. | [Network scan](tools/invoke-networkscan.md) |
 | `Invoke-DnsQuery` | | Discover | Compares answers across DNS resolvers and traces delegations from the root servers. | [DNS client](tools/invoke-dnsquery.md) |
+| `Invoke-DhcpClient` | | Discover | Runs a DHCPv4 exchange with a temporary client identity and shows each packet and its options. | [DHCP client](tools/invoke-dhcpclient.md) |
 | `Test-TcpPort` | | Discover | Tests TCP connectivity to one or more ports with timeout and latency details. | [TCP ports](tools/test-tcpport.md) |
 | `Resolve-MacVendor` | | Utilities | Normalizes MAC addresses and maps OUI prefixes to likely vendors. | [MAC lookup](tools/resolve-macvendor.md) |
 | `Convert-FromCidr` | | Utilities | Converts CIDR notation into a dotted subnet mask. | [CIDR calculator](tools/convert-fromcidr.md) |
 | `Send-Stimulus` | `Send-InterfaceStimulus` | Utilities | Sends UDP broadcast traffic from a chosen local interface and source port. | [UDP stimulus](tools/send-stimulus.md) |
-| `Start-NetworkToolsWebUI` | | | Browser alternative to the terminal for the nine tools above. | [Web UI](web-ui.md) |
+| `Start-NetworkToolsWebUI` | | | Browser alternative to the terminal for the ten tools above. | [Web UI](web-ui.md) |
 | `Update-DnsTxtProviderList` | | | Refreshes the domain verification vendor list that `Invoke-DnsQuery` uses to label TXT records. | [Vendor list](tools/invoke-dnsquery.md#domain-verification-vendor-list) |
 
 The groups match the sections of the web UI's tool menu.

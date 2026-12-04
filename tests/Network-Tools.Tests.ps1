@@ -7665,6 +7665,244 @@ Describe 'DNS client' -Tag 'Dns' {
     }
 }
 
+Describe 'DHCP client' -Tag 'Dhcp' {
+    BeforeAll {
+        $module = Get-Module Network-Tools
+        $fixture = @'
+namespace NetworkTools.Dhcp.Tests {
+    public sealed class Fixture : DhcpLink {
+        private readonly System.Collections.Generic.Queue<byte[]> replies = new System.Collections.Generic.Queue<byte[]>();
+        private readonly System.Collections.Generic.List<byte[]> requests = new System.Collections.Generic.List<byte[]>();
+        public Client Client { get; }
+        public double Time { get; set; }
+        public byte[] Latest { get { return requests[requests.Count - 1]; } }
+        public byte[] LatestFrame { get; private set; }
+        public override uint SourceAddress { get; }
+        public override bool HasEthernetHeader { get { return SourceAddress == 0; } }
+        public override byte[] EthernetMac { get; }
+        public Fixture(double quiet, bool hostSource = false, byte[] ethernetMac = null) {
+            SourceAddress = hostSource ? 0xc00002c8u : 0u;
+            EthernetMac = ethernetMac;
+            Client = new Client(this, quiet, () => Time);
+        }
+        public override bool IsHostAddress(uint address) { return address == SourceAddress; }
+        public override byte[] Receive() { return replies.Count == 0 ? null : replies.Dequeue(); }
+        public override void Send(byte[] frame) {
+            LatestFrame = frame;
+            if (Wire.U16(frame, 12) == 0x800) requests.Add(frame);
+        }
+        public override void Dispose() { }
+        public DhcpEvent[] Drain() {
+            var events = new System.Collections.Generic.List<DhcpEvent>();
+            for (var item = Client.NextEvent(); item != null; item = Client.NextEvent()) events.Add(item);
+            return events.ToArray();
+        }
+        public DhcpEvent[] Step(double at) { Time = at; Client.Update(); return Drain(); }
+        public void Reply(int type, int server, int host, bool overloaded = false, bool mismatched = false, bool timers = true) {
+            uint serverIp = 0xc0000200u + (uint)server;
+            var from = new byte[] { 2, 1, 2, 3, 4, (byte)server };
+            var hardware = Wire.Slice(Latest, 70, 6);
+            if (mismatched) hardware[5] ^= 1;
+            var response = new Message { Id = Wire.U32(Latest, 46), Address = host == 0 ? 0 : 0xc0000200u + (uint)host };
+            response.Options.Add(53, new[] { (byte)type });
+            response.AddAddress(54, serverIp);
+            if (type == 2 || type == 5) {
+                response.AddAddress(51, 30);
+                if (timers) {
+                    response.AddAddress(58, 5);
+                    response.AddAddress(59, 12);
+                }
+                response.AddAddress(1, 0xffffff00);
+            }
+            if (overloaded) {
+                response.Options.Add(52, new byte[] { 1 });
+                response.Options.Add(119, new byte[] { 3, 108, 97, 110, 0 });
+                response.Options.Add(224, new byte[] { 0xde, 0xad });
+            }
+            var payload = response.Encode(hardware, false, 0);
+            payload[0] = 2;
+            Wire.Set32(payload, 16, response.Address);
+            if (overloaded) new byte[] { 119, 6, 3, 115, 117, 98, 192, 0, 255 }.CopyTo(payload, 108);
+            var frame = Wire.Datagram(from, EthernetMac ?? hardware, serverIp, Wire.All, payload);
+            Wire.Set16(frame, 34, 67);
+            Wire.Set16(frame, 36, 68);
+            replies.Enqueue(frame);
+        }
+    }
+}
+'@
+        if (!('NetworkTools.Dhcp.Tests.Fixture' -as [type])) {
+            $source = & $module { $script:DhcpClientSource }
+            Add-Type -TypeDefinition ($source.Replace('__NAMESPACE__', 'NetworkTools.Dhcp.Tests') + "`n" + $fixture) -ErrorAction Stop
+        }
+    }
+
+    It 'requests one offer, displays late offers and options, and releases after the quiet window' {
+        $fixture = [NetworkTools.Dhcp.Tests.Fixture]::new(15)
+        $discover = $fixture.Step(0)[0]
+        $discover.Message | Should -Be 'DHCPDISCOVER'
+        $discover.Source | Should -Be '0.0.0.0'
+        $discover.Destination | Should -Be '255.255.255.255'
+        ($discover.Options | Where-Object Code -eq 55).Value | Should -Match 'Domain Name Server \(6\)'
+        $fixture.Reply(2, 1, 10)
+        $first = $fixture.Step(1)
+        $first.Message -join ',' | Should -Be 'DHCPOFFER,DHCPREQUEST'
+        $first[1].TransactionId | Should -Be $discover.TransactionId
+        $fixture.Latest[51] | Should -Be 0
+        ($first[1].Options | Where-Object Code -eq 50).Value | Should -Be '192.0.2.10'
+        $fixture.Reply(5, 2, 10)
+        $fixture.Reply(5, 1, 10, $true)
+        $ack = $fixture.Step(2)
+        $ack[0].ExpiresAt | Should -BeNullOrEmpty
+        $ack[1].ExpiresAt | Should -Not -BeNullOrEmpty
+        ($ack[1].Options | Where-Object Code -eq 119).Value | Should -Be 'lan, sub.lan'
+        ($ack[1].Options | Where-Object Code -eq 224).Value | Should -Be 'DE:AD'
+        $fixture.Reply(2, 2, 20)
+        $fixture.Step(3)[0].Message | Should -Be 'DHCPOFFER'
+        $fixture.Reply(5, 1, 10, $false, $true)
+        @($fixture.Step(4)).Count | Should -Be 0
+        @($fixture.Step(17.9)).Count | Should -Be 0
+        $fixture.Client.Finished | Should -BeFalse
+        $fixture.Step(18) | Out-Null
+        $fixture.Client.Finished | Should -BeTrue
+        $fixture.Client.Dispose()
+        $release = $fixture.Drain()[0]
+        $release.Message | Should -Be 'DHCPRELEASE'
+        $release.Source | Should -Be '192.0.2.10'
+        $release.Destination | Should -Be '192.0.2.1'
+        $release.ClientMac | Should -Be $discover.ClientMac
+        $fixture.Client.Dispose()
+        @($fixture.Drain()).Count | Should -Be 0
+    }
+
+    It 'renews with a fresh transaction and rebinds when the original server does not answer' {
+        $fixture = [NetworkTools.Dhcp.Tests.Fixture]::new(0)
+        $discover = $fixture.Step(0)[0]
+        $fixture.Reply(2, 1, 10)
+        $fixture.Step(1) | Out-Null
+        $fixture.Reply(5, 1, 10)
+        $fixture.Step(2) | Out-Null
+        $renew = $fixture.Step(6)[0]
+        $renew.Phase | Should -Be 'Renewing'
+        $renew.TransactionId | Should -Not -Be $discover.TransactionId
+        $renew.Source | Should -Be '192.0.2.10'
+        $renew.Destination | Should -Be '192.0.2.1'
+        $renew.Options.Code | Should -Not -Contain 50
+        $renew.Options.Code | Should -Not -Contain 54
+        $rebind = $fixture.Step(13)[0]
+        $rebind.Phase | Should -Be 'Rebinding'
+        $rebind.TransactionId | Should -Be $renew.TransactionId
+        $rebind.Destination | Should -Be '255.255.255.255'
+        $fixture.Reply(5, 2, 0)
+        $fixture.Step(14)[0].ExpiresAt | Should -Not -BeNullOrEmpty
+        $fixture.Client.Dispose()
+        $fixture.Drain()[0].Destination | Should -Be '192.0.2.2'
+    }
+
+    It 'explains what to check after a timeout and gives simultaneous clients distinct identities' {
+        $first = [NetworkTools.Dhcp.Tests.Fixture]::new(0.5)
+        $second = [NetworkTools.Dhcp.Tests.Fixture]::new(0.5)
+        $first.Step(0)[0].ClientMac | Should -Not -Be $second.Step(0)[0].ClientMac
+        $timeout = $first.Step(0.5)[0]
+        $timeout.Message | Should -Be 'No DHCP response'
+        $timeout.Detail | Should -Match 'Check that the selected adapter'
+        $first.Client.Dispose()
+        $second.Client.Dispose()
+        @($first.Drain()).Count | Should -Be 0
+    }
+
+    It 'reports the configured source while keeping the temporary address in DHCP fields' {
+        $fixture = [NetworkTools.Dhcp.Tests.Fixture]::new(0, $true)
+        $discover = $fixture.Step(0)[0]
+        $discover.Source | Should -Be '192.0.2.200'
+        $discover.EthernetSourceMac | Should -BeNullOrEmpty
+        $discover.EthernetDestinationMac | Should -BeNullOrEmpty
+        $fixture.Reply(2, 1, 200)
+        $fixture.Step(0.5).Message | Should -Be 'DHCPOFFER'
+        $fixture.Reply(2, 1, 10)
+        $fixture.Step(1) | Out-Null
+        $fixture.Reply(5, 1, 10)
+        $fixture.Step(2) | Out-Null
+        $renew = $fixture.Step(6)[0]
+        $renew.Source | Should -Be '192.0.2.200'
+        $renew.Address | Should -Be '192.0.2.10'
+        [BitConverter]::ToString($fixture.Latest[54..57]) | Should -Be 'C0-00-02-0A'
+        $fixture.Client.Dispose()
+        $fixture.Drain()[0].Source | Should -Be '192.0.2.200'
+    }
+
+    It 'keeps the adapter MAC separate from the DHCP identity through acquisition, renewal, and release' {
+        $adapterMac = [byte[]]@(0, 1, 2, 3, 4, 5)
+        $fixture = [NetworkTools.Dhcp.Tests.Fixture]::new(0, $false, $adapterMac)
+        $discover = $fixture.Step(0)[0]
+        $discover.EthernetSourceMac | Should -Be '00:01:02:03:04:05'
+        $discover.EthernetDestinationMac | Should -Be 'FF:FF:FF:FF:FF:FF'
+        $discover.ClientMac | Should -Not -Be $discover.EthernetSourceMac
+        [BitConverter]::ToString($fixture.Latest, 70, 6).Replace('-', ':') | Should -Be $discover.ClientMac
+        $fixture.Reply(2, 1, 10)
+        $offer = $fixture.Step(1)[0]
+        $offer.ClientMac | Should -Be $discover.ClientMac
+        $offer.EthernetSourceMac | Should -Be '02:01:02:03:04:01'
+        $offer.EthernetDestinationMac | Should -Be $discover.EthernetSourceMac
+        $fixture.Reply(5, 1, 10)
+        $fixture.Step(2)[0].ExpiresAt | Should -Not -BeNullOrEmpty
+        [BitConverter]::ToString($fixture.LatestFrame, 22, 6) | Should -Be '00-01-02-03-04-05'
+        $renew = $fixture.Step(6)[0]
+        $renew.Phase | Should -Be 'Renewing'
+        $renew.EthernetSourceMac | Should -Be $discover.EthernetSourceMac
+        $fixture.Reply(5, 1, 10)
+        $fixture.Step(7)[0].ExpiresAt | Should -Not -BeNullOrEmpty
+        $fixture.Client.Dispose()
+        $release = $fixture.Drain()[0]
+        $release.EthernetSourceMac | Should -Be $discover.EthernetSourceMac
+        $release.EthernetDestinationMac | Should -Be $offer.EthernetSourceMac
+        $release.ClientMac | Should -Be $discover.ClientMac
+    }
+
+    It 'uses the standard renewal and rebinding times when the server omits timers' {
+        $fixture = [NetworkTools.Dhcp.Tests.Fixture]::new(0)
+        $fixture.Step(0) | Out-Null
+        $fixture.Reply(2, 1, 10)
+        $fixture.Step(1) | Out-Null
+        $fixture.Reply(5, 1, 10, $false, $false, $false)
+        $ack = $fixture.Step(2)[0]
+        ($ack.ExpiresAt - $ack.RenewAt).TotalSeconds | Should -Be 15
+        ($ack.ExpiresAt - $ack.RebindAt).TotalSeconds | Should -Be 3.75
+        $fixture.Client.Dispose()
+    }
+
+    It 'explains how to get packet privileges before selecting an adapter' {
+        InModuleScope Network-Tools {
+            Mock Test-DhcpPacketPrivileges { $false }
+            Mock Get-DhcpAdapter { throw 'The preflight should stop before adapter selection.' }
+            $action = if ($IsWindows) { 'Open PowerShell as administrator' } else { 'Run PowerShell as root or with CAP_NET_RAW' }
+            { Invoke-DhcpClient } | Should -Throw "*$action*"
+            Should -Invoke Get-DhcpAdapter -Times 0 -Exactly
+        }
+    }
+
+    It 'explains how to recover when the Windows Npcap library is missing' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools -Parameters @{ SystemDirectory = $TestDrive } {
+            param ($SystemDirectory)
+
+            Mock Get-DhcpAdapter { [pscustomobject]@{ Id = 'Diagnostic'; Name = 'Diagnostic'; NetworkInterfaceType = [Net.NetworkInformation.NetworkInterfaceType]::Ethernet } }
+            $source = $script:DhcpClientSource
+            $isolatedSource = $source.Replace('Environment.SystemDirectory', (ConvertTo-Json -InputObject $SystemDirectory -Compress))
+            if ($isolatedSource -ceq $source) { throw 'Could not isolate the Npcap system directory lookup.' }
+            try {
+                $script:DhcpClientSource = $isolatedSource
+                $namespace = Initialize-DhcpClient
+                $pcapType = "$namespace.PcapLink" -as [type]
+                $pcapType::IsAvailable | Should -BeFalse
+                { Invoke-DhcpClient -UseNpcap } |
+                    Should -Throw 'The Npcap capture library is missing.*Install or repair Npcap*omit -UseNpcap to use Windows sockets*'
+            } finally {
+                $script:DhcpClientSource = $source
+            }
+        }
+    }
+}
+
 Describe 'Network Tools web UI' -Tag 'WebUI' {
     BeforeAll {
         function Get-WebTestPort {
@@ -7739,7 +7977,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $fallbackBase = [uri]$startup.Groups[1].Value
             ($fallbackBase.Port -in 8080..8090) | Should -BeFalse
             $fallbackCatalog = Invoke-RestMethod ([uri]::new($fallbackBase, 'tools.json')) -TimeoutSec 5
-            $fallbackCatalog.tools.Count | Should -Be 9
+            $fallbackCatalog.tools.Count | Should -Be $catalog.tools.Count
             $request = Invoke-WebRequest ([uri]::new($fallbackBase, 'tools/cidr/start')) -Method Post -ContentType application/json `
                 -Headers @{'X-Network-Tools'='1'; Origin=$fallbackBase.GetLeftPart([UriPartial]::Authority)} -Body '{"Cidr":"10.2.3.4/20"}' -TimeoutSec 5
             $request.StatusCode | Should -Be 202
@@ -7765,13 +8003,40 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         }
     }
 
-    It 'serves all nine tools and refuses cross-origin starts and unknown arguments' {
-        $catalog.tools.Count | Should -Be 9
+    It 'serves the tool catalog and refuses cross-origin starts and unknown arguments' {
+        $catalog.tools.command | Should -Contain 'Invoke-DhcpClient'
+        $webCommands = @(Get-Command -Module Network-Tools -CommandType Function).Name.Where({ $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList' })
+        $catalog.tools.Count | Should -Be $webCommands.Count
+        @($catalog.tools.command | Sort-Object) | Should -Be ($webCommands | Sort-Object)
         $catalog.tools.command | Should -Contain 'Invoke-BandwidthTest'
         $r = Invoke-WebRequest "$base/tools/cidr/start" -Method Post -ContentType application/json -Body '{"Cidr":"10.0.0.1/8"}' -Headers @{'X-Network-Tools'='1'; Origin='http://other.invalid'} -SkipHttpErrorCheck
         $r.StatusCode | Should -Be 403
         $r = Invoke-WebRequest "$base/tools/cidr/start" -Method Post -ContentType application/json -Body '{"Cidr":"10.0.0.1/8","OutputPath":"invalid"}' -Headers @{'X-Network-Tools'='1'} -SkipHttpErrorCheck
         $r.StatusCode | Should -Be 400
+    }
+
+    It 'offers Automatic and active DHCP adapters and rejects unelevated starts before launching a job' {
+        $catalog.fields.InterfaceName.type | Should -Be 'select'
+        $catalog.fields.InterfaceName.defaultLabel | Should -Be 'Automatic'
+        $catalog.fields.UseNpcap.label | Should -Be 'Use Npcap for additional detail on Windows (Ethernet framing)'
+        $npcapAvailable = $IsWindows -and [IO.File]::Exists([IO.Path]::Combine([Environment]::SystemDirectory, 'Npcap', 'wpcap.dll'))
+        $catalog.fields.UseNpcap.disabled | Should -Be (!$npcapAvailable)
+        if (!$npcapAvailable) { $catalog.fields.UseNpcap.disabledReason | Should -Match 'Install Npcap|available on Windows' }
+        $local = @(& (Get-Module Network-Tools) { Get-DhcpAdapters | Sort-Object Name })
+        $catalog.fields.InterfaceName.options -join ',' | Should -Be ($local.Name -join ',')
+        $automatic = try { & (Get-Module Network-Tools) { Get-DhcpAdapter } } catch {}
+        $catalog.dhcpAccess.automaticAdapter | Should -Be $automatic.Name
+        $catalog.dhcpAccess.available | Should -BeOfType ([bool])
+        $owner = [guid]::NewGuid().ToString('N')
+        $headers = @{'X-Network-Tools' = '1'; 'X-Network-Tools-Owner' = $owner}
+        $elevation = Invoke-WebRequest "$base/tools/dhcp/elevate" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
+        $elevation.StatusCode | Should -Be 403
+        if (!$catalog.dhcpAccess.available) {
+            $response = Invoke-WebRequest "$base/tools/dhcp/h-$owner/start" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
+            $response.StatusCode | Should -Be 403
+            $response.Content | Should -Match 'requires (administrator access|CAP_NET_RAW)'
+            $response.Content | Should -Match 'restart the web UI'
+        }
     }
 
     It 'refreshes every DNS source and question at the 30-second minimum without refreshing another tab' {

@@ -10,6 +10,7 @@ Some tasks have additional requirements:
 - `Invoke-BandwidthMonitor` draws a full-screen dashboard and needs an interactive terminal. Use `-AsObject` for scripted output.
 - `Invoke-BandwidthTest` throughput accounting can use packet capture, and capture access can depend on privileges. Without it, socket counters are used. See [Bandwidth test](tools/invoke-bandwidthtest.md#reading-and-saving-results).
 - `Resolve-MacVendor -UseOnlineApi` needs outbound HTTPS access to the lookup API.
+- `Invoke-DhcpClient` needs an administrator session on Windows, or `CAP_NET_RAW` or root on Linux. See [DHCP client](tools/invoke-dhcpclient.md#requirements).
 
 ## Get the module
 

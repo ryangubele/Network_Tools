@@ -33,6 +33,16 @@
       "type": "list",
       "placeholder": "00:50:56:11:22:33"
     },
+    "InterfaceName": {
+      "label": "Local adapter",
+      "type": "select",
+      "defaultLabel": "Automatic",
+      "options": []
+    },
+    "UseNpcap": {
+      "label": "Use Npcap for additional detail on Windows (Ethernet framing)",
+      "type": "switch"
+    },
     "InterfaceIP": {
       "label": "Local interface IPv4",
       "type": "text",
@@ -411,6 +421,18 @@
       "overrides": {"TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 100, "max": 60000}}
     },
     {
+      "id": "dhcp",
+      "title": "DHCP client",
+      "command": "Invoke-DhcpClient",
+      "hint": "Requests a temporary lease without applying it to this computer.",
+      "group": "Discover",
+      "action": "Start client",
+      "fields": ["InterfaceName", "UseNpcap"],
+      "advanced": 1,
+      "required": [],
+      "columns": []
+    },
+    {
       "id": "scan",
       "title": "Network scan",
       "command": "Invoke-NetworkScan",
@@ -510,6 +532,7 @@
       "id": "stimulus",
       "title": "UDP stimulus",
       "command": "Send-Stimulus",
+      "hint": "Sends UDP broadcasts to port 9 from the selected local interface.",
       "group": "Utilities",
       "action": "Send packets",
       "fields": [
