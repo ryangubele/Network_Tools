@@ -17,6 +17,7 @@ const labels = {
 const emptyMessages = {
     bandwidth:'Start a bandwidth test to see live readings.',
     monitor:'Start monitoring to see interface traffic and errors.',
+    dns:'Enter a name to compare DNS replies.',
     scan:'Discovered hosts appear here as they reply.',
     interfaces:'Read a device to see its interfaces and counters.',
     tcp:'Run a port test to see reachability and connection times.',
@@ -45,9 +46,9 @@ function printable(key, value) {
     return typeof value === 'number' ? value.toLocaleString(undefined, {maximumFractionDigits:3}) : String(value);
 }
 let catalog, tool, online = false, runs = {}, pending = false;
-let monitorTabs = [], selectedMonitor = sessionStorage.getItem('network-tools.monitor');
-const activeSlot = () => tool.id === 'monitor' ? selectedMonitor : tool.id;
-const monitorPath = slot => slot && slot !== 'monitor' ? 'monitor/' + slot : 'monitor';
+const tabs = {monitor:[], dns:[]};
+const selected = Object.fromEntries(Object.keys(tabs).map(id => [id,sessionStorage.getItem('network-tools.' + id)]));
+const activeSlot = () => Object.hasOwn(tabs,tool.id) ? selected[tool.id] : tool.id;
 const forms = new Map();
 const rowFilters = new Map();
 const running = run => run && ['Running','Stopping'].includes(run.status);
@@ -60,7 +61,7 @@ function renderNav() {
             const link = el('a',t.title);
             link.href = '#' + t.id;
             if (t === tool) link.setAttribute('aria-current','page');
-            if (t.id === 'monitor' ? monitorTabs.some(id => running(runs[id])) : running(runs[t.id])) {
+            if (tabs[t.id] ? tabs[t.id].some(id => running(runs[id])) : running(runs[t.id])) {
                 link.dataset.running = '';
                 link.setAttribute('aria-label',t.title + ', running');
             }
@@ -81,7 +82,7 @@ function buildForm(t,slot) {
         const input = el(f.type === 'select' ? 'select' : 'input');
         input.name = key;
         if (f.type === 'select') {
-            input.append(new Option(key === 'Interop' ? 'Network Tools' : 'Default',''));
+            input.append(new Option(f.defaultLabel || (key === 'Interop' ? 'Network Tools' : 'Default'),''));
             for (const v of f.options) input.append(new Option(v,v));
         } else {
             input.type = {switch:'checkbox',number:'number',password:'password'}[f.type] || 'text';
@@ -127,10 +128,32 @@ function buildForm(t,slot) {
         updateMode();
         form.append(note);
     }
+    if (t.id === 'dns') {
+        const fields = form.elements;
+        const note = el('p',undefined,'field-note dns-note');
+        const update = () => {
+            const type = fields.Type.value;
+            fields.Selector.closest('label').hidden = type !== 'DKIM';
+            fields.Selector.required = type === 'DKIM';
+            fields.Service.closest('label').hidden = type !== 'SRV';
+            fields.Protocol.closest('label').hidden = type !== 'SRV';
+            const custom = Boolean(fields.Server.value.trim());
+            fields.LocalOnly.disabled = fields.Trace.checked || custom;
+            fields.Trace.disabled = fields.LocalOnly.checked || custom;
+            fields.Server.disabled = fields.LocalOnly.checked || fields.Trace.checked;
+            note.textContent = fields.Trace.checked ? 'Starts at the public root servers and follows delegations.' :
+                fields.LocalOnly.checked ? 'Sends queries only to your configured DNS servers.' : custom ?
+                    'Sends queries to the listed resolvers.' : 'Sends queries to your configured DNS servers, Cloudflare, Google, and Quad9.';
+        };
+        form.addEventListener('input',update);
+        form.addEventListener('change',update);
+        form.append(note);
+        update();
+    }
     const buttons = el('div',undefined,'actions');
     const start = el('button',t.action,'primary');
     start.type = 'submit';
-    const stop = el('button','Stop');
+    const stop = el('button',t.id === 'dns' ? 'Stop refresh' : 'Stop');
     stop.type = 'button';
     stop.onclick = () => send(t,slot,'stop',{});
     buttons.append(start,stop);
@@ -140,7 +163,7 @@ function buildForm(t,slot) {
         const args = {};
         for (const key of t.fields) {
             const input = form.elements.namedItem(key), type = fieldDef(t,key).type;
-            if (input.disabled) continue;
+            if (input.disabled || input.closest('label').hidden) continue;
             if (type === 'switch') { if (input.checked) args[key] = true; }
             else if (key === 'InteropPassword' && form.elements.namedItem('InteropUsername').value.trim()) args[key] = input.value;
             else if (input.value.trim()) {
@@ -167,88 +190,98 @@ async function send(t,slot,action,args) {
     pending = true;
     controls();
     try {
-        const response = await fetch('/tools/' + (t.id === 'monitor' ? monitorPath(slot) : t.id) + '/' + action, {
+        const path = slot && slot !== t.id ? t.id + '/' + slot : t.id;
+        const response = await fetch('/tools/' + path + '/' + action, {
             method:'POST',headers:{'Content-Type':'application/json','X-Network-Tools':'1'},body:JSON.stringify(args)
         });
         if (!response.ok) throw Error(await response.text() || 'Request failed (' + response.status + ')');
         if (t === tool && activeSlot() === slot) byId('problem').textContent = '';
         if (action === 'add') return (await response.json()).slot;
     } catch (e) {
-        if (t === tool) byId('problem').textContent = e.message;
+        if (t === tool && (activeSlot() === slot || action === 'add')) byId('problem').textContent = e.message;
     } finally { pending = false; controls(); }
 }
 function controls() {
     if (!tool) return;
     const [start,stop] = byId('settings').querySelectorAll('button');
     const run = runs[activeSlot()];
-    start.disabled = !online || (tool.id === 'monitor' && !monitorTabs.includes(activeSlot())) || pending || Boolean(running(run));
+    start.disabled = !online || (tabs[tool.id] && !tabs[tool.id].includes(activeSlot())) || pending || Boolean(running(run));
     stop.hidden = !running(run);
     stop.disabled = !online || pending || run?.status === 'Stopping';
-    byId('state').textContent = run?.status || 'Idle';
-    renderMonitorTabs();
+    byId('state').textContent = (tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status) || 'Idle';
+    renderTabs();
 }
 function openTool() {
     tool = catalog.tools.find(t => '#' + t.id === location.hash) || catalog.tools[0];
     showForm();
-    renderMonitorTabs();
+    renderTabs();
     byId('title').textContent = tool.title;
     document.title = tool.title + ' · Network Tools';
     byId('command').textContent = tool.command;
-    byId('result-title').textContent = ({monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results'})[tool.id] || 'Results';
+    byId('result-title').textContent = ({dns:'Resolver replies',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results'})[tool.id] || 'Results';
     renderNav(); render(); controls();
 }
 function showForm() {
-    const slot = tool.id === 'monitor' && !monitorTabs.includes(selectedMonitor) ? null : activeSlot();
-    if (!forms.has(slot)) {
+    const slot = tabs[tool.id] && !tabs[tool.id].includes(activeSlot()) ? null : activeSlot();
+    const key = slot || tool.id + '-loading';
+    if (!forms.has(key)) {
         const form = buildForm(tool,slot);
-        if (tool.id === 'monitor') {
-            for (const [key,value] of Object.entries(runs[slot]?.settings || {})) {
-                form.elements.namedItem(key).value = Array.isArray(value) ? value.join(', ') : value;
-            }
+        for (const [name,value] of Object.entries(runs[slot]?.settings || {})) {
+            const input = form.elements.namedItem(name);
+            if (input.type === 'checkbox') input.checked = value;
+            else input.value = Array.isArray(value) ? value.join(', ') : value;
         }
-        forms.set(slot,form);
+        form.dispatchEvent(new Event('change'));
+        forms.set(key,form);
     }
-    byId('settings').replaceWith(forms.get(slot));
+    byId('settings').replaceWith(forms.get(key));
 }
-function selectMonitor(slot) {
-    selectedMonitor = slot;
-    sessionStorage.setItem('network-tools.monitor',slot);
-    if (tool.id === 'monitor') {
+function selectTab(id,slot) {
+    selected[id] = slot;
+    sessionStorage.setItem('network-tools.' + id,slot);
+    if (tool.id === id) {
         byId('results').replaceChildren();
-        showForm(); renderMonitorTabs(); render(); controls();
+        showForm(); render(); controls();
     }
 }
-function renderMonitorTabs() {
-    const strip = byId('monitor-tabs');
-    strip.hidden = tool.id !== 'monitor';
+function renderTabs() {
+    const strip = byId('tool-tabs'), t = tool, list = tabs[t.id];
+    strip.hidden = !list;
     if (strip.hidden) return;
-    const names = monitorTabs.map((slot,i) => runs[slot]?.settings?.ComputerName || 'Monitor ' + (i + 1));
-    const signature = JSON.stringify([monitorTabs,names,selectedMonitor,online,pending]);
+    const noun = t.id === 'monitor' ? 'monitor' : 'query';
+    strip.setAttribute('aria-label', t.id === 'dns' ? 'DNS query tabs' : 'Monitor tabs');
+    const names = list.map((slot,i) => {
+        const config = runs[slot]?.settings;
+        return t.id === 'dns' ? (config?.Name ? [config.Name,config.Type].filter(Boolean).join(' · ') : 'Query ' + (i + 1)) :
+            config?.ComputerName || 'Monitor ' + (i + 1);
+    });
+    const signature = JSON.stringify([list,names,selected[t.id],online,pending]);
     if (strip.dataset.layout === signature) return;
     strip.dataset.layout = signature;
     strip.replaceChildren();
-    for (const [i,slot] of monitorTabs.entries()) {
-        const group = el('div',undefined,'monitor-tab');
+    for (const [i,slot] of list.entries()) {
+        const group = el('div',undefined,'tool-tab');
         const pick = el('button',names[i]);
-        pick.setAttribute('aria-pressed',String(slot === selectedMonitor));
-        pick.onclick = () => selectMonitor(slot);
+        pick.title = names[i];
+        pick.setAttribute('aria-pressed',String(slot === selected[t.id]));
+        pick.onclick = () => selectTab(t.id,slot);
         const close = el('button','×','tab-close');
         close.setAttribute('aria-label','Close ' + names[i]);
         close.title = 'Close ' + names[i];
         close.disabled = !online || pending;
-        close.onclick = () => send(tool,slot,'close',{});
+        close.onclick = () => send(t,slot,'close',{});
         group.append(pick,close);
         strip.append(group);
     }
     const add = el('button','+','tab-add');
-    add.title = 'Add monitor';
-    add.setAttribute('aria-label','Add monitor');
-    add.disabled = !online || pending;
+    add.title = 'Add ' + noun;
+    add.setAttribute('aria-label','Add ' + noun);
+    add.disabled = !online || pending || list.length >= 9;
     add.onclick = async () => {
-        const slot = await send(tool,'monitor','add',{});
+        const slot = await send(t,t.id,'add',{});
         if (slot) {
-            if (!monitorTabs.includes(slot)) monitorTabs.push(slot);
-            selectMonitor(slot);
+            if (!tabs[t.id].includes(slot)) tabs[t.id].push(slot);
+            selectTab(t.id,slot);
         }
     };
     strip.append(add);
@@ -352,6 +385,271 @@ function bandwidthReadings(snap,active) {
     byId('updated').textContent = (active ? 'Updated ' : 'Last reading ') + new Date(snap.Time).toLocaleTimeString();
     return section;
 }
+function updateDnsClock() {
+    const now = Date.now();
+    for (const ttl of byId('results').querySelectorAll('.dns-ttl')) {
+        const remaining = (Number(ttl.dataset.expiresAt) - now) / 1000;
+        const expired = remaining <= 0;
+        const seconds = expired ? Math.min(-1, Math.floor(remaining)) : Math.ceil(remaining);
+        const text = '(' + seconds + 's)';
+        if (ttl.textContent !== text) ttl.textContent = text;
+        ttl.toggleAttribute('data-expired',expired);
+    }
+    const clock = byId('dns-clock');
+    if (!clock) return;
+    if (!online) { clock.textContent = 'Waiting for server…'; return; }
+    const seconds = Math.ceil((Date.parse(clock.dateTime) - now) / 1000);
+    if (seconds <= 0) clock.textContent = 'Refreshing all sources…';
+    else if (seconds >= 3600) clock.textContent = 'Refresh in ' + Math.ceil(seconds / 3600) + ' h';
+    else if (seconds >= 60) clock.textContent = 'Refresh in ' + Math.floor(seconds / 60) + 'm ' + (seconds % 60) + 's';
+    else clock.textContent = 'Refresh in ' + seconds + 's';
+}
+function dnsTtl(received,expiresAt) {
+    const ttl = el('span',undefined,'dns-ttl');
+    ttl.dataset.expiresAt = expiresAt;
+    const value = el('span');
+    value.append(received + 's ',ttl);
+    return value;
+}
+const dnsDataOrder = new Intl.Collator('en',{sensitivity:'base'});
+function compareDnsData(a,b) {
+    const left = a.Exchange || a.Data, right = b.Exchange || b.Data;
+    return (a.Preference ?? -1) - (b.Preference ?? -1) ||
+        dnsDataOrder.compare(left,right) || (left < right ? -1 : Number(left > right)) ||
+        dnsDataOrder.compare(a.Name,b.Name) || dnsDataOrder.compare(a.Type,b.Type);
+}
+function dnsRecords(records,receivedAt) {
+    const mx = records.every(r => r.Type === 'MX' && r.Preference != null);
+    const table = el('table',undefined,mx ? 'dns-records dns-mx-records' : 'dns-records'), head = table.createTHead().insertRow();
+    const labels = mx ? ['Name','TTL','Priority','Mail server'] : ['Name','TTL','Type','Data'];
+    for (const label of labels) head.append(el('th',label));
+    const body = table.createTBody();
+    for (const r of [...records].sort(compareDnsData)) {
+        const row = body.insertRow();
+        row.insertCell().textContent = r.Name;
+        row.insertCell().append(dnsTtl(r.Ttl,r.ExpiresAt ? Date.parse(r.ExpiresAt) : receivedAt + r.Ttl * 1000));
+        row.insertCell().textContent = mx ? r.Preference : r.Type;
+        const data = row.insertCell();
+        data.textContent = r.Exchange || r.Data;
+        if (!mx && r.Preference != null) data.append(el('span','Priority ' + r.Preference,'dns-record-note'));
+        if (r.Different) {
+            row.className = 'dns-different';
+            data.append(el('span','Missing from another reply','dns-tag'));
+        }
+    }
+    return table;
+}
+const dnsFlagHints = {
+    qr:'This packet is a DNS reply.',
+    aa:'The server answered authoritatively.',
+    rd:'The query requested recursion.',
+    ra:'The server offers recursion.',
+    ad:'The resolver reports DNSSEC validation.',
+    cd:'The query asked to skip DNSSEC checks.'
+};
+function dnsReply(r,snap,previous,key,groupedTxt = false) {
+    const source = el('article',undefined,'dns-source');
+    const heading = el('div',undefined,'dns-source-head');
+    const receivedAt = Date.parse(r.ReceivedAt);
+    const stats = el('span',[r.Status,r.Transport,r.LatencyMs == null ? null : r.LatencyMs + ' ms'].filter(Boolean).join(' · '));
+    if (r.ExpiresAt) stats.append(' · TTL ',dnsTtl(r.Ttl,Date.parse(r.ExpiresAt)));
+    if (snap.Dnssec && !r.Error && r.Resolver !== 'Root trace') stats.append(r.AuthenticatedData ? ' · AD set' : ' · AD clear');
+    heading.append(el('h3',r.Resolver),stats);
+    source.append(heading);
+    if (r.Server) {
+        const endpoint = el('div',r.Server,'dns-endpoint');
+        if (r.Flags) {
+            endpoint.append(' ·');
+            for (const name of r.Flags.split(' ')) {
+                const flag = el('abbr',name,'dns-flag');
+                if (Object.hasOwn(dnsFlagHints,name)) flag.title = dnsFlagHints[name];
+                endpoint.append(' ',flag);
+            }
+        }
+        source.append(endpoint);
+    }
+    if (r.Error) source.append(el('p',r.Error,'dns-error'));
+    if (r.Trace.length) {
+        const hops = el('ol',undefined,'dns-trace');
+        for (const step of r.Trace) {
+            const hop = el('li');
+            hop.append(el('strong',step.Status),el('span',step.Server + ' · ' + step.Name + ' ' + step.Type),
+                el('small',step.Detail || step.Transport));
+            hops.append(hop);
+        }
+        source.append(hops);
+    }
+    const answers = groupedTxt ? r.Answer.filter(a => a.Type !== 'TXT') : r.Answer;
+    if (answers.length) source.append(dnsRecords(answers,receivedAt));
+    else if (!r.Error && !r.Answer.length) source.append(el('p','No answer records.','dns-muted'));
+    if (r.Checks.length) {
+        const checks = el('ul',undefined,'dns-checks');
+        for (const check of r.Checks) checks.append(el('li',check));
+        source.append(checks);
+    }
+    for (const name of ['Authority','Additional']) {
+        if (!r[name].length) continue;
+        const extra = el('details',undefined,'dns-extra');
+        extra.dataset.dnsKey = key + '|' + name;
+        extra.open = previous.get(extra.dataset.dnsKey) ?? false;
+        extra.append(el('summary',name + ' (' + r[name].length + ')'),dnsRecords(r[name],receivedAt));
+        source.append(extra);
+    }
+    return source;
+}
+function dnsVerdict(comparison,missing) {
+    const status = el('span',comparison + (missing ? ' · ' + missing + ' unavailable' : ''),'dns-verdict');
+    status.dataset.rating = comparison;
+    return status;
+}
+function dnsTxtGroups(queries) {
+    const groups = new Map();
+    for (const q of queries) {
+        for (const r of q.Responses) {
+            for (const record of r.Answer.filter(a => a.Type === 'TXT')) {
+                const kind = record.TxtKind || 'Other TXT';
+                if (!groups.has(kind)) groups.set(kind,new Map());
+                const records = groups.get(kind);
+                const id = JSON.stringify([record.Name,record.Data]);
+                if (!records.has(id)) records.set(id,{record, sources:new Map()});
+                const expires = Date.parse(record.ExpiresAt || r.ReceivedAt) + (record.ExpiresAt ? 0 : record.Ttl * 1000);
+                const sources = records.get(id).sources;
+                const existing = sources.get(r.Resolver);
+                if (!existing || expires < existing.expires) sources.set(r.Resolver,{record, expires});
+            }
+        }
+    }
+    return groups;
+}
+function dnsSpfReferences(reply,previous,key) {
+    if (!reply.SpfReferences?.length) return null;
+    const details = el('details',undefined,'dns-txt-replies');
+    details.dataset.dnsKey = key;
+    details.open = previous.get(key) ?? false;
+    const label = el('summary');
+    label.append(el('span','SPF references · ' + reply.Resolver),el('span',String(reply.SpfReferences.length),'dns-verdict'));
+    details.append(label);
+    const list = el('ol',undefined,'dns-spf-references');
+    for (const ref of reply.SpfReferences) {
+        const row = el('li');
+        const head = el('div',undefined,'dns-txt-head');
+        head.append(el('code',ref.Parent),el('code',ref.Term),el('strong',ref.Status));
+        if (ref.ExpiresAt) head.append(dnsTtl(ref.Ttl,Date.parse(ref.ExpiresAt)));
+        row.append(head);
+        for (const policy of ref.Policies) row.append(el('code',policy,'dns-txt-data'));
+        if (ref.Error) row.append(el('p',ref.Error,'dns-record-note'));
+        list.append(row);
+    }
+    details.append(list);
+    if (reply.SpfReferencesTruncated) details.append(el('p','SPF reference display limit reached.','dns-explanation'));
+    return details;
+}
+function dnsTxtPanel(queries,snap,previous,openByDefault) {
+    const details = el('details',undefined,'dns-question');
+    const key = 'TXT ' + queries[0].Name;
+    details.dataset.dnsKey = key;
+    details.open = previous.get(key) ?? openByDefault;
+    const groups = dnsTxtGroups(queries);
+    const order = ['SPF','DKIM','DMARC','DMARC reporting authorization','MTA-STS','SMTP TLS reporting','BIMI',
+        'Domain verification','Possible verification','Other TXT'];
+    const rank = new Map(order.map((kind,index) => [kind,index]));
+    const kinds = [...groups.keys()].sort((a,b) => (rank.get(a) ?? order.length) - (rank.get(b) ?? order.length) || dnsDataOrder.compare(a,b));
+    const title = el('span',undefined,'dns-question-title');
+    title.append(el('strong','TXT'),el('small',queries[0].Name));
+    if (kinds.length) title.append(el('small',kinds.join(' · '),'dns-txt-kinds'));
+    const comparison = queries.find(q => q.Comparison === 'Different')?.Comparison ||
+        queries.find(q => q.Comparison === 'Match')?.Comparison ||
+        queries.find(q => q.Comparison === 'Single response')?.Comparison || 'Unavailable';
+    const summary = el('summary');
+    summary.append(title,dnsVerdict(comparison,queries.reduce((count,q) => count + q.Missing,0)));
+    details.append(summary);
+    if (!groups.size) details.append(el('p','No TXT answers received.','dns-explanation'));
+    for (const kind of kinds) {
+        const block = el('section',undefined,'dns-txt-group');
+        block.append(el('h3',kind));
+        const explanation = queries.find(q => q.Explanation?.startsWith(kind + ' '))?.Explanation;
+        if (explanation) block.append(el('p',explanation,'dns-record-note'));
+        const records = [...groups.get(kind).values()].sort((a,b) => compareDnsData(a.record,b.record));
+        for (const {record,sources} of records) {
+            const entry = el('div',undefined,'dns-txt-record');
+            const head = el('div',undefined,'dns-txt-head');
+            head.append(el('code',record.Name));
+            if (record.TxtLabel) head.append(el('strong',record.TxtLabel));
+            entry.append(head,el('code',record.Data,'dns-txt-data'));
+            const replies = el('ul',undefined,'dns-txt-sources');
+            for (const [resolver,reading] of sources) {
+                const item = el('li');
+                item.append(resolver + ' ',dnsTtl(reading.record.Ttl,reading.expires));
+                replies.append(item);
+            }
+            if ([...sources.values()].some(reading => reading.record.Different)) {
+                entry.append(el('span','Missing from another reply','dns-tag'));
+            }
+            entry.append(replies);
+            block.append(entry);
+        }
+        details.append(block);
+        if (kind === 'SPF') {
+            for (const q of queries) {
+                for (const [index,reply] of q.Responses.entries()) {
+                    const refs = dnsSpfReferences(reply,previous,key + '|SPF|' + q.Name + '|' + index);
+                    if (refs) details.append(refs);
+                }
+            }
+        }
+    }
+    for (const q of queries) {
+        const replies = el('details',undefined,'dns-txt-replies');
+        replies.dataset.dnsKey = key + '|' + q.Request + '|' + q.Name;
+        replies.open = previous.get(replies.dataset.dnsKey) ?? !groups.size;
+        const label = el('summary');
+        label.append(el('span','Resolver replies · ' + q.Name),dnsVerdict(q.Comparison,q.Missing));
+        replies.append(label);
+        if (q.Explanation && !kinds.some(kind => q.Explanation.startsWith(kind + ' '))) {
+            replies.append(el('p',q.Explanation,'dns-explanation'));
+        }
+        for (const [i,r] of q.Responses.entries()) replies.append(dnsReply(r,snap,previous,replies.dataset.dnsKey + '|' + i,true));
+        details.append(replies);
+    }
+    return details;
+}
+function dnsReadings(run,box) {
+    const snap = run.dns;
+    const previous = new Map(Array.from(box.querySelectorAll('details[data-dns-key]'), d => [d.dataset.dnsKey,d.open]));
+    const section = el('section',undefined,'dns-results');
+    const overview = el('div',undefined,'dns-overview');
+    overview.append(el('strong',snap.Name),el('span',snap.Queries.length + (snap.Queries.length === 1 ? ' question' : ' questions')));
+    if (run.status === 'Running') {
+        const clock = el('time');
+        clock.id = 'dns-clock';
+        clock.dateTime = snap.RefreshAt;
+        overview.append(clock);
+    }
+    section.append(overview);
+    byId('updated').textContent = 'Last query ' + new Date(snap.Time).toLocaleTimeString();
+    const txt = snap.Queries.filter(q => q.Type === 'TXT');
+    const openByDefault = snap.Queries.length === 1;
+    for (const q of snap.Queries) {
+        if (q.Type === 'TXT') {
+            if (q === txt[0]) section.append(dnsTxtPanel(txt,snap,previous,openByDefault));
+            continue;
+        }
+        const details = el('details',undefined,'dns-question');
+        const key = q.Request + ' ' + q.Name;
+        details.dataset.dnsKey = key;
+        details.open = previous.get(key) ?? openByDefault;
+        const summary = el('summary');
+        const title = el('span',undefined,'dns-question-title');
+        title.append(el('strong',q.Request),el('small',q.Name));
+        summary.append(title,dnsVerdict(q.Comparison,q.Missing));
+        details.append(summary);
+        if (q.Explanation) details.append(el('p',q.Explanation,'dns-explanation'));
+        for (const [i,r] of q.Responses.entries()) details.append(dnsReply(r,snap,previous,key + '|' + i));
+        section.append(details);
+    }
+    if (snap.Dnssec) section.append(el('p','AD reports the responding resolver’s DNSSEC validation.','dns-explanation'));
+    return section;
+}
 function render() {
     const box = byId('results'), run = runs[activeSlot()];
     const oldImg = box.querySelector('img');
@@ -359,7 +657,9 @@ function render() {
     const nodes = [];
     byId('updated').textContent = '';
     byId('problem').textContent = run?.monitor?.Error || run?.live?.Error || run?.message || '';
-    if (run?.monitor) {
+    if (run?.dns) {
+        nodes.push(dnsReadings(run,box));
+    } else if (run?.monitor) {
         const snap = run.monitor, rows = snap.Rows || [];
         byId('updated').textContent = new Date(snap.Time).toLocaleTimeString();
         const stats = [['Device',snap.Device || snap.Address],['Ports up',rows.filter(r => Number(r.OperStatus) === 1).length + ' / ' + rows.length],['Poll time',snap.PollMs + ' ms']];
@@ -430,6 +730,7 @@ function render() {
         nodes.push(el('div',text,'empty'));
     }
     box.replaceChildren(...nodes);
+    if (run?.dns) updateDnsClock();
     if (box.querySelector('.scroll')) box.querySelector('.scroll').scrollTop = previousScroll;
 }
 async function init() {
@@ -439,6 +740,7 @@ async function init() {
     openTool();
     window.addEventListener('hashchange',openTool);
     const events = new EventSource('/events');
+    setInterval(updateDnsClock, 500);
     events.onopen = () => {
         online = true;
         byId('connection').textContent = 'Connected';
@@ -455,13 +757,15 @@ async function init() {
         const change = JSON.parse(e.data);
         if (change.reset) runs = {};
         for (const run of change.runs) runs[run.slot || run.tool] = run;
-        for (const slot of monitorTabs.filter(id => !change.monitors.includes(id))) {
-            delete runs[slot]; forms.delete(slot); rowFilters.delete(slot);
+        for (const [id,next] of [['monitor',change.monitors],['dns',change.dnsTabs]]) {
+            for (const slot of tabs[id].filter(slot => !next.includes(slot))) {
+                delete runs[slot]; forms.delete(slot); rowFilters.delete(slot);
+            }
+            tabs[id] = next;
+            if (!next.includes(selected[id])) selectTab(id,next[0]);
+            else if (change.reset && tool.id === id) showForm();
         }
-        monitorTabs = change.monitors;
-        if (!monitorTabs.includes(selectedMonitor)) selectMonitor(monitorTabs[0]);
-        else if (change.reset && tool.id === 'monitor') showForm();
-        renderNav(); renderMonitorTabs();
+        renderNav(); renderTabs();
         if (change.reset || change.runs.some(r => r.slot === activeSlot())) render();
         controls();
     };
