@@ -1,0 +1,46 @@
+# Contributing
+
+## Local development
+
+1. Clone the repository and create a branch for your change.
+2. Import the module from your working copy after each edit:
+
+   ```powershell
+   Import-Module ./Network-Tools.psd1 -Force
+   ```
+
+3. Run the Pester suite before opening a pull request:
+
+   ```powershell
+   Import-Module Pester -RequiredVersion 5.9.1
+   Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1
+   ```
+
+   For changes to `Invoke-BandwidthTest`, also run the relevant bandwidth scripts described in [CI and testing](ci-and-testing.md#bandwidth-test-scripts).
+
+## Where things live
+
+- All module code is in `Network-Tools.psm1`. New public commands must be added to `FunctionsToExport` (and `AliasesToExport` for aliases) in `Network-Tools.psd1` and to the `Export-ModuleMember` line at the end of `Network-Tools.psm1`.
+- Web UI forms and result columns are defined in `web/tools.json`; the page itself is `web/index.html`, `web/app.js`, and `web/app.css`.
+- Tests are in `tests/Network-Tools.Tests.ps1`. See [CI and testing](ci-and-testing.md).
+- Documentation is in `docs/`, indexed from the root `README.md`. Update the matching page when you change a command's parameters or behavior.
+
+## Pull requests
+
+- Target `main`.
+- Keep each pull request focused on one change, and describe what changed and how you tested it.
+- CI must pass on both Ubuntu and Windows, along with the bandwidth smoke tests.
+
+Automatic stream selection in `Invoke-BandwidthTest` is experimental, and improvements are welcome. A comparison of automatic mode and a fixed `-Streams` count on the same path is especially useful. See [Bandwidth test](tools/invoke-bandwidthtest.md#running-a-test).
+
+## Maintenance scripts
+
+| Script | Purpose |
+|---|---|
+| `scripts/Update-OuiMap.ps1` | Downloads the IEEE MA-L, MA-M, and MA-S registries and rewrites `data/oui-map.csv` (or `-OutputPath`). |
+| `scripts/Set-PSGalleryCredential.ps1` | Stores a PowerShell Gallery API key (`-ApiKey`) as an encrypted credential under `~/.config/Network-Tools/`. |
+| `scripts/Publish-ModuleToPSGallery.ps1` | Publishes the module with the saved credential. Refuses to publish unless the manifest version is greater than the published version. |
+
+## Notes
+
+This module is focused on practical network workflows. If behavior needs to be stricter for production use, the tests are already set up so changes can be validated quickly.
