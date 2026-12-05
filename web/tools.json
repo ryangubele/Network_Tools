@@ -456,7 +456,11 @@
         "MACAddress",
         "MACVendor"
       ],
-      "advanced": 3
+      "advanced": 3,
+      "overrides": {
+        "ResolveDns": {"label": "Resolve hostnames", "type": "switch", "defaultValue": true},
+        "ResolveMacVendor": {"label": "Identify MAC vendors", "type": "switch", "defaultValue": true}
+      }
     },
     {
       "id": "tcp",

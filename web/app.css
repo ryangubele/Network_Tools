@@ -19,6 +19,13 @@
 .dhcp-packet td:last-child{white-space:normal;overflow-wrap:anywhere}
 .table-result{display:flow-root;min-width:0}
 .table-result>button{display:block;margin:10px 14px 10px auto}
+.scan-results th{padding:0}
+.scan-sort{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:9px 13px;border:0;border-radius:0;color:inherit;font:inherit;text-align:left;white-space:nowrap}
+.scan-sort:hover,.scan-results th[aria-sort] .scan-sort{color:var(--accent)}
+.scan-sort:focus-visible{outline-offset:-3px}
+.scan-sort-indicator::after{content:"\2195"}
+.scan-results th[aria-sort=ascending] .scan-sort-indicator::after{content:"\2191"}
+.scan-results th[aria-sort=descending] .scan-sort-indicator::after{content:"\2193"}
 .live-bandwidth{padding:14px clamp(12px,2vw,22px)}
 .reading-meta,.flow-heading,.flow-rates{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
 .reading-meta,.flow-heading span,.flow-event{font-size:12px;color:var(--sub)}

@@ -101,6 +101,7 @@ function buildForm(t,slot) {
             for (const v of f.options) input.append(new Option(v,v));
         } else {
             input.type = {switch:'checkbox',number:'number',password:'password'}[f.type] || 'text';
+            if (f.type === 'switch') input.checked = f.defaultValue === true;
             if (f.type === 'password') input.autocomplete = 'off';
             for (const attr of ['min','max','step','placeholder']) if (f[attr] !== undefined) input[attr] = f[attr];
         }
@@ -471,6 +472,77 @@ function link(text,url,download) {
     else { a.target = '_blank'; a.rel = 'noopener'; }
     return a;
 }
+const scanTextOrder = new Intl.Collator(undefined,{sensitivity:'accent'});
+const scanSort = {column:null,direction:1};
+let scanView;
+function sortedScanRows(rows) {
+    const {column,direction} = scanSort;
+    if (!column) return rows;
+    const byAddress = column === 'IPAddress' || column === 'Hostname';
+    const addresses = byAddress ? new Map(rows.map(({IPAddress}) => [
+        IPAddress,IPAddress.split('.').reduce((value,octet) => value * 256 + Number(octet),0)
+    ])) : null;
+    const compare = (a,b) => {
+        if (column === 'LatencyMs') return a.LatencyMs - b.LatencyMs;
+        if (column !== 'IPAddress') {
+            const text = scanTextOrder.compare(a[column] ?? '',b[column] ?? '');
+            if (column !== 'Hostname' || text) return text;
+        }
+        return addresses.get(a.IPAddress) - addresses.get(b.IPAddress);
+    };
+    return [...rows].sort((a,b) => {
+        if (column === 'Hostname' || column === 'MACVendor') {
+            const missing = Number(!a[column]) - Number(!b[column]);
+            if (missing) return missing;
+        }
+        return direction * compare(a,b);
+    });
+}
+function renderScan(box,run) {
+    const {columns,id} = tool;
+    if (!scanView || scanView.section.parentNode !== box) {
+        const section = table(columns,[],id);
+        section.classList.add('scan-results');
+        const header = section.querySelector('thead').rows[0];
+        for (const [index,key] of columns.entries()) {
+            const button = el('button',key === 'Hostname' ? 'Hostname' : labels[key] || key,'scan-sort');
+            button.type = 'button';
+            const indicator = el('span',undefined,'scan-sort-indicator');
+            indicator.setAttribute('aria-hidden','true');
+            button.append(indicator);
+            button.onclick = () => {
+                scanSort.direction = scanSort.column === key ? -scanSort.direction : 1;
+                scanSort.column = key;
+                render();
+            };
+            header.cells[index].replaceChildren(button);
+        }
+        const omitted = el('p',undefined,'details');
+        scanView = {section,header,body:section.querySelector('tbody'),download:section.firstElementChild,omitted};
+        box.replaceChildren(section,omitted);
+    }
+
+    const {header,body,download,omitted} = scanView;
+    const rows = sortedScanRows(run.rows);
+    for (const [index,key] of columns.entries()) {
+        const cell = header.cells[index];
+        if (key === scanSort.column) cell.setAttribute('aria-sort',scanSort.direction === 1 ? 'ascending' : 'descending');
+        else cell.removeAttribute('aria-sort');
+    }
+    for (const [index,item] of rows.entries()) {
+        const row = body.rows[index] ?? body.insertRow();
+        for (const [column,key] of columns.entries()) {
+            const cell = row.cells[column] ?? row.insertCell();
+            const text = printable(key,item[key]);
+            if (cell.textContent !== text) cell.textContent = text;
+        }
+    }
+    while (body.rows.length > rows.length) body.deleteRow(-1);
+    download.onclick = () => downloadTable(columns,rows,id);
+    byId('updated').textContent = (rows.length + run.omitted).toLocaleString() + ' results';
+    omitted.hidden = !run.omitted;
+    omitted.textContent = run.omitted ? 'Showing the latest ' + rows.length + ' rows.' : '';
+}
 function bandwidthReadings(snap,active) {
     const section = el('section',undefined,'live-bandwidth');
     const peers = snap.Rows.filter(r => r.Kind !== 'Total');
@@ -795,6 +867,11 @@ function render() {
     const nodes = [];
     byId('updated').textContent = '';
     byId('problem').textContent = run?.monitor?.Error || run?.live?.Error || run?.message || '';
+    if (tool.id === 'scan' && run?.rows?.length) {
+        renderScan(box,run);
+        return;
+    }
+    scanView = null;
     if (run?.dns) {
         nodes.push(dnsReadings(run,box));
     } else if (tool.id === 'dhcp' && run?.rows?.length) {
