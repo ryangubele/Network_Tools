@@ -18,6 +18,7 @@ Compare DNS and DNS-over-HTTPS answers with Invoke-DnsQuery, trace delegations f
     PowerShellVersion = '7.0'
 
     FunctionsToExport = @(
+        'Get-NetworkHostInfo',
         'Send-Stimulus',
         'Test-TcpPort',
         'Resolve-MacVendor',

@@ -7903,6 +7903,51 @@ namespace NetworkTools.Dhcp.Tests {
     }
 }
 
+Describe 'Get-NetworkHostInfo' -Tag 'HostInfo' {
+    It 'returns structured local data and filters addresses and routes without dropping system data' {
+        $hostInfo = Get-NetworkHostInfo
+        $hostInfo.PSObject.TypeNames | Should -Contain 'NetworkTools.HostInfo'
+        $hostInfo.Hostname | Should -Be ([Net.Dns]::GetHostName())
+        $hostInfo.System.LogicalProcessors | Should -BeGreaterThan 0
+        $hostInfo.Interfaces.Count | Should -BeGreaterThan 0
+        ($hostInfo | Out-String) | Should -Match 'Primary address'
+
+        $pattern = [WildcardPattern]::Escape($hostInfo.Interfaces[0].InterfaceName)
+        $filtered = Get-NetworkHostInfo -InterfaceName $pattern -AddressFamily IPv4
+        $filtered.Interfaces.Count | Should -Be 1
+        $filtered.Interfaces[0].InterfaceName | Should -Be $hostInfo.Interfaces[0].InterfaceName
+        @($filtered.Interfaces[0].Addresses.Where({ $_.AddressFamily -ne 'IPv4' })).Count | Should -Be 0
+        @($filtered.Routes.Where({ $_.AddressFamily -ne 'IPv4' -or $_.InterfaceName -ne $filtered.Interfaces[0].InterfaceName })).Count | Should -Be 0
+        (Get-NetworkHostInfo -InterfaceName 'missing-adapter-for-test-*').Primary | Should -BeNullOrEmpty
+    }
+
+    It 'uses the lowest metric among usable default routes and honors a preferred source' {
+        InModuleScope Network-Tools {
+            $interfaces = @(
+                [pscustomobject]@{ InterfaceName = 'lan'; Status = 'Up'; Type = 'Ethernet'; Addresses = @(
+                    @{ IPAddress = '192.0.2.2'; Usable = $true; AddressFamily = 'IPv4' }
+                    @{ IPAddress = '192.0.2.3'; Usable = $true; AddressFamily = 'IPv4' }
+                ) }
+                [pscustomobject]@{ InterfaceName = 'wifi'; Status = 'Up'; Type = 'Wireless80211'; Addresses = @(
+                    @{ IPAddress = '2001:db8::1'; Usable = $true; AddressFamily = 'IPv6' }
+                ) }
+                [pscustomobject]@{ InterfaceName = 'other'; Status = 'Down'; Type = 'Ethernet'; Addresses = @(
+                    @{ IPAddress = '198.51.100.1'; Usable = $true; AddressFamily = 'IPv4' }
+                ) }
+            )
+            $routes = @(
+                @{ InterfaceName = 'other'; Destination = '0.0.0.0/0'; AddressFamily = 'IPv4'; EffectiveMetric = 1 }
+                @{ InterfaceName = 'wifi'; Destination = '::/0'; AddressFamily = 'IPv6'; EffectiveMetric = 2; Unusable = $true }
+                @{ InterfaceName = 'lan'; Destination = '0.0.0.0/0'; AddressFamily = 'IPv4'; EffectiveMetric = 5; PreferredSource = '192.0.2.3' }
+                @{ InterfaceName = 'wifi'; Destination = '::/0'; AddressFamily = 'IPv6'; EffectiveMetric = 10 }
+            )
+            (Select-NetworkHostPrimary $interfaces $routes).IPAddress | Should -Be '192.0.2.3'
+            $routes[2].EffectiveMetric = 20
+            (Select-NetworkHostPrimary $interfaces $routes).IPAddress | Should -Be '2001:db8::1'
+        }
+    }
+}
+
 Describe 'Network Tools web UI' -Tag 'WebUI' {
     BeforeAll {
         function Get-WebTestPort {
@@ -8005,7 +8050,9 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
 
     It 'serves the tool catalog and refuses cross-origin starts and unknown arguments' {
         $catalog.tools.command | Should -Contain 'Invoke-DhcpClient'
-        $webCommands = @(Get-Command -Module Network-Tools -CommandType Function).Name.Where({ $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList' })
+        $webCommands = @(Get-Command -Module Network-Tools -CommandType Function).Name.Where({
+            $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Get-NetworkHostInfo'
+        })
         $catalog.tools.Count | Should -Be $webCommands.Count
         @($catalog.tools.command | Sort-Object) | Should -Be ($webCommands | Sort-Object)
         $catalog.tools.command | Should -Contain 'Invoke-BandwidthTest'
@@ -8013,6 +8060,31 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $r.StatusCode | Should -Be 403
         $r = Invoke-WebRequest "$base/tools/cidr/start" -Method Post -ContentType application/json -Body '{"Cidr":"10.0.0.1/8","OutputPath":"invalid"}' -Headers @{'X-Network-Tools'='1'} -SkipHttpErrorCheck
         $r.StatusCode | Should -Be 400
+    }
+
+    It 'serves read-only host information for the header through the local origin' -Tag 'HostInfo' {
+        $catalog.tools.command | Should -Not -Contain 'Get-NetworkHostInfo'
+        $headers = @{ 'X-Network-Tools' = '1'; Origin = $base }
+        (Invoke-WebRequest "$base/" -TimeoutSec 5).Content | Should -Match 'id="host-dialog"'
+        (Invoke-WebRequest "$base/host-info.js" -TimeoutSec 5).StatusCode | Should -Be 200
+        (Invoke-WebRequest "$base/host-info.css" -TimeoutSec 5).StatusCode | Should -Be 200
+        (Invoke-WebRequest "$base/host-info" -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode | Should -Be 403
+        $otherOrigin = @{ 'X-Network-Tools' = '1'; Origin = 'http://other.invalid' }
+        (Invoke-WebRequest "$base/host-info" -Headers $otherOrigin -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode | Should -Be 403
+        (Invoke-WebRequest "$base/host-info" -Headers $headers -Method Post -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode | Should -Be 404
+        $deadline = [datetime]::UtcNow.AddSeconds(20)
+        do {
+            $response = Invoke-WebRequest "$base/host-info" -Headers $headers -TimeoutSec 5
+            if ($response.StatusCode -eq 202) { Start-Sleep -Milliseconds 200 }
+        } while ($response.StatusCode -eq 202 -and [datetime]::UtcNow -lt $deadline)
+        $response.StatusCode | Should -Be 200
+        $response.Headers['Cache-Control'] | Should -Be 'no-store'
+        $hostInfo = $response.Content | ConvertFrom-Json
+        $hostInfo.Hostname | Should -Be ([Net.Dns]::GetHostName())
+        $hostInfo.Interfaces.Count | Should -BeGreaterThan 0
+        $hostInfo.PSObject.Properties.Name | Should -Contain 'Dhcp'
+        $hostInfo.PSObject.Properties.Name | Should -Contain 'Routes'
+        (Invoke-RestMethod "$base/host-info" -Headers $headers -TimeoutSec 5).CapturedAt | Should -Be $hostInfo.CapturedAt
     }
 
     It 'offers Automatic and active DHCP adapters and rejects unelevated starts before launching a job' {
