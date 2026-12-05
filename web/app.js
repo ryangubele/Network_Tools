@@ -6,6 +6,10 @@ const el = (tag, text, cls) => {
     if (cls) node.className = cls;
     return node;
 };
+function setText(node,value) {
+    const text = String(value ?? '');
+    if (node.textContent !== text) node.textContent = text;
+}
 const labels = {
     IPAddress:'IP address', Hostname:'Host', MACAddress:'MAC address', MACVendor:'Vendor', LatencyMs:'Latency (ms)',
     ResolvedAddress:'Address', InputMac:'Input', NormalizedMac:'MAC address', OuiPrefix:'OUI', PrefixLength:'Prefix',
@@ -55,23 +59,31 @@ const selected = {monitor:sessionStorage.getItem('network-tools.monitor'), dns:s
 const activeSlot = () => Object.hasOwn(tabs,tool.id) ? selected[tool.id] : tool.id;
 const forms = new Map();
 const rowFilters = new Map();
+const navLinks = new Map();
+let monitorView;
 const running = run => run && ['Running','Stopping'].includes(run.status);
 const dhcpLocked = () => tool.id === 'dhcp' && !catalog.dhcpAccess.available;
-function renderNav() {
+function buildNav() {
     const nav = byId('nav');
-    nav.replaceChildren();
     for (const group of new Set(catalog.tools.map(t => t.group))) {
         nav.append(el('h2',group));
         for (const t of catalog.tools.filter(t => t.group === group)) {
             const link = el('a',t.title);
             link.href = '#' + t.id;
-            if (t === tool) link.setAttribute('aria-current','page');
-            if (tabs[t.id] ? tabs[t.id].some(id => running(runs[id])) : running(runs[t.id])) {
-                link.dataset.running = '';
-                link.setAttribute('aria-label',t.title + ', running');
-            }
+            navLinks.set(t.id,link);
             nav.append(link);
         }
+    }
+}
+function renderNav() {
+    for (const t of catalog.tools) {
+        const link = navLinks.get(t.id);
+        const isRunning = tabs[t.id] ? tabs[t.id].some(id => running(runs[id])) : Boolean(running(runs[t.id]));
+        if (isRunning) link.setAttribute('aria-label',t.title + ', running');
+        else link.removeAttribute('aria-label');
+        link.toggleAttribute('data-running',isRunning);
+        if (t === tool) link.setAttribute('aria-current','page');
+        else link.removeAttribute('aria-current');
     }
 }
 function fieldDef(t,key) { return t.overrides?.[key] || catalog.fields[key]; }
@@ -97,8 +109,11 @@ function buildForm(t,slot) {
         const input = el(f.type === 'select' ? 'select' : 'input');
         input.name = key;
         if (f.type === 'select') {
-            input.append(new Option(f.defaultLabel || (key === 'Interop' ? 'Network Tools' : 'Default'),''));
-            for (const v of f.options) input.append(new Option(v,v));
+            if (f.defaultValue === undefined) {
+                input.append(new Option(f.defaultLabel || (key === 'Interop' ? 'Network Tools' : 'Default'),''));
+            }
+            for (const v of f.options) input.append(new Option(snmp && key === 'Version' ? 'v' + v : v,v));
+            input.value = f.defaultValue ?? '';
         } else {
             input.type = {switch:'checkbox',number:'number',password:'password'}[f.type] || 'text';
             if (f.type === 'password') input.autocomplete = 'off';
@@ -293,11 +308,14 @@ function showForm() {
     const key = slot || tool.id + '-loading';
     if (!forms.has(key)) {
         const form = buildForm(tool,slot);
-        for (const [name,value] of Object.entries(runs[slot]?.settings || {})) {
+        const settings = runs[slot]?.settings;
+        for (const [name,value] of Object.entries(settings || {})) {
             const input = form.elements.namedItem(name);
             if (input.type === 'checkbox') input.checked = value;
+            else if (name === 'Version' && value === '2') input.value = '2c';
             else input.value = Array.isArray(value) ? value.join(', ') : value;
         }
+        if (tool.id === 'monitor' && settings?.UserName && !settings.Version) form.elements.Version.value = '3';
         form.dispatchEvent(new Event('change'));
         forms.set(key,form);
     }
@@ -438,30 +456,40 @@ function downloadTable(columns,rows,file) {
     a.href = url; a.download = file + '.csv'; a.click();
     setTimeout(() => URL.revokeObjectURL(url),1000);
 }
-function table(columns,rows,file = tool.id) {
+function createTable(columns) {
     const container = el('div',undefined,'scroll');
     const grid = el('table'), head = grid.createTHead().insertRow();
     for (const key of columns) head.append(el('th',labels[key] || key));
     const body = grid.createTBody();
-    for (const item of rows) {
-        const tr = body.insertRow();
-        for (const key of columns) tr.insertCell().textContent = printable(key,item[key]);
-    }
     container.append(grid);
     const section = el('div',undefined,'table-result');
     const button = el('button','Download table CSV');
     button.type = 'button';
-    button.onclick = () => downloadTable(columns,rows,file);
     section.append(button,container);
+    return {section,body,button};
+}
+function table(columns,rows,file = tool.id) {
+    const {section,body,button} = createTable(columns);
+    for (const item of rows) {
+        const tr = body.insertRow();
+        for (const key of columns) tr.insertCell().textContent = printable(key,item[key]);
+    }
+    button.onclick = () => downloadTable(columns,rows,file);
     return section;
 }
-function tiles(items) {
-    const strip = el('div',undefined,'tiles');
-    for (const [name,val] of items) {
-        const tile = el('div',undefined,'tile');
-        tile.append(el('span',name),el('strong',val));
-        strip.append(tile);
+function tiles(items,strip = el('div',undefined,'tiles')) {
+    for (const [index,[name,value]] of items.entries()) {
+        const tile = strip.children[index];
+        if (tile) {
+            setText(tile.firstElementChild,name);
+            setText(tile.lastElementChild,value);
+        } else {
+            const added = el('div',undefined,'tile');
+            added.append(el('span',name),el('strong',value));
+            strip.append(added);
+        }
     }
+    while (strip.children.length > items.length) strip.lastElementChild.remove();
     return strip;
 }
 function link(text,url,download) {
@@ -788,54 +816,128 @@ function dnsReadings(run,box) {
     if (snap.Dnssec) section.append(el('p','AD reports the responding resolver’s DNSSEC validation.','dns-explanation'));
     return section;
 }
+function updateMonitorRate(cell,key,row,logScale) {
+    const inbound = key === 'InBps';
+    const fraction = row[(inbound ? 'In' : 'Out') + (logScale ? 'LogFraction' : 'Fraction')];
+    let meter = cell.firstElementChild;
+    if (!meter) {
+        meter = el('div',undefined,inbound ? 'monitor-rate' : 'monitor-rate monitor-rate-out');
+        const track = el('div',undefined,'monitor-rate-track');
+        track.setAttribute('aria-hidden','true');
+        track.append(el('div',undefined,'monitor-rate-fill'));
+        meter.append(el('span'),track);
+        cell.append(meter);
+    }
+    const [label,track] = meter.children;
+    const fill = track.firstElementChild;
+    const width = Number.isFinite(fraction) && fraction > 0 ? Math.min(fraction,1) * 100 + '%' : '';
+    fill.hidden = !width;
+    if (fill.style.width !== width) fill.style.width = width;
+    setText(label,printable(key,row[key]));
+}
+function createMonitorView(slot,options,columns) {
+    const panel = el('div',undefined,'monitor-results');
+    const filter = el('div',undefined,'filterbar');
+    const sort = el('select');
+    for (const [name,key] of [['Interface index','Index'],['Highest inbound','InBps'],['Highest outbound','OutBps']]) sort.append(new Option(name,key));
+    sort.value = options.sort;
+    sort.onchange = () => { options.sort = sort.value; render(); };
+    const order = el('label','Sort by ');
+    order.append(sort);
+    filter.append(order);
+    for (const [key,label] of [['onlyUp','Up interfaces only'],['logScale','Log scale']]) {
+        const toggle = el('input');
+        toggle.type = 'checkbox';
+        toggle.checked = options[key];
+        toggle.onchange = () => { options[key] = toggle.checked; render(); };
+        const control = el('label',label);
+        control.prepend(toggle);
+        filter.append(control);
+    }
+    const stats = el('div',undefined,'tiles');
+    const {section,body,button} = createTable(columns);
+    const events = el('details',undefined,'details');
+    const eventList = el('div');
+    events.append(el('summary','Recent events'),eventList);
+    panel.append(stats,filter,section,events);
+    const view = {slot,panel,stats,body,events,eventList,columns,rowElements:new Map(),visible:[]};
+    button.onclick = () => downloadTable(columns,view.visible,'monitor');
+    return view;
+}
+function updateMonitorRows(view,rows,logScale) {
+    const indexes = new Set(rows.map(row => row.Index));
+    for (const [index,element] of view.rowElements) {
+        if (!indexes.has(index)) {
+            element.remove();
+            view.rowElements.delete(index);
+        }
+    }
+    let next = view.body.firstElementChild;
+    for (const row of rows) {
+        let element = view.rowElements.get(row.Index);
+        if (!element) {
+            element = el('tr');
+            for (const key of view.columns) element.insertCell();
+            view.rowElements.set(row.Index,element);
+        }
+        if (element === next) next = next.nextElementSibling;
+        else view.body.insertBefore(element,next);
+        for (const [index,key] of view.columns.entries()) {
+            const cell = element.cells[index];
+            if (key === 'InBps' || key === 'OutBps') updateMonitorRate(cell,key,row,logScale);
+            else setText(cell,printable(key,row[key]));
+        }
+    }
+    view.visible = rows;
+}
+function renderMonitor(box,snap) {
+    const slot = activeSlot();
+    const options = rowFilters.get(slot) || {onlyUp:false,sort:'Index',logScale:false};
+    rowFilters.set(slot,options);
+    if (!monitorView || monitorView.slot !== slot || monitorView.panel.parentNode !== box) {
+        // Keep the scroll container and controls mounted for the lifetime of this view.
+        monitorView = createMonitorView(slot,options,tool.columns);
+        box.replaceChildren(monitorView.panel);
+    }
+
+    setText(byId('updated'),new Date(snap.Time).toLocaleTimeString());
+    const rows = snap.Rows || [];
+    const stats = [['Device',snap.Device || snap.Address],['Ports up',rows.filter(r => Number(r.OperStatus) === 1).length + ' / ' + rows.length],['Poll time',snap.PollMs + ' ms']];
+    if (snap.CpuLoads?.length) stats.push(['CPU',Math.round(snap.CpuLoads.reduce((a,b) => a + b,0) / snap.CpuLoads.length) + '%']);
+    if (snap.MemoryTotal && snap.MemoryUsed != null) stats.push(['Memory',Math.round(100 * snap.MemoryUsed / snap.MemoryTotal) + '%']);
+    tiles(stats,monitorView.stats);
+    const visible = rows.filter(r => !options.onlyUp || Number(r.OperStatus) === 1);
+    visible.sort((a,b) => options.sort === 'Index' ? a.Index - b.Index : (b[options.sort] || 0) - (a[options.sort] || 0));
+    updateMonitorRows(monitorView,visible,options.logScale);
+
+    const events = snap.Events ?? [];
+    const list = monitorView.eventList;
+    monitorView.events.hidden = !events.length;
+    for (const [index,event] of events.entries()) {
+        const line = list.children[index];
+        if (line) setText(line,event.Text);
+        else list.append(el('p',event.Text));
+    }
+    while (list.children.length > events.length) list.lastElementChild.remove();
+}
 function render() {
     const box = byId('results'), run = runs[activeSlot()];
+    setText(byId('problem'),run?.monitor?.Error || run?.live?.Error || run?.message);
+    if (run?.monitor) {
+        renderMonitor(box,run.monitor);
+        return;
+    }
+    monitorView = null;
+    byId('updated').textContent = '';
     const oldImg = box.querySelector('img');
     const previousScroll = box.querySelector('.scroll')?.scrollTop || 0;
     const nodes = [];
-    byId('updated').textContent = '';
-    byId('problem').textContent = run?.monitor?.Error || run?.live?.Error || run?.message || '';
     if (run?.dns) {
         nodes.push(dnsReadings(run,box));
     } else if (tool.id === 'dhcp' && run?.rows?.length) {
         byId('updated').textContent = (run.rows.length + run.omitted).toLocaleString() + ' events';
         nodes.push(dhcpReadings(run,box));
         if (run.omitted) nodes.push(el('p','Showing the latest ' + run.rows.length + ' events.','details'));
-    } else if (run?.monitor) {
-        const snap = run.monitor, rows = snap.Rows || [];
-        byId('updated').textContent = new Date(snap.Time).toLocaleTimeString();
-        const stats = [['Device',snap.Device || snap.Address],['Ports up',rows.filter(r => Number(r.OperStatus) === 1).length + ' / ' + rows.length],['Poll time',snap.PollMs + ' ms']];
-        if (snap.CpuLoads?.length) stats.push(['CPU',Math.round(snap.CpuLoads.reduce((a,b) => a + b,0) / snap.CpuLoads.length) + '%']);
-        if (snap.MemoryTotal && snap.MemoryUsed != null) stats.push(['Memory',Math.round(100 * snap.MemoryUsed / snap.MemoryTotal) + '%']);
-        nodes.push(tiles(stats));
-        const filter = box.querySelector('.filterbar') || el('div',undefined,'filterbar');
-        const options = rowFilters.get(activeSlot()) || {onlyUp:false,sort:'Index'};
-        rowFilters.set(activeSlot(),options);
-        if (!filter.children.length) {
-            const sort = el('select');
-            for (const [name,key] of [['Interface index','Index'],['Highest inbound','InBps'],['Highest outbound','OutBps']]) sort.append(new Option(name,key));
-            sort.value = options.sort;
-            sort.onchange = () => { options.sort = sort.value; render(); };
-            const onlyUp = el('input');
-            onlyUp.type = 'checkbox';
-            onlyUp.checked = options.onlyUp;
-            onlyUp.onchange = () => { options.onlyUp = onlyUp.checked; render(); };
-            const order = el('label','Sort by ');
-            order.append(sort);
-            const toggle = el('label',' Up interfaces only');
-            toggle.prepend(onlyUp);
-            filter.append(order,toggle);
-        }
-        const visible = rows.filter(r => !options.onlyUp || Number(r.OperStatus) === 1);
-        visible.sort((a,b) => options.sort === 'Index' ? a.Index - b.Index : (b[options.sort] || 0) - (a[options.sort] || 0));
-        nodes.push(filter,table(tool.columns,visible));
-        if (snap.Events?.length) {
-            const events = el('details',undefined,'details');
-            events.open = Boolean(box.querySelector('details[open]'));
-            events.append(el('summary','Recent events'));
-            for (const event of snap.Events) events.append(el('p',event.Text));
-            nodes.push(events);
-        }
     } else {
         if (run?.live) nodes.push(bandwidthReadings(run.live,running(run)));
         const actions = el('div',undefined,'downloads');
@@ -874,7 +976,8 @@ function render() {
     }
     box.replaceChildren(...nodes);
     if (run?.dns) updateDnsClock();
-    if (box.querySelector('.scroll')) box.querySelector('.scroll').scrollTop = previousScroll;
+    const scroll = box.querySelector('.scroll');
+    if (scroll) scroll.scrollTop = previousScroll;
 }
 async function init() {
     const response = await fetch('/tools.json');
@@ -888,6 +991,7 @@ async function init() {
             access.windows ? 'Start Network Tools from an administrator PowerShell session.' : 'Start Network Tools with CAP_NET_RAW or from a root PowerShell session.';
     byId('dhcp-elevate').hidden = !access?.canElevate;
     byId('dhcp-elevate').onclick = elevateDhcp;
+    buildNav();
     openTool();
     window.addEventListener('hashchange',openTool);
     const events = new EventSource('/events?owner=' + dhcpOwner);

@@ -101,6 +101,7 @@
     "Version": {
       "label": "SNMP version",
       "type": "select",
+      "defaultValue": "2c",
       "options": [
         "2c",
         "1",

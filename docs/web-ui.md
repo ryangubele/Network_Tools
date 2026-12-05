@@ -25,7 +25,11 @@ Each tool has its own form, results, and Stop button. A scan can discover hosts 
 
 ### Bandwidth monitor
 
-Use **+** to open another monitor and **×** to close it. Each tab polls its own device. **Download table CSV** exports the displayed columns and rows in their current order, including any interface filter.
+Green inbound bars fill from the left. Red outbound bars fill from the right. The bars use the interface's link speed when available. Otherwise they use the fastest link speed the device reports, or the interface's observed peak with a 1 kbps floor if the device reports no link speeds. Enable **Log scale** to make lower rates easier to see.
+
+The bandwidth monitor and SNMP interfaces forms start with **v2c** selected. Choose **v1** or **v3** if the device requires it.
+
+Use **+** to open another monitor and **×** to close it. Each tab polls its own device and has its own sort, interface filter, and scale settings. **Download table CSV** exports the displayed rows in their current order, with numeric rates in bits per second.
 
 ### Bandwidth test
 

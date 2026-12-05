@@ -3485,6 +3485,12 @@ function Get-BandwidthScale {
     return @([Math]::Max(1000.0, [Math]::Max([double]$Row.PeakInBps, [double]$Row.PeakOutBps)), 'peak')
 }
 
+function Get-BandwidthMonitorDeviceSpeed {
+    param ($Rows)
+
+    return [double](@($Rows | ForEach-Object { [double]$_.SpeedBps }) + 0.0 | Measure-Object -Maximum).Maximum
+}
+
 function Format-SnmpBitRateShort {
     # Compact rate for grid cells: 512b, 5Kb, 8.3Mb, 43Mb, 1Gb.
     param ($BitsPerSecond)
@@ -4377,7 +4383,7 @@ function Format-BandwidthMonitorFrame {
     $usable = [Math]::Max(40, $Width) - 1
     $Height = [Math]::Max(6, $Height)
     $rows = Get-BandwidthMonitorVisibleRows -State $State
-    $deviceSpeed = [double](@($State.Rows | ForEach-Object { [double]$_.SpeedBps }) + 0.0 | Measure-Object -Maximum).Maximum
+    $deviceSpeed = Get-BandwidthMonitorDeviceSpeed $State.Rows
     $view = $State.View ?? 'Grid'
 
     $lines = [System.Collections.Generic.List[string]]::new()
@@ -4818,6 +4824,8 @@ function Invoke-BandwidthMonitor {
         [string]$NameTruncation = 'Start',
 
         [switch]$AsObject,
+        [Parameter(DontShow)]
+        [switch]$IncludeBarFractions,
         [switch]$ErrorsSinceStart,
 
         [ValidateSet('Block', 'Ascii')]
@@ -4907,6 +4915,30 @@ function Invoke-BandwidthMonitor {
         if ($AsObject) {
             while ($true) {
                 & $poll
+                $snapshotRows = @($state.Rows | Select-Object Index, Name, Alias, OperStatus, InBps, OutBps, TotalInErrors, TotalOutErrors, TotalInDiscards, TotalOutDiscards)
+                if ($IncludeBarFractions) {
+                    $deviceSpeed = Get-BandwidthMonitorDeviceSpeed $state.Rows
+                    for ($i = 0; $i -lt $snapshotRows.Count; $i++) {
+                        $row = $state.Rows[$i]
+                        $inFraction = $outFraction = $inLogFraction = $outLogFraction = 0.0
+                        if ($row.OperStatus -eq 1) {
+                            $scale = (Get-BandwidthScale $row $deviceSpeed)[0]
+                            $inLogFraction = Get-BandwidthFraction $row.InBps $scale -LogScale
+                            $outLogFraction = Get-BandwidthFraction $row.OutBps $scale -LogScale
+                            if ($state.LogScale) {
+                                $inFraction = $inLogFraction
+                                $outFraction = $outLogFraction
+                            } else {
+                                $inFraction = Get-BandwidthFraction $row.InBps $scale
+                                $outFraction = Get-BandwidthFraction $row.OutBps $scale
+                            }
+                        }
+                        $snapshotRows[$i] | Add-Member -NotePropertyMembers @{
+                            InFraction = $inFraction; OutFraction = $outFraction
+                            InLogFraction = $inLogFraction; OutLogFraction = $outLogFraction
+                        }
+                    }
+                }
                 [pscustomobject]@{
                     Device = $state.SysName
                     Address = $state.Target
@@ -4917,7 +4949,7 @@ function Invoke-BandwidthMonitor {
                     MemoryUsed = $state.MemUsedBytes
                     MemoryTotal = $state.MemTotalBytes
                     Events = @($state.Events | Select-Object -Last 8 -Property Text)
-                    Rows = @($state.Rows | Select-Object Index, Name, Alias, OperStatus, InBps, OutBps, TotalInErrors, TotalOutErrors, TotalInDiscards, TotalOutDiscards)
+                    Rows = $snapshotRows
                 }
                 Start-Sleep -Milliseconds ([int][Math]::Max(50, $IntervalSeconds * 1000 - $state.PollMs))
             }
@@ -19505,7 +19537,10 @@ function Start-NetworkToolsWebUI {
                                 if ($catalog.fields[$key].type -ne 'password') { $settings[$key] = $argsMap[$key] }
                             }
                         }
-                        if ($id -eq 'monitor') { $argsMap.AsObject = $true }
+                        if ($id -eq 'monitor') {
+                            $argsMap.AsObject = $true
+                            $argsMap.IncludeBarFractions = $true
+                        }
                         if ($owner) {
                             if (!$run -and $runs.Values.Where({ $_.Owner }).Count -ge 16) { throw 'Sixteen DHCP tabs already have sessions.' }
                             $stopSource = [Threading.CancellationTokenSource]::new()
