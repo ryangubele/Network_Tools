@@ -23,6 +23,10 @@ The tool menu groups the tools as **Measure** (bandwidth test, bandwidth monitor
 
 Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is running and the SNMP monitor is polling. Switching tools or refreshing the browser keeps those runs alive. Closing the PowerShell server stops them all.
 
+### Local host information
+
+The upper-right host summary shows the hostname, primary IP address, and interface of the computer running the web UI. Use the copy icons beside the hostname and IP address, or select the summary to inspect interfaces, routes, DNS, DHCP, and system information. See [Local host information](tools/get-networkhostinfo.md#web-ui).
+
 ### Bandwidth monitor
 
 Use **+** to open another monitor and **×** to close it. Each tab polls its own device. **Download table CSV** exports the displayed columns and rows in their current order, including any interface filter.
