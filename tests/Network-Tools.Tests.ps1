@@ -152,8 +152,9 @@ Describe 'Send-Stimulus' {
     }
 }
 
-Describe 'Invoke-NetworkScan' {
+Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
     BeforeEach {
+        Mock Get-NetworkScanInterface -ModuleName Network-Tools { throw 'Supply a scan interface fixture.' }
         Mock Invoke-NetworkScanProbe -ModuleName Network-Tools {
             if ($Addresses -contains '127.0.0.1') {
                 [PSCustomObject]@{ IPAddress = '127.0.0.1'; LatencyMs = 0 }
@@ -163,6 +164,89 @@ Describe 'Invoke-NetworkScan' {
         Mock Get-ArpTable -ModuleName Network-Tools {
             @{ '127.0.0.1' = '00:11:22:33:44:55' }
         }
+    }
+
+    It 'scans the union of usable host ranges from active IPv4 interfaces' {
+        Mock Get-NetworkScanInterface -ModuleName Network-Tools {
+            $interfaces = @(
+                @{ Status = 'Up'; Type = 'Ethernet'; Addresses = @('192.0.2.3/29', '192.0.2.5/30', '192.0.2.6/31', '::1/64', '192.0.2.99/0') }
+                @{ Status = 'Up'; Type = 'Wireless80211'; Addresses = @('192.0.2.2/29', '198.51.100.66/30', '198.51.100.1/32', '0.0.0.0/24', '127.0.0.1/24', '224.0.0.1/24') }
+                @{ Status = 'Down'; Type = 'Ethernet'; Addresses = @('203.0.113.1/30') }
+                @{ Status = 'Up'; Type = 'Loopback'; Addresses = @('203.0.113.5/30') }
+            )
+            foreach ($fixture in $interfaces) {
+                $adapter = [pscustomobject]@{
+                    OperationalStatus = $fixture.Status
+                    NetworkInterfaceType = $fixture.Type
+                    UnicastAddresses = @(
+                        foreach ($cidr in $fixture.Addresses) {
+                            $address, $prefix = $cidr.Split('/')
+                            [pscustomobject]@{ Address = [ipaddress]$address; PrefixLength = [int]$prefix }
+                        }
+                    )
+                }
+                Add-Member -InputObject $adapter -MemberType ScriptMethod -Name GetIPProperties -Value { $this } -PassThru
+            }
+        }
+        Mock Invoke-NetworkScanProbe -ModuleName Network-Tools {
+            [pscustomobject]@{ IPAddress = '192.0.2.3'; LatencyMs = 1 }
+        }
+        Mock Get-ArpTable -ModuleName Network-Tools { @{ '192.0.2.3' = '00:11:22:33:44:55' } }
+
+        $result = @(Invoke-NetworkScan -TimeoutMs 25 -ThrottleLimit 3)
+        $result.Count | Should -Be 1
+        $result[0].IPAddress | Should -Be '192.0.2.3'
+        $result[0].PSObject.TypeNames[0] | Should -Be 'NetworkTools.ScanResult'
+        Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter {
+            $TimeoutMs -eq 25 -and $ThrottleLimit -eq 3 -and
+                ($Addresses -join ',') -eq '192.0.2.1,192.0.2.2,192.0.2.3,192.0.2.4,192.0.2.5,192.0.2.6,192.0.2.7,198.51.100.65,198.51.100.66'
+        }
+    }
+
+    It 'warns and returns no hosts when discovery finds no subnet for <Name>' -TestCases @(
+        @{ Name = 'an omitted target'; ScanArguments = @{} }
+        @{ Name = 'a blank target'; ScanArguments = @{ Target = '  ' } }
+    ) {
+        param ($ScanArguments)
+        Mock Get-NetworkScanInterface -ModuleName Network-Tools {}
+
+        $result = @(Invoke-NetworkScan @ScanArguments -WarningAction SilentlyContinue -WarningVariable warnings)
+        $result.Count | Should -Be 0
+        ($warnings -join ' ') | Should -Match 'No eligible attached IPv4 subnet'
+        Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 0 -Exactly
+        Should -Invoke Get-ArpTable -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
+    It 'accepts an explicit mask with <Name> without discovering subnets' -TestCases @(
+        @{ Name = 'a space'; Target = '127.0.0.1 255.255.255.252' }
+        @{ Name = 'a comma'; Target = '127.0.0.1,255.255.255.252' }
+    ) {
+        param ($Target)
+        $result = @(Invoke-NetworkScan $Target -ThrottleLimit 4)
+        $result.Count | Should -Be 1
+        $result[0].IPAddress | Should -Be '127.0.0.1'
+        Should -Invoke Get-NetworkScanInterface -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
+    It 'streams results from a bounded batch before probing the rest of a wide range' {
+        Mock Invoke-NetworkScanProbe -ModuleName Network-Tools {
+            [pscustomobject]@{ IPAddress = '127.0.0.1'; LatencyMs = 0 }
+        }
+
+        $result = Invoke-NetworkScan '127.0.0.1/19' -ThrottleLimit 4 | Select-Object -First 1
+        $result.IPAddress | Should -Be '127.0.0.1'
+        Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 1 -Exactly
+        Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter {
+            $Addresses.Count -eq 1024 -and $Addresses[0] -eq '127.0.0.1' -and $Addresses[-1] -eq '127.0.4.0'
+        }
+    }
+
+    It 'offers an optional subnet field in the web form' {
+        $catalog = Get-Content (Join-Path $PSScriptRoot '../web/tools.json') -Raw | ConvertFrom-Json
+        $tool = $catalog.tools | Where-Object id -eq 'scan'
+        $tool.fields | Should -Contain 'Target'
+        $tool.required | Should -BeNullOrEmpty
+        $tool.hint | Should -Match 'blank to scan attached IPv4 subnets'
     }
 
     It 'runs without platform-specific command failures on a /32 target' {
