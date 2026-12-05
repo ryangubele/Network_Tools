@@ -228,16 +228,131 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
         Should -Invoke Get-NetworkScanInterface -ModuleName Network-Tools -Times 0 -Exactly
     }
 
-    It 'streams results from a bounded batch before probing the rest of a wide range' {
+    It 'uses the local /22 for larger attached subnets and deduplicates overlaps' {
+        Mock Get-NetworkScanInterface -ModuleName Network-Tools {
+            $adapter = [pscustomobject]@{
+                OperationalStatus = 'Up'
+                NetworkInterfaceType = 'Tunnel'
+                UnicastAddresses = @(
+                    [pscustomobject]@{ Address = [ipaddress]'10.10.5.23'; PrefixLength = 8 }
+                    [pscustomobject]@{ Address = [ipaddress]'10.10.6.23'; PrefixLength = 16 }
+                )
+            }
+            Add-Member -InputObject $adapter -MemberType ScriptMethod -Name GetIPProperties -Value { $this } -PassThru
+        }
+
+        Invoke-NetworkScan | Out-Null
+        Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 1 -Exactly
+        Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter {
+            $Addresses.Count -eq 1024 -and $Addresses[0] -eq '10.10.4.0' -and $Addresses[-1] -eq '10.10.7.255' -and
+                $Addresses -contains '10.10.5.23' -and $Addresses -contains '10.10.6.23'
+        }
+    }
+
+    It 'scans the expected endpoints on <Name>' -TestCases @(
+        @{ Name = 'an Ethernet /22'; LinkType = 'Ethernet'; Address = '10.10.5.23'; Prefix = 22; Count = 1022; First = '10.10.4.1'; Last = '10.10.7.254' }
+        @{ Name = 'a /22 inside an Ethernet subnet'; LinkType = 'Ethernet'; Address = '10.10.5.23'; Prefix = 16; Count = 1024; First = '10.10.4.0'; Last = '10.10.7.255' }
+        @{ Name = 'the first /22 of an Ethernet subnet'; LinkType = 'FastEthernetT'; Address = '10.10.1.23'; Prefix = 16; Count = 1023; First = '10.10.0.1'; Last = '10.10.3.255' }
+        @{ Name = 'the last /22 of an Ethernet subnet'; LinkType = 'GigabitEthernet'; Address = '10.10.253.23'; Prefix = 16; Count = 1023; First = '10.10.252.0'; Last = '10.10.255.254' }
+        @{ Name = 'a tunnel /30'; LinkType = 'Tunnel'; Address = '10.10.5.23'; Prefix = 30; Count = 4; First = '10.10.5.20'; Last = '10.10.5.23' }
+        @{ Name = 'a PPP /31'; LinkType = 'Ppp'; Address = '10.10.5.23'; Prefix = 31; Count = 2; First = '10.10.5.22'; Last = '10.10.5.23' }
+        @{ Name = 'a PPP /32'; LinkType = 'Ppp'; Address = '10.10.5.23'; Prefix = 32; Count = 1; First = '10.10.5.23'; Last = '10.10.5.23' }
+        @{ Name = 'a tunnel /32'; LinkType = 'Tunnel'; Address = '10.10.5.24'; Prefix = 32; Count = 1; First = '10.10.5.24'; Last = '10.10.5.24' }
+    ) {
+        param ($LinkType, $Address, $Prefix, $Count, $First, $Last)
+        $adapter = [pscustomobject]@{
+            OperationalStatus = 'Up'
+            NetworkInterfaceType = [System.Net.NetworkInformation.NetworkInterfaceType]$LinkType
+            UnicastAddresses = @([pscustomobject]@{ Address = [ipaddress]$Address; PrefixLength = $Prefix })
+        }
+        Add-Member -InputObject $adapter -MemberType ScriptMethod -Name GetIPProperties -Value { $this }
+        Mock Get-NetworkScanInterface -ModuleName Network-Tools { $adapter }
+
+        Invoke-NetworkScan | Out-Null
+        Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter {
+            $Addresses.Count -eq $Count -and $Addresses[0] -eq $First -and $Addresses[-1] -eq $Last
+        }
+    }
+
+    It 'scans the attached APIPA /22 and warns that the /16 was limited' {
+        $adapter = [pscustomobject]@{
+            OperationalStatus = 'Up'
+            NetworkInterfaceType = 'Ethernet'
+            UnicastAddresses = @([pscustomobject]@{ Address = [ipaddress]'169.254.10.5'; PrefixLength = 16 })
+        }
+        Add-Member -InputObject $adapter -MemberType ScriptMethod -Name GetIPProperties -Value { $this }
+        Mock Get-NetworkScanInterface -ModuleName Network-Tools { $adapter }
+
+        Invoke-NetworkScan -WarningAction SilentlyContinue -WarningVariable warnings | Out-Null
+        @($warnings).Count | Should -Be 1
+        $warnings[0].Message | Should -Match 'Automatic scan limited larger attached IPv4 subnets to /22'
+        Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter {
+            $Addresses.Count -eq 1024 -and $Addresses[0] -eq '169.254.8.0' -and $Addresses[-1] -eq '169.254.11.255'
+        }
+    }
+
+    It 'caps automatic discovery across <SubnetCount> subnets after deduplication' -TestCases @(
+        @{ SubnetCount = 2; ExpectedCount = 2048; Last = '10.10.7.255'; Limited = $false }
+        @{ SubnetCount = 4; ExpectedCount = 4096; Last = '10.10.15.255'; Limited = $false }
+        @{ SubnetCount = 5; ExpectedCount = 4096; Last = '10.10.15.255'; Limited = $true }
+    ) {
+        param ($SubnetCount, $ExpectedCount, $Last, $Limited)
+        Mock Get-NetworkScanInterface -ModuleName Network-Tools {
+            foreach ($i in @((0..($SubnetCount - 1)) + 0)) {
+                $adapter = [pscustomobject]@{
+                    OperationalStatus = 'Up'
+                    NetworkInterfaceType = 'Tunnel'
+                    UnicastAddresses = @([pscustomobject]@{
+                        Address = [ipaddress]"10.10.$(4 * $i + 1).23"
+                        PrefixLength = 22
+                    })
+                }
+                Add-Member -InputObject $adapter -MemberType ScriptMethod -Name GetIPProperties -Value { $this } -PassThru
+            }
+        }
+
+        Invoke-NetworkScan -WarningAction SilentlyContinue -WarningVariable warnings | Out-Null
+        [bool]($warnings -match '4,096 unique IPv4 addresses') | Should -Be $Limited
+        Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter {
+            $Addresses.Count -eq $ExpectedCount -and $Addresses[0] -eq '10.10.0.0' -and $Addresses[-1] -eq $Last -and
+                @($Addresses | Sort-Object -Unique).Count -eq $ExpectedCount
+        }
+    }
+
+    It 'rejects an invalid IPv4 CIDR prefix <Prefix> before probing' -TestCases @(
+        @{ Prefix = '33' }
+        @{ Prefix = '-1' }
+        @{ Prefix = 'bad' }
+        @{ Prefix = '24/1' }
+    ) {
+        param ($Prefix)
+        { Invoke-NetworkScan -Target "127.0.0.1/$Prefix" } | Should -Throw '*Invalid IPv4 prefix length*'
+        Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
+    It 'reports an unsupported IPv6 address in <Target> before probing' -TestCases @(
+        @{ Target = '2001:db8::/33' }
+        @{ Target = '2001:db8::/24' }
+        @{ Target = '::1/128' }
+        @{ Target = '::1 255.255.255.252' }
+        @{ Target = '127.0.0.1,ffff:ffff:ffff:ffff::' }
+    ) {
+        param ($Target)
+        { Invoke-NetworkScan -Target $Target } | Should -Throw '*Network scan supports IPv4 targets and subnet masks*'
+        Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 0 -Exactly
+        Should -Invoke Get-ArpTable -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
+    It 'streams results from a bounded batch before probing the rest of an explicit /16' {
         Mock Invoke-NetworkScanProbe -ModuleName Network-Tools {
             [pscustomobject]@{ IPAddress = '127.0.0.1'; LatencyMs = 0 }
         }
 
-        $result = Invoke-NetworkScan '127.0.0.1/19' -ThrottleLimit 4 | Select-Object -First 1
+        $result = Invoke-NetworkScan '127.0.0.1/16' -ThrottleLimit 4 | Select-Object -First 1
         $result.IPAddress | Should -Be '127.0.0.1'
         Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 1 -Exactly
         Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter {
-            $Addresses.Count -eq 1024 -and $Addresses[0] -eq '127.0.0.1' -and $Addresses[-1] -eq '127.0.4.0'
+            $Addresses.Count -eq 10240 -and $Addresses[0] -eq '127.0.0.1' -and $Addresses[-1] -eq '127.0.40.0'
         }
     }
 
@@ -338,6 +453,41 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
         $result.Count | Should -Be 1
         $result[0].PSObject.Properties.Name -contains 'Hostname' | Should -Be $true
         $result[0].Hostname | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'IPv4 probe worker' -Tag 'NetworkScan' {
+    It 'restarts its probe worker and retries only incomplete addresses once' {
+        InModuleScope Network-Tools {
+            $script:probeRequests = [System.Collections.Generic.List[string]]::new()
+            Mock Start-NetworkScanWorker {
+                $reply = if ($script:probeRequests.Count) {
+                    @('0 11', 'done [1]')
+                } else {
+                    @('0 7', 'done [1,2]')
+                }
+                $Worker.Process = [pscustomobject]@{
+                    StandardInput = [IO.StringWriter]::new()
+                    StandardOutput = [IO.StringReader]::new($reply -join [Environment]::NewLine)
+                }
+            }
+            Mock Stop-NetworkScanWorker {
+                $script:probeRequests.Add($Worker.Process.StandardInput.ToString())
+                $Worker.Process = $null
+            }
+            try {
+                $worker = @{}
+                $result = @(Invoke-NetworkScanProbe -Addresses @('192.0.2.1','192.0.2.2','192.0.2.3') -TimeoutMs 300 -ThrottleLimit 1024 -Worker $worker)
+                ($result.IPAddress -join ',') | Should -Be '192.0.2.1,192.0.2.2'
+                ($result.LatencyMs -join ',') | Should -Be '7,11'
+                $script:probeRequests.Count | Should -Be 2
+                (($script:probeRequests[1] | ConvertFrom-Json).addresses -join ',') | Should -Be '192.0.2.2,192.0.2.3'
+                Should -Invoke Start-NetworkScanWorker -Times 2 -Exactly
+                Should -Invoke Stop-NetworkScanWorker -Times 2 -Exactly
+            } finally {
+                Remove-Variable -Name probeRequests -Scope Script -ErrorAction SilentlyContinue
+            }
+        }
     }
 }
 
