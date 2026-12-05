@@ -432,6 +432,78 @@ function Convert-FromCidr {
     }
 }
 
+function ConvertTo-NetworkScanIPv4Number {
+    param ([System.Net.IPAddress]$Address)
+
+    $bytes = $Address.GetAddressBytes()
+    if ([BitConverter]::IsLittleEndian) {
+        [Array]::Reverse($bytes)
+    }
+    [BitConverter]::ToUInt32($bytes, 0)
+}
+
+function Get-NetworkScanHostRange {
+    param (
+        [uint32]$Address,
+        [uint32]$Mask,
+        [switch]$PointToPoint
+    )
+
+    $network = [long]($Address -band $Mask)
+    $broadcast = $network -bor (-bnot $Mask)
+    if ($PointToPoint) {
+        [pscustomobject]@{ First = $network; Last = $broadcast }
+    }
+    elseif ($broadcast -gt ($network + 1)) {
+        [pscustomobject]@{ First = $network + 1; Last = $broadcast - 1 }
+    }
+}
+
+function Get-NetworkScanInterface {
+    [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+}
+
+function Get-NetworkScanAttachedRange {
+    foreach ($adapter in Get-NetworkScanInterface) {
+        if ($adapter.OperationalStatus -ne 'Up' -or $adapter.NetworkInterfaceType -eq 'Loopback') { continue }
+        foreach ($unicast in $adapter.GetIPProperties().UnicastAddresses) {
+            $address = $unicast.Address
+            $prefix = $unicast.PrefixLength
+            if ($address.AddressFamily -ne 'InterNetwork' -or $prefix -lt 1 -or $prefix -gt 31 -or
+                [System.Net.IPAddress]::IsLoopback($address)) { continue }
+
+            $number = ConvertTo-NetworkScanIPv4Number $address
+            if ($number -lt 0x01000000 -or $number -ge 0xE0000000L) { continue }
+            $mask = [uint32]((0xFFFFFFFFL -shl (32 - $prefix)) -band 0xFFFFFFFFL)
+            Get-NetworkScanHostRange -Address $number -Mask $mask -PointToPoint:($prefix -eq 31)
+        }
+    }
+}
+
+function Get-NetworkScanAddressBatch {
+    param ([object[]]$Ranges)
+
+    # Bound the input to each parallel stage, which can queue ahead of its workers.
+    $batchSize = 1024
+    $batch = [System.Collections.Generic.List[string]]::new($batchSize)
+    $last = -1L
+    foreach ($range in ($Ranges | Sort-Object First)) {
+        for ($i = [Math]::Max([long]$range.First, $last + 1); $i -le $range.Last; $i++) {
+            $bytes = [BitConverter]::GetBytes([uint32]$i)
+            if ([BitConverter]::IsLittleEndian) {
+                [Array]::Reverse($bytes)
+            }
+            $batch.Add([System.Net.IPAddress]::new($bytes).IPAddressToString)
+            if ($batch.Count -eq $batchSize) {
+                ,$batch.ToArray()
+                $batch.Clear()
+            }
+        }
+        $last = [Math]::Max($last, [long]$range.Last)
+    }
+    if ($batch.Count) { ,$batch.ToArray() }
+}
+
 function Invoke-NetworkScanProbe {
     param (
         [System.Collections.Generic.IEnumerable[string]]$Addresses,
@@ -465,12 +537,14 @@ function Invoke-NetworkScan {
     Performs a parallel ping sweep and attempts to retrieve MAC addresses from the local ARP cache.
 
     .DESCRIPTION
-    Accepts CIDR (e.g., 192.168.1.0/24) or standard mask (e.g., 192.168.1.0 255.255.255.0).
+    Scans attached IPv4 subnets when Target is omitted or blank.
+    If no eligible subnet is found, writes a warning and returns no results.
     Requires PowerShell 7+ for the ForEach-Object -Parallel switch.
     Emits result objects as hosts are discovered instead of waiting for full scan completion.
 
     .PARAMETER Target
     Target network expressed as CIDR (192.168.1.0/24) or address plus subnet mask.
+    Omit this parameter or leave it blank to scan subnets on active local IPv4 interfaces.
 
     .PARAMETER TimeoutMs
     ICMP timeout in milliseconds for each host probe.
@@ -497,8 +571,7 @@ function Invoke-NetworkScan {
     #>
     [CmdletBinding()]
     param (
-        [Parameter(Mandatory = $true, Position = 0)]
-        [ValidateNotNullOrEmpty()]
+        [Parameter(Position = 0)]
         [string]$Target,
 
         [int]$TimeoutMs = 300,
@@ -508,51 +581,28 @@ function Invoke-NetworkScan {
         [switch]$ResolveDns
     )
 
-    $ipStr = ""
-    $maskBits = 0
-    $maskInt = 0
-
-    if ($Target -match '/') {
-        $ipStr, $maskStr = $Target.Split('/')
-        $maskBits = [int]$maskStr
-        # Shift, mask the upper 32 bits to prevent overflow, then cast.
-        $maskInt = [uint32]((0xFFFFFFFFL -shl (32 - $maskBits)) -band 0xFFFFFFFFL)
-    } else {
-        $ipStr, $maskStr = $Target -split '\s+|,', 2
-        $maskBytes = [System.Net.IPAddress]::Parse($maskStr).GetAddressBytes()
-        if ([BitConverter]::IsLittleEndian) {
-            [Array]::Reverse($maskBytes)
+    if ([string]::IsNullOrWhiteSpace($Target)) {
+        $ranges = @(Get-NetworkScanAttachedRange)
+        if (!$ranges.Count) {
+            Write-Warning 'No eligible attached IPv4 subnet was found. Specify -Target to scan a network.'
+            return
         }
-
-        $maskInt = [BitConverter]::ToUInt32($maskBytes, 0)
-
-        # Calculate CIDR bits by counting 1 bits in the mask.
-        $maskBits = [Convert]::ToString($maskInt, 2).Replace("0", "").Length
     }
-
-    $ipBytes = [System.Net.IPAddress]::Parse($ipStr).GetAddressBytes()
-    if ([BitConverter]::IsLittleEndian) {
-        [Array]::Reverse($ipBytes)
-    }
-    $ipInt = [BitConverter]::ToUInt32($ipBytes, 0)
-
-    # Base network and broadcast addresses as 32-bit integers.
-    $networkInt = $ipInt -band $maskInt
-    $broadcastInt = $networkInt -bor (-bnot $maskInt)
-
-    $ipList = [System.Collections.Generic.List[string]]::new()
-    for ($i = $networkInt + 1; $i -lt $broadcastInt; $i++) {
-        $bytes = [BitConverter]::GetBytes([uint32]$i)
-        if ([BitConverter]::IsLittleEndian) {
-            [Array]::Reverse($bytes)
+    else {
+        if ($Target -match '/') {
+            $ipStr, $maskStr = $Target.Split('/')
+            $maskInt = [uint32]((0xFFFFFFFFL -shl (32 - [int]$maskStr)) -band 0xFFFFFFFFL)
         }
-        $ipList.Add([System.Net.IPAddress]::new($bytes).IPAddressToString)
+        else {
+            $ipStr, $maskStr = $Target -split '\s+|,', 2
+            $maskInt = ConvertTo-NetworkScanIPv4Number ([System.Net.IPAddress]::Parse($maskStr))
+        }
+        $ipInt = ConvertTo-NetworkScanIPv4Number ([System.Net.IPAddress]::Parse($ipStr))
+        $ranges = @(Get-NetworkScanHostRange -Address $ipInt -Mask $maskInt)
     }
-
-    Write-Verbose "Pinging $($ipList.Count) IPs..."
+    if (!$ranges.Count) { return }
 
     $arpTable = Get-ArpTable
-    $vendorCache = @{}
     $ouiMap = $null
     $orderedPrefixLengths = @()
 
@@ -567,75 +617,79 @@ function Invoke-NetworkScan {
         }
     }
 
-    Invoke-NetworkScanProbe -Addresses $ipList -TimeoutMs $TimeoutMs -ThrottleLimit $ThrottleLimit |
-        ForEach-Object {
-            $mac = if ($arpTable.ContainsKey($_.IPAddress)) {
-                $arpTable[$_.IPAddress]
-            } else {
-                'Unknown'
-            }
+    Get-NetworkScanAddressBatch -Ranges $ranges | ForEach-Object {
+        $vendorCache = @{}
+        Write-Verbose "Pinging batch of $($_.Count) IPs..."
+        Invoke-NetworkScanProbe -Addresses $_ -TimeoutMs $TimeoutMs -ThrottleLimit $ThrottleLimit |
+            ForEach-Object {
+                $mac = if ($arpTable.ContainsKey($_.IPAddress)) {
+                    $arpTable[$_.IPAddress]
+                } else {
+                    'Unknown'
+                }
 
-            if ($mac -eq 'Unknown') {
-                foreach ($retry in 1..3) {
-                    Start-Sleep -Milliseconds 100
-                    $freshArp = Get-ArpTable
-                    if ($freshArp.ContainsKey($_.IPAddress)) {
-                        $mac = $freshArp[$_.IPAddress]
-                        break
+                if ($mac -eq 'Unknown') {
+                    foreach ($retry in 1..3) {
+                        Start-Sleep -Milliseconds 100
+                        $freshArp = Get-ArpTable
+                        if ($freshArp.ContainsKey($_.IPAddress)) {
+                            $mac = $freshArp[$_.IPAddress]
+                            break
+                        }
                     }
                 }
-            }
 
-            $vendor = $null
-            if ($ResolveMacVendor -and $mac -ne 'Unknown') {
-                if ($vendorCache.ContainsKey($mac)) {
-                    $vendor = $vendorCache[$mac]
-                }
-                else {
-                    $vendor = 'Unknown'
-                    if ($null -ne $ouiMap) {
-                        $macHex = ($mac -replace '[^0-9A-Fa-f]', '').ToUpper()
-                        foreach ($length in $orderedPrefixLengths) {
-                            if ($length -le $macHex.Length) {
-                                $candidate = $macHex.Substring(0, $length)
-                                if ($ouiMap.ContainsKey($candidate)) {
-                                    $vendor = $ouiMap[$candidate]
-                                    break
+                $vendor = $null
+                if ($ResolveMacVendor -and $mac -ne 'Unknown') {
+                    if ($vendorCache.ContainsKey($mac)) {
+                        $vendor = $vendorCache[$mac]
+                    }
+                    else {
+                        $vendor = 'Unknown'
+                        if ($null -ne $ouiMap) {
+                            $macHex = ($mac -replace '[^0-9A-Fa-f]', '').ToUpper()
+                            foreach ($length in $orderedPrefixLengths) {
+                                if ($length -le $macHex.Length) {
+                                    $candidate = $macHex.Substring(0, $length)
+                                    if ($ouiMap.ContainsKey($candidate)) {
+                                        $vendor = $ouiMap[$candidate]
+                                        break
+                                    }
                                 }
                             }
                         }
+
+                        $vendorCache[$mac] = $vendor
                     }
-
-                    $vendorCache[$mac] = $vendor
                 }
-            }
 
-            [PSCustomObject]@{
-                Hostname   = $null
-                IPAddress  = $_.IPAddress
-                MACAddress = $mac
-                MACVendor  = $vendor
-                LatencyMs  = $_.LatencyMs
-            }
-        } |
-        ForEach-Object -Parallel {
-            if ($using:ResolveDns) {
-                $dnsTimeout = $using:DnsTimeout * 1000
-                try {
-                    $result = [System.Net.Dns]::BeginGetHostEntry($_.IPAddress, $null, $null)
-                    if ($result.AsyncWaitHandle.WaitOne($dnsTimeout)) {
-                        $entry = [System.Net.Dns]::EndGetHostEntry($result)
-                        if ($null -ne $entry -and -not [string]::IsNullOrWhiteSpace($entry.HostName)) {
-                            $_.Hostname = $entry.HostName
+                [PSCustomObject]@{
+                    Hostname   = $null
+                    IPAddress  = $_.IPAddress
+                    MACAddress = $mac
+                    MACVendor  = $vendor
+                    LatencyMs  = $_.LatencyMs
+                }
+            } |
+            ForEach-Object -Parallel {
+                if ($using:ResolveDns) {
+                    $dnsTimeout = $using:DnsTimeout * 1000
+                    try {
+                        $result = [System.Net.Dns]::BeginGetHostEntry($_.IPAddress, $null, $null)
+                        if ($result.AsyncWaitHandle.WaitOne($dnsTimeout)) {
+                            $entry = [System.Net.Dns]::EndGetHostEntry($result)
+                            if ($null -ne $entry -and -not [string]::IsNullOrWhiteSpace($entry.HostName)) {
+                                $_.Hostname = $entry.HostName
+                            }
                         }
                     }
+                    catch {
+                    }
                 }
-                catch {
-                }
-            }
-            $_.PSObject.TypeNames.Insert(0, 'NetworkTools.ScanResult')
-            $_
-        } -ThrottleLimit $ThrottleLimit
+                $_.PSObject.TypeNames.Insert(0, 'NetworkTools.ScanResult')
+                $_
+            } -ThrottleLimit $ThrottleLimit
+    }
 }
 #
 # A small, dependency-free SNMP manager: BER encoding, community (v1/v2c) and
