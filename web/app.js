@@ -12,7 +12,9 @@ const labels = {
     SubnetMask:'Subnet mask', OperStatus:'Link', TotalInErrors:'In errors', TotalOutErrors:'Out errors',
     TotalInDiscards:'In discards', TotalOutDiscards:'Out discards', InBps:'Inbound', OutBps:'Outbound',
     InRate:'Inbound', OutRate:'Outbound', SpeedMbps:'Speed (Mbps)', InAvgBps:'Average in', OutAvgBps:'Average out',
-    InLossPct:'In loss (%)', OutLossPct:'Out loss (%)', RttMsAvg:'RTT (ms)', PayloadSize:'Payload (bytes)'
+    InLossPct:'In loss (%)', OutLossPct:'Out loss (%)', RttMsAvg:'RTT (ms)', PayloadSize:'Payload (bytes)',
+    AddressFamily:'Family', LocalAddress:'Local address', LocalPort:'Local port', RemoteAddress:'Remote address',
+    RemotePort:'Remote port', ProcessId:'PID', ProcessName:'Process'
 };
 const emptyMessages = {
     bandwidth:'Start a bandwidth test to see live readings.',
@@ -21,6 +23,7 @@ const emptyMessages = {
     dhcp:'Start a client to see DHCP packets and options.',
     scan:'Discovered hosts appear here as they reply.',
     interfaces:'Read a device to see its interfaces and counters.',
+    sockets:'Refresh sockets to read the local socket table.',
     tcp:'Run a port test to see reachability and connection times.',
     cidr:'Enter an IPv4 prefix to see its subnet mask.',
     vendor:'Enter MAC addresses to look up their vendors.',
@@ -42,6 +45,7 @@ function rate(value) {
 function printable(key, value) {
     if (value == null || value === '') return '—';
     if (rates.has(key)) return rate(value);
+    if (['LocalPort','RemotePort','ProcessId'].includes(key)) return String(value);
     if (key === 'Reachable') return value ? 'Open' : 'Unreachable';
     if (key === 'OperStatus' && typeof value === 'number') return ['','Up','Down','Testing','Unknown','Dormant','Not present','Lower layer down'][value] || value;
     return typeof value === 'number' ? value.toLocaleString(undefined, {maximumFractionDigits:3}) : String(value);
@@ -191,6 +195,12 @@ function buildForm(t,slot) {
         form.addEventListener('input',update);
         form.addEventListener('change',update);
         update();
+    }
+    if (t.id === 'sockets') {
+        const {Protocol,State} = form.elements;
+        const updateState = () => { State.disabled = Protocol.value === 'UDP'; };
+        Protocol.addEventListener('change',updateState);
+        updateState();
     }
     const buttons = el('div',undefined,'actions');
     const start = el('button',t.action,'primary');
@@ -788,6 +798,179 @@ function dnsReadings(run,box) {
     if (snap.Dnssec) section.append(el('p','AD reports the responding resolver’s DNSSEC validation.','dns-explanation'));
     return section;
 }
+const socketOptions = {query:'',column:null,direction:1};
+const socketTextOrder = new Intl.Collator(undefined,{numeric:true,sensitivity:'accent'});
+const socketCopyColumns = new Set(['LocalAddress','LocalPort','RemoteAddress','RemotePort','ProcessId','ProcessName']);
+const socketCopyTimers = new WeakMap();
+let socketView;
+
+function socketAddressKey(value) {
+    let address = value.split('%',1)[0].toLowerCase();
+    if (!address.includes(':')) return '4' + address.split('.').map(octet => octet.padStart(3,'0')).join('');
+    const last = address.split(':').at(-1);
+    if (last.includes('.')) {
+        const [a,b,c,d] = last.split('.').map(Number);
+        address = address.slice(0,-last.length) + (a * 256 + b).toString(16) + ':' + (c * 256 + d).toString(16);
+    }
+    const [prefix,suffix] = address.split('::');
+    const left = prefix ? prefix.split(':') : [];
+    const right = suffix ? suffix.split(':') : [];
+    const zeros = suffix === undefined ? [] : Array(8 - left.length - right.length).fill('0');
+    return '6' + [...left,...zeros,...right].map(word => word.padStart(4,'0')).join('');
+}
+
+function sortedSocketEntries(entries,column,direction) {
+    if (!column) return entries;
+    const address = column === 'LocalAddress' || column === 'RemoteAddress';
+    const values = new Map(entries.map(entry => {
+        const value = entry.row[column];
+        if (value == null || value === '') return [entry,null];
+        return [entry,address ? socketAddressKey(value) : value];
+    }));
+    return entries.sort((a,b) => {
+        const left = values.get(a), right = values.get(b);
+        if (left === null || right === null) return Number(left === null) - Number(right === null);
+        if (typeof left === 'number' && typeof right === 'number') return direction * (left - right);
+        if (address && left !== right) return direction * (left < right ? -1 : 1);
+        return direction * socketTextOrder.compare(a.row[column],b.row[column]);
+    });
+}
+
+function flashSocketCopy(element) {
+    clearTimeout(socketCopyTimers.get(element));
+    element.setAttribute('data-copy-feedback','');
+    socketCopyTimers.set(element,setTimeout(() => {
+        element.removeAttribute('data-copy-feedback');
+        socketCopyTimers.delete(element);
+    },1000));
+}
+
+async function copySocketValue(button,value,notice) {
+    let message = 'Copied!';
+    try {
+        await navigator.clipboard.writeText(String(value));
+        flashSocketCopy(button);
+    } catch {
+        button.removeAttribute('data-copy-feedback');
+        message = 'Clipboard unavailable';
+    }
+    if (!button.isConnected) return;
+    notice.textContent = message;
+    const anchor = button.getBoundingClientRect();
+    const {clientWidth,clientHeight} = document.documentElement;
+    const right = anchor.right + 5;
+    const left = right + notice.offsetWidth <= clientWidth - 4 ? right : anchor.left - notice.offsetWidth - 5;
+    const top = anchor.top + (anchor.height - notice.offsetHeight) / 2;
+    notice.style.left = Math.max(4,left) + 'px';
+    notice.style.top = Math.max(4,Math.min(top,clientHeight - notice.offsetHeight - 4)) + 'px';
+    flashSocketCopy(notice);
+}
+
+function socketRow(row,columns,notice) {
+    const tr = el('tr');
+    for (const key of columns) {
+        const cell = tr.insertCell(), value = row[key], text = printable(key,value);
+        if (!socketCopyColumns.has(key) || value == null || value === '') {
+            cell.textContent = text;
+            continue;
+        }
+        const pair = el('span',undefined,'socket-value');
+        const button = el('button',undefined,'socket-copy');
+        button.type = 'button';
+        button.title = 'Copy ' + labels[key] + ' ' + value;
+        button.setAttribute('aria-label',button.title);
+        button.onclick = () => copySocketValue(button,value,notice);
+        pair.append(el('span',text),button);
+        cell.append(pair);
+    }
+    return tr;
+}
+
+function updateSocketResults(view) {
+    const {query,column,direction} = socketOptions;
+    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const entries = sortedSocketEntries(view.entries.filter(entry => terms.every(term => entry.search.includes(term))),column,direction);
+    view.visible = entries.map(entry => entry.row);
+    view.notice.removeAttribute('data-copy-feedback');
+    view.body.replaceChildren(...entries.map(entry => entry.element ??= socketRow(entry.row,view.columns,view.notice)));
+    for (const [index,key] of view.columns.entries()) {
+        const cell = view.header.cells[index];
+        if (key === column) cell.setAttribute('aria-sort',direction === 1 ? 'ascending' : 'descending');
+        else cell.removeAttribute('aria-sort');
+    }
+
+    const count = entries.length, total = view.entries.length;
+    const omitted = view.run?.omitted ?? 0;
+    byId('updated').textContent = total ? (count === total ? (total + omitted).toLocaleString() :
+        count.toLocaleString() + ' of ' + total.toLocaleString()) + ' results' : '';
+    view.download.disabled = !count;
+    view.scroller.hidden = !total;
+    view.empty.hidden = Boolean(count);
+    const status = view.run?.status;
+    view.empty.textContent = total ? 'No sockets match this filter.' :
+        status === 'Completed' ? 'Completed with no results.' : status === 'Failed' ? 'Run failed.' :
+        status === 'Stopped' ? 'Run stopped.' : running(view.run) ? 'Waiting for results…' : emptyMessages.sockets;
+    view.omitted.hidden = !omitted;
+    view.omitted.textContent = omitted ? 'Showing the latest ' + total + ' rows.' : '';
+}
+
+function createSocketView(columns) {
+    const panel = el('div',undefined,'socket-results');
+    const tableSection = table(columns,[],'sockets');
+    const scroller = tableSection.querySelector('.scroll');
+    const header = tableSection.querySelector('thead').rows[0];
+    const notice = el('span',undefined,'socket-copy-notice');
+    notice.setAttribute('role','status');
+    const empty = el('div',undefined,'empty');
+    const omitted = el('p',undefined,'details');
+    const download = tableSection.firstElementChild;
+    const view = {panel,scroller,header,notice,empty,omitted,download,columns,body:tableSection.querySelector('tbody'),entries:[],visible:[]};
+    for (const [index,key] of columns.entries()) {
+        const button = el('button',labels[key] || key,'socket-sort');
+        button.type = 'button';
+        const icon = el('span',undefined,'socket-sort-indicator');
+        icon.setAttribute('aria-hidden','true');
+        button.append(icon);
+        button.onclick = () => {
+            socketOptions.direction = socketOptions.column === key ? -socketOptions.direction : 1;
+            socketOptions.column = key;
+            updateSocketResults(view);
+        };
+        header.cells[index].replaceChildren(button);
+    }
+    const label = el('label','Filter sockets');
+    const search = el('input');
+    search.type = 'search';
+    search.value = socketOptions.query;
+    search.oninput = () => {
+        socketOptions.query = search.value;
+        updateSocketResults(view);
+    };
+    label.append(search);
+    const toolbar = el('div',undefined,'filterbar socket-toolbar');
+    toolbar.append(label,download);
+    tableSection.prepend(toolbar);
+    download.onclick = () => downloadTable(columns,view.visible,'sockets');
+    scroller.addEventListener('scroll',() => notice.removeAttribute('data-copy-feedback'));
+    panel.append(tableSection,empty,omitted,notice);
+    return view;
+}
+
+function renderSockets(box,run) {
+    if (!socketView || socketView.panel.parentNode !== box) {
+        socketView = createSocketView(tool.columns);
+        box.replaceChildren(socketView.panel);
+    }
+    socketView.run = run;
+    if (socketView.source !== run?.rows) {
+        socketView.source = run?.rows;
+        socketView.entries = (run?.rows ?? []).map(row => ({
+            row,search:socketView.columns.map(key => row[key] ?? '').join('\n').toLowerCase()
+        }));
+    }
+    updateSocketResults(socketView);
+}
+
 function render() {
     const box = byId('results'), run = runs[activeSlot()];
     const oldImg = box.querySelector('img');
@@ -795,6 +978,11 @@ function render() {
     const nodes = [];
     byId('updated').textContent = '';
     byId('problem').textContent = run?.monitor?.Error || run?.live?.Error || run?.message || '';
+    if (tool.id === 'sockets') {
+        renderSockets(box,run);
+        return;
+    }
+    socketView = null;
     if (run?.dns) {
         nodes.push(dnsReadings(run,box));
     } else if (tool.id === 'dhcp' && run?.rows?.length) {

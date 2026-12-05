@@ -274,7 +274,14 @@
       "type": "number",
       "min": 1,
       "max": 100000
-    }
+    },
+    "AddressFamily": {"label": "Address family", "type": "select", "defaultLabel": "All families", "options": ["IPv4", "IPv6"]},
+    "State": {
+      "label": "TCP state", "type": "select", "defaultLabel": "Any state",
+      "options": ["Listen", "Established", "SynSent", "SynReceived", "FinWait1", "FinWait2", "CloseWait", "Closing", "LastAck", "TimeWait", "Closed", "DeleteTcb", "Unknown"]
+    },
+    "ProcessId": {"label": "PID", "type": "number", "min": 1, "max": 2147483647, "placeholder": "Any"},
+    "ProcessName": {"label": "Process name", "type": "text", "placeholder": "Any, or e.g. pwsh*"}
   },
   "tools": [
     {
@@ -408,6 +415,21 @@
         "InDiscards",
         "OutDiscards"
       ]
+    },
+    {
+      "id": "sockets",
+      "title": "Local sockets",
+      "command": "Get-LocalSocket",
+      "hint": "Reads TCP and UDP sockets on this computer. Process details appear when available.",
+      "group": "Measure",
+      "action": "Refresh sockets",
+      "fields": ["Protocol", "AddressFamily", "State", "LocalPort", "ProcessId", "ProcessName"],
+      "required": [],
+      "columns": ["Protocol", "AddressFamily", "LocalAddress", "LocalPort", "RemoteAddress", "RemotePort", "State", "ProcessId", "ProcessName"],
+      "overrides": {
+        "Protocol": {"label": "Protocol", "type": "select", "defaultLabel": "All protocols", "options": ["TCP", "UDP"]},
+        "LocalPort": {"label": "Local port", "type": "number", "min": 1, "max": 65535, "placeholder": "Any"}
+      }
     },
     {
       "id": "dns",
