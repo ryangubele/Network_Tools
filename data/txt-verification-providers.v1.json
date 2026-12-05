@@ -1,0 +1,297 @@
+{
+  "schemaVersion": 1,
+  "latestSchemaVersion": 1,
+  "updated": "2026-12-04",
+  "providers": [
+    {
+      "name": "1Password",
+      "match": "exact",
+      "value": "1password-site-verification"
+    },
+    {
+      "name": "Adobe",
+      "match": "exact",
+      "value": "adobe-idp-site-verification"
+    },
+    {
+      "name": "Airalo",
+      "match": "exact",
+      "value": "airalo-domain-verification"
+    },
+    {
+      "name": "Airtable",
+      "match": "exact",
+      "value": "airtable-verification"
+    },
+    {
+      "name": "Anthropic",
+      "match": "suffix",
+      "value": "anthropic-domain-verification"
+    },
+    {
+      "name": "Apple",
+      "match": "exact",
+      "value": "apple-domain-verification"
+    },
+    {
+      "name": "Arcules",
+      "match": "exact",
+      "value": "arcules-domain-verification"
+    },
+    {
+      "name": "Atlassian",
+      "match": "exact",
+      "value": "atlassian-domain-verification"
+    },
+    {
+      "name": "Autodesk",
+      "match": "exact",
+      "value": "autodesk-domain-verification"
+    },
+    {
+      "name": "Box",
+      "match": "exact",
+      "value": "box-domain-verification"
+    },
+    {
+      "name": "Calendly",
+      "match": "exact",
+      "value": "calendly-site-verification"
+    },
+    {
+      "name": "Canva",
+      "match": "exact",
+      "value": "canva-site-verification"
+    },
+    {
+      "name": "Cisco Webex",
+      "match": "exact",
+      "value": "cisco-ci-domain-verification"
+    },
+    {
+      "name": "Docker",
+      "match": "exact",
+      "value": "docker-verification"
+    },
+    {
+      "name": "Docusign",
+      "match": "exact",
+      "value": "docusign"
+    },
+    {
+      "name": "Dropbox",
+      "match": "exact",
+      "value": "dropbox-domain-verification"
+    },
+    {
+      "name": "Dynamics 365 Marketing",
+      "match": "exact",
+      "value": "d365mktkey"
+    },
+    {
+      "name": "Figma",
+      "match": "exact",
+      "value": "figma-domain-verification"
+    },
+    {
+      "name": "GlobalSign",
+      "match": "exact",
+      "value": "globalsign-domain-verification"
+    },
+    {
+      "name": "GlobalSign S/MIME",
+      "match": "exact",
+      "value": "globalsign-smime-dv"
+    },
+    {
+      "name": "Google",
+      "match": "exact",
+      "value": "google-site-verification"
+    },
+    {
+      "name": "Google Workspace recovery",
+      "match": "exact",
+      "value": "google-gws-recovery-domain-verification"
+    },
+    {
+      "name": "HashiCorp Cloud Platform",
+      "match": "exact",
+      "value": "hcp-domain-verification"
+    },
+    {
+      "name": "Have I Been Pwned",
+      "match": "exact",
+      "value": "have-i-been-pwned-verification"
+    },
+    {
+      "name": "Have I Been Pwned",
+      "match": "exact",
+      "value": "hibp-verify"
+    },
+    {
+      "name": "HPE GreenLake",
+      "match": "exact",
+      "value": "hpe-greenlake-domain-verification"
+    },
+    {
+      "name": "HubSpot",
+      "match": "exact",
+      "value": "hubspot-developer-verification"
+    },
+    {
+      "name": "Jamf",
+      "match": "exact",
+      "value": "jamf-site-verification"
+    },
+    {
+      "name": "Keybase",
+      "match": "exact",
+      "value": "keybase-site-verification"
+    },
+    {
+      "name": "Linear",
+      "match": "exact",
+      "value": "linear-domain-verification"
+    },
+    {
+      "name": "LiveRamp",
+      "match": "exact",
+      "value": "liveramp-site-verification"
+    },
+    {
+      "name": "MCP Registry",
+      "match": "regex",
+      "value": "^v=MCPv1(?:;|$)"
+    },
+    {
+      "name": "Meta",
+      "match": "exact",
+      "value": "facebook-domain-verification"
+    },
+    {
+      "name": "Meta Workplace",
+      "match": "exact",
+      "value": "workplace-domain-verification"
+    },
+    {
+      "name": "Microsoft",
+      "match": "exact",
+      "value": "ms-domain-verification"
+    },
+    {
+      "name": "Microsoft 365",
+      "match": "regex",
+      "value": "^MS\\s*=ms\\d+$"
+    },
+    {
+      "name": "Miro",
+      "match": "exact",
+      "value": "miro-verification"
+    },
+    {
+      "name": "Mixpanel",
+      "match": "exact",
+      "value": "mixpanel-domain-verify"
+    },
+    {
+      "name": "MongoDB",
+      "match": "exact",
+      "value": "mongodb-site-verification"
+    },
+    {
+      "name": "Notion",
+      "match": "exact",
+      "value": "notion-domain-verification"
+    },
+    {
+      "name": "OneTrust",
+      "match": "exact",
+      "value": "onetrust-domain-verification"
+    },
+    {
+      "name": "OpenAI",
+      "match": "exact",
+      "value": "openai-domain-verification"
+    },
+    {
+      "name": "Parsec",
+      "match": "exact",
+      "value": "parsec-domain-verification"
+    },
+    {
+      "name": "Pax8",
+      "match": "exact",
+      "value": "pax8-verification"
+    },
+    {
+      "name": "Postman",
+      "match": "exact",
+      "value": "postman-domain-verification"
+    },
+    {
+      "name": "Pylon",
+      "match": "suffix",
+      "value": "pylon-domain-verification"
+    },
+    {
+      "name": "Sitecore",
+      "match": "exact",
+      "value": "sitecore-domain-verification"
+    },
+    {
+      "name": "Smartsheet",
+      "match": "exact",
+      "value": "smartsheet-site-validation"
+    },
+    {
+      "name": "Sophos",
+      "match": "exact",
+      "value": "sophos-domain-verification"
+    },
+    {
+      "name": "Stripe",
+      "match": "exact",
+      "value": "stripe-verification"
+    },
+    {
+      "name": "Synthreo",
+      "match": "exact",
+      "value": "synthreo-domain-verification"
+    },
+    {
+      "name": "Tailscale",
+      "match": "regex",
+      "value": "^tailscale-[A-Za-z0-9]+$"
+    },
+    {
+      "name": "Twilio",
+      "match": "exact",
+      "value": "twilio-domain-verification"
+    },
+    {
+      "name": "Uber",
+      "match": "exact",
+      "value": "uber-domain-verification"
+    },
+    {
+      "name": "Wrike",
+      "match": "exact",
+      "value": "wrike-verification"
+    },
+    {
+      "name": "Zoom",
+      "match": "exact",
+      "value": "zoom_verify"
+    },
+    {
+      "name": "Zoom",
+      "match": "exact",
+      "value": "zoom-domain-verification"
+    },
+    {
+      "name": "Zoom",
+      "match": "regex",
+      "value": "^(?-i:ZOOM_verify_)[A-Za-z0-9_-]+$"
+    }
+  ]
+}

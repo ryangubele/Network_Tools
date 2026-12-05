@@ -4,6 +4,22 @@ BeforeAll {
     Remove-Module Network-Tools -ErrorAction SilentlyContinue
     Import-Module $modulePath -Force
     . $testAgentPath
+    # Keep the suite offline: no automatic vendor-list refresh, and a throwaway per-user cache folder.
+    $script:savedAutoUpdateEnv = @{
+        NETWORK_TOOLS_NO_AUTO_UPDATE = $env:NETWORK_TOOLS_NO_AUTO_UPDATE
+        NETWORK_TOOLS_CACHE_DIR = $env:NETWORK_TOOLS_CACHE_DIR
+        NETWORK_TOOLS_UPDATE_TTL_DAYS = $env:NETWORK_TOOLS_UPDATE_TTL_DAYS
+    }
+    $env:NETWORK_TOOLS_NO_AUTO_UPDATE = '1'
+    $env:NETWORK_TOOLS_CACHE_DIR = Join-Path ([IO.Path]::GetTempPath()) "network-tools-suite-cache-$([guid]::NewGuid().ToString('N'))"
+    $env:NETWORK_TOOLS_UPDATE_TTL_DAYS = $null
+}
+
+AfterAll {
+    if ($env:NETWORK_TOOLS_CACHE_DIR -and (Test-Path -LiteralPath $env:NETWORK_TOOLS_CACHE_DIR)) {
+        Remove-Item -LiteralPath $env:NETWORK_TOOLS_CACHE_DIR -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    foreach ($name in $script:savedAutoUpdateEnv.Keys) { Set-Item -Path "Env:$name" -Value $script:savedAutoUpdateEnv[$name] -ErrorAction SilentlyContinue }
 }
 
 Describe 'Convert-FromCidr' {
@@ -6910,6 +6926,395 @@ Describe 'Bandwidth matrix profiles' {
     }
 }
 
+Describe 'DNS TXT verification provider data file' -Tag 'Dns' {
+    BeforeAll {
+        InModuleScope Network-Tools {
+            function global:New-TestProviderJson {
+                param ([string]$Name = 'Fixture Vendor', [string]$Value = 'fixture-domain-verification', [string]$Match = 'exact',
+                    [string]$Updated = '2026-12-01', $Schema = 1, $Latest = $null)
+                $data = [ordered]@{ schemaVersion = $Schema }
+                if ($null -ne $Latest) { $data.latestSchemaVersion = $Latest }
+                $data.updated = $Updated
+                $data.providers = @([ordered]@{ name = $Name; match = $Match; value = $Value })
+                $data | ConvertTo-Json -Depth 5
+            }
+            function global:Get-TestProviderLabel {
+                param ([string]$Text, [switch]$NoUpdate)
+                $record = [pscustomobject]@{ Name = 'x.test.'; Text = $Text; TxtKind = $null; TxtLabel = $null }
+                Set-DnsTxtClassification $record 'x.test.' (Get-DnsTxtProviderIndex -NoUpdate:$NoUpdate)
+                $record.TxtLabel
+            }
+        }
+    }
+
+    BeforeEach {
+        $script:savedEnv = @{
+            NETWORK_TOOLS_NO_AUTO_UPDATE = $env:NETWORK_TOOLS_NO_AUTO_UPDATE
+            NETWORK_TOOLS_CACHE_DIR = $env:NETWORK_TOOLS_CACHE_DIR
+            NETWORK_TOOLS_UPDATE_TTL_DAYS = $env:NETWORK_TOOLS_UPDATE_TTL_DAYS
+        }
+        $script:providerRoot = Join-Path ([IO.Path]::GetTempPath()) "network-tools-providers-$([guid]::NewGuid().ToString('N'))"
+        $null = New-Item -ItemType Directory -Path $script:providerRoot
+        $env:NETWORK_TOOLS_CACHE_DIR = Join-Path $script:providerRoot 'cache'
+        $env:NETWORK_TOOLS_NO_AUTO_UPDATE = $null
+        $env:NETWORK_TOOLS_UPDATE_TTL_DAYS = $null
+        $script:bundledFile = Join-Path $script:providerRoot 'bundled.json'
+        InModuleScope Network-Tools -Parameters @{ bundledFile = $script:bundledFile } {
+            Set-Content -LiteralPath $bundledFile -Value (New-TestProviderJson -Name 'Bundled Vendor' -Value 'bundled-verification' -Updated '2020-01-01' -Latest 1)
+            $script:savedBundledPath = $script:DnsTxtProviderBundledPath
+            $script:DnsTxtProviderBundledPath = $bundledFile
+            $script:DnsTxtProviderMemo = $null
+            $script:DnsTxtProviderAttemptedAt = [datetime]::MinValue
+            $script:DnsTxtProviderUpgradeWarned = $false
+        }
+    }
+
+    AfterAll {
+        Remove-Item Function:\New-TestProviderJson, Function:\Get-TestProviderLabel -ErrorAction SilentlyContinue
+    }
+
+    AfterEach {
+        InModuleScope Network-Tools {
+            $script:DnsTxtProviderBundledPath = $script:savedBundledPath
+            $script:DnsTxtProviderMemo = $null
+        }
+        foreach ($name in $script:savedEnv.Keys) { Set-Item -Path "Env:$name" -Value $script:savedEnv[$name] }
+        Remove-Item -LiteralPath $script:providerRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'ships a valid schema 1 data file that covers every match type' {
+        $path = Join-Path $PSScriptRoot '../data/txt-verification-providers.v1.json'
+        $data = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $data.schemaVersion | Should -Be 1
+        $data.latestSchemaVersion | Should -BeGreaterOrEqual 1
+        $data.updated | Should -Match '^\d{4}-\d{2}-\d{2}$'
+        ($data.providers.match | Sort-Object -Unique) -join ',' | Should -Be 'exact,regex,suffix'
+        InModuleScope Network-Tools -Parameters @{ path = $path } {
+            $list = ConvertFrom-DnsTxtProviderJson ([IO.File]::ReadAllText($path))
+            $list | Should -Not -BeNullOrEmpty
+            @($list.Providers).Count | Should -BeGreaterThan 35
+            foreach ($entry in @($list.Providers).Where({ $_.match -eq 'regex' })) {
+                New-DnsTxtProviderRegex $entry.value | Should -Not -BeNullOrEmpty -Because "$($entry.name) must compile"
+            }
+        }
+    }
+
+    It 'keeps the stricter matching for <Label> tokens' -ForEach @(
+        @{ Label = 'Microsoft 365'; Accept = @('MS=ms12345678', 'ms=MS1'); Reject = @('MS=ms', 'MS=msabc', 'MS=ms123 extra') }
+        @{ Label = 'Zoom'; Accept = @('ZOOM_verify_Fixture-0_Token'); Reject = @('ZOOM_verify_', 'zoom_verify_Fixture', 'ZOOM_verify_bad token', 'ZOOM_verify_a.b') }
+        @{ Label = 'Tailscale'; Accept = @('tailscale-Fixture0', 'TAILSCALE-Fixture0'); Reject = @('tailscale-', 'tailscale-abc_def', 'tailscale-abc def') }
+        @{ Label = 'MCP Registry'; Accept = @('v=MCPv1', 'v=MCPv1; k=ed25519; p=Key', 'V=mcpv1;p=Key'); Reject = @('v=MCPv10', 'v=MCPv1x;', 'v=MCPv1 ; p=Key') }
+    ) {
+        $path = Join-Path $PSScriptRoot '../data/txt-verification-providers.v1.json'
+        InModuleScope Network-Tools -Parameters @{ path = $path; Label = $Label; Accept = $Accept; Reject = $Reject } {
+            $index = New-DnsTxtProviderIndex (ConvertFrom-DnsTxtProviderJson ([IO.File]::ReadAllText($path)))
+            foreach ($text in $Accept) {
+                $key = ($text -split '=', 2)[0].Trim()
+                Find-DnsTxtProvider $index $text $key ($text -match '=\s*\S') | Should -Be $Label -Because "'$text' should match"
+            }
+            foreach ($text in $Reject) {
+                $key = ($text -split '=', 2)[0].Trim()
+                Find-DnsTxtProvider $index $text $key ($text -match '=\s*\S') | Should -BeNullOrEmpty -Because "'$text' should not match"
+            }
+        }
+    }
+
+    It 'matches regex entries ignoring case' {
+        InModuleScope Network-Tools {
+            $list = ConvertFrom-DnsTxtProviderJson (@{
+                schemaVersion = 1; updated = '2026-12-01'
+                providers = @(
+                    @{ name = 'Regex Co'; match = 'regex'; value = '^regexco-\d{4}$' }
+                    @{ name = 'Exact Co'; match = 'exact'; value = 'exact-co-verification' }
+                )
+            } | ConvertTo-Json -Depth 5)
+            $list | Should -Not -BeNullOrEmpty
+            $index = New-DnsTxtProviderIndex $list
+            $index.Regex.Count | Should -Be 1
+            Find-DnsTxtProvider $index 'REGEXCO-1234' 'REGEXCO-1234' $false | Should -Be 'Regex Co'
+            Find-DnsTxtProvider $index 'regexco-12345' 'regexco-12345' $false | Should -BeNullOrEmpty
+            Find-DnsTxtProvider $index 'exact-co-verification=abc' 'exact-co-verification' $true | Should -Be 'Exact Co'
+        }
+    }
+
+    It 'treats a regex match timeout as no match and keeps checking other entries' {
+        InModuleScope Network-Tools {
+            # Use the backtracking engine with a 1 ms budget so the pathological pattern always times out.
+            $savedOptions = $script:DnsTxtProviderRegexOptions
+            $savedTimeout = $script:DnsTxtProviderRegexTimeout
+            try {
+                $script:DnsTxtProviderRegexOptions = [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant'
+                $script:DnsTxtProviderRegexTimeout = [timespan]::FromMilliseconds(1)
+                $list = ConvertFrom-DnsTxtProviderJson (@{
+                    schemaVersion = 1; updated = '2026-12-01'
+                    providers = @(
+                        @{ name = 'Slow Co'; match = 'regex'; value = '^(a+)+$' }
+                        @{ name = 'Fallback Co'; match = 'regex'; value = '^a+!$' }
+                    )
+                } | ConvertTo-Json -Depth 5)
+                $index = New-DnsTxtProviderIndex $list
+                $text = ('a' * 40) + '!'
+                $timedOut = $false
+                try { $null = $index.Regex[0].Regex.IsMatch($text) } catch [Text.RegularExpressions.RegexMatchTimeoutException] { $timedOut = $true }
+                $timedOut | Should -BeTrue
+                Find-DnsTxtProvider $index $text $text $false | Should -Be 'Fallback Co'
+            } finally {
+                $script:DnsTxtProviderRegexOptions = $savedOptions
+                $script:DnsTxtProviderRegexTimeout = $savedTimeout
+            }
+        }
+    }
+
+    It 'compiles regexes with the non-backtracking engine when this .NET version has it' {
+        InModuleScope Network-Tools {
+            $available = [Enum]::GetNames([Text.RegularExpressions.RegexOptions]) -contains 'NonBacktracking'
+            $script:DnsTxtProviderRegexOptions.ToString() -match 'NonBacktracking' | Should -Be $available
+            (New-DnsTxtProviderRegex '^x$').MatchTimeout | Should -Be ([timespan]::FromMilliseconds(100))
+            # Lookarounds aren't supported by the non-backtracking engine and fall back to the timeout alone.
+            (New-DnsTxtProviderRegex '^(?=x)x$').IsMatch('X') | Should -BeTrue
+        }
+    }
+
+    It 'rejects a pulled list with <Case> and falls back to the cache' -ForEach @(
+        @{ Case = 'an unknown match type'; Entry = @{ name = 'Future Co'; match = 'future-type'; value = 'future-verification' } }
+        @{ Case = 'a regex that does not compile'; Entry = @{ name = 'Broken Co'; match = 'regex'; value = '^broken-(' } }
+    ) {
+        $cache = Join-Path $env:NETWORK_TOOLS_CACHE_DIR 'txt-verification-providers.v1.json'
+        $null = New-Item -ItemType Directory -Path $env:NETWORK_TOOLS_CACHE_DIR
+        InModuleScope Network-Tools -Parameters @{ cache = $cache; Entry = $Entry } {
+            Set-Content -LiteralPath $cache -Value (New-TestProviderJson -Name 'Stale Vendor' -Value 'stale-verification' -Updated '2026-11-01')
+            (Get-Item -LiteralPath $cache).LastWriteTimeUtc = [datetime]::UtcNow.AddDays(-30)
+            $pulled = @{ schemaVersion = 1; updated = '2026-12-03'; providers = @(
+                @{ name = 'Fetched Vendor'; match = 'exact'; value = 'fetched-verification' }
+                $Entry
+            ) } | ConvertTo-Json -Depth 5
+            ConvertFrom-DnsTxtProviderJson $pulled | Should -BeNullOrEmpty
+            Mock Invoke-DnsTxtProviderFetch { $pulled }
+            Get-TestProviderLabel 'stale-verification=abc' | Should -Be 'Stale Vendor'
+            Get-TestProviderLabel 'fetched-verification=abc' | Should -BeNullOrEmpty
+            (Get-Content -LiteralPath $cache -Raw) | Should -Not -Match 'Fetched Vendor'
+            $script:DnsTxtProviderMemo = $null
+            Get-TestProviderLabel 'stale-verification=abc' | Should -Be 'Stale Vendor'
+            Should -Invoke Invoke-DnsTxtProviderFetch -Times 1 -Exactly
+        }
+    }
+
+    It 'ignores a cached list with <Case> and uses the bundled list' -ForEach @(
+        @{ Case = 'an unknown match type'; Entry = @{ name = 'Future Co'; match = 'future-type'; value = 'future-verification' } }
+        @{ Case = 'a regex that does not compile'; Entry = @{ name = 'Broken Co'; match = 'regex'; value = '^broken-(' } }
+    ) {
+        $cache = Join-Path $env:NETWORK_TOOLS_CACHE_DIR 'txt-verification-providers.v1.json'
+        $null = New-Item -ItemType Directory -Path $env:NETWORK_TOOLS_CACHE_DIR
+        InModuleScope Network-Tools -Parameters @{ cache = $cache; Entry = $Entry } {
+            Set-Content -LiteralPath $cache -Value (@{ schemaVersion = 1; updated = '2026-12-03'; providers = @(
+                @{ name = 'Cached Vendor'; match = 'exact'; value = 'cached-verification' }
+                $Entry
+            ) } | ConvertTo-Json -Depth 5)
+            Get-TestProviderLabel 'bundled-verification=abc' -NoUpdate | Should -Be 'Bundled Vendor'
+            Get-TestProviderLabel 'cached-verification=abc' -NoUpdate | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'matches exact, suffix, prefix and value-prefix entries' {
+        InModuleScope Network-Tools {
+            $list = ConvertFrom-DnsTxtProviderJson (@{
+                schemaVersion = 1; updated = '2026-12-01'
+                providers = @(
+                    @{ name = 'Exact Co'; match = 'exact'; value = 'exact-co-verification' }
+                    @{ name = 'Suffix Co'; match = 'suffix'; value = 'suffix-co-verification' }
+                    @{ name = 'Prefix Co'; match = 'prefix'; value = 'prefixco-' }
+                    @{ name = 'Bare Co'; match = 'value-prefix'; value = 'BARE_token_' }
+                )
+            } | ConvertTo-Json -Depth 5)
+            $index = New-DnsTxtProviderIndex $list
+            Find-DnsTxtProvider $index 'exact-co-verification=abc' 'exact-co-verification' $true | Should -Be 'Exact Co'
+            Find-DnsTxtProvider $index 'exact-co-verification=' 'exact-co-verification' $false | Should -BeNullOrEmpty
+            Find-DnsTxtProvider $index 'suffix-co-verification-a1b2=abc' 'suffix-co-verification-a1b2' $true | Should -Be 'Suffix Co'
+            Find-DnsTxtProvider $index 'prefixco-anything=abc' 'prefixco-anything' $true | Should -Be 'Prefix Co'
+            Find-DnsTxtProvider $index 'bare_token_Fixture' 'bare_token_Fixture' $false | Should -Be 'Bare Co'
+            Find-DnsTxtProvider $index 'unrelated=abc' 'unrelated' $true | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'rejects unusable provider data' -ForEach @(
+        @{ Case = 'not JSON'; Json = 'not json' }
+        @{ Case = 'wrong schema'; Json = '{"schemaVersion":2,"updated":"2026-12-01","providers":[{"name":"A","match":"exact","value":"a-verification"}]}' }
+        @{ Case = 'missing date'; Json = '{"schemaVersion":1,"providers":[{"name":"A","match":"exact","value":"a-verification"}]}' }
+        @{ Case = 'no providers'; Json = '{"schemaVersion":1,"updated":"2026-12-01","providers":[]}' }
+        @{ Case = 'unknown match type'; Json = '{"schemaVersion":1,"updated":"2026-12-01","providers":[{"name":"A","match":"future-type","value":"a-verification"},{"name":"B","match":"exact","value":"b-verification"}]}' }
+        @{ Case = 'regex that does not compile'; Json = '{"schemaVersion":1,"updated":"2026-12-01","providers":[{"name":"A","match":"regex","value":"^a-("},{"name":"B","match":"exact","value":"b-verification"}]}' }
+        @{ Case = 'regex with control characters'; Json = '{"schemaVersion":1,"updated":"2026-12-01","providers":[{"name":"A","match":"regex","value":"^a\u0001$"}]}' }
+        @{ Case = 'regex characters in value'; Json = '{"schemaVersion":1,"updated":"2026-12-01","providers":[{"name":"A","match":"exact","value":"(a+)+"}]}' }
+        @{ Case = 'blank name'; Json = '{"schemaVersion":1,"updated":"2026-12-01","providers":[{"name":"","match":"exact","value":"a-verification"}]}' }
+        @{ Case = 'latest older than schema'; Json = '{"schemaVersion":1,"latestSchemaVersion":0,"updated":"2026-12-01","providers":[{"name":"A","match":"exact","value":"a-verification"}]}' }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Json = $Json } {
+            ConvertFrom-DnsTxtProviderJson $Json | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'uses a fresh cache without touching the network' {
+        $cache = Join-Path $env:NETWORK_TOOLS_CACHE_DIR 'txt-verification-providers.v1.json'
+        $null = New-Item -ItemType Directory -Path $env:NETWORK_TOOLS_CACHE_DIR
+        InModuleScope Network-Tools -Parameters @{ cache = $cache } {
+            Set-Content -LiteralPath $cache -Value (New-TestProviderJson -Name 'Cached Vendor' -Value 'cached-verification' -Updated '2026-12-02')
+            Mock Invoke-DnsTxtProviderFetch { throw 'the network must not be used' }
+            Get-TestProviderLabel 'cached-verification=abc' | Should -Be 'Cached Vendor'
+            Get-TestProviderLabel 'bundled-verification=abc' | Should -BeNullOrEmpty
+            Should -Invoke Invoke-DnsTxtProviderFetch -Times 0 -Exactly
+        }
+    }
+
+    It 'pulls a newer list when the cache is older than the TTL and keeps it' {
+        $cache = Join-Path $env:NETWORK_TOOLS_CACHE_DIR 'txt-verification-providers.v1.json'
+        $null = New-Item -ItemType Directory -Path $env:NETWORK_TOOLS_CACHE_DIR
+        InModuleScope Network-Tools -Parameters @{ cache = $cache } {
+            Set-Content -LiteralPath $cache -Value (New-TestProviderJson -Name 'Stale Vendor' -Value 'stale-verification' -Updated '2026-11-01')
+            (Get-Item -LiteralPath $cache).LastWriteTimeUtc = [datetime]::UtcNow.AddDays(-30)
+            Mock Invoke-DnsTxtProviderFetch { New-TestProviderJson -Name 'Fetched Vendor' -Value 'fetched-verification' -Updated '2026-12-03' -Latest 1 }
+            Get-TestProviderLabel 'fetched-verification=abc' | Should -Be 'Fetched Vendor'
+            Get-TestProviderLabel 'stale-verification=abc' | Should -BeNullOrEmpty
+            Should -Invoke Invoke-DnsTxtProviderFetch -Times 1 -Exactly -ParameterFilter {
+                $Uri -eq 'https://raw.githubusercontent.com/stevenservo-hub/Network_Tools/main/data/txt-verification-providers.v1.json'
+            }
+            (Get-Content -LiteralPath $cache -Raw) | Should -Match 'Fetched Vendor'
+            # The refreshed cache is fresh, so a new session does not fetch again.
+            $script:DnsTxtProviderMemo = $null
+            $script:DnsTxtProviderAttemptedAt = [datetime]::MinValue
+            Get-TestProviderLabel 'fetched-verification=abc' | Should -Be 'Fetched Vendor'
+            Should -Invoke Invoke-DnsTxtProviderFetch -Times 1 -Exactly
+        }
+    }
+
+    It 'pulls when no cache exists and the bundled list is older than the TTL' {
+        InModuleScope Network-Tools {
+            Mock Invoke-DnsTxtProviderFetch { New-TestProviderJson -Name 'Fetched Vendor' -Value 'fetched-verification' -Updated '2026-12-03' }
+            Get-TestProviderLabel 'fetched-verification=abc' | Should -Be 'Fetched Vendor'
+            Should -Invoke Invoke-DnsTxtProviderFetch -Times 1 -Exactly
+        }
+    }
+
+    It 'honors a configured TTL' {
+        $cache = Join-Path $env:NETWORK_TOOLS_CACHE_DIR 'txt-verification-providers.v1.json'
+        $null = New-Item -ItemType Directory -Path $env:NETWORK_TOOLS_CACHE_DIR
+        $env:NETWORK_TOOLS_UPDATE_TTL_DAYS = '60'
+        InModuleScope Network-Tools -Parameters @{ cache = $cache } {
+            Set-Content -LiteralPath $cache -Value (New-TestProviderJson -Name 'Cached Vendor' -Value 'cached-verification' -Updated '2026-11-01')
+            (Get-Item -LiteralPath $cache).LastWriteTimeUtc = [datetime]::UtcNow.AddDays(-30)
+            Mock Invoke-DnsTxtProviderFetch { throw 'the network must not be used' }
+            Get-TestProviderLabel 'cached-verification=abc' | Should -Be 'Cached Vendor'
+            Should -Invoke Invoke-DnsTxtProviderFetch -Times 0 -Exactly
+        }
+    }
+
+    It 'falls back silently to the cache when the fetch fails and does not retry right away' {
+        $cache = Join-Path $env:NETWORK_TOOLS_CACHE_DIR 'txt-verification-providers.v1.json'
+        $null = New-Item -ItemType Directory -Path $env:NETWORK_TOOLS_CACHE_DIR
+        InModuleScope Network-Tools -Parameters @{ cache = $cache } {
+            Set-Content -LiteralPath $cache -Value (New-TestProviderJson -Name 'Stale Vendor' -Value 'stale-verification' -Updated '2026-11-01')
+            (Get-Item -LiteralPath $cache).LastWriteTimeUtc = [datetime]::UtcNow.AddDays(-30)
+            Mock Invoke-DnsTxtProviderFetch { throw 'offline' }
+            Mock Write-Warning { }
+            Get-TestProviderLabel 'stale-verification=abc' | Should -Be 'Stale Vendor'
+            Get-TestProviderLabel 'stale-verification=abc' | Should -Be 'Stale Vendor'
+            $script:DnsTxtProviderAttemptedAt = [datetime]::MinValue
+            Get-TestProviderLabel 'stale-verification=abc' | Should -Be 'Stale Vendor'
+            Should -Invoke Invoke-DnsTxtProviderFetch -Times 1 -Exactly
+            Should -Invoke Write-Warning -Times 0 -Exactly
+            (Get-Content -LiteralPath $cache -Raw) | Should -Match 'Stale Vendor'
+        }
+    }
+
+    It 'falls back to the bundled list when the fetch fails and there is no cache' {
+        InModuleScope Network-Tools {
+            Mock Invoke-DnsTxtProviderFetch { throw 'offline' }
+            Get-TestProviderLabel 'bundled-verification=abc' | Should -Be 'Bundled Vendor'
+        }
+    }
+
+    It 'rejects a pulled list with a different schema version and keeps the old cache' {
+        $cache = Join-Path $env:NETWORK_TOOLS_CACHE_DIR 'txt-verification-providers.v1.json'
+        $null = New-Item -ItemType Directory -Path $env:NETWORK_TOOLS_CACHE_DIR
+        InModuleScope Network-Tools -Parameters @{ cache = $cache } {
+            Set-Content -LiteralPath $cache -Value (New-TestProviderJson -Name 'Stale Vendor' -Value 'stale-verification' -Updated '2026-11-01')
+            (Get-Item -LiteralPath $cache).LastWriteTimeUtc = [datetime]::UtcNow.AddDays(-30)
+            Mock Invoke-DnsTxtProviderFetch { New-TestProviderJson -Name 'Future Vendor' -Value 'future-verification' -Updated '2026-12-03' -Schema 2 -Latest 2 }
+            Mock Write-Warning { }
+            Get-TestProviderLabel 'stale-verification=abc' | Should -Be 'Stale Vendor'
+            Get-TestProviderLabel 'future-verification=abc' | Should -BeNullOrEmpty
+            (Get-Content -LiteralPath $cache -Raw) | Should -Not -Match 'Future Vendor'
+            Should -Invoke Invoke-DnsTxtProviderFetch -Times 1 -Exactly
+        }
+    }
+
+    It 'ignores a corrupt cache and uses the bundled list' {
+        $cache = Join-Path $env:NETWORK_TOOLS_CACHE_DIR 'txt-verification-providers.v1.json'
+        $null = New-Item -ItemType Directory -Path $env:NETWORK_TOOLS_CACHE_DIR
+        InModuleScope Network-Tools -Parameters @{ cache = $cache } {
+            Set-Content -LiteralPath $cache -Value '{ truncated'
+            Mock Invoke-DnsTxtProviderFetch { throw 'offline' }
+            Get-TestProviderLabel 'bundled-verification=abc' | Should -Be 'Bundled Vendor'
+        }
+    }
+
+    It 'never fetches when automatic updates are switched off by environment variable or -NoUpdate' {
+        InModuleScope Network-Tools {
+            Mock Invoke-DnsTxtProviderFetch { throw 'the network must not be used' }
+            Get-TestProviderLabel 'bundled-verification=abc' -NoUpdate | Should -Be 'Bundled Vendor'
+            $env:NETWORK_TOOLS_NO_AUTO_UPDATE = '1'
+            $script:DnsTxtProviderMemo = $null
+            Get-TestProviderLabel 'bundled-verification=abc' | Should -Be 'Bundled Vendor'
+            $env:NETWORK_TOOLS_NO_AUTO_UPDATE = '0'
+            Mock Invoke-DnsTxtProviderFetch { New-TestProviderJson -Name 'Fetched Vendor' -Value 'fetched-verification' -Updated '2026-12-03' }
+            Get-TestProviderLabel 'fetched-verification=abc' | Should -Be 'Fetched Vendor'
+            Should -Invoke Invoke-DnsTxtProviderFetch -Times 1 -Exactly
+        }
+    }
+
+    It 'warns once per session when a newer schema exists and keeps using the compatible list' {
+        InModuleScope Network-Tools {
+            Mock Invoke-DnsTxtProviderFetch { New-TestProviderJson -Name 'Fetched Vendor' -Value 'fetched-verification' -Updated '2026-12-03' -Latest 2 }
+            Mock Write-Warning { }
+            Get-TestProviderLabel 'fetched-verification=abc' | Should -Be 'Fetched Vendor'
+            Get-TestProviderLabel 'fetched-verification=abc' | Should -Be 'Fetched Vendor'
+            $script:DnsTxtProviderMemo = $null
+            Get-TestProviderLabel 'fetched-verification=abc' | Should -Be 'Fetched Vendor'
+            Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -match 'newer version of Network-Tools' }
+        }
+    }
+
+    It 'does not warn when the data file is on the supported schema' {
+        InModuleScope Network-Tools {
+            Mock Invoke-DnsTxtProviderFetch { New-TestProviderJson -Name 'Fetched Vendor' -Value 'fetched-verification' -Updated '2026-12-03' -Latest 1 }
+            Mock Write-Warning { }
+            Get-TestProviderLabel 'fetched-verification=abc' | Should -Be 'Fetched Vendor'
+            Should -Invoke Write-Warning -Times 0 -Exactly
+        }
+    }
+
+    It 'refreshes on demand even when automatic updates are off and the cache is fresh' {
+        $env:NETWORK_TOOLS_NO_AUTO_UPDATE = '1'
+        InModuleScope Network-Tools {
+            Mock Invoke-DnsTxtProviderFetch { New-TestProviderJson -Name 'Fetched Vendor' -Value 'fetched-verification' -Updated '2026-12-03' }
+            $result = Update-DnsTxtProviderList
+            $result.Updated | Should -Be '2026-12-03'
+            $result.Providers | Should -Be 1
+            Test-Path -LiteralPath $result.Path | Should -BeTrue
+            Get-TestProviderLabel 'fetched-verification=abc' -NoUpdate | Should -Be 'Fetched Vendor'
+        }
+    }
+
+    It 'reports a failed or invalid on-demand refresh and leaves the cache alone' {
+        InModuleScope Network-Tools {
+            Mock Invoke-DnsTxtProviderFetch { throw 'offline' }
+            { Update-DnsTxtProviderList } | Should -Throw '*Could not update the TXT provider list*offline*'
+            Mock Invoke-DnsTxtProviderFetch { New-TestProviderJson -Schema 2 }
+            { Update-DnsTxtProviderList } | Should -Throw '*not valid for schema version 1*'
+            Test-Path -LiteralPath (Get-DnsTxtProviderCachePath) | Should -BeFalse
+        }
+    }
+}
+
 Describe 'DNS client' -Tag 'Dns' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'DnsTestServer.ps1')
@@ -6980,6 +7385,53 @@ Describe 'DNS client' -Tag 'Dns' {
             Should -Be 'acme-example-domain-verification=fixture,work-accounts-domain-verification=fixture'
         $answer.Where({ $_.TxtKind -eq 'Other TXT' }).Count | Should -Be 3
         $answer.Where({ $_.Text -eq 'v=spf10 -all' }).TxtKind | Should -Be 'Other TXT'
+    }
+
+    It 'labels <Label> verification token <Text>' -ForEach @(
+        @{ Text='1password-site-verification=FIXTURE0TOKEN'; Label='1Password' }
+        @{ Text='airalo-domain-verification=fixture'; Label='Airalo' }
+        @{ Text='airtable-verification=00000000000000000000000000000000'; Label='Airtable' }
+        @{ Text='anthropic-domain-verification-abc123=fixture'; Label='Anthropic' }
+        @{ Text='autodesk-domain-verification=fixture'; Label='Autodesk' }
+        @{ Text='box-domain-verification=00000000'; Label='Box' }
+        @{ Text='calendly-site-verification=fixture'; Label='Calendly' }
+        @{ Text='canva-site-verification=fixture'; Label='Canva' }
+        @{ Text='d365mktkey=fixture'; Label='Dynamics 365 Marketing' }
+        @{ Text='docker-verification=00000000-0000-4000-8000-000000000000'; Label='Docker' }
+        @{ Text='dropbox-domain-verification=fixture'; Label='Dropbox' }
+        @{ Text='figma-domain-verification=00000000-1700000000'; Label='Figma' }
+        @{ Text='google-gws-recovery-domain-verification=00000000'; Label='Google Workspace recovery' }
+        @{ Text='hcp-domain-verification=00000000'; Label='HashiCorp Cloud Platform' }
+        @{ Text='hibp-verify=dweb_fixture'; Label='Have I Been Pwned' }
+        @{ Text='hpe-greenlake-domain-verification=00000000'; Label='HPE GreenLake' }
+        @{ Text='jamf-site-verification=fixture'; Label='Jamf' }
+        @{ Text='linear-domain-verification=fixture'; Label='Linear' }
+        @{ Text='liveramp-site-verification=fixture'; Label='LiveRamp' }
+        @{ Text='ms-domain-verification=00000000-0000-4000-8000-000000000000'; Label='Microsoft' }
+        @{ Text='miro-verification=00000000'; Label='Miro' }
+        @{ Text='mixpanel-domain-verify=00000000-0000-4000-8000-000000000000'; Label='Mixpanel' }
+        @{ Text='mongodb-site-verification=fixture'; Label='MongoDB' }
+        @{ Text='notion-domain-verification=fixture'; Label='Notion' }
+        @{ Text='parsec-domain-verification=td_fixture'; Label='Parsec' }
+        @{ Text='pax8-verification=00000000-0000-4000-8000-000000000000'; Label='Pax8' }
+        @{ Text='postman-domain-verification=00000000'; Label='Postman' }
+        @{ Text='pylon-domain-verification-abc123=fixture'; Label='Pylon' }
+        @{ Text='sitecore-domain-verification=00000000'; Label='Sitecore' }
+        @{ Text='smartsheet-site-validation=fixture'; Label='Smartsheet' }
+        @{ Text='synthreo-domain-verification=fixture'; Label='Synthreo' }
+        @{ Text='TAILSCALE-Fixture0Token'; Label='Tailscale' }
+        @{ Text='twilio-domain-verification=00000000'; Label='Twilio' }
+        @{ Text='uber-domain-verification=00000000-0000-4000-8000-000000000000'; Label='Uber' }
+        @{ Text='workplace-domain-verification=fixture'; Label='Meta Workplace' }
+        @{ Text='wrike-verification=fixture'; Label='Wrike' }
+        @{ Text='ZOOM_verify_Fixture0Token'; Label='Zoom' }
+        @{ Text='v=MCPv1; k=ed25519; p=Fixture0Key'; Label='MCP Registry' }
+) {
+        $answer = (Invoke-DnsQuery vendors.example.test TXT -Server $dnsEndpoint -AsObject).Queries[0].Responses[0].Answer
+        $record = $answer.Where({ $_.Text -ceq $Text })
+        $record.Count | Should -Be 1
+        $record[0].TxtKind | Should -Be 'Domain verification'
+        $record[0].TxtLabel | Should -Be $Label
     }
 
     It 'recognizes <Kind> TXT at <Owner>' -ForEach @(

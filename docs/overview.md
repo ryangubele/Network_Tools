@@ -4,7 +4,7 @@ Network Tools is a PowerShell 7 module for everyday network checks and lab tasks
 
 ## Commands
 
-The module exports ten commands. Nine are network tools; the tenth starts a browser UI for those nine.
+The module exports eleven commands. Nine are network tools, one starts a browser UI for those nine, and one refreshes the DNS client's vendor list.
 
 | Command | Alias | Group | What it does | Guide |
 |---|---|---|---|---|
@@ -18,6 +18,7 @@ The module exports ten commands. Nine are network tools; the tenth starts a brow
 | `Convert-FromCidr` | | Utilities | Converts CIDR notation into a dotted subnet mask. | [CIDR calculator](tools/convert-fromcidr.md) |
 | `Send-Stimulus` | `Send-InterfaceStimulus` | Utilities | Sends UDP broadcast traffic from a chosen local interface and source port. | [UDP stimulus](tools/send-stimulus.md) |
 | `Start-NetworkToolsWebUI` | | | Browser alternative to the terminal for the nine tools above. | [Web UI](web-ui.md) |
+| `Update-DnsTxtProviderList` | | | Refreshes the domain verification vendor list that `Invoke-DnsQuery` uses to label TXT records. | [Vendor list](tools/invoke-dnsquery.md#domain-verification-vendor-list) |
 
 The groups match the sections of the web UI's tool menu.
 
@@ -29,6 +30,7 @@ The groups match the sections of the web UI's tool menu.
 | `Network-Tools.psm1` | All module code, including the SNMP client, the bandwidth test engine, and the web UI server. |
 | `Network-Tools.Format.ps1xml` | Default table formatting for the module's output objects. |
 | `data/oui-map.csv` | Local OUI-to-vendor map used by `Resolve-MacVendor` and `Invoke-NetworkScan -ResolveMacVendor`. |
+| `data/txt-verification-providers.v1.json` | Domain verification vendor list for `Invoke-DnsQuery`, shipped as an initial cache and refreshed from `main`. |
 | `web/` | Static web UI (`index.html`, `app.js`, `app.css`) and `tools.json`, which describes each tool's form fields and result columns. |
 | `scripts/` | Maintenance scripts: OUI map refresh and PowerShell Gallery publishing. See [Contributing](contributing.md#maintenance-scripts). |
 | `tests/` | Pester suite, loopback SNMP test agent, and bandwidth link and smoke tests. See [CI and testing](ci-and-testing.md). |

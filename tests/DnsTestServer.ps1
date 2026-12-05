@@ -285,6 +285,49 @@ namespace NetworkTools.Tests
                                     "acme-example-domain-verification=fixture", "work-accounts-domain-verification=fixture",
                                     "v=spf10 -all", "notes=example", "" }) answer.Add(Rr(16, ttl, Text(value)));
                             }
+                            else if (name == "vendors.example.test.")
+                            {
+                                foreach (string value in new[] {
+                                    "1password-site-verification=FIXTURE0TOKEN",
+                                    "airalo-domain-verification=fixture",
+                                    "airtable-verification=00000000000000000000000000000000",
+                                    "anthropic-domain-verification-abc123=fixture",
+                                    "autodesk-domain-verification=fixture",
+                                    "box-domain-verification=00000000",
+                                    "calendly-site-verification=fixture",
+                                    "canva-site-verification=fixture",
+                                    "d365mktkey=fixture",
+                                    "docker-verification=00000000-0000-4000-8000-000000000000",
+                                    "dropbox-domain-verification=fixture",
+                                    "figma-domain-verification=00000000-1700000000",
+                                    "google-gws-recovery-domain-verification=00000000",
+                                    "hcp-domain-verification=00000000",
+                                    "hibp-verify=dweb_fixture",
+                                    "hpe-greenlake-domain-verification=00000000",
+                                    "jamf-site-verification=fixture",
+                                    "linear-domain-verification=fixture",
+                                    "liveramp-site-verification=fixture",
+                                    "ms-domain-verification=00000000-0000-4000-8000-000000000000",
+                                    "miro-verification=00000000",
+                                    "mixpanel-domain-verify=00000000-0000-4000-8000-000000000000",
+                                    "mongodb-site-verification=fixture",
+                                    "notion-domain-verification=fixture",
+                                    "parsec-domain-verification=td_fixture",
+                                    "pax8-verification=00000000-0000-4000-8000-000000000000",
+                                    "postman-domain-verification=00000000",
+                                    "pylon-domain-verification-abc123=fixture",
+                                    "sitecore-domain-verification=00000000",
+                                    "smartsheet-site-validation=fixture",
+                                    "synthreo-domain-verification=fixture",
+                                    "TAILSCALE-Fixture0Token",
+                                    "twilio-domain-verification=00000000",
+                                    "uber-domain-verification=00000000-0000-4000-8000-000000000000",
+                                    "workplace-domain-verification=fixture",
+                                    "wrike-verification=fixture",
+                                    "ZOOM_verify_Fixture0Token",
+                                    "v=MCPv1; k=ed25519; p=Fixture0Key"
+                                }) answer.Add(Rr(16, ttl, Text(value)));
+                            }
                             else if (name.StartsWith("_mta-sts.", StringComparison.Ordinal))
                                 answer.Add(Rr(16, ttl, Text("v=STSv1; id=20261203")));
                             else if (name.StartsWith("_smtp._tls.", StringComparison.Ordinal))

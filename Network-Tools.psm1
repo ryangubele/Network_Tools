@@ -17268,30 +17268,253 @@ function Get-DnsQuestions {
     }
 }
 
-$script:DnsTxtVerificationProviders = @{
-    'google-site-verification' = 'Google'
-    'apple-domain-verification' = 'Apple'
-    'arcules-domain-verification' = 'Arcules'
-    'cisco-ci-domain-verification' = 'Cisco Webex'
-    'facebook-domain-verification' = 'Meta'
-    'adobe-idp-site-verification' = 'Adobe'
-    'atlassian-domain-verification' = 'Atlassian'
-    'docusign' = 'Docusign'
-    'globalsign-domain-verification' = 'GlobalSign'
-    'globalsign-smime-dv' = 'GlobalSign S/MIME'
-    'have-i-been-pwned-verification' = 'Have I Been Pwned'
-    'hubspot-developer-verification' = 'HubSpot'
-    'keybase-site-verification' = 'Keybase'
-    'onetrust-domain-verification' = 'OneTrust'
-    'openai-domain-verification' = 'OpenAI'
-    'sophos-domain-verification' = 'Sophos'
-    'stripe-verification' = 'Stripe'
-    'zoom-domain-verification' = 'Zoom'
-    'zoom_verify' = 'Zoom'
+# Domain-verification TXT providers live in data/txt-verification-providers.v<N>.json. The copy shipped with the
+# module is only an initial cache: lookups refresh a per-user cache from the repository when it is older than the TTL.
+$script:DnsTxtProviderSchemaVersion = 1
+$script:DnsTxtProviderBundledPath = Join-Path -Path $PSScriptRoot -ChildPath "data/txt-verification-providers.v$($script:DnsTxtProviderSchemaVersion).json"
+$script:DnsTxtProviderUri = "https://raw.githubusercontent.com/stevenservo-hub/Network_Tools/main/data/txt-verification-providers.v$($script:DnsTxtProviderSchemaVersion).json"
+$script:DnsTxtProviderMemo = $null
+$script:DnsTxtProviderAttemptedAt = [datetime]::MinValue
+$script:DnsTxtProviderUpgradeWarned = $false
+
+function Get-DnsTxtProviderCachePath {
+    $directory = $env:NETWORK_TOOLS_CACHE_DIR
+    if (!$directory) {
+        $base = if ($IsWindows -and $env:LOCALAPPDATA) { $env:LOCALAPPDATA }
+        elseif ($env:XDG_CACHE_HOME) { $env:XDG_CACHE_HOME }
+        elseif ($HOME) { Join-Path $HOME '.cache' }
+        else { [IO.Path]::GetTempPath() }
+        $directory = Join-Path $base 'Network-Tools'
+    }
+    Join-Path $directory "txt-verification-providers.v$($script:DnsTxtProviderSchemaVersion).json"
+}
+
+function Test-DnsTxtProviderAutoUpdateDisabled {
+    $flag = $env:NETWORK_TOOLS_NO_AUTO_UPDATE
+    [bool]($flag -and $flag -notmatch '^(?:0|false|no|off)$')
+}
+
+function Get-DnsTxtProviderTtl {
+    $days = 0.0
+    if ([double]::TryParse($env:NETWORK_TOOLS_UPDATE_TTL_DAYS, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$days) -and $days -ge 0 -and $days -le 3650) {
+        return [timespan]::FromDays($days)
+    }
+    [timespan]::FromDays(7)
+}
+
+# Parses and validates provider data. Returns $null for anything this module version cannot safely use.
+function ConvertFrom-DnsTxtProviderJson {
+    param ([string]$Json)
+
+    if ([string]::IsNullOrWhiteSpace($Json) -or $Json.Length -gt 262144) { return $null }
+    try { $data = $Json | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    if ($data -isnot [pscustomobject]) { return $null }
+    if ($data.schemaVersion -isnot [int] -and $data.schemaVersion -isnot [long]) { return $null }
+    if ($data.schemaVersion -ne $script:DnsTxtProviderSchemaVersion) { return $null }
+    # Older PowerShell 7 releases turn ISO date strings into DateTime values while parsing.
+    $dateText = if ($data.updated -is [datetime]) { $data.updated.ToString('yyyy-MM-dd') } else { $data.updated }
+    $updated = [datetime]::MinValue
+    if ($dateText -isnot [string] -or ![datetime]::TryParseExact($dateText, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$updated)) { return $null }
+    $latest = [int]$script:DnsTxtProviderSchemaVersion
+    if ($null -ne $data.latestSchemaVersion) {
+        if (($data.latestSchemaVersion -isnot [int] -and $data.latestSchemaVersion -isnot [long]) -or $data.latestSchemaVersion -lt $script:DnsTxtProviderSchemaVersion -or $data.latestSchemaVersion -gt 1000) { return $null }
+        $latest = [int]$data.latestSchemaVersion
+    }
+    $entries = @($data.providers)
+    if (!$entries.Count -or $entries.Count -gt 5000) { return $null }
+    foreach ($entry in $entries) {
+        if ($entry -isnot [pscustomobject]) { return $null }
+        if ($entry.name -isnot [string] -or $entry.name -notmatch '^[\x20-\x7E]{1,80}$' -or $entry.name -ne $entry.name.Trim()) { return $null }
+        if ($entry.match -isnot [string]) { return $null }
+        if ($entry.value -isnot [string]) { return $null }
+        switch -CaseSensitive ($entry.match) {
+            { $_ -in 'exact', 'suffix', 'prefix' } { if ($entry.value -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$') { return $null } }
+            'value-prefix' { if ($entry.value -notmatch '^[\x21-\x7E]{2,100}$') { return $null } }
+            'regex' {
+                if ($entry.value -notmatch '^[\x20-\x7E]{1,500}$' -or !(New-DnsTxtProviderRegex $entry.value)) { return $null }
+            }
+            # A new match type needs a new schema version, so an unknown type means the file isn't valid for this schema.
+            default { return $null }
+        }
+    }
+    [pscustomobject]@{ SchemaVersion = [int]$data.schemaVersion; LatestSchemaVersion = $latest; Updated = $updated; Providers = $entries }
+}
+
+function Read-DnsTxtProviderFile {
+    param ([string]$Path)
+
+    if (!$Path -or !(Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try { ConvertFrom-DnsTxtProviderJson ([IO.File]::ReadAllText($Path)) } catch { $null }
+}
+
+# Regex entries run with a match timeout, and with the non-backtracking engine where .NET provides it (7.3+).
+$script:DnsTxtProviderRegexTimeout = [timespan]::FromMilliseconds(100)
+$script:DnsTxtProviderRegexOptions = [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant'
+if ([Enum]::GetNames([Text.RegularExpressions.RegexOptions]) -contains 'NonBacktracking') {
+    $script:DnsTxtProviderRegexOptions = $script:DnsTxtProviderRegexOptions -bor [Text.RegularExpressions.RegexOptions]'NonBacktracking'
+}
+
+function New-DnsTxtProviderRegex {
+    param ([string]$Pattern)
+
+    $options = $script:DnsTxtProviderRegexOptions
+    try { return [regex]::new($Pattern, $options, $script:DnsTxtProviderRegexTimeout) }
+    catch [NotSupportedException] {
+        # The non-backtracking engine rejects a few constructs, such as lookarounds. Fall back to the timeout alone.
+        $options = $options -band -bnot [Text.RegularExpressions.RegexOptions]'NonBacktracking'
+        try { return [regex]::new($Pattern, $options, $script:DnsTxtProviderRegexTimeout) } catch { return $null }
+    }
+    catch { return $null }
+}
+
+function New-DnsTxtProviderIndex {
+    param ($List)
+
+    $index = @{
+        Exact = @{}; Suffix = @{}; Prefix = [Collections.Generic.List[object]]::new()
+        ValuePrefix = [Collections.Generic.List[object]]::new(); Regex = [Collections.Generic.List[object]]::new()
+    }
+    foreach ($entry in @($List.Providers)) {
+        switch -CaseSensitive ($entry.match) {
+            'regex' {
+                $compiled = New-DnsTxtProviderRegex $entry.value
+                if ($compiled) { $index.Regex.Add([pscustomobject]@{ name = $entry.name; Regex = $compiled }) }
+            }
+            'exact' { if (!$index.Exact.ContainsKey($entry.value)) { $index.Exact[$entry.value] = $entry.name } }
+            'suffix' { if (!$index.Suffix.ContainsKey($entry.value)) { $index.Suffix[$entry.value] = $entry.name } }
+            'prefix' { $index.Prefix.Add($entry) }
+            'value-prefix' { $index.ValuePrefix.Add($entry) }
+        }
+    }
+    $index
+}
+
+# Loads the bundled and cached lists (memoized on file timestamps) and picks the newer valid one.
+function Get-DnsTxtProviderState {
+    $bundledPath = $script:DnsTxtProviderBundledPath
+    $cachePath = Get-DnsTxtProviderCachePath
+    $stamps = foreach ($path in $bundledPath, $cachePath) {
+        $item = Get-Item -LiteralPath $path -ErrorAction Ignore
+        if ($item) { "$($item.LastWriteTimeUtc.Ticks):$($item.Length)" } else { '-' }
+    }
+    $key = "$bundledPath|$cachePath|$($stamps -join '|')"
+    if ($script:DnsTxtProviderMemo -and $script:DnsTxtProviderMemo.Key -eq $key) { return $script:DnsTxtProviderMemo }
+
+    $bundled = Read-DnsTxtProviderFile $bundledPath
+    $cache = Read-DnsTxtProviderFile $cachePath
+    $active = if ($cache -and (!$bundled -or $cache.Updated -ge $bundled.Updated)) { $cache } else { $bundled }
+    $cacheItem = if ($cache) { Get-Item -LiteralPath $cachePath } else { $null }
+    $newest = [datetime]::MinValue
+    foreach ($candidate in $cacheItem.LastWriteTimeUtc, $bundled.Updated) {
+        if ($candidate -and $candidate -gt $newest) { $newest = $candidate }
+    }
+    $latest = $script:DnsTxtProviderSchemaVersion
+    foreach ($list in $bundled, $cache) { if ($list -and $list.LatestSchemaVersion -gt $latest) { $latest = $list.LatestSchemaVersion } }
+    $script:DnsTxtProviderMemo = [pscustomobject]@{
+        Key = $key; Active = $active; Index = New-DnsTxtProviderIndex $active
+        FreshAsOf = $newest; LatestSchemaVersion = $latest
+    }
+    $script:DnsTxtProviderMemo
+}
+
+function Invoke-DnsTxtProviderFetch {
+    param ([string]$Uri, [int]$TimeoutSec = 3)
+
+    $response = Invoke-WebRequest -Uri $Uri -Method Get -TimeoutSec $TimeoutSec -MaximumRedirection 2 -ErrorAction Stop
+    [string]$response.Content
+}
+
+# Downloads the provider list for the supported schema, validates it, and replaces the cache. Throws on any failure.
+function Invoke-DnsTxtProviderUpdate {
+    param ([int]$TimeoutSec = 3)
+
+    $cachePath = Get-DnsTxtProviderCachePath
+    $script:DnsTxtProviderAttemptedAt = [datetime]::UtcNow
+    $directory = Split-Path -Parent $cachePath
+    if (!(Test-Path -LiteralPath $directory)) { $null = New-Item -ItemType Directory -Path $directory -Force }
+    # The attempt marker keeps an unreachable network from costing a timeout in every new session.
+    [IO.File]::WriteAllText("$cachePath.attempt", [datetime]::UtcNow.ToString('o'))
+
+    $json = Invoke-DnsTxtProviderFetch -Uri $script:DnsTxtProviderUri -TimeoutSec $TimeoutSec
+    $list = ConvertFrom-DnsTxtProviderJson $json
+    if (!$list) { throw "The downloaded provider list is not valid for schema version $($script:DnsTxtProviderSchemaVersion)." }
+    $temporary = "$cachePath.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [IO.File]::WriteAllText($temporary, $json)
+        [IO.File]::Move($temporary, $cachePath, $true)
+    } finally {
+        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction Ignore }
+    }
+    [pscustomobject]@{
+        Path = $cachePath; SchemaVersion = $list.SchemaVersion; LatestSchemaVersion = $list.LatestSchemaVersion
+        Updated = $list.Updated.ToString('yyyy-MM-dd'); Providers = @($list.Providers).Count
+    }
+}
+
+function Get-DnsTxtProviderIndex {
+    param ([switch]$NoUpdate)
+
+    $state = Get-DnsTxtProviderState
+    if (!$NoUpdate -and !(Test-DnsTxtProviderAutoUpdateDisabled)) {
+        $now = [datetime]::UtcNow
+        $stale = $now - $state.FreshAsOf -gt (Get-DnsTxtProviderTtl)
+        if ($stale -and $now - $script:DnsTxtProviderAttemptedAt -gt [timespan]::FromHours(1)) {
+            $attempt = Get-Item -LiteralPath "$(Get-DnsTxtProviderCachePath).attempt" -ErrorAction Ignore
+            if (!$attempt -or $now - $attempt.LastWriteTimeUtc -gt [timespan]::FromHours(1)) {
+                try { $null = Invoke-DnsTxtProviderUpdate } catch { Write-Verbose "TXT provider list update skipped: $($_.Exception.Message)" }
+                $state = Get-DnsTxtProviderState
+            }
+        }
+    }
+    if ($state.LatestSchemaVersion -gt $script:DnsTxtProviderSchemaVersion -and !$script:DnsTxtProviderUpgradeWarned) {
+        $script:DnsTxtProviderUpgradeWarned = $true
+        Write-Warning 'A newer version of Network-Tools is available with updated domain-verification vendor data. This session keeps using the compatible vendor list. Update the module to get the newer list.'
+    }
+    $state.Index
+}
+
+function Update-DnsTxtProviderList {
+    <#
+    .SYNOPSIS
+    Refresh the domain-verification TXT provider list from the Network_Tools repository.
+    .DESCRIPTION
+    Downloads the provider list for the schema version this module supports from the repository's main branch,
+    validates it, and replaces the per-user cache. The cache is also refreshed automatically by Invoke-DnsQuery
+    when it is older than 7 days (NETWORK_TOOLS_UPDATE_TTL_DAYS changes the interval). Set
+    NETWORK_TOOLS_NO_AUTO_UPDATE=1 to turn the automatic refresh off. This command always refreshes.
+    .PARAMETER TimeoutSec
+    Seconds to wait for the download.
+    .EXAMPLE
+    Update-DnsTxtProviderList
+    #>
+    [CmdletBinding()]
+    param ([ValidateRange(1, 120)][int]$TimeoutSec = 10)
+
+    try { Invoke-DnsTxtProviderUpdate -TimeoutSec $TimeoutSec }
+    catch { throw "Could not update the TXT provider list: $($_.Exception.Message)" }
+}
+
+function Find-DnsTxtProvider {
+    param ($Index, [string]$Text, [string]$Key, [bool]$HasValue)
+
+    if ($HasValue) {
+        if ($Index.Exact.ContainsKey($Key)) { return $Index.Exact[$Key] }
+        if ($Key -match '^(?<base>[a-z0-9-]+)-[a-z0-9]+$' -and $Index.Suffix.ContainsKey($Matches.base)) { return $Index.Suffix[$Matches.base] }
+        foreach ($entry in $Index.Prefix) {
+            if ($Key.StartsWith($entry.value, [StringComparison]::OrdinalIgnoreCase)) { return $entry.name }
+        }
+    }
+    foreach ($entry in $Index.ValuePrefix) {
+        if ($Text.StartsWith($entry.value, [StringComparison]::OrdinalIgnoreCase)) { return $entry.name }
+    }
+    foreach ($entry in $Index.Regex) {
+        try { if ($entry.Regex.IsMatch($Text)) { return $entry.name } }
+        catch [Text.RegularExpressions.RegexMatchTimeoutException] { }
+    }
 }
 
 function Set-DnsTxtClassification {
-    param ($Record, [string]$QuestionName)
+    param ($Record, [string]$QuestionName, $ProviderIndex)
 
     $text = $Record.Text.Trim()
     $owners = @($Record.Name, $QuestionName)
@@ -17312,10 +17535,10 @@ function Set-DnsTxtClassification {
 
     $key, $value = $text -split '=', 2
     $key = $key.Trim()
-    $provider = if ($value -match '\S') { $script:DnsTxtVerificationProviders[$key] }
+    if (!$ProviderIndex) { $ProviderIndex = Get-DnsTxtProviderIndex }
+    $provider = Find-DnsTxtProvider $ProviderIndex $text $key ($value -match '\S')
     if (!$provider) {
-        if ($key -eq 'MS' -and $value -match '^ms\d+$') { $provider = 'Microsoft 365' }
-        elseif (($owners -match '^_acme-challenge\.') -and $text -cmatch '^[A-Za-z0-9_-]{43}$') { $provider = 'ACME DNS-01' }
+        if (($owners -match '^_acme-challenge\.') -and $text -cmatch '^[A-Za-z0-9_-]{43}$') { $provider = 'ACME DNS-01' }
         elseif ($owners -match '^_github-pages-challenge-[^.]+\.') { $provider = 'GitHub Pages' }
         elseif ($owners -match '^_github-challenge-[^.]+\.') { $provider = 'GitHub' }
         elseif ($owners -match '^_amazonses\.') { $provider = 'Amazon SES' }
@@ -17467,6 +17690,9 @@ function Invoke-DnsQuery {
     SRV service. Queries _service._protocol.Name. Protocol defaults to tcp.
     .PARAMETER Dnssec
     Set the DNSSEC OK flag and display the responding resolver's AD bit.
+    .PARAMETER NoUpdate
+    Do not refresh the domain-verification vendor list from the repository during this query. The bundled or cached
+    list is used instead. Set NETWORK_TOOLS_NO_AUTO_UPDATE=1 to turn the refresh off for every query.
     .PARAMETER AsObject
     Return the questions, per-resolver replies and the next refresh time as an object.
     .EXAMPLE
@@ -17490,6 +17716,7 @@ function Invoke-DnsQuery {
         [switch]$Dnssec,
         [Alias('Iterative')][switch]$Trace,
         [ValidateRange(100, 60000)][int]$TimeoutMs = 4000,
+        [switch]$NoUpdate,
         [switch]$AsObject
     )
 
@@ -17517,6 +17744,7 @@ function Invoke-DnsQuery {
         $cancel.Dispose()
     }
     $refreshAt = $null
+    $providerIndex = $null
     $results = @(foreach ($entry in $pending) {
         $question = $entry.Question
         $explanation = $null
@@ -17528,7 +17756,10 @@ function Invoke-DnsQuery {
                 if ($null -eq $refreshAt -or $expiry -lt $refreshAt) { $refreshAt = $expiry }
             }
             foreach ($record in $reply.Answer) {
-                if ($record.Type -eq 'TXT' -and $record.Class -eq 'IN') { Set-DnsTxtClassification $record $question.Name }
+                if ($record.Type -eq 'TXT' -and $record.Class -eq 'IN') {
+                    if (!$providerIndex) { $providerIndex = Get-DnsTxtProviderIndex -NoUpdate:$NoUpdate }
+                    Set-DnsTxtClassification $record $question.Name $providerIndex
+                }
             }
             if ($question.Policy -and !$reply.Error -and $reply.Status -in 'NOERROR','NXDOMAIN','NODATA') {
                 $texts = @($reply.Answer.Where({ $_.Type -eq 'TXT' }) | ForEach-Object Text)
@@ -17950,4 +18181,4 @@ function Start-NetworkToolsWebUI {
     }
 }
 
-Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
+Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Update-DnsTxtProviderList -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest

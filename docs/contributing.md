@@ -33,6 +33,10 @@
 
 Automatic stream selection in `Invoke-BandwidthTest` is experimental, and improvements are welcome. A comparison of automatic mode and a fixed `-Streams` count on the same path is especially useful. See [Bandwidth test](tools/invoke-bandwidthtest.md#running-a-test).
 
+## Adding a domain verification vendor
+
+Add one entry to `data/txt-verification-providers.v1.json` (a `name`, a `match` type, and a `value`), keep the list sorted, and update its `updated` date. No code change or release is needed, because installed modules pull the file from `main`. Prefer the plain match types and use `regex` only when they can't describe the token. A structural change to the file, including a new match type, needs a new schema version and file name, such as `v2`. See [Domain verification vendor list](tools/invoke-dnsquery.md#domain-verification-vendor-list). Add a test fixture to the `labels <Label> verification token` cases in `tests/Network-Tools.Tests.ps1` when the vendor publishes a recognizable record.
+
 ## Maintenance scripts
 
 | Script | Purpose |
