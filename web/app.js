@@ -438,14 +438,14 @@ function downloadTable(columns,rows,file) {
     a.href = url; a.download = file + '.csv'; a.click();
     setTimeout(() => URL.revokeObjectURL(url),1000);
 }
-function table(columns,rows,file = tool.id) {
+function table(columns,rows,file = tool.id,renderCell) {
     const container = el('div',undefined,'scroll');
     const grid = el('table'), head = grid.createTHead().insertRow();
     for (const key of columns) head.append(el('th',labels[key] || key));
     const body = grid.createTBody();
     for (const item of rows) {
         const tr = body.insertRow();
-        for (const key of columns) tr.insertCell().textContent = printable(key,item[key]);
+        for (const key of columns) tr.insertCell().append(renderCell?.(key,item) ?? printable(key,item[key]));
     }
     container.append(grid);
     const section = el('div',undefined,'table-result');
@@ -788,10 +788,27 @@ function dnsReadings(run,box) {
     if (snap.Dnssec) section.append(el('p','AD reports the responding resolver’s DNSSEC validation.','dns-explanation'));
     return section;
 }
+function monitorRateCell(key,row) {
+    if (key !== 'InBps' && key !== 'OutBps') return;
+    const inbound = key === 'InBps';
+    const fraction = row[inbound ? 'InFraction' : 'OutFraction'];
+    const meter = el('div',undefined,inbound ? 'monitor-rate' : 'monitor-rate monitor-rate-out');
+    const track = el('div',undefined,'monitor-rate-track');
+    track.setAttribute('aria-hidden','true');
+    if (Number.isFinite(fraction) && fraction > 0) {
+        const fill = el('div',undefined,'monitor-rate-fill');
+        fill.style.width = Math.min(fraction,1) * 100 + '%';
+        track.append(fill);
+    }
+    meter.append(el('span',printable(key,row[key])),track);
+    return meter;
+}
 function render() {
     const box = byId('results'), run = runs[activeSlot()];
     const oldImg = box.querySelector('img');
-    const previousScroll = box.querySelector('.scroll')?.scrollTop || 0;
+    const oldScroll = box.querySelector('.scroll');
+    const previousScroll = oldScroll?.scrollTop || 0;
+    const previousScrollLeft = oldScroll?.scrollLeft || 0;
     const nodes = [];
     byId('updated').textContent = '';
     byId('problem').textContent = run?.monitor?.Error || run?.live?.Error || run?.message || '';
@@ -828,7 +845,7 @@ function render() {
         }
         const visible = rows.filter(r => !options.onlyUp || Number(r.OperStatus) === 1);
         visible.sort((a,b) => options.sort === 'Index' ? a.Index - b.Index : (b[options.sort] || 0) - (a[options.sort] || 0));
-        nodes.push(filter,table(tool.columns,visible));
+        nodes.push(filter,table(tool.columns,visible,tool.id,monitorRateCell));
         if (snap.Events?.length) {
             const events = el('details',undefined,'details');
             events.open = Boolean(box.querySelector('details[open]'));
@@ -874,7 +891,11 @@ function render() {
     }
     box.replaceChildren(...nodes);
     if (run?.dns) updateDnsClock();
-    if (box.querySelector('.scroll')) box.querySelector('.scroll').scrollTop = previousScroll;
+    const scroll = box.querySelector('.scroll');
+    if (scroll) {
+        scroll.scrollTop = previousScroll;
+        if (run?.monitor) scroll.scrollLeft = previousScrollLeft;
+    }
 }
 async function init() {
     const response = await fetch('/tools.json');

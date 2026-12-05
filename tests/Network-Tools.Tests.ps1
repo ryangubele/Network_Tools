@@ -8119,9 +8119,15 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         }
     }
 
-    It 'pushes live interface rates while another command completes and stops only the selected tool' {
-        $agent = Start-SnmpTestAgent -ModulePath $manifest -Mib (New-SnmpTestMib)
+    It 'pushes scaled interface rates while another command completes and stops only the selected tool' {
+        $mib = New-SnmpTestMib
+        $mib['1.3.6.1.2.1.2.2.1.5.4'].Value = 0
+        $mib['1.3.6.1.2.1.31.1.1.1.15.4'].Value = 0
+        $agent = Start-SnmpTestAgent -ModulePath $manifest -Mib $mib
         try {
+            $snapshot = Invoke-BandwidthMonitor 127.0.0.1 -Port $agent.Port -AsObject | Select-Object -First 1
+            $snapshot.Rows[0].PSObject.Properties.Name | Should -Not -Contain 'InFraction'
+            $snapshot.Rows[0].PSObject.Properties.Name | Should -Not -Contain 'OutFraction'
             Send-WebToolRequest 'monitor/start' @{ ComputerName='127.0.0.1'; Port=$agent.Port; IntervalSeconds=0.25 }
             Send-WebToolRequest 'cidr/start' @{ Cidr='10.2.3.4/20' }
             $cidr = Wait-WebTool cidr { param($r) $r.status -eq 'Completed' }
@@ -8130,6 +8136,21 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $monitor.status | Should -Be 'Running'
             $monitor.monitor.Device | Should -Be 'test-agent'
             $monitor.monitor.Rows.Count | Should -BeGreaterThan 1
+            $scaledRows = @(
+                @{ Index = 1; ScaleBps = 1e9 }
+                @{ Index = 4; ScaleBps = 1e9 }
+                @{ Index = 100; ScaleBps = 1e8 }
+            )
+            foreach ($expected in $scaledRows) {
+                $row = $monitor.monitor.Rows | Where-Object Index -eq $expected.Index
+                $row.InFraction | Should -BeGreaterThan 0
+                $row.OutFraction | Should -BeGreaterThan 0
+                $row.InFraction | Should -Be ($row.InBps / $expected.ScaleBps)
+                $row.OutFraction | Should -Be ($row.OutBps / $expected.ScaleBps)
+            }
+            $down = $monitor.monitor.Rows | Where-Object Index -eq 3
+            $down.InFraction | Should -Be 0
+            $down.OutFraction | Should -Be 0
             $otherSlot = (Send-WebToolRequest 'monitor/add' @{}).slot
             $otherSlot | Should -Match '^m-[a-f0-9]{32}$'
             Send-WebToolRequest "monitor/$otherSlot/start" @{ ComputerName='127.0.0.1'; Community='public'; Port=$agent.Port; IntervalSeconds=0.5 }
