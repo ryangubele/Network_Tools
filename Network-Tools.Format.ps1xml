@@ -2,6 +2,53 @@
 <Configuration>
   <ViewDefinitions>
     <View>
+      <Name>NetworkToolsHostInfoList</Name>
+      <ViewSelectedBy><TypeName>NetworkTools.HostInfo</TypeName></ViewSelectedBy>
+      <ListControl>
+        <ListEntries>
+          <ListEntry>
+            <ListItems>
+              <ListItem><PropertyName>Hostname</PropertyName></ListItem>
+              <ListItem>
+                <Label>Primary address</Label>
+                <ScriptBlock>if ($_.Primary) { "$($_.Primary.IPAddress) ($($_.Primary.InterfaceName))" } else { 'Unavailable' }</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Default route</Label>
+                <ScriptBlock>if ($_.Primary.DefaultRoute) { $r = $_.Primary.DefaultRoute; "$($r.Destination) via $($r.NextHop ?? 'on-link') (metric $($r.EffectiveMetric))" } else { 'Unavailable' }</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Interfaces</Label>
+                <ScriptBlock>$up = @($_.Interfaces | Where-Object Status -eq 'Up'); "$($_.Interfaces.Count) total, $($up.Count) up"</ScriptBlock>
+              </ListItem>
+              <ListItem><Label>Routes</Label><ScriptBlock>$_.Routes.Count</ScriptBlock></ListItem>
+              <ListItem>
+                <Label>DNS servers</Label>
+                <ScriptBlock>$servers = @($_.Dns.Servers) + @($_.Interfaces.DnsServers); $text = ($servers | Where-Object { $_ } | Select-Object -Unique) -join ', '; if ($text) { $text } else { 'Unavailable' }</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>DHCP</Label>
+                <ScriptBlock>if ($_.Dhcp.Count) { ($_.Dhcp | ForEach-Object { "$($_.InterfaceName) $($_.AddressFamily) ($($_.Source))" }) -join ', ' } else { 'Unavailable' }</ScriptBlock>
+              </ListItem>
+              <ListItem><Label>OS</Label><ScriptBlock>$_.System.OS</ScriptBlock></ListItem>
+              <ListItem>
+                <Label>CPU</Label>
+                <ScriptBlock>"$($_.System.CpuModel ?? 'Model unavailable') ($($_.System.LogicalProcessors) logical processors)"</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Memory</Label>
+                <ScriptBlock>$system = $_.System; if ($null -eq $system.MemoryTotalBytes) { 'Unavailable' } elseif ($null -eq $system.MemoryAvailableBytes) { '{0:N1} GiB total' -f ($system.MemoryTotalBytes / 1GB) } else { '{0:N1} GiB available of {1:N1} GiB' -f ($system.MemoryAvailableBytes / 1GB), ($system.MemoryTotalBytes / 1GB) }</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Local disks</Label>
+                <ScriptBlock>if ($_.System.Disks.Count) { ($_.System.Disks | ForEach-Object { '{0} ({1:N1} GiB available)' -f $_.Mount, ($_.AvailableBytes / 1GB) }) -join ', ' } else { 'Unavailable' }</ScriptBlock>
+              </ListItem>
+            </ListItems>
+          </ListEntry>
+        </ListEntries>
+      </ListControl>
+    </View>
+    <View>
       <Name>NetworkToolsScanResultTable</Name>
       <ViewSelectedBy>
         <TypeName>NetworkTools.ScanResult</TypeName>

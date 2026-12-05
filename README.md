@@ -18,6 +18,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [Overview](docs/overview.md) | What the module does, its commands, and the repository layout |
 | [Setup](docs/setup.md) | Requirements, installation, importing the module, launching the web UI |
 | [Web UI](docs/web-ui.md) | `Start-NetworkToolsWebUI` |
+| [Local host information](docs/tools/get-networkhostinfo.md) | `Get-NetworkHostInfo` and the web header |
 | [Bandwidth test](docs/tools/invoke-bandwidthtest.md) | `Invoke-BandwidthTest` (`Invoke-BWTest`) |
 | [Bandwidth test interoperability](docs/bandwidth-test-interoperability.md) | iperf3, iperf2, and MikroTik btest |
 | [Bandwidth monitor](docs/tools/invoke-bandwidthmonitor.md) | `Invoke-BandwidthMonitor` (`Invoke-BwMon`) |

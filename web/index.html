@@ -4,6 +4,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Network Tools</title>
 <link rel="stylesheet" href="/app.css"><script src="/app.js" defer></script>
+<link rel="stylesheet" href="/host-info.css"><script src="/host-info.js" defer></script>
 </head>
 <body>
 <header>
@@ -12,8 +13,26 @@
 <div><h1 id="title"></h1><code id="command"></code></div><span id="state"></span>
 <p id="tool-hint" hidden></p>
 </div>
+<div class="header-status">
 <span id="connection" role="status">Connecting…</span>
+<div class="host-summary">
+<button id="host-open" type="button" aria-haspopup="dialog" aria-controls="host-dialog">
+<strong id="host-name">Local host</strong><span id="host-address"></span>
+</button>
+<button id="host-copy-ip" type="button" hidden>Copy IP</button>
+</div>
+<span id="host-copy-status" class="host-announce" role="status"></span>
+</div>
 </header>
+<dialog id="host-dialog" aria-labelledby="host-title">
+<div class="host-dialog-bar">
+<div><h2 id="host-title">Local host</h2><p id="host-captured"></p></div>
+<button id="host-refresh" type="button">Refresh</button>
+<form method="dialog"><button type="submit" autofocus>Close</button></form>
+</div>
+<p id="host-status" role="status"></p>
+<div id="host-details"></div>
+</dialog>
 <div class="layout"><aside><nav id="nav" aria-label="Tools"></nav></aside>
 <main>
 <div class="tool-panel">

@@ -1,0 +1,35 @@
+.header-status{display:flex;align-items:center;justify-content:flex-end;gap:12px;min-width:0}
+.host-summary{display:flex;align-items:stretch;gap:4px;min-width:0}
+#host-open{display:grid;gap:2px;text-align:left;min-width:0;max-width:min(34ch,31vw);padding:6px 10px}
+#host-open strong,#host-address{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#host-address{font:11px var(--mono);color:var(--sub)}
+#host-address:empty{display:none}
+#host-copy-ip{padding:6px 8px;white-space:nowrap}
+.host-announce{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#host-dialog{width:min(940px,calc(100% - 24px));max-height:calc(100% - 32px);padding:0;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--ink);box-shadow:0 16px 60px #0008}
+#host-dialog::backdrop{background:#10151bc7}
+.host-dialog-bar{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:8px;padding:14px 18px;background:var(--surface);border-bottom:1px solid var(--line)}
+.host-dialog-bar>div{flex:1;min-width:0;overflow-wrap:anywhere}
+#host-captured,#host-status,.host-section>p,.host-interface-state{color:var(--sub);font-size:12px}
+#host-status:not(:empty){padding:8px 18px}
+#host-refresh[aria-disabled=true]{opacity:.65}
+.host-section{padding:12px 18px;border-bottom:1px solid var(--line)}
+.host-section h3{font-size:15px;margin:0 0 9px}
+.host-interface{padding:10px 0;border-top:1px solid var(--line)}
+.host-interface summary{font-size:14px;margin:0;overflow-wrap:anywhere}
+.host-interface[open] summary{margin-bottom:8px}
+.host-interface-state{margin-inline-start:8px;font-weight:400}
+.host-properties{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:baseline;gap:5px 12px;margin:0;font-size:13px}
+.host-properties dt{color:var(--sub)}
+.host-properties dd{margin:0;overflow-wrap:anywhere}
+.host-values,.host-value{display:flex;align-items:baseline;gap:6px 9px;flex-wrap:wrap}
+.host-value code{font:12px var(--mono)}
+.host-value button{font-size:11px;padding:2px 5px}
+.host-table{overflow:auto}
+.host-table th,.host-table td{padding:7px 9px}
+.host-table th{position:static}
+.host-section>.host-properties+.host-table{margin-top:10px}
+#host-dialog :focus-visible,.host-summary :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media(max-width:800px){.header-status{gap:7px}#connection{font-size:0}#connection::before{margin:0}}
+@media(max-width:680px){header{grid-template-columns:minmax(0,1fr) minmax(0,auto)}.header-status{grid-area:1/2}#host-open{max-width:37vw}}
+@media(max-width:430px){.host-dialog-bar,.host-section{padding-inline:12px}.host-properties{column-gap:8px}.brand{font-size:14px}}
