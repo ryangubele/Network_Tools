@@ -472,6 +472,7 @@
       "id": "scan",
       "title": "Network scan",
       "command": "Invoke-NetworkScan",
+      "hint": "Leave the subnet field blank to scan attached IPv4 subnets on this computer.",
       "group": "Discover",
       "action": "Scan network",
       "fields": [
@@ -482,9 +483,7 @@
         "ThrottleLimit",
         "DnsTimeout"
       ],
-      "required": [
-        "Target"
-      ],
+      "required": [],
       "columns": [
         "IPAddress",
         "Hostname",
