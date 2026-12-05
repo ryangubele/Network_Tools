@@ -12,7 +12,9 @@ const labels = {
     SubnetMask:'Subnet mask', OperStatus:'Link', TotalInErrors:'In errors', TotalOutErrors:'Out errors',
     TotalInDiscards:'In discards', TotalOutDiscards:'Out discards', InBps:'Inbound', OutBps:'Outbound',
     InRate:'Inbound', OutRate:'Outbound', SpeedMbps:'Speed (Mbps)', InAvgBps:'Average in', OutAvgBps:'Average out',
-    InLossPct:'In loss (%)', OutLossPct:'Out loss (%)', RttMsAvg:'RTT (ms)', PayloadSize:'Payload (bytes)'
+    InLossPct:'In loss (%)', OutLossPct:'Out loss (%)', RttMsAvg:'RTT (ms)', PayloadSize:'Payload (bytes)',
+    AddressFamily:'Family', LocalAddress:'Local address', LocalPort:'Local port', RemoteAddress:'Remote address',
+    RemotePort:'Remote port', ProcessId:'PID', ProcessName:'Process'
 };
 const emptyMessages = {
     bandwidth:'Start a bandwidth test to see live readings.',
@@ -21,6 +23,7 @@ const emptyMessages = {
     dhcp:'Start a client to see DHCP packets and options.',
     scan:'Discovered hosts appear here as they reply.',
     interfaces:'Read a device to see its interfaces and counters.',
+    sockets:'Refresh sockets to read the local socket table.',
     tcp:'Run a port test to see reachability and connection times.',
     cidr:'Enter an IPv4 prefix to see its subnet mask.',
     vendor:'Enter MAC addresses to look up their vendors.',
@@ -42,6 +45,7 @@ function rate(value) {
 function printable(key, value) {
     if (value == null || value === '') return '—';
     if (rates.has(key)) return rate(value);
+    if (['LocalPort','RemotePort','ProcessId'].includes(key)) return String(value);
     if (key === 'Reachable') return value ? 'Open' : 'Unreachable';
     if (key === 'OperStatus' && typeof value === 'number') return ['','Up','Down','Testing','Unknown','Dormant','Not present','Lower layer down'][value] || value;
     return typeof value === 'number' ? value.toLocaleString(undefined, {maximumFractionDigits:3}) : String(value);
@@ -191,6 +195,12 @@ function buildForm(t,slot) {
         form.addEventListener('input',update);
         form.addEventListener('change',update);
         update();
+    }
+    if (t.id === 'sockets') {
+        const {Protocol,State} = form.elements;
+        const updateState = () => { State.disabled = Protocol.value === 'UDP'; };
+        Protocol.addEventListener('change',updateState);
+        updateState();
     }
     const buttons = el('div',undefined,'actions');
     const start = el('button',t.action,'primary');
