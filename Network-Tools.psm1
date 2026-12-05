@@ -17792,6 +17792,1265 @@ function Invoke-DnsQuery {
 
 #endregion DNS client
 
+#region DHCP client
+
+$script:DhcpClientSource = @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+
+namespace __NAMESPACE__ {
+    public sealed class DhcpTransportException : IOException {
+        public DhcpTransportException(string message, Exception cause = null) : base(message, cause) { }
+    }
+
+    public abstract class DhcpLink : IDisposable {
+        public virtual uint SourceAddress { get { return 0; } }
+        public virtual bool HasEthernetHeader { get { return true; } }
+        public virtual byte[] EthernetMac { get { return null; } }
+        public virtual bool IsHostAddress(uint address) { return false; }
+        public virtual void Register(byte[] mac) { }
+        public abstract byte[] Receive();
+        public abstract void Send(byte[] frame);
+        public abstract void Dispose();
+    }
+
+    public sealed class PcapLink : DhcpLink {
+        private const string Library = "network-tools-pcap";
+        private const uint SearchDllDirectory = 0x100, SearchSystem32 = 0x800;
+        private const string Fallback = "Clear the Npcap checkbox or omit -UseNpcap to use Windows sockets.";
+        private readonly string adapter;
+        private IntPtr handle;
+
+        private static string CaptureLibraryPath {
+            get {
+                string system = Environment.SystemDirectory;
+                return string.IsNullOrEmpty(system) ? null : Path.Combine(system, "Npcap", "wpcap.dll");
+            }
+        }
+
+        public static bool IsAvailable { get { return File.Exists(CaptureLibraryPath); } }
+
+        static PcapLink() {
+            NativeLibrary.SetDllImportResolver(typeof(PcapLink).Assembly, Resolve);
+        }
+
+        private static IntPtr Resolve(string name, Assembly assembly, DllImportSearchPath? path) {
+            if (name != Library) return IntPtr.Zero;
+            string candidate = CaptureLibraryPath;
+            if (candidate == null)
+                throw new DhcpTransportException("Windows did not report the system folder for Npcap. " + Fallback);
+            if (!File.Exists(candidate))
+                throw new DhcpTransportException("The Npcap capture library is missing. Install or repair Npcap for Ethernet framing. " + Fallback);
+            IntPtr library = LoadLibraryExW(candidate, IntPtr.Zero, SearchDllDirectory | SearchSystem32);
+            if (library != IntPtr.Zero) return library;
+            throw new DhcpTransportException("Windows could not load the Npcap capture library. Repair or reinstall Npcap. " + Fallback,
+                new Win32Exception(Marshal.GetLastWin32Error()));
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr LoadLibraryExW(string fileName, IntPtr file, uint flags);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr pcap_open_live([MarshalAs(UnmanagedType.LPUTF8Str)] string device,
+            int snaplen, int promisc, int timeout, StringBuilder error);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int pcap_setnonblock(IntPtr capture, int nonblock, StringBuilder error);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int pcap_datalink(IntPtr capture);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int pcap_compile(IntPtr capture, ref Filter filter, string expression, int optimize, uint mask);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int pcap_setfilter(IntPtr capture, ref Filter filter);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void pcap_freecode(ref Filter filter);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int pcap_next_ex(IntPtr capture, out IntPtr header, out IntPtr data);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int pcap_sendpacket(IntPtr capture, byte[] data, int length);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr pcap_geterr(IntPtr capture);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void pcap_close(IntPtr capture);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Filter {
+            public uint Length;
+            public IntPtr Instructions;
+        }
+
+        public PcapLink(string device, string adapter, byte[] ethernetMac) {
+            this.adapter = adapter;
+            EthernetMac = ethernetMac;
+            var error = new StringBuilder(256);
+            try { handle = pcap_open_live(device, 65535, 1, 10, error); }
+            catch (EntryPointNotFoundException ex) {
+                throw new DhcpTransportException("The Npcap capture library is incompatible. Update or reinstall Npcap. " + Fallback, ex);
+            }
+            if (handle == IntPtr.Zero) throw new DhcpTransportException("Npcap could not open adapter '" + adapter + "'. " +
+                "Check that the adapter is connected and the Npcap driver is running. If Npcap is restricted to administrators, run PowerShell as administrator. " + Fallback,
+                new IOException(error.ToString()));
+            try {
+                if (pcap_datalink(handle) != 1)
+                    throw new DhcpTransportException("Npcap did not provide Ethernet frames on '" + adapter + "'. Select an Ethernet adapter. " + Fallback);
+                if (pcap_setnonblock(handle, 1, error) != 0)
+                    throw Error("set up capture", error.ToString());
+                var filter = new Filter();
+                if (pcap_compile(handle, ref filter, "arp or (ip and udp src port 67 and dst port 68)", 1, uint.MaxValue) != 0)
+                    throw Error("set up the DHCP capture filter");
+                try {
+                    if (pcap_setfilter(handle, ref filter) != 0) throw Error("apply the DHCP capture filter");
+                } finally { pcap_freecode(ref filter); }
+            } catch {
+                Dispose();
+                throw;
+            }
+        }
+
+        public override byte[] EthernetMac { get; }
+        public override bool IsHostAddress(uint address) { return Wire.IsHostAddress(address); }
+
+        private DhcpTransportException Error(string action, string detail = null) {
+            return new DhcpTransportException("Npcap could not " + action + ". Check the adapter connection and Npcap installation. " + Fallback,
+                new IOException(detail ?? Marshal.PtrToStringAnsi(pcap_geterr(handle))));
+        }
+
+        public override byte[] Receive() {
+            int result = pcap_next_ex(handle, out var header, out var data);
+            if (result == 0) return null;
+            if (result != 1) throw Error("receive DHCP frames");
+            int length = Marshal.ReadInt32(header, 8);
+            if (length < 0 || length > 65535) throw Error("read the captured DHCP frame length", "The capture length was invalid.");
+            var bytes = new byte[length];
+            Marshal.Copy(data, bytes, 0, length);
+            return bytes;
+        }
+
+        public override void Send(byte[] frame) {
+            if (pcap_sendpacket(handle, frame, frame.Length) == 0) return;
+            string detail = Marshal.PtrToStringAnsi(pcap_geterr(handle));
+            string message = "Npcap could not send a DHCP frame on '" + adapter +
+                "'. Check that the adapter is connected or select another adapter. " + Fallback;
+            if (!string.IsNullOrWhiteSpace(detail)) message += " Driver reported \"" + detail.Trim() + "\".";
+            throw new DhcpTransportException(message, new IOException(detail));
+        }
+
+        public override void Dispose() {
+            if (handle == IntPtr.Zero) return;
+            pcap_close(handle);
+            handle = IntPtr.Zero;
+        }
+    }
+
+    public sealed class WindowsSocketLink : DhcpLink {
+        private static readonly object RegistryGate = new object();
+        private static readonly Dictionary<uint, AdapterSockets> Registry = new Dictionary<uint, AdapterSockets>();
+        private readonly IPAddress local;
+        private readonly Queue<byte[]> frames = new Queue<byte[]>();
+        private AdapterSockets sockets;
+        private ulong clientKey;
+
+        public WindowsSocketLink(IPAddress local) {
+            this.local = local;
+            SourceAddress = Wire.U32(local.GetAddressBytes(), 0);
+        }
+
+        public override uint SourceAddress { get; }
+        public override bool HasEthernetHeader { get { return false; } }
+
+        public override bool IsHostAddress(uint address) {
+            return address == SourceAddress || Wire.IsHostAddress(address);
+        }
+
+        private static ulong ClientKey(byte[] bytes, int offset) {
+            return ((ulong)Wire.U32(bytes, offset) << 16) | Wire.U16(bytes, offset + 4);
+        }
+
+        public override void Register(byte[] mac) {
+            clientKey = ClientKey(mac, 0);
+            lock (RegistryGate) {
+                if (!Registry.TryGetValue(SourceAddress, out var endpoint)) {
+                    endpoint = new AdapterSockets(local);
+                    Registry.Add(SourceAddress, endpoint);
+                }
+                lock (endpoint.Gate) endpoint.Clients.Add(clientKey, frames);
+                sockets = endpoint;
+            }
+        }
+
+        public override byte[] Receive() {
+            lock (sockets.Gate) {
+                if (sockets.Failure != null) throw new DhcpTransportException("Windows stopped receiving DHCP replies on " + local +
+                    ". Check that the adapter is connected and still has this IPv4 address, then retry.", sockets.Failure);
+                return frames.Count == 0 ? null : frames.Dequeue();
+            }
+        }
+
+        public override void Send(byte[] frame) {
+            var payload = Wire.Slice(frame, 42, frame.Length - 42);
+            var destination = new IPEndPoint(new IPAddress(Wire.Slice(frame, 30, 4)), 67);
+            lock (sockets.Gate) {
+                try { sockets.Sender.SendTo(payload, destination); }
+                catch (SocketException ex) {
+                    throw new DhcpTransportException("Windows could not send a DHCP packet from " + local + " to " + destination.Address +
+                        ". Check that the adapter is connected and can reach that network, then retry.", ex);
+                }
+            }
+        }
+
+        public override void Dispose() {
+            lock (RegistryGate) {
+                var endpoint = sockets;
+                if (endpoint == null) return;
+                sockets = null;
+                lock (endpoint.Gate) endpoint.Clients.Remove(clientKey);
+                if (endpoint.Clients.Count == 0) {
+                    Registry.Remove(SourceAddress);
+                    endpoint.Dispose();
+                }
+            }
+        }
+
+        private sealed class AdapterSockets : IDisposable {
+            internal readonly object Gate = new object();
+            internal readonly Dictionary<ulong, Queue<byte[]>> Clients = new Dictionary<ulong, Queue<byte[]>>();
+            internal readonly Socket Sender;
+            internal SocketException Failure;
+            private readonly Socket receiver;
+            private readonly Thread reader;
+            private volatile bool stopping;
+
+            internal AdapterSockets(IPAddress local) {
+                try {
+                    receiver = new Socket(AddressFamily.InterNetwork, SocketType.Raw, ProtocolType.IP);
+                    receiver.Bind(new IPEndPoint(local, 0));
+                    receiver.IOControl(IOControlCode.ReceiveAll, BitConverter.GetBytes(3), null);
+                    receiver.ReceiveBufferSize = 1024 * 1024;
+                } catch (SocketException ex) {
+                    receiver?.Dispose();
+                    string action = ex.SocketErrorCode == SocketError.AccessDenied
+                        ? "Confirm PowerShell is running as administrator. If access is still denied, check local security policy or use Npcap if installed."
+                        : "Check that the adapter is connected and still has this IPv4 address, or select a different adapter.";
+                    throw new DhcpTransportException("Windows could not open the DHCP reply socket on " + local + ". " + action, ex);
+                } catch {
+                    receiver?.Dispose();
+                    throw;
+                }
+                try {
+                    Sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                    Sender.ExclusiveAddressUse = true;
+                    Sender.EnableBroadcast = true;
+                    Sender.SendTimeout = 1000;
+                    Sender.Bind(new IPEndPoint(local, 68));
+                    reader = new Thread(ReadReplies) { IsBackground = true, Name = "DHCP IPv4 replies" };
+                    reader.Start();
+                } catch (SocketException ex) {
+                    Dispose();
+                    string action = ex.SocketErrorCode == SocketError.AddressAlreadyInUse || ex.SocketErrorCode == SocketError.AccessDenied
+                        ? "The port may be in use or reserved. Close any other DHCP test using this adapter, select another adapter, or use Npcap if installed."
+                        : "Check that the adapter is connected and still has this IPv4 address, or select a different adapter.";
+                    throw new DhcpTransportException("Windows could not bind DHCP client port UDP 68 on " + local + ". " + action, ex);
+                } catch {
+                    Dispose();
+                    throw;
+                }
+            }
+
+            private void ReadReplies() {
+                var packet = new byte[8192];
+                while (!stopping) {
+                    int length;
+                    try { length = receiver.Receive(packet); }
+                    catch (ObjectDisposedException) when (stopping) { return; }
+                    catch (SocketException ex) {
+                        if (stopping) return;
+                        if (ex.SocketErrorCode == SocketError.MessageSize || ex.SocketErrorCode == SocketError.Interrupted) continue;
+                        lock (Gate) Failure = ex;
+                        return;
+                    }
+                    if (length < 269 || (packet[0] >> 4) != 4 || packet[9] != 17 ||
+                        (Wire.U16(packet, 6) & 0x3fff) != 0) continue;
+                    int udp = (packet[0] & 15) * 4;
+                    int start = udp + 8;
+                    if (udp < 20 || length < start + 241 || Wire.U16(packet, udp) != 67 || Wire.U16(packet, udp + 2) != 68 ||
+                        packet[start] != 2 || packet[start + 1] != 1 || packet[start + 2] != 6) continue;
+                    ulong key = ClientKey(packet, start + 28);
+                    lock (Gate) {
+                        if (!Clients.TryGetValue(key, out var queue)) continue;
+                        // Winsock delivers IPv4. The shared decoder expects a link header before it.
+                        var frame = new byte[length + 14];
+                        Wire.Set16(frame, 12, 0x800);
+                        Buffer.BlockCopy(packet, 0, frame, 14, length);
+                        if (queue.Count == 128) queue.Dequeue();
+                        queue.Enqueue(frame);
+                    }
+                }
+            }
+
+            public void Dispose() {
+                stopping = true;
+                receiver?.Dispose();
+                Sender?.Dispose();
+                if (reader != null && reader.IsAlive) reader.Join(250);
+            }
+        }
+    }
+
+    public sealed class LinuxPacketLink : DhcpLink {
+        private const int PacketFamily = 17, RawSocket = 3, CloseOnExec = 0x80000, DontWait = 0x40;
+        private const ushort AllProtocols = 3;
+        private const int SocketLevel = 1, AttachFilter = 26, PacketLevel = 263, AddMembership = 1;
+        private const ushort PromiscuousMembership = 1;
+        private const int PermissionDenied = 1, Interrupted = 4, WouldBlock = 11, AccessDenied = 13;
+        private readonly byte[] buffer = new byte[8192];
+        private readonly int index;
+        private int fd = -1;
+
+        [StructLayout(LayoutKind.Sequential, Size = 20)]
+        private struct PacketAddress {
+            public ushort Family, Protocol;
+            public int Interface;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Size = 16)]
+        private struct Membership {
+            public int Interface;
+            public ushort Type;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PacketInstruction {
+            public ushort Code;
+            public byte True, False;
+            public uint Value;
+
+            public PacketInstruction(ushort code, uint value, byte yes = 0, byte no = 0) {
+                Code = code; True = yes; False = no; Value = value;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PacketProgram {
+            public ushort Length;
+            public IntPtr Instructions;
+        }
+
+        [DllImport("libc", SetLastError = true)]
+        private static extern uint if_nametoindex([MarshalAs(UnmanagedType.LPUTF8Str)] string name);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int socket(int domain, int type, int protocol);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int bind(int socket, ref PacketAddress address, uint length);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int setsockopt(int socket, int level, int option, ref Membership value, uint length);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int setsockopt(int socket, int level, int option, ref PacketProgram value, uint length);
+        [DllImport("libc", SetLastError = true)]
+        private static extern IntPtr recv(int socket, [Out] byte[] bytes, UIntPtr length, int flags);
+        [DllImport("libc", SetLastError = true)]
+        private static extern IntPtr sendto(int socket, byte[] bytes, UIntPtr length, int flags, ref PacketAddress address, uint addressLength);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int close(int socket);
+
+        public LinuxPacketLink(string name) {
+            index = (int)if_nametoindex(name);
+            if (index == 0) throw Error("Linux could not find adapter '" + name + "'. Reconnect it or select an active adapter.");
+            fd = socket(PacketFamily, RawSocket | CloseOnExec, 0);
+            if (fd < 0) {
+                int error = Marshal.GetLastWin32Error();
+                string action = error == PermissionDenied || error == AccessDenied
+                    ? "Run PowerShell with CAP_NET_RAW and check that the environment allows raw packet sockets."
+                    : "Check that the Linux environment supports packet sockets, then retry.";
+                throw new DhcpTransportException("Linux could not open the DHCP packet socket. " + action, new Win32Exception(error));
+            }
+            try {
+                InstallFilter();
+                var address = LinkAddress(AllProtocols);
+                if (bind(fd, ref address, (uint)Marshal.SizeOf<PacketAddress>()) != 0)
+                    throw Error("Linux could not bind the DHCP packet socket to '" + name + "'. Check the adapter connection or select another adapter.");
+                var membership = new Membership { Interface = index, Type = PromiscuousMembership };
+                if (setsockopt(fd, PacketLevel, AddMembership, ref membership, (uint)Marshal.SizeOf<Membership>()) != 0)
+                    throw Error("Linux could not enable capture for the temporary DHCP client on '" + name +
+                        "'. Check that the adapter supports promiscuous mode or select another adapter.");
+            } catch {
+                Dispose();
+                throw;
+            }
+        }
+
+        private PacketAddress LinkAddress(ushort protocol) {
+            return new PacketAddress { Family = PacketFamily, Protocol = (ushort)IPAddress.HostToNetworkOrder((short)protocol), Interface = index };
+        }
+
+        private void InstallFilter() {
+            // Accept Ethernet ARP and unfragmented IPv4 UDP from port 67 to port 68.
+            var instructions = new[] {
+                new PacketInstruction(0x28, 12),
+                new PacketInstruction(0x15, 0x806, 10),
+                new PacketInstruction(0x15, 0x800, 0, 10),
+                new PacketInstruction(0x30, 23),
+                new PacketInstruction(0x15, 17, 0, 8),
+                new PacketInstruction(0x28, 20),
+                new PacketInstruction(0x45, 0x3fff, 6),
+                new PacketInstruction(0xb1, 14),
+                new PacketInstruction(0x48, 14),
+                new PacketInstruction(0x15, 67, 0, 3),
+                new PacketInstruction(0x48, 16),
+                new PacketInstruction(0x15, 68, 0, 1),
+                new PacketInstruction(0x06, (uint)buffer.Length),
+                new PacketInstruction(0x06, 0)
+            };
+            var pinned = GCHandle.Alloc(instructions, GCHandleType.Pinned);
+            try {
+                var program = new PacketProgram { Length = (ushort)instructions.Length, Instructions = pinned.AddrOfPinnedObject() };
+                if (setsockopt(fd, SocketLevel, AttachFilter, ref program, (uint)Marshal.SizeOf<PacketProgram>()) != 0)
+                    throw Error("Linux could not attach the DHCP packet filter. Check that the environment allows classic BPF socket filters, then retry.");
+            } finally { pinned.Free(); }
+        }
+
+        private static DhcpTransportException Error(string message) {
+            return new DhcpTransportException(message, new Win32Exception(Marshal.GetLastWin32Error()));
+        }
+
+        public override byte[] Receive() {
+            long count = recv(fd, buffer, (UIntPtr)(uint)buffer.Length, DontWait).ToInt64();
+            if (count >= 0) return Wire.Slice(buffer, 0, (int)count);
+            int error = Marshal.GetLastWin32Error();
+            if (error == WouldBlock || error == Interrupted) return null;
+            throw new DhcpTransportException("Linux could not receive a DHCP frame. Check the adapter connection, then retry.", new Win32Exception(error));
+        }
+
+        public override void Send(byte[] frame) {
+            var address = LinkAddress(Wire.U16(frame, 12));
+            long count = sendto(fd, frame, (UIntPtr)(uint)frame.Length, DontWait, ref address, (uint)Marshal.SizeOf<PacketAddress>()).ToInt64();
+            if (count < 0) throw Error("Linux could not send a DHCP frame. Check the adapter connection, then retry.");
+            if (count != frame.Length) throw new DhcpTransportException("Linux sent only part of the DHCP frame. Check the adapter connection, then retry.");
+        }
+
+        public override void Dispose() {
+            if (fd < 0) return;
+            close(fd);
+            fd = -1;
+        }
+    }
+
+    internal static class Wire {
+        internal static readonly byte[] Broadcast = { 255, 255, 255, 255, 255, 255 };
+        internal const uint Any = 0, All = uint.MaxValue;
+
+        internal static ushort U16(byte[] bytes, int i) { return (ushort)((bytes[i] << 8) | bytes[i + 1]); }
+        internal static uint U32(byte[] bytes, int i) { return ((uint)U16(bytes, i) << 16) | U16(bytes, i + 2); }
+        internal static void Set16(byte[] bytes, int i, int value) {
+            bytes[i] = (byte)(value >> 8);
+            bytes[i + 1] = (byte)value;
+        }
+        internal static void Set32(byte[] bytes, int i, uint value) {
+            Set16(bytes, i, (int)(value >> 16));
+            Set16(bytes, i + 2, (int)value);
+        }
+        internal static byte[] Slice(byte[] bytes, int i, int count) {
+            var result = new byte[count];
+            Buffer.BlockCopy(bytes, i, result, 0, count);
+            return result;
+        }
+        internal static string Address(uint value) {
+            return new IPAddress(new[] { (byte)(value >> 24), (byte)(value >> 16), (byte)(value >> 8), (byte)value }).ToString();
+        }
+        internal static string Hex(byte[] bytes) { return BitConverter.ToString(bytes).Replace('-', ':'); }
+        internal static bool IsHostAddress(uint address) {
+            return NetworkInterface.GetAllNetworkInterfaces().Any(adapter => adapter.GetIPProperties().UnicastAddresses.Any(item =>
+                item.Address.AddressFamily == AddressFamily.InterNetwork && U32(item.Address.GetAddressBytes(), 0) == address));
+        }
+        internal static bool IsUnicast(uint address) {
+            return (address >> 24) > 0 && (address >> 24) != 127 && (address >> 24) < 224;
+        }
+        internal static bool Matches(byte[] bytes, int offset, byte[] value) {
+            for (int i = 0; i < value.Length; i++) if (bytes[offset + i] != value[i]) return false;
+            return true;
+        }
+
+        private static byte[] Ethernet(byte[] mac, byte[] target, int protocol, int length) {
+            var frame = new byte[length];
+            target.CopyTo(frame, 0);
+            mac.CopyTo(frame, 6);
+            Set16(frame, 12, protocol);
+            return frame;
+        }
+
+        internal static byte[] Datagram(byte[] mac, byte[] target, uint from, uint to, byte[] payload) {
+            int ipLength = 28 + payload.Length;
+            var frame = Ethernet(mac, target, 0x800, 14 + ipLength);
+            frame[14] = 0x45;
+            Set16(frame, 16, ipLength);
+            Set16(frame, 20, 0x4000);
+            frame[22] = 64;
+            frame[23] = 17;
+            Set32(frame, 26, from);
+            Set32(frame, 30, to);
+            int sum = 0;
+            for (int i = 14; i < 34; i += 2) sum += U16(frame, i);
+            while ((sum >> 16) != 0) sum = (sum & 65535) + (sum >> 16);
+            Set16(frame, 24, ~sum);
+            Set16(frame, 34, 68);
+            Set16(frame, 36, 67);
+            Set16(frame, 38, 8 + payload.Length);
+            payload.CopyTo(frame, 42);
+            return frame;
+        }
+
+        internal static byte[] Arp(byte[] mac, byte[] targetMac, uint from, uint target, bool reply = false) {
+            var frame = Ethernet(mac, reply ? targetMac : Broadcast, 0x806, 60);
+            Set16(frame, 14, 1);
+            Set16(frame, 16, 0x800);
+            frame[18] = 6;
+            frame[19] = 4;
+            Set16(frame, 20, reply ? 2 : 1);
+            mac.CopyTo(frame, 22);
+            Set32(frame, 28, from);
+            if (reply) targetMac.CopyTo(frame, 32);
+            Set32(frame, 38, target);
+            return frame;
+        }
+    }
+
+    public sealed class DhcpOption {
+        public int Code { get; internal set; }
+        public string Name { get; internal set; }
+        public string Value { get; internal set; }
+        public string Hex { get; internal set; }
+    }
+
+    public sealed class DhcpEvent {
+        public DateTime Time { get; internal set; } = DateTime.UtcNow;
+        public string Direction { get; internal set; }
+        public string Message { get; internal set; }
+        public string Phase { get; internal set; }
+        public string Source { get; internal set; }
+        public string Destination { get; internal set; }
+        public string Server { get; internal set; }
+        public string Address { get; internal set; }
+        public string ClientMac { get; internal set; }
+        public string EthernetSourceMac { get; internal set; }
+        public string EthernetDestinationMac { get; internal set; }
+        public string TransactionId { get; internal set; }
+        public string Detail { get; internal set; }
+        public DateTime? RenewAt { get; internal set; }
+        public DateTime? RebindAt { get; internal set; }
+        public DateTime? ExpiresAt { get; internal set; }
+        public DhcpOption[] Options { get; internal set; } = Array.Empty<DhcpOption>();
+    }
+
+    internal sealed class Message {
+        internal uint Id, Address, ClientAddress, Server, Source, Destination;
+        internal int Type;
+        internal byte[] SourceMac;
+        internal readonly Dictionary<byte, byte[]> Options = new Dictionary<byte, byte[]>();
+
+        internal static readonly string[] Types = { "", "DHCPDISCOVER", "DHCPOFFER", "DHCPREQUEST", "DHCPDECLINE",
+            "DHCPACK", "DHCPNAK", "DHCPRELEASE", "DHCPINFORM", "DHCPFORCERENEW", "DHCPLEASEQUERY",
+            "DHCPLEASEUNASSIGNED", "DHCPLEASEUNKNOWN", "DHCPLEASEACTIVE", "DHCPBULKLEASEQUERY", "DHCPLEASEQUERYDONE",
+            "DHCPACTIVELEASEQUERY", "DHCPLEASEQUERYSTATUS", "DHCPTLS" };
+
+        internal static string TypeName(int type) { return type > 0 && type < Types.Length ? Types[type] : "DHCP type " + type; }
+
+        private bool ReadOptions(byte[] bytes, int start, int end) {
+            for (int i = start; i < end;) {
+                byte code = bytes[i++];
+                if (code == 255) return true;
+                if (code == 0) continue;
+                if (i == end) return false;
+                int length = bytes[i++];
+                if (i + length > end) return false;
+                var value = Wire.Slice(bytes, i, length);
+                if (Options.TryGetValue(code, out var first)) value = first.Concat(value).ToArray();
+                Options[code] = value;
+                i += length;
+            }
+            return false;
+        }
+
+        internal uint Integer(byte code) {
+            return Options.TryGetValue(code, out var value) && value.Length == 4 ? Wire.U32(value, 0) : 0;
+        }
+
+        internal static Message Reply(byte[] frame, byte[] mac) {
+            if (frame.Length < 283 || Wire.U16(frame, 12) != 0x800 || (frame[14] >> 4) != 4 || frame[23] != 17 ||
+                (Wire.U16(frame, 20) & 0x3fff) != 0) return null;
+            int header = (frame[14] & 15) * 4;
+            int udp = 14 + header;
+            int start = udp + 8;
+            int ipEnd = 14 + Wire.U16(frame, 16);
+            if (header < 20 || start + 241 > ipEnd || ipEnd > frame.Length ||
+                Wire.U16(frame, udp) != 67 || Wire.U16(frame, udp + 2) != 68) return null;
+            int end = udp + Wire.U16(frame, udp + 4);
+            if (end > ipEnd || end < start + 241 || end - start > 4096 || frame[start] != 2 || frame[start + 1] != 1 || frame[start + 2] != 6 ||
+                !Wire.Matches(frame, start + 28, mac) || Wire.U32(frame, start + 236) != 0x63825363) return null;
+            var message = new Message {
+                Id = Wire.U32(frame, start + 4), ClientAddress = Wire.U32(frame, start + 12), Address = Wire.U32(frame, start + 16),
+                Source = Wire.U32(frame, 26), Destination = Wire.U32(frame, 30), SourceMac = Wire.Slice(frame, 6, 6)
+            };
+            if (!message.ReadOptions(frame, start + 240, end)) return null;
+            if (message.Options.TryGetValue(52, out var mask)) {
+                if (mask.Length != 1 || mask[0] < 1 || mask[0] > 3) return null;
+                if ((mask[0] & 1) != 0 && !message.ReadOptions(frame, start + 108, start + 236)) return null;
+                if ((mask[0] & 2) != 0 && !message.ReadOptions(frame, start + 44, start + 108)) return null;
+            }
+            if (!message.Options.TryGetValue(53, out var type) || type.Length != 1 || type[0] == 0) return null;
+            if (message.Options.TryGetValue(61, out var client) && (client.Length != 7 || client[0] != 1 || !Wire.Matches(client, 1, mac)))
+                return null;
+            message.Type = type[0];
+            message.Server = message.Integer(54);
+            return message;
+        }
+
+        internal byte[] Encode(byte[] mac, bool broadcast, double elapsed) {
+            var bytes = new byte[Math.Max(300, 241 + Options.Sum(option => option.Value.Length + 2))];
+            bytes[0] = 1;
+            bytes[1] = 1;
+            bytes[2] = 6;
+            Wire.Set32(bytes, 4, Id);
+            Wire.Set16(bytes, 8, (int)Math.Min(65535, elapsed));
+            bytes[10] = broadcast ? (byte)0x80 : (byte)0;
+            Wire.Set32(bytes, 12, ClientAddress);
+            mac.CopyTo(bytes, 28);
+            Wire.Set32(bytes, 236, 0x63825363);
+            int i = 240;
+            foreach (var option in Options) {
+                bytes[i++] = option.Key;
+                bytes[i++] = (byte)option.Value.Length;
+                option.Value.CopyTo(bytes, i);
+                i += option.Value.Length;
+            }
+            bytes[i] = 255;
+            return bytes;
+        }
+
+        internal void AddAddress(byte code, uint address) {
+            var bytes = new byte[4];
+            Wire.Set32(bytes, 0, address);
+            Options.Add(code, bytes);
+        }
+
+        internal DhcpEvent Describe(byte[] mac, string direction, string phase, byte[] ethernetFrame) {
+            return new DhcpEvent {
+                Direction = direction, Phase = phase, Message = TypeName(Type), Source = Wire.Address(Source),
+                Destination = Wire.Address(Destination), Address = Wire.Address(Address != 0 ? Address : ClientAddress),
+                Server = Server == 0 ? null : Wire.Address(Server), ClientMac = Wire.Hex(mac), TransactionId = Id.ToString("X8"),
+                EthernetSourceMac = ethernetFrame == null ? null : Wire.Hex(Wire.Slice(ethernetFrame, 6, 6)),
+                EthernetDestinationMac = ethernetFrame == null ? null : Wire.Hex(Wire.Slice(ethernetFrame, 0, 6)),
+                Options = Options.Select(option => OptionNames.Describe(option.Key, option.Value)).ToArray()
+            };
+        }
+    }
+
+    internal static class OptionNames {
+        private static readonly string[] Standard = (
+            "Pad|Subnet Mask|Time Offset|Router|Time Server|IEN-116 Name Server|Domain Name Server|Log Server|Cookie Server|LPR Server|" +
+            "Impress Server|Resource Location Server|Host Name|Boot File Size|Merit Dump File|Domain Name|Swap Server|Root Path|Extensions Path|IP Forwarding|" +
+            "Non-Local Source Routing|Policy Filter|Maximum Datagram Reassembly Size|Default IP TTL|Path MTU Aging Timeout|Path MTU Plateau Table|Interface MTU|All Subnets Local|Broadcast Address|Perform Mask Discovery|" +
+            "Mask Supplier|Perform Router Discovery|Router Solicitation Address|Static Route|Trailer Encapsulation|ARP Cache Timeout|Ethernet Encapsulation|TCP Default TTL|TCP Keepalive Interval|TCP Keepalive Garbage|" +
+            "NIS Domain|NIS Servers|NTP Servers|Vendor-Specific Information|NetBIOS Name Servers|NetBIOS Datagram Distribution Servers|NetBIOS Node Type|NetBIOS Scope|X Window Font Servers|X Window Display Managers|" +
+            "Requested IP Address|IP Address Lease Time|Option Overload|DHCP Message Type|DHCP Server Identifier|Parameter Request List|DHCP Message|Maximum DHCP Message Size|Renewal Time (T1)|Rebinding Time (T2)|" +
+            "Vendor Class Identifier|Client Identifier|NetWare/IP Domain|NetWare/IP Information|NIS+ Domain|NIS+ Servers|TFTP Server Name|Boot File Name|Mobile IP Home Agents|SMTP Servers|" +
+            "POP3 Servers|NNTP Servers|WWW Servers|Finger Servers|IRC Servers|StreetTalk Servers|StreetTalk Directory Assistance Servers|User Class|SLP Directory Agent|SLP Service Scope|" +
+            "Rapid Commit|Client FQDN|Relay Agent Information|iSNS||NDS Servers|NDS Tree Name|NDS Context|BCMCS Controller Domain Names|BCMCS Controller IPv4 Addresses|" +
+            "Authentication|Client Last Transaction Time|Associated IP Addresses|Client System Architecture|Client Network Device Interface|LDAP||Client Machine Identifier|User Authentication|Civic Location|" +
+            "POSIX Time Zone|Time Zone Database Name").Split('|');
+        private static readonly Dictionary<int, string> Extended = new Dictionary<int, string> {
+            {108,"IPv6-Only Preferred"}, {109,"Softwire Source Address"}, {112,"NetInfo Parent Server Address"},
+            {113,"NetInfo Parent Server Tag"}, {114,"Captive Portal"}, {116,"Auto-Configure"}, {117,"Name Service Search"},
+            {118,"Subnet Selection"}, {119,"Domain Search"}, {120,"SIP Servers"}, {121,"Classless Static Route"},
+            {122,"CableLabs Client Configuration"}, {123,"Geographic Location"}, {124,"Vendor-Identifying Vendor Class"},
+            {125,"Vendor-Identifying Vendor-Specific Information"}, {136,"PANA Agent"}, {137,"LoST Server Domain Name"},
+            {138,"CAPWAP Access Controller Addresses"}, {139,"MoS IPv4 Addresses"}, {140,"MoS Domain Names"},
+            {141,"SIP UA Configuration Service Domains"}, {142,"ANDSF IPv4 Addresses"}, {143,"Secure Zero Touch Provisioning Redirect"},
+            {144,"Geospatial Location with Uncertainty"}, {145,"Force Renew Nonce Capable"}, {146,"RDNSS Selection"},
+            {147,"DOTS Agent Domain Name"}, {148,"DOTS Agent IPv4 Addresses"}, {150,"TFTP Server Addresses"},
+            {151,"Leasequery Status Code"}, {152,"Leasequery Base Time"}, {153,"Start Time of State"},
+            {154,"Query Start Time"}, {155,"Query End Time"}, {156,"DHCP State"}, {157,"Leasequery Data Source"},
+            {158,"PCP Servers"}, {159,"Port Parameters"}, {161,"Manufacturer Usage Description URL"}, {162,"Encrypted DNS Servers"},
+            {175,"Etherboot (vendor-specific)"}, {176,"IP Telephone (vendor-specific)"}, {177,"Etherboot / PacketCable (vendor-specific)"},
+            {208,"PXELINUX Magic"}, {209,"Configuration File"}, {210,"Path Prefix"}, {211,"Reboot Time"},
+            {212,"6rd"}, {213,"Access Network Domain Name"}, {220,"Subnet Allocation"}, {221,"Virtual Subnet Selection"},
+            {249,"Microsoft Classless Static Route"}, {252,"Web Proxy Auto-Discovery"}, {255,"End"}
+        };
+        private static readonly HashSet<int> Addresses = new HashSet<int> {
+            1,3,4,5,6,7,8,9,10,11,16,28,32,41,42,44,45,48,49,50,54,65,68,69,70,71,72,73,74,75,76,85,89,92,112,118,138,142,148,150
+        };
+        private static readonly HashSet<int> Text = new HashSet<int> {
+            12,14,15,17,18,40,47,56,60,62,64,66,67,86,87,95,100,101,113,114,161,209,210,252
+        };
+
+        private static string Name(int code) {
+            if (code < Standard.Length && Standard[code].Length != 0) return Standard[code];
+            if (Extended.TryGetValue(code, out var name)) return name;
+            if (code >= 224 && code <= 254) return "Private Use";
+            if (code >= 128 && code <= 135) return "Vendor-Specific";
+            return "Unknown Option";
+        }
+
+        internal static bool TryRoute(byte[] data, ref int i, out int prefix, out uint destination, out uint gateway) {
+            prefix = data[i++];
+            destination = gateway = 0;
+            int octets = (prefix + 7) / 8;
+            if (prefix > 32 || i + octets + 4 > data.Length) return false;
+            for (int octet = 0; octet < octets; octet++) destination |= (uint)data[i++] << (24 - 8 * octet);
+            if (prefix > 0) destination &= uint.MaxValue << (32 - prefix);
+            gateway = Wire.U32(data, i);
+            i += 4;
+            return true;
+        }
+
+        private static string DomainSearch(byte[] data) {
+            var names = new List<string>();
+            for (int next = 0; next < data.Length;) {
+                var labels = new List<string>();
+                int position = next, limit = next, wireLength = 1;
+                bool followed = false;
+                while (true) {
+                    if (position >= data.Length) return null;
+                    int length = data[position++];
+                    if (length == 0) {
+                        if (!followed) next = position;
+                        break;
+                    }
+                    if ((length & 192) == 192) {
+                        if (position >= data.Length) return null;
+                        int pointer = ((length & 63) << 8) | data[position++];
+                        if (pointer >= limit) return null;
+                        if (!followed) next = position;
+                        limit = position = pointer;
+                        followed = true;
+                    } else {
+                        wireLength += length + 1;
+                        if (length > 63 || wireLength > 255 || position + length > data.Length) return null;
+                        labels.Add(DecodeText(Wire.Slice(data, position, length)));
+                        position += length;
+                    }
+                }
+                names.Add(labels.Count == 0 ? "." : string.Join(".", labels));
+            }
+            return string.Join(", ", names);
+        }
+
+        private static string DecodeText(byte[] data) {
+            return string.Concat(Encoding.UTF8.GetString(data).TrimEnd('\0').Select(c =>
+                char.IsControl(c) || char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format
+                    ? "\\u" + ((int)c).ToString("X4") : c.ToString()));
+        }
+
+        private static string Value(int code, byte[] data) {
+            if (Text.Contains(code)) return DecodeText(data);
+            if (Addresses.Contains(code) && data.Length > 0 && data.Length % 4 == 0)
+                return string.Join(", ", Enumerable.Range(0, data.Length / 4).Select(i => Wire.Address(Wire.U32(data, i * 4))));
+            if (code == 53 && data.Length == 1) return Message.TypeName(data[0]);
+            if (code == 55) return string.Join(", ", data.Select(value => Name(value) + " (" + value + ")"));
+            if (code == 61 && data.Length == 7 && data[0] == 1) return "Ethernet " + Wire.Hex(Wire.Slice(data, 1, 6));
+            if (code == 52 && data.Length == 1 && data[0] >= 1 && data[0] <= 3)
+                return new[] { "", "Boot file", "Server name", "Boot file and server name" }[data[0]];
+            if ((code == 13 || code == 26 || code == 57) && data.Length == 2) return Wire.U16(data, 0).ToString();
+            if ((code == 2 || code == 24 || code == 35 || code == 38 || code == 51 || code == 58 || code == 59 || code == 108 || code == 211) && data.Length == 4) {
+                uint seconds = Wire.U32(data, 0);
+                if (seconds == uint.MaxValue && code == 51) return "Infinite";
+                return (code == 2 ? ((int)seconds).ToString() : seconds.ToString()) + " s";
+            }
+            if (code == 119) return DomainSearch(data);
+            if (code == 121 || code == 249) {
+                var routes = new List<string>();
+                for (int i = 0; i < data.Length;) {
+                    if (!TryRoute(data, ref i, out var prefix, out var destination, out var gateway)) return null;
+                    routes.Add(Wire.Address(destination) + "/" + prefix + " via " + Wire.Address(gateway));
+                }
+                return string.Join(", ", routes);
+            }
+            return data.Length == 0 ? "Present" : null;
+        }
+
+        internal static DhcpOption Describe(int code, byte[] data) {
+            string hex = Wire.Hex(data);
+            return new DhcpOption { Code = code, Name = Name(code), Value = Value(code, data) ?? hex, Hex = hex };
+        }
+    }
+
+    public sealed class Client : IDisposable {
+        private enum Phase { Discovering, Requesting, Bound, Renewing, Rebinding }
+        private readonly DhcpLink link;
+        private readonly Func<double> seconds;
+        private readonly byte[] mac = new byte[6];
+        private readonly byte[] ethernetMac;
+        private readonly byte[] clientId = new byte[7];
+        private readonly double quiet;
+        private readonly Queue<DhcpEvent> events = new Queue<DhcpEvent>();
+        private readonly Dictionary<uint, Phase> transactions = new Dictionary<uint, Phase>();
+        private readonly Queue<uint> recentIds = new Queue<uint>();
+        private Phase phase = Phase.Discovering;
+        private uint xid, offerAddress, offerServer, address, server, relay, nextHop;
+        private byte[] serverMac;
+        private double nextSend, deadline, started, discoverSeconds, requestedAt, renewAt, rebindAt, expireAt, probeUntil;
+        private int tries;
+        private bool startedRequest, closed, received;
+
+        public Client(DhcpLink link, double quiet) : this(link, quiet, Stopwatch.StartNew()) { }
+        private Client(DhcpLink link, double quiet, Stopwatch clock) : this(link, quiet, () => clock.Elapsed.TotalSeconds) { }
+
+        public Client(DhcpLink link, double quiet, Func<double> seconds) {
+            this.link = link;
+            this.seconds = seconds;
+            this.quiet = quiet;
+            RandomNumberGenerator.Fill(mac);
+            mac[0] = (byte)((mac[0] & 0xfc) | 2);
+            ethernetMac = link.EthernetMac ?? mac;
+            mac.CopyTo(clientId, 1);
+            clientId[0] = 1;
+            link.Register(mac);
+        }
+
+        private uint NewTransactionId() {
+            var id = new byte[4];
+            uint candidate;
+            do {
+                RandomNumberGenerator.Fill(id);
+                candidate = Wire.U32(id, 0);
+            } while (candidate == 0 || transactions.ContainsKey(candidate));
+            return candidate;
+        }
+
+        private void Begin(Phase state, double now) {
+            xid = NewTransactionId();
+            if (recentIds.Count == 16) transactions.Remove(recentIds.Dequeue());
+            recentIds.Enqueue(xid);
+            transactions.Add(xid, state);
+            tries = 0;
+            phase = state;
+            started = nextSend = now;
+        }
+
+        private void Send(int type, double now) {
+            bool choosing = type == 3 && phase == Phase.Requesting;
+            bool broadcast = type == 1 || type == 4 || choosing || phase == Phase.Rebinding && type == 3;
+            var packet = new Message {
+                Id = xid, Type = type, Source = link.SourceAddress != 0 ? link.SourceAddress : type == 7 || type == 3 && !choosing ? address : 0,
+                Destination = broadcast ? Wire.All : server, Address = choosing ? offerAddress : 0,
+                ClientAddress = type == 7 || type == 3 && !choosing ? address : 0,
+                Server = choosing ? offerServer : type == 4 || type == 7 ? server : 0
+            };
+            packet.Options.Add(53, new[] { (byte)type });
+            packet.Options.Add(61, clientId);
+            if (choosing || type == 4) packet.AddAddress(50, choosing ? offerAddress : address);
+            if (packet.Server != 0) packet.AddAddress(54, packet.Server);
+            if (type == 1 || type == 3) {
+                packet.Options.Add(57, new byte[] { 2, 64 });
+                packet.Options.Add(55, new byte[] { 1, 3, 6, 12, 15, 26, 28, 42, 51, 58, 59, 119, 121, 114, 252 });
+            }
+            double elapsed = type == 4 || type == 7 ? 0 : choosing ? discoverSeconds : Math.Max(0, now - started);
+            if (type == 1) discoverSeconds = elapsed;
+            var payload = packet.Encode(mac, broadcast && packet.ClientAddress == 0, elapsed);
+            var frame = Wire.Datagram(ethernetMac, broadcast ? Wire.Broadcast : serverMac, packet.Source, packet.Destination, payload);
+            link.Send(frame);
+            events.Enqueue(packet.Describe(mac, "Sent", type == 7 ? "Release" : type == 4 ? "Address conflict" : phase.ToString(),
+                link.HasEthernetHeader ? frame : null));
+            if (type == 3) requestedAt = now;
+            tries++;
+        }
+
+        private void Note(string message, string detail) {
+            events.Enqueue(new DhcpEvent { Direction = "Status", Message = message, Detail = detail,
+                ClientMac = Wire.Hex(mac), Phase = phase.ToString(), Address = address == 0 ? null : Wire.Address(address) });
+        }
+
+        private uint NextHop(Message packet) {
+            if (packet.Source == server) return server;
+            if (packet.Options.TryGetValue(121, out var routes)) {
+                int best = -1;
+                uint hop = 0;
+                for (int i = 0; i < routes.Length && OptionNames.TryRoute(routes, ref i, out var prefix, out var network, out var router);) {
+                    uint mask = prefix == 0 ? 0 : uint.MaxValue << (32 - prefix);
+                    if (prefix <= best || (server & mask) != network) continue;
+                    best = prefix;
+                    hop = router == 0 ? server : router;
+                }
+                if (hop != 0) return hop;
+            }
+            uint subnet = packet.Integer(1);
+            if (subnet != 0 && (server & subnet) == (address & subnet)) return server;
+            if (packet.Options.TryGetValue(3, out var routers) && routers.Length >= 4) {
+                uint router = Wire.U32(routers, 0);
+                if (Wire.IsUnicast(router)) return router;
+            }
+            return relay;
+        }
+
+        private void Bind(Message packet, DhcpEvent record, double now) {
+            bool newLease = address == 0;
+            if (newLease) address = packet.Address;
+            server = packet.Server;
+            relay = packet.Source;
+            serverMac = packet.SourceMac;
+            nextHop = NextHop(packet);
+            uint duration = packet.Integer(51);
+            if (duration == uint.MaxValue) {
+                renewAt = rebindAt = expireAt = double.PositiveInfinity;
+            } else {
+                double renewal = packet.Integer(58), rebinding = packet.Integer(59);
+                if (rebinding <= 0 || rebinding >= duration) rebinding = duration * 0.875;
+                if (renewal <= 0 || renewal >= rebinding) {
+                    renewal = duration * 0.5;
+                    if (renewal >= rebinding) renewal = rebinding * 0.5;
+                }
+                renewAt = requestedAt + renewal;
+                rebindAt = requestedAt + rebinding;
+                expireAt = requestedAt + duration;
+                record.RenewAt = record.Time.AddSeconds(renewAt - now);
+                record.RebindAt = record.Time.AddSeconds(rebindAt - now);
+                record.ExpiresAt = record.Time.AddSeconds(expireAt - now);
+            }
+            phase = Phase.Bound;
+            if (newLease && link.SourceAddress == 0) {
+                probeUntil = now + 1;
+                link.Send(Wire.Arp(ethernetMac, null, 0, address));
+            }
+            if (link.SourceAddress == 0 && nextHop != relay && Wire.IsUnicast(nextHop)) link.Send(Wire.Arp(ethernetMac, null, 0, nextHop));
+        }
+
+        private void Reply(Message packet, double now, byte[] ethernetFrame) {
+            if (packet.Type == 9 && address != 0 && packet.Source == server && packet.Destination == address) {
+                var force = packet.Describe(mac, "Received", phase.ToString(), ethernetFrame);
+                force.Detail = "Server-initiated renewal requires authentication.";
+                events.Enqueue(force);
+                received = true;
+                deadline = now + quiet;
+                return;
+            }
+            if (!transactions.TryGetValue(packet.Id, out var sentPhase)) return;
+            bool active = packet.Id == xid;
+            var record = packet.Describe(mac, "Received", (active ? phase : sentPhase).ToString(), ethernetFrame);
+            bool expectedServer = tries > 0 && Wire.IsUnicast(packet.Server) && (phase == Phase.Requesting ? packet.Server == offerServer :
+                phase == Phase.Renewing ? packet.Server == server : phase == Phase.Rebinding);
+            received = true;
+            deadline = now + quiet;
+            events.Enqueue(record);
+            if (!active) return;
+            if (packet.Type == 2 && phase == Phase.Discovering && Wire.IsUnicast(packet.Address) && Wire.IsUnicast(packet.Server)) {
+                if (link.IsHostAddress(packet.Address)) {
+                    record.Detail = "The offered address is already configured on this host.";
+                    return;
+                }
+                offerAddress = packet.Address;
+                offerServer = packet.Server;
+                phase = Phase.Requesting;
+                tries = 0;
+                nextSend = now;
+            } else if (packet.Type == 5 && expectedServer && (phase == Phase.Requesting ? packet.Address == offerAddress :
+                packet.Address == 0 || packet.Address == address)) {
+                if (packet.Integer(51) == 0) record.Detail = "The ACK did not supply a valid lease time.";
+                else Bind(packet, record, now);
+            } else if (packet.Type == 6 && expectedServer) {
+                address = 0;
+                Begin(Phase.Discovering, now + 1);
+            }
+        }
+
+        private void Arp(byte[] frame, double now) {
+            if (address == 0 || now >= expireAt || frame.Length < 42 || Wire.U16(frame, 14) != 1 || Wire.U16(frame, 16) != 0x800 ||
+                frame[18] != 6 || frame[19] != 4 || !Wire.Matches(frame, 6, Wire.Slice(frame, 22, 6)) ||
+                Wire.Matches(frame, 22, ethernetMac)) return;
+            int operation = Wire.U16(frame, 20);
+            if (operation != 1 && operation != 2) return;
+            uint sender = Wire.U32(frame, 28), target = Wire.U32(frame, 38);
+            if (sender == address || sender == 0 && target == address && now < probeUntil) {
+                Note("Address conflict", "Another client is using or probing the leased address.");
+                Send(4, now);
+                address = 0;
+                Begin(Phase.Discovering, now + 10);
+                return;
+            }
+            var senderMac = Wire.Slice(frame, 22, 6);
+            if (sender == nextHop && operation == 2 && Wire.Matches(frame, 32, ethernetMac)) serverMac = senderMac;
+            if (now >= probeUntil && target == address && operation == 1 && (sender == server || sender == relay || sender == nextHop))
+                link.Send(Wire.Arp(ethernetMac, senderMac, address, sender, true));
+        }
+
+        public bool Finished { get; private set; }
+        public DhcpEvent NextEvent() { return events.Count == 0 ? null : events.Dequeue(); }
+
+        public void Update() {
+            double now = seconds();
+            if (closed || Finished) return;
+            if (!startedRequest) {
+                startedRequest = true;
+                Begin(Phase.Discovering, now);
+                deadline = now + quiet;
+            }
+            for (int i = 0; i < 128; i++) {
+                var frame = link.Receive();
+                if (frame == null) break;
+                if (frame.Length < 14) continue;
+                if (Wire.U16(frame, 12) == 0x806) Arp(frame, now);
+                else {
+                    var packet = Message.Reply(frame, mac);
+                    if (packet != null) Reply(packet, now, link.HasEthernetHeader ? frame : null);
+                }
+            }
+            if (quiet > 0 && now >= deadline) {
+                if (!received) Note("No DHCP response", "The response window expired. Check that the selected adapter is on the network served by DHCP, then retry.");
+                else if (phase == Phase.Requesting) Note("No DHCPACK", "The selected server did not confirm the lease. Check the DHCP server logs or retry with a longer -QuietSeconds window.");
+                Finished = true;
+                return;
+            }
+            if (address != 0 && now >= expireAt) {
+                Note("Lease expired", quiet == 0 ? "Starting discovery again." : null);
+                address = 0;
+                if (quiet == 0) Begin(Phase.Discovering, now);
+            } else if (quiet == 0 && address != 0 && phase != Phase.Rebinding && now >= rebindAt) {
+                if (phase == Phase.Bound) Begin(Phase.Rebinding, now);
+                else { phase = Phase.Rebinding; nextSend = now; }
+            } else if (quiet == 0 && phase == Phase.Bound && now >= renewAt) {
+                Begin(Phase.Renewing, now);
+            }
+            if (phase == Phase.Bound || now < nextSend) return;
+            if (phase == Phase.Requesting && tries == 4) Begin(Phase.Discovering, now);
+            Send(phase == Phase.Discovering ? 1 : 3, now);
+            if (phase == Phase.Renewing || phase == Phase.Rebinding) {
+                double boundary = phase == Phase.Renewing ? rebindAt : expireAt;
+                nextSend = now + Math.Max(1, (boundary - now) / 2);
+            } else {
+                nextSend = now + Math.Min(64, 4 * Math.Pow(2, Math.Min(tries - 1, 4))) + mac[5] / 255.0 - 0.5;
+            }
+        }
+
+        public void Dispose() {
+            if (closed) return;
+            closed = true;
+            try {
+                double now = seconds();
+                if (address != 0 && now < expireAt && !link.IsHostAddress(address)) {
+                    xid = NewTransactionId();
+                    Send(7, now);
+                }
+            } finally { link.Dispose(); }
+        }
+    }
+}
+'@
+
+function Initialize-DhcpClient {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:DhcpClientSource))).Replace('-', '') }
+    finally { $hash.Dispose() }
+    $namespace = 'NetworkTools.Dhcp.N' + $digest.Substring(0, 16)
+    $typeName = "$namespace.Client"
+    if (!($typeName -as [type])) {
+        [Threading.Monitor]::Enter([string]::Intern($typeName))
+        try {
+            if (!($typeName -as [type])) { Add-Type -TypeDefinition ($script:DhcpClientSource.Replace('__NAMESPACE__', $namespace)) -ErrorAction Stop }
+        } finally { [Threading.Monitor]::Exit([string]::Intern($typeName)) }
+    }
+    $namespace
+}
+
+function Get-DhcpAdapters {
+    [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces().Where({
+        $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -notin 'Loopback','Tunnel' -and
+        $_.GetPhysicalAddress().GetAddressBytes().Length -eq 6
+    })
+}
+
+function Select-DhcpAutomaticAdapter {
+    param ([object[]]$Adapters)
+
+    if ($Adapters.Count -eq 1) { return $Adapters[0] }
+    $withGateway = @($Adapters.Where({
+        $_.GetIPProperties().GatewayAddresses.Where({ $_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address -ne [ipaddress]::Any }).Count -gt 0
+    }))
+    if ($withGateway.Count -eq 1) { return $withGateway[0] }
+}
+
+function Get-DhcpAdapter {
+    param ([string]$InterfaceName)
+
+    $adapters = @(Get-DhcpAdapters)
+    if ($InterfaceName) {
+        $adapters = @($adapters.Where({ $_.Name -eq $InterfaceName -or $_.Id -eq $InterfaceName }))
+        if ($adapters.Count -eq 1) { return $adapters[0] }
+        throw "No active Ethernet adapter matched '$InterfaceName'. Connect or enable it, or choose an active adapter."
+    }
+    if (!$adapters.Count) { throw 'No active Ethernet adapter is available. Connect or enable an adapter, then retry.' }
+    $automatic = Select-DhcpAutomaticAdapter $adapters
+    if ($automatic) { return $automatic }
+    throw "Automatic selection found multiple eligible adapters ($($adapters.Name -join ', ')). Choose an adapter in the web UI or pass its name with -InterfaceName."
+}
+
+function Test-DhcpPacketPrivileges {
+    if ($IsWindows) {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            return [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        } finally { $identity.Dispose() }
+    }
+    if ($IsLinux) {
+        try { $status = [IO.File]::ReadAllText('/proc/self/status') }
+        catch [IO.IOException], [UnauthorizedAccessException] { return $false }
+        if ($status -match '(?m)^CapEff:[ \t]+([0-9a-f]+)') {
+            return ([Convert]::ToUInt64($Matches[1], 16) -band 0x2000) -ne 0
+        }
+    }
+    return $false
+}
+
+function Start-DhcpElevation {
+    param ([string]$Manifest, [string]$OutputPath)
+
+    $executable = Join-Path $PSHOME 'pwsh.exe'
+    $escapedManifest = $Manifest.Replace("'", "''")
+    $escapedOutput = $OutputPath.Replace("'", "''")
+    $webUiCommand = "Import-Module -Name '$escapedManifest' -ErrorAction Stop; Start-NetworkToolsWebUI -OutputPath '$escapedOutput' -InitialTool dhcp"
+    $webUiArgs = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($webUiCommand))
+    $request = @"
+try {
+    Start-Process -FilePath '$($executable.Replace("'", "''"))' -Verb RunAs -ArgumentList '-NoProfile','-EncodedCommand','$webUiArgs' -ErrorAction Stop
+} catch {
+    `$errorCode = `$_.Exception.GetBaseException().NativeErrorCode
+    if (`$errorCode -eq 1223) { exit 2 }
+    exit 1
+}
+"@
+    $launch = [Diagnostics.ProcessStartInfo]@{ FileName = $executable; UseShellExecute = $false; CreateNoWindow = $true }
+    $launch.ArgumentList.Add('-NoProfile')
+    $launch.ArgumentList.Add('-EncodedCommand')
+    $launch.ArgumentList.Add([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($request)))
+    [Diagnostics.Process]::Start($launch)
+}
+
+function Format-DhcpClientEvent {
+    param ($Event)
+
+    $text = [Text.StringBuilder]::new()
+    [void]$text.Append($Event.Time.ToLocalTime().ToString('HH:mm:ss.fff')).Append('  ').Append($Event.Direction).Append('  ').Append($Event.Message)
+    if ($Event.TransactionId) {
+        [void]$text.Append("  $($Event.Source) -> $($Event.Destination)  XID $($Event.TransactionId)  DHCP MAC $($Event.ClientMac)")
+    }
+    if ($Event.EthernetSourceMac) {
+        [void]$text.AppendLine().Append("  Ethernet $($Event.EthernetSourceMac) -> $($Event.EthernetDestinationMac)")
+    }
+    if ($Event.Address -and $Event.Address -ne '0.0.0.0') { [void]$text.Append("  Address $($Event.Address)") }
+    if ($Event.Detail) { [void]$text.AppendLine().Append('  ').Append($Event.Detail) }
+    foreach ($option in $Event.Options) {
+        [void]$text.AppendLine().Append(('  {0,3}  {1,-30} {2}' -f $option.Code, $option.Name, $option.Value))
+    }
+    $text.ToString()
+}
+
+function Invoke-DhcpClientSession {
+    param ([string]$InterfaceName, [double]$QuietSeconds, [switch]$UseNpcap, [switch]$AsObject, [Threading.CancellationToken]$StopToken)
+
+    if ($StopToken.IsCancellationRequested) { return }
+    if ($UseNpcap -and !$IsWindows) { throw 'Npcap is available on Windows. Clear the Npcap checkbox or omit -UseNpcap to use the Linux packet socket.' }
+    if (!$UseNpcap -and !(Test-DhcpPacketPrivileges)) {
+        if ($IsWindows) { throw 'The DHCP reply socket requires administrator access. Open PowerShell as administrator and run Invoke-DhcpClient again.' }
+        throw 'The DHCP packet socket requires CAP_NET_RAW. Run PowerShell as root or with CAP_NET_RAW, then run Invoke-DhcpClient again.'
+    }
+    $adapter = Get-DhcpAdapter $InterfaceName
+    $namespace = Initialize-DhcpClient
+    $clientType = "$namespace.Client" -as [type]
+    if ($StopToken.IsCancellationRequested) { return }
+    $client = $null
+    $link = $null
+    $transportError = "$namespace.DhcpTransportException" -as [type]
+    $sessionFailure = $null
+    try {
+        if ($UseNpcap) {
+            $linkType = "$namespace.PcapLink" -as [type]
+            [byte[]]$ethernetMac = if ($adapter.NetworkInterfaceType -eq 'Wireless80211') {
+                $adapter.GetPhysicalAddress().GetAddressBytes()
+            }
+            $link = $linkType::new(('\Device\NPF_' + $adapter.Id), $adapter.Name, $ethernetMac)
+        } elseif ($IsWindows) {
+            $local = $adapter.GetIPProperties().UnicastAddresses.Where({
+                $_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address -ne [ipaddress]::Any
+            }) | Sort-Object { $_.PrefixOrigin -ne 'Dhcp' } | Select-Object -First 1
+            if (!$local) {
+                throw "Windows sockets require an IPv4 address on '$($adapter.Name)'. Select an adapter with IPv4 configured, or use Npcap if installed."
+            }
+            $linkType = "$namespace.WindowsSocketLink" -as [type]
+            $link = $linkType::new($local.Address)
+        } else {
+            $linkType = "$namespace.LinuxPacketLink" -as [type]
+            $link = $linkType::new($adapter.Name)
+        }
+        $client = $clientType::new($link, $QuietSeconds)
+        while (!$client.Finished -and !$StopToken.IsCancellationRequested) {
+            $client.Update()
+            while ($event = $client.NextEvent()) {
+                if ($AsObject) { $event } else { Format-DhcpClientEvent $event }
+            }
+            if (!$client.Finished) { Start-Sleep -Milliseconds 40 }
+        }
+        $client.Dispose()
+        while ($event = $client.NextEvent()) {
+            if ($AsObject) { $event } else { Format-DhcpClientEvent $event }
+        }
+    } catch {
+        $sessionFailure = $_
+    } finally {
+        try {
+            if ($client) { $client.Dispose() } elseif ($link) { $link.Dispose() }
+        } catch {
+            if (!$sessionFailure) { $sessionFailure = $_ }
+            else { Write-Verbose "DHCP cleanup failed. $($_.Exception.GetBaseException().Message)" }
+        }
+    }
+    if ($sessionFailure) {
+        for ($cause = $sessionFailure.Exception; $cause; $cause = $cause.InnerException) {
+            if ($transportError.IsInstanceOfType($cause)) { throw $cause }
+        }
+        throw $sessionFailure
+    }
+}
+
+function Invoke-DhcpClient {
+    <#
+    .SYNOPSIS
+    Watches a DHCPv4 exchange without applying the lease to the operating system.
+    .DESCRIPTION
+    Broadcasts DHCPDISCOVER, requests the first valid offer, and displays DHCP packets and their options.
+    The test client uses a temporary MAC and releases its lease on exit, including Ctrl+C.
+    The Windows socket mode requires administrator privileges and uses the adapter's configured source IP.
+    Linux uses the kernel's Ethernet packet socket and requires CAP_NET_RAW.
+    .PARAMETER InterfaceName
+    Local adapter name or ID. Defaults to the sole active Ethernet adapter or the sole one with an IPv4 gateway.
+    .PARAMETER QuietSeconds
+    Seconds to wait after the last matching server response. With no responses, waits this long from the start. Defaults to 15.
+    .PARAMETER UseNpcap
+    On Windows, use Npcap for Ethernet framing. On Wi-Fi, the Ethernet header uses the adapter's MAC and DHCP uses a temporary MAC and client ID.
+    .PARAMETER AsObject
+    Emits one object per DHCP packet or status event, with structured options and their original bytes in hex.
+    .EXAMPLE
+    Invoke-DhcpClient -InterfaceName 'Ethernet' -QuietSeconds 30
+    #>
+    [CmdletBinding()]
+    param (
+        [string]$InterfaceName,
+        [ValidateRange(0.1, 3600.0)][double]$QuietSeconds = 15,
+        [switch]$UseNpcap,
+        [switch]$AsObject
+    )
+
+    Invoke-DhcpClientSession -InterfaceName $InterfaceName -QuietSeconds $QuietSeconds -UseNpcap:$UseNpcap -AsObject:$AsObject
+}
+
+#endregion DHCP client
+
 function Start-NetworkToolsWebUI {
     <#
     .SYNOPSIS
@@ -17807,7 +19066,8 @@ function Start-NetworkToolsWebUI {
     Print the local address without opening the default browser.
     #>
     [CmdletBinding()]
-    param ([ValidateRange(1, 65535)][int]$Port = 8080, [string]$OutputPath = '.', [switch]$NoBrowser)
+    param ([ValidateRange(1, 65535)][int]$Port = 8080, [string]$OutputPath = '.', [switch]$NoBrowser,
+        [Parameter(DontShow)][ValidateSet('dhcp')][string]$InitialTool)
 
     $ErrorActionPreference = 'Stop'
     $explicitPort = $PSBoundParameters.ContainsKey('Port')
@@ -17818,7 +19078,22 @@ function Start-NetworkToolsWebUI {
     $assets = Join-Path $PSScriptRoot 'web'
     $manifest = Join-Path $PSScriptRoot 'Network-Tools.psd1'
     $catalog = Get-Content (Join-Path $assets 'tools.json') -Raw | ConvertFrom-Json -AsHashtable
+    $dhcpAvailable = Test-DhcpPacketPrivileges
+    $canElevateDhcp = $IsWindows -and !$dhcpAvailable -and [Environment]::UserInteractive
+    $catalog.dhcpAccess = @{ available = $dhcpAvailable; canElevate = $canElevateDhcp; windows = $IsWindows }
+    $npcapAvailable = $false
+    if ($IsWindows) {
+        $namespace = Initialize-DhcpClient
+        $pcapType = "$namespace.PcapLink" -as [type]
+        $npcapAvailable = $pcapType::IsAvailable
+    }
+    $catalog.fields.UseNpcap.disabled = !$npcapAvailable
+    if (!$npcapAvailable) {
+        $catalog.fields.UseNpcap.disabledReason = if ($IsWindows) { 'Install Npcap, then restart the web UI.' }
+            else { 'Npcap is available on Windows.' }
+    }
     $listener = $null
+    $elevation = $null
     $clients = [Collections.Generic.List[object]]::new()
     $runs = @{}
     $tabLists = @{ monitor = [Collections.Generic.List[string]]::new(); dns = [Collections.Generic.List[string]]::new() }
@@ -17829,7 +19104,11 @@ function Start-NetworkToolsWebUI {
     $worker = {
         param ($module, $command, $arguments)
         $ErrorActionPreference = 'Stop'
-        Import-Module $module -ErrorAction Stop
+        $loaded = Import-Module $module -PassThru -ErrorAction Stop
+        if ($command -eq 'Invoke-DhcpClient') {
+            & $loaded { param ($settings) Invoke-DhcpClientSession @settings -AsObject } $arguments
+            return
+        }
         if ($command -ne 'Invoke-DnsQuery') {
             & ("Network-Tools\" + $command) @arguments
             return
@@ -17878,11 +19157,26 @@ function Start-NetworkToolsWebUI {
         $authority = ([uri]$address).Authority
         Write-Host "Network Tools is listening at $address/  (Ctrl+C to stop)"
         if (!$NoBrowser) {
-            try { [void][Diagnostics.Process]::Start([Diagnostics.ProcessStartInfo]@{ FileName = "$address/"; UseShellExecute = $true }) }
-            catch { Write-Warning "Open $address/ in a browser." }
+            $browserUrl = if ($InitialTool) { "$address/#$InitialTool" } else { "$address/" }
+            try { [void][Diagnostics.Process]::Start([Diagnostics.ProcessStartInfo]@{ FileName = $browserUrl; UseShellExecute = $true }) }
+            catch { Write-Warning "Open $browserUrl in a browser." }
         }
         $pending = $listener.GetContextAsync()
         while ($listener.IsListening) {
+            if ($elevation -and $elevation.Process.HasExited) {
+                try {
+                    switch ($elevation.Process.ExitCode) {
+                        0 { $elevation.Response.StatusCode = 204 }
+                        2 { $elevation.Response.StatusCode = 409; $elevation.Response.StatusDescription = 'Windows elevation was canceled' }
+                        default { $elevation.Response.StatusCode = 500; $elevation.Response.StatusDescription = 'Could not start the web UI as administrator' }
+                    }
+                    $elevation.Response.Close()
+                } catch { $elevation.Response.Abort() }
+                finally {
+                    $elevation.Process.Dispose()
+                    $elevation = $null
+                }
+            }
             foreach ($download in $downloads.ToArray()) {
                 if ($download.Copy.IsCompleted) {
                     try { [void]$download.Copy.GetAwaiter().GetResult(); $download.Response.Close() } catch { $download.Response.Abort() }
@@ -17892,6 +19186,16 @@ function Start-NetworkToolsWebUI {
             }
             foreach ($run in @($runs.Values)) {
                 $before = $version
+                if ($run.Owner) {
+                    $now = [datetime]::UtcNow
+                    if ($clients.Where({ $_.Owner -ceq $run.Owner }, 'First').Count) { $run.OwnerUntil = $now.AddSeconds(20) }
+                    if (!$run.Closing -and $now -ge $run.OwnerUntil) {
+                        if (!$run.Job) { $runs.Remove($run.View.slot); continue }
+                        $run.Closing = $true
+                        $run.StopSource.Cancel()
+                        $version++
+                    }
+                }
                 if (!$run.Job) { continue }
                 $job = $run.Job
                 $warnings = @()
@@ -17918,7 +19222,7 @@ function Start-NetworkToolsWebUI {
                             $run.View.plot = "/recordings/$($run.View.id)/plot.svg?v=$($run.Stamp)"
                         }
                     } else {
-                        if ($run.View.rows.Count -eq 2000) { [void]$run.View.rows.Dequeue(); $run.View.omitted++ }
+                        if ($run.View.rows.Count -eq $run.RowLimit) { [void]$run.View.rows.Dequeue(); $run.View.omitted++ }
                         $run.View.rows.Enqueue($record)
                     }
                     $version++
@@ -17958,7 +19262,9 @@ function Start-NetworkToolsWebUI {
                     }
                     if ($client.Write) { [void]$client.Write.GetAwaiter().GetResult(); $client.Write = $null }
                     if ($client.Version -ne $version) {
-                        $views = @(foreach ($r in $runs.Values) { if (!$r.Closing -and $r.Version -gt $client.Version) { $r.View } })
+                        $views = @(foreach ($r in $runs.Values) {
+                            if (!$r.Closing -and (!$r.Owner -or $r.Owner -ceq $client.Owner) -and $r.Version -gt $client.Version) { $r.View }
+                        })
                         $json = ConvertTo-Json -InputObject @{
                             reset = ($client.Version -lt 0); monitors = $tabLists.monitor.ToArray(); dnsTabs = $tabLists.dns.ToArray(); runs = $views
                         } -Depth 10 -Compress
@@ -17994,15 +19300,27 @@ function Start-NetworkToolsWebUI {
                 }
                 $path = $request.Url.AbsolutePath
                 if ($request.HttpMethod -eq 'GET') {
+                    if ($path -eq '/tools.json') {
+                        $adapters = @(Get-DhcpAdapters | Sort-Object -Property Name)
+                        $catalog.fields.InterfaceName.options = @($adapters | ForEach-Object Name)
+                        $automatic = Select-DhcpAutomaticAdapter $adapters
+                        $catalog.dhcpAccess.automaticAdapter = $automatic.Name
+                        $response.ContentType = 'application/json; charset=utf-8'
+                        $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $catalog -Depth 10 -Compress))
+                        $response.OutputStream.Write($bytes,0,$bytes.Length)
+                        continue
+                    }
                     if ($path -eq '/events') {
                         if ($clients.Count -ge 16) { $response.StatusCode = 503; continue }
+                        $owner = $request.QueryString['owner']
+                        if ($owner -and $owner -cnotmatch '^[a-f0-9]{32}$') { $response.StatusCode = 400; continue }
                         $response.ContentType = 'text/event-stream; charset=utf-8'
                         $response.SendChunked = $true
-                        $clients.Add(@{ Response = $response; Version = -1; Write = $null; Last = [datetime]::UtcNow })
+                        $clients.Add(@{ Response = $response; Owner = $owner; Version = -1; Write = $null; Last = [datetime]::UtcNow })
                         $isStream = $true
                         continue
                     }
-                    $static = @{ '/'='index.html'; '/app.js'='app.js'; '/app.css'='app.css'; '/tools.json'='tools.json' }
+                    $static = @{ '/'='index.html'; '/app.js'='app.js'; '/app.css'='app.css' }
                     if ($downloads.Count -ge 32) { $response.StatusCode = 503; continue }
                     $filePath = $null
                     $recording = $null
@@ -18033,7 +19351,15 @@ function Start-NetworkToolsWebUI {
                         $downloads.Add(@{ File = $file; Response = $response; Copy = $file.CopyToAsync($response.OutputStream) })
                         $isStream = $true
                     } catch { $file.Dispose(); throw }
-                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/([md]-[a-f0-9]{32}))?/(start|stop|add|close)$') {
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -ceq '/tools/dhcp/elevate') {
+                    if (!$canElevateDhcp -or $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1') {
+                        $response.StatusCode = 403
+                        continue
+                    }
+                    if ($elevation) { $response.StatusCode = 409; continue }
+                    $elevation = @{ Process = Start-DhcpElevation -Manifest $manifest -OutputPath $folder; Response = $response }
+                    $isStream = $true
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/([mdh]-[a-f0-9]{32}))?/(start|stop|add|close|leave)$') {
                     $id = $Matches[1]
                     $slot = if ($Matches[2]) { $Matches[2] } else { $id }
                     $action = $Matches[3]
@@ -18043,7 +19369,36 @@ function Start-NetworkToolsWebUI {
                         $response.StatusCode = 403; continue
                     }
                     $tabs = $tabLists[$id]
-                    if ($null -eq $tabs -and ($slot -ne $id -or $action -in 'add','close')) { $response.StatusCode = 404; continue }
+                    $owner = $null
+                    if ($id -eq 'dhcp') {
+                        $owner = $request.Headers['X-Network-Tools-Owner']
+                        if ($owner -cnotmatch '^[a-f0-9]{32}$') { $response.StatusCode = 403; continue }
+                        if ($action -eq 'start' -and !$dhcpAvailable) {
+                            $response.StatusCode = 403
+                            $response.ContentType = 'text/plain; charset=utf-8'
+                            $reason = if ($IsWindows) {
+                                'The DHCP reply socket requires administrator access. Open PowerShell as administrator and restart the web UI.'
+                            } else {
+                                'The DHCP packet socket requires CAP_NET_RAW. Run PowerShell as root or with CAP_NET_RAW and restart the web UI.'
+                            }
+                            $bytes = [Text.Encoding]::UTF8.GetBytes($reason)
+                            $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                            continue
+                        }
+                        if ($action -eq 'leave' -and $slot -eq $id) {
+                            foreach ($owned in @($runs.Values.Where({ $_.Owner -ceq $owner }))) {
+                                if ($owned.Job) { $owned.Closing = $true; $owned.StopSource.Cancel() }
+                                else { $runs.Remove($owned.View.slot) }
+                            }
+                            $version++
+                            $response.StatusCode = 204
+                            continue
+                        }
+                        if ($slot -cnotmatch '^h-' -or $action -notin 'start','stop','close') { $response.StatusCode = 404; continue }
+                        if ($runs[$slot] -and $runs[$slot].Owner -cne $owner) { $response.StatusCode = 404; continue }
+                    } elseif ($action -eq 'leave' -or ($null -eq $tabs -and ($slot -ne $id -or $action -in 'add','close'))) {
+                        $response.StatusCode = 404; continue
+                    }
                     if ($null -ne $tabs -and $action -ne 'add' -and !$tabs.Contains($slot)) { $response.StatusCode = 404; continue }
                     if ($action -eq 'add') {
                         if ($slot -ne $id) { $response.StatusCode = 404; continue }
@@ -18060,10 +19415,13 @@ function Start-NetworkToolsWebUI {
                     if ($action -eq 'close') {
                         if ($run.Job) {
                             $run.Closing = $true
-                            if ($run.Job.State -in 'Running','NotStarted') { $run.Job.StopJobAsync() }
+                            if ($run.StopSource) { $run.StopSource.Cancel() }
+                            elseif ($run.Job.State -in 'Running','NotStarted') { $run.Job.StopJobAsync() }
                         } else { $runs.Remove($slot) }
-                        [void]$tabs.Remove($slot)
-                        if (!$tabs.Count) { $tabs.Add($id.Substring(0,1) + '-' + [guid]::NewGuid().ToString('N')) }
+                        if ($null -ne $tabs) {
+                            [void]$tabs.Remove($slot)
+                            if (!$tabs.Count) { $tabs.Add($id.Substring(0,1) + '-' + [guid]::NewGuid().ToString('N')) }
+                        }
                         $version++
                         $response.StatusCode = 204
                         continue
@@ -18142,17 +19500,25 @@ function Start-NetworkToolsWebUI {
                             [void]$argsMap.Remove('SaveRecordings')
                         }
                         $settings = @{}
-                        if ($null -ne $tabs) {
+                        if ($null -ne $tabs -or $owner) {
                             foreach ($key in $argsMap.Keys) {
                                 if ($catalog.fields[$key].type -ne 'password') { $settings[$key] = $argsMap[$key] }
                             }
                         }
                         if ($id -eq 'monitor') { $argsMap.AsObject = $true }
-                        $capacity = $catalog.tools.Count - $tabLists.Count + (9 * $tabLists.Count)
-                        $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,$tool.command,$argsMap -ThrottleLimit $capacity
+                        if ($owner) {
+                            if (!$run -and $runs.Values.Where({ $_.Owner }).Count -ge 16) { throw 'Sixteen DHCP tabs already have sessions.' }
+                            $stopSource = [Threading.CancellationTokenSource]::new()
+                            $argsMap.StopToken = $stopSource.Token
+                        }
+                        $capacity = $catalog.tools.Count - $tabLists.Count + (9 * $tabLists.Count) + 16
+                        try { $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,$tool.command,$argsMap -ThrottleLimit $capacity }
+                        catch { if ($stopSource) { $stopSource.Dispose() }; throw }
                         $runs[$slot] = @{
                             Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($dir) { Join-Path $dir 'plot.svg' }
                             StopSource = $stopSource; Recording = @{}; MemoryCsv = $memoryCsv
+                            Owner = $owner; OwnerUntil = [datetime]::UtcNow.AddSeconds(20)
+                            RowLimit = if ($owner) { 200 } else { 2000 }
                             View = @{ id=$runId; tool=$id; slot=$slot; settings=$settings; status='Running'; started=[datetime]::UtcNow.ToString('o')
                                 rows=[Collections.Generic.Queue[object]]::new(); omitted=0; message=''; monitor=$null; plot=$null; files=@() }
                         }
@@ -18173,12 +19539,17 @@ function Start-NetworkToolsWebUI {
         }
     } finally {
         if ($listener) { $listener.Close() }
+        if ($elevation) { $elevation.Response.Abort(); $elevation.Process.Dispose() }
+        foreach ($r in $runs.Values) { if ($r.Owner -and $r.StopSource) { $r.StopSource.Cancel() } }
         foreach ($r in $runs.Values) {
-            if ($r.Job) { Remove-Job $r.Job -Force -ErrorAction SilentlyContinue }
+            if ($r.Job) {
+                if ($r.Owner) { [void]$r.Job.Finished.WaitOne(1000) }
+                Remove-Job $r.Job -Force -ErrorAction SilentlyContinue
+            }
             if ($r.StopSource) { $r.StopSource.Dispose() }
         }
         foreach ($download in $downloads) { $download.Response.Abort(); $download.File.Dispose() }
     }
 }
 
-Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Update-DnsTxtProviderList -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
+Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Update-DnsTxtProviderList, Invoke-DhcpClient -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest

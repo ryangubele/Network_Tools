@@ -1,6 +1,6 @@
 # Web UI
 
-`Start-NetworkToolsWebUI` provides a browser alternative to the terminal for the nine network tools.
+`Start-NetworkToolsWebUI` provides a browser alternative to the terminal for the ten network tools.
 
 ```powershell
 Import-Module ./Network-Tools.psd1

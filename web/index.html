@@ -8,16 +8,31 @@
 <body>
 <header>
 <a href="#bandwidth" class="brand"><span class="brandmark" aria-hidden="true">⇄</span>Network Tools</a>
-<div class="heading"><div><h1 id="title"></h1><code id="command"></code></div><span id="state"></span></div>
+<div class="heading">
+<div><h1 id="title"></h1><code id="command"></code></div><span id="state"></span>
+<p id="tool-hint" hidden></p>
+</div>
 <span id="connection" role="status">Connecting…</span>
 </header>
 <div class="layout"><aside><nav id="nav" aria-label="Tools"></nav></aside>
 <main>
+<div class="tool-panel">
+<div id="tool-content">
 <div id="tool-tabs" role="group" hidden></div>
 <div class="workspace">
 <section class="card settings"><h2>Configuration</h2><form id="settings"></form></section>
 <section class="card output"><div class="section-head"><h2 id="result-title">Results</h2><span id="updated"></span></div>
 <div id="problem" role="status"></div><div id="results"></div></section>
+</div>
+</div>
+<section id="dhcp-access" class="access-overlay" aria-labelledby="dhcp-access-title" hidden>
+<div class="access-card">
+<h2 id="dhcp-access-title"></h2>
+<p id="dhcp-access-hint"></p>
+<button id="dhcp-elevate" class="primary" type="button" hidden>Open as administrator</button>
+<p id="dhcp-elevation-status" role="status"></p>
+</div>
+</section>
 </div></main></div>
 <noscript>Enable JavaScript to use the web UI.</noscript>
 </body></html>
