@@ -1,6 +1,6 @@
 # Network Tools
 
-A PowerShell 7 module for everyday network checks and lab tasks, on Windows and Linux. It includes SNMP bandwidth and error monitoring, bandwidth testing, DNS queries, a DNS server, DHCPv4 diagnostics, TFTP transfers, network scanning, TCP port tests, MAC vendor lookup, CIDR conversion, UDP stimulus traffic, and a browser UI for all of them.
+A PowerShell 7 module for everyday network checks and lab tasks, on Windows and Linux. It includes SNMP bandwidth and error monitoring, bandwidth testing, local socket snapshots, DNS queries, a DNS server, DHCPv4 diagnostics, TFTP transfers, network scanning, TCP port tests, MAC vendor lookup, CIDR conversion, UDP stimulus traffic, and a browser UI for all of them.
 
 ## Quick start
 
@@ -23,6 +23,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [Bandwidth test interoperability](docs/bandwidth-test-interoperability.md) | iperf3, iperf2, and MikroTik btest |
 | [Bandwidth monitor](docs/tools/invoke-bandwidthmonitor.md) | `Invoke-BandwidthMonitor` (`Invoke-BwMon`) |
 | [SNMP interfaces](docs/tools/get-snmpinterface.md) | `Get-SnmpInterface` |
+| [Local sockets](docs/tools/get-localsocket.md) | `Get-LocalSocket` |
 | [Network scan](docs/tools/invoke-networkscan.md) | `Invoke-NetworkScan` |
 | [DNS client](docs/tools/invoke-dnsquery.md) | `Invoke-DnsQuery` |
 | [DNS server](docs/tools/invoke-dnsserver.md) | `Invoke-DnsServer` |

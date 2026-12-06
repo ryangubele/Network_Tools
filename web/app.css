@@ -138,3 +138,24 @@ button,.downloads a{cursor:pointer;border-radius:5px;padding:8px 14px;border:1px
 .dns-txt-replies>summary>span:first-child{flex:1;min-width:0}
 .dns-spf-references{margin:0;padding:0 10px 0 28px;overflow-wrap:anywhere;font-size:12px;color:var(--sub)}
 .dns-spf-references>li{padding:8px 0;border-bottom:1px solid var(--line)}
+
+.socket-toolbar{justify-content:space-between}
+.socket-toolbar label{flex-wrap:wrap}
+.socket-toolbar input{width:min(32ch,100%)}
+.socket-results [hidden]{display:none}
+.socket-results th{padding:0}
+.socket-sort{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:9px 13px;border:0;border-radius:0;color:inherit;font:inherit;text-align:left;white-space:nowrap}
+.socket-sort:hover,.socket-results th[aria-sort] .socket-sort{color:var(--accent)}
+.socket-sort:focus-visible{outline-offset:-3px}
+.socket-sort-indicator::after{content:"\2195"}
+.socket-results th[aria-sort=ascending] .socket-sort-indicator::after{content:"\2191"}
+.socket-results th[aria-sort=descending] .socket-sort-indicator::after{content:"\2193"}
+.socket-value{display:inline-flex;align-items:flex-start;gap:2px}
+.socket-copy{position:relative;flex:none;width:16px;height:16px;margin-block-start:-3px;padding:0;border:0;border-radius:3px;color:var(--sub)}
+.socket-copy:hover{color:var(--ink);background:var(--line)}
+.socket-copy[data-copy-feedback]{color:#10242d;background:var(--accent)}
+.socket-copy::before,.socket-copy::after{content:"";position:absolute;box-sizing:border-box;width:7px;height:8px;border:1px solid currentColor;border-radius:1px}
+.socket-copy::before{top:3px;left:4px;clip-path:polygon(0 0,100% 0,100% 25%,30% 25%,30% 100%,0 100%)}
+.socket-copy::after{top:5px;left:6px}
+.socket-copy-notice{position:fixed;top:0;left:0;z-index:4;width:max-content;max-width:calc(100vw - 8px);padding:2px 6px;border:1px solid var(--line);border-radius:4px;background:var(--surface);color:var(--ink);font-size:11px;pointer-events:none;opacity:0;transition:opacity 140ms ease-out}
+.socket-copy-notice[data-copy-feedback]{opacity:1}

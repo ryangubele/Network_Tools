@@ -5,12 +5,12 @@ Network Tools is a PowerShell 7 module for everyday network checks and lab tasks
 ## Commands
 
 The module provides network tools, local host information, and a browser UI.
-
 | Command | Alias | Group | What it does | Guide |
 |---|---|---|---|---|
 | `Invoke-BandwidthTest` | `Invoke-BWTest` | Measure | Measures sustainable throughput between peers in both directions, with packet loss, round-trip time, and jitter. | [Bandwidth test](tools/invoke-bandwidthtest.md) |
 | `Invoke-BandwidthMonitor` | `Invoke-BwMon` | Measure | Live, htop-style SNMP bandwidth and error-counter monitor for every interface on a device. | [Bandwidth monitor](tools/invoke-bandwidthmonitor.md) |
 | `Get-SnmpInterface` | | Measure | Reads interface inventory plus traffic, error, and discard counters over SNMP v1/v2c/v3, optionally sampling rates. | [SNMP interfaces](tools/get-snmpinterface.md) |
+| `Get-LocalSocket` | | Measure | Lists local TCP connections and listeners and bound UDP sockets, with process details when available. | [Local sockets](tools/get-localsocket.md) |
 | `Invoke-NetworkScan` | | Discover | Parallel ping sweep that returns each host's IP address, MAC address, latency, and optional hostname and MAC vendor as soon as it is discovered. | [Network scan](tools/invoke-networkscan.md) |
 | `Invoke-DnsQuery` | | Discover | Compares answers across DNS resolvers and traces delegations from the root servers. | [DNS client](tools/invoke-dnsquery.md) |
 | `Invoke-DhcpClient` | | Discover | Runs a DHCPv4 exchange with a temporary client identity and shows each packet and its options. | [DHCP client](tools/invoke-dhcpclient.md) |

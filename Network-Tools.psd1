@@ -35,7 +35,8 @@ Run a temporary DNS server with Invoke-DnsServer. Serve authoritative zones or i
         'Update-DnsTxtProviderList',
         'Invoke-DhcpClient',
         'Start-TftpServer',
-        'Invoke-TftpClient'
+        'Invoke-TftpClient',
+        'Get-LocalSocket'
     )
 
     AliasesToExport = @(

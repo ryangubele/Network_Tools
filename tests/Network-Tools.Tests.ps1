@@ -7948,6 +7948,92 @@ Describe 'Get-NetworkHostInfo' -Tag 'HostInfo' {
     }
 }
 
+Describe 'Get-LocalSocket' -Tag 'LocalSockets' {
+    It 'decodes procfs addresses, TCP state, and missing owners' {
+        $reader = & (Get-Module Network-Tools) { Initialize-LocalSocketReader }
+        $loopback = if ([BitConverter]::IsLittleEndian) { '00000000000000000000000001000000' }
+            else { '00000000000000000000000000000001' }
+        [string[]]$table = @(
+            '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode'
+            "   0: ${loopback}:1F90 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 12345"
+            "   1: ${loopback}:1F90 ${loopback}:C350 06 0:0 0:0"
+        )
+        $rows = @($reader::ParseLinuxTable($table, $true, $true))
+        $rows.Count | Should -Be 2
+        $rows[0].Local.ToString() | Should -Be '[::1]:8080'
+        $rows[0].Remote | Should -BeNullOrEmpty
+        $rows[0].State.ToString() | Should -Be 'Listen'
+        $rows[0].Inode | Should -Be 12345
+        $rows[1].Remote.ToString() | Should -Be '[::1]:50000'
+        $rows[1].State.ToString() | Should -Be 'TimeWait'
+        $rows[1].Inode | Should -Be 0
+    }
+
+    It 'returns TCP listeners, connections, and UDP bindings on <Family>' -ForEach @(
+        @{ Family = 'IPv4'; Address = [Net.IPAddress]::Loopback }
+        @{ Family = 'IPv6'; Address = [Net.IPAddress]::IPv6Loopback }
+    ) {
+        if ($Family -eq 'IPv6' -and ![Net.Sockets.Socket]::OSSupportsIPv6) {
+            Set-ItResult -Skipped -Because 'the host has IPv6 disabled'
+            return
+        }
+        $listener = [Net.Sockets.TcpListener]::new($Address, 0)
+        $client = [Net.Sockets.TcpClient]::new($Address.AddressFamily)
+        $accepted = $null
+        $udp = $null
+        try {
+            $listener.Start()
+            $port = $listener.LocalEndpoint.Port
+            $client.Connect($Address, $port)
+            $accepted = $listener.AcceptTcpClient()
+            $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new($Address, 0))
+            $udpPort = $udp.Client.LocalEndPoint.Port
+            $processName = (Get-Process -Id $PID).ProcessName
+
+            $rows = @(Get-LocalSocket -Protocol TCP -AddressFamily $Family -LocalPort $port -ProcessId $PID)
+            $rows.Count | Should -Be 2
+            $listening = $rows | Where-Object State -eq Listen
+            $listening.PSObject.TypeNames[0] | Should -Be 'NetworkTools.LocalSocket'
+            $listening.AddressFamily | Should -Be $Family
+            $listening.LocalAddress | Should -Be $Address.ToString()
+            $listening.LocalPort | Should -BeOfType ([int])
+            $listening.RemoteAddress | Should -BeNullOrEmpty
+            $listening.RemotePort | Should -BeNullOrEmpty
+            $listening.ProcessName | Should -Be $processName
+
+            $connection = $rows | Where-Object State -eq Established
+            $connection.RemoteAddress | Should -Be $Address.ToString()
+            $connection.RemotePort | Should -Be $client.Client.LocalEndPoint.Port
+            $connection.ProcessId | Should -BeOfType ([int])
+            $connection | ConvertTo-Csv | ConvertFrom-Csv | Select-Object -ExpandProperty RemotePort | Should -Be ([string]$client.Client.LocalEndPoint.Port)
+            $listening | Out-String -Width 180 | Should -Match 'Local endpoint'
+            @(Get-LocalSocket -State Listen -AddressFamily $Family -LocalPort $port -ProcessName "${processName}*").Count | Should -Be 1
+
+            $binding = @(Get-LocalSocket -Protocol UDP -AddressFamily $Family -LocalPort $udpPort -ProcessId $PID)
+            $binding.Count | Should -Be 1
+            $binding[0].LocalAddress | Should -Be $Address.ToString()
+            $binding[0].State | Should -BeNullOrEmpty
+            $binding[0].RemoteAddress | Should -BeNullOrEmpty
+            $binding[0].RemotePort | Should -BeNullOrEmpty
+            $binding[0].ProcessId | Should -Be $PID
+            @(Get-LocalSocket -Protocol UDP -AddressFamily $Family -LocalPort $udpPort -State Listen).Count | Should -Be 0
+
+            if ($IsLinux) {
+                $udp.Connect($Address, $port)
+                $connectedUdp = Get-LocalSocket -Protocol UDP -AddressFamily $Family -LocalPort $udpPort -ProcessId $PID
+                $connectedUdp.RemoteAddress | Should -Be $Address.ToString()
+                $connectedUdp.RemotePort | Should -Be $port
+                $connectedUdp.State | Should -BeNullOrEmpty
+            }
+        } finally {
+            if ($udp) { $udp.Dispose() }
+            if ($accepted) { $accepted.Dispose() }
+            $client.Dispose()
+            $listener.Stop()
+        }
+    }
+}
+
 Describe 'TFTP transfers' -Tag 'TFTP' {
     BeforeAll {
         function Start-TestTftpServer($path, $writable) {
@@ -8646,6 +8732,30 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         if ($reader) { $reader.Dispose() }
         if ($http) { $http.Dispose() }
         if ($server) { Stop-Job $server; Remove-Job $server -Force }
+    }
+
+    It 'serves and refreshes the local socket table' -Tag 'LocalSockets' {
+        $tool = $catalog.tools | Where-Object id -eq sockets
+        $tool.group | Should -Be 'Measure'
+        $tool.action | Should -Be 'Refresh sockets'
+        $tool.columns | Should -Contain 'ProcessName'
+        $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+        try {
+            $filter = @{ Protocol = 'UDP'; AddressFamily = 'IPv4'; LocalPort = $udp.Client.LocalEndPoint.Port; ProcessId = $PID }
+            Send-WebToolRequest 'sockets/start' $filter
+            $initial = Wait-WebTool sockets { param($run) $run.status -in 'Completed', 'Failed' }
+            $initial.status | Should -Be 'Completed' -Because $initial.message
+            $initial.rows.Count | Should -Be 1
+            $initial.rows[0].Protocol | Should -Be 'UDP'
+            $initial.rows[0].LocalPort | Should -Be $filter.LocalPort
+            $initial.rows[0].ProcessId | Should -Be $PID
+        } finally { $udp.Dispose() }
+        Send-WebToolRequest 'sockets/start' $filter
+        $refreshed = Wait-WebTool sockets {
+            param($run) $run.id -ne $initial.id -and $run.status -in 'Completed', 'Failed'
+        }
+        $refreshed.status | Should -Be 'Completed' -Because $refreshed.message
+        $refreshed.rows.Count | Should -Be 0
     }
 
     It 'serves the web UI on an OS-assigned port when all default ports are busy' {

@@ -228,5 +228,40 @@
         </TableRowEntries>
       </TableControl>
     </View>
+    <View>
+      <Name>NetworkToolsLocalSocketTable</Name>
+      <ViewSelectedBy>
+        <TypeName>NetworkTools.LocalSocket</TypeName>
+      </ViewSelectedBy>
+      <TableControl>
+        <AutoSize />
+        <TableHeaders>
+          <TableColumnHeader><Label>Protocol</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Family</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Local endpoint</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Remote endpoint</Label></TableColumnHeader>
+          <TableColumnHeader><Label>State</Label></TableColumnHeader>
+          <TableColumnHeader><Label>PID</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Process</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+              <TableColumnItem><PropertyName>Protocol</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>AddressFamily</PropertyName></TableColumnItem>
+              <TableColumnItem>
+                <ScriptBlock>[Net.IPEndPoint]::new([Net.IPAddress]::Parse($_.LocalAddress), $_.LocalPort).ToString()</ScriptBlock>
+              </TableColumnItem>
+              <TableColumnItem>
+                <ScriptBlock>if ($null -ne $_.RemotePort) { [Net.IPEndPoint]::new([Net.IPAddress]::Parse($_.RemoteAddress), $_.RemotePort).ToString() }</ScriptBlock>
+              </TableColumnItem>
+              <TableColumnItem><PropertyName>State</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>ProcessId</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>ProcessName</PropertyName></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
   </ViewDefinitions>
 </Configuration>

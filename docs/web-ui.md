@@ -69,6 +69,12 @@ See [TFTP](tools/tftp.md) for CLI examples and share settings.
 
 Open **Servers → DNS server**. Use **+** to create a listener tab with its own address, port, resolution mode, and zone. **Import zone** opens a file in the editor. **Apply changes** updates a running listener, and **Download zone** saves the editor text for reuse. Stop a listener before changing its address or port. Closing its tab stops that listener. [DNS server examples and zone syntax](tools/invoke-dnsserver.md)
 
+### Local sockets
+
+Under **Measure**, open **Local sockets** to see which ports are in use on the computer running the web UI and which processes own them. Select **Refresh sockets** to take a snapshot of TCP connections, TCP listeners, and bound UDP sockets. The table shows local and remote endpoints, TCP state, and process details where available.
+
+Use **Filter sockets** to find an address, port, or process in the snapshot. Sort by column, copy individual values, or save the displayed rows with **Download table CSV**. See [Local sockets](tools/get-localsocket.md) for the PowerShell command and field details.
+
 ## Security
 
 The HTTP dashboard binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the web UI's origin can control the same runs. Each DNS server tab opens separate UDP and TCP sockets on the address and port in its form. Clients that can reach those sockets can query the DNS listener.
