@@ -183,6 +183,48 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
         }
     }
 
+    It 'gets each local IPv4 MAC address from the interface that owns it' {
+        InModuleScope Network-Tools {
+            $fixtures = @(
+                @{ Status = 'Up'; Type = 'Ethernet'; Mac = '001122334455'; Addresses = @('192.0.2.4','192.0.2.5','2001:db8::1') }
+                @{ Status = 'Up'; Type = 'Wireless80211'; Mac = '001122334466'; Addresses = @('198.51.100.3') }
+                @{ Status = 'Up'; Type = 'Loopback'; Mac = '001122334477'; Addresses = @('127.0.0.1') }
+                @{ Status = 'Down'; Type = 'Ethernet'; Mac = '001122334488'; Addresses = @('192.0.2.6') }
+                @{ Status = 'Up'; Type = 'Tunnel'; Mac = '000000000000'; Addresses = @('192.0.2.7') }
+            )
+            $adapters = foreach ($fixture in $fixtures) {
+                $adapter = [pscustomobject]@{
+                    OperationalStatus = $fixture.Status
+                    NetworkInterfaceType = $fixture.Type
+                    PhysicalAddress = [Net.NetworkInformation.PhysicalAddress]::Parse($fixture.Mac)
+                    UnicastAddresses = @($fixture.Addresses | ForEach-Object { [pscustomobject]@{ Address = [ipaddress]$_ } })
+                }
+                Add-Member -InputObject $adapter -MemberType ScriptMethod -Name GetPhysicalAddress -Value { $this.PhysicalAddress }
+                Add-Member -InputObject $adapter -MemberType ScriptMethod -Name GetIPProperties -Value { $this } -PassThru
+            }
+
+            $macs = Get-NetworkScanLocalMacTable -Adapters $adapters
+            $macs.Count | Should -Be 3
+            $macs['192.0.2.4'] | Should -BeExactly '00:11:22:33:44:55'
+            $macs['192.0.2.5'] | Should -BeExactly '00:11:22:33:44:55'
+            $macs['198.51.100.3'] | Should -BeExactly '00:11:22:33:44:66'
+        }
+    }
+
+    It 'uses the platform probe limit of <ProbeLimit> when no explicit throttle is supplied' -TestCases @(
+        @{ ProbeLimit = 1024 }
+        @{ ProbeLimit = 256 }
+    ) {
+        param($ProbeLimit)
+        Mock Get-NetworkScanDefaultThrottleLimit -ModuleName Network-Tools { $ProbeLimit }
+        $result = @(Invoke-NetworkScan -Target '127.0.0.0/30')
+
+        $result.Count | Should -Be 1
+        Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter {
+            $ThrottleLimit -eq $ProbeLimit -and $TimeoutMs -eq 300
+        }
+    }
+
     It 'scans the union of usable host ranges from active IPv4 interfaces' {
         Mock Get-NetworkScanInterface -ModuleName Network-Tools {
             $interfaces = @(
@@ -306,6 +348,8 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
         Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter {
             $Addresses.Count -eq 1024 -and $Addresses[0] -eq '169.254.8.0' -and $Addresses[-1] -eq '169.254.11.255'
         }
+
+
     }
 
     It 'caps automatic discovery across <SubnetCount> subnets after deduplication' -TestCases @(
@@ -334,6 +378,8 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
             $Addresses.Count -eq $ExpectedCount -and $Addresses[0] -eq '10.10.0.0' -and $Addresses[-1] -eq $Last -and
                 @($Addresses | Sort-Object -Unique).Count -eq $ExpectedCount
         }
+
+
     }
 
     It 'rejects an invalid IPv4 CIDR prefix <Prefix> before probing' -TestCases @(
@@ -9903,6 +9949,83 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $gone = Invoke-WebRequest "$base/tools/dns/$slot/start" -Method Post -ContentType application/json -Headers @{'X-Network-Tools'='1'} -Body '{}' -SkipHttpErrorCheck
             $gone.StatusCode | Should -Be 404
         } finally { $first.Dispose(); $second.Dispose(); $withoutTtl.Dispose() }
+    }
+
+    It 'stops a scan before its first reply without interrupting lookup cleanup' {
+        $fixtureRoot = Join-Path $TestDrive 'scan-stop'
+        $fixtureWeb = Join-Path $fixtureRoot 'web'
+        [void][IO.Directory]::CreateDirectory($fixtureWeb)
+        $source = Split-Path -Parent $manifest
+        foreach ($file in 'Network-Tools.psd1','Network-Tools.psm1','Network-Tools.Format.ps1xml','web/tools.json') {
+            [IO.File]::Copy((Join-Path $source $file), (Join-Path $fixtureRoot $file))
+        }
+        $fixture = @"
+function Invoke-NetworkScanProbe {
+    param(`$Addresses,`$TimeoutMs,`$ThrottleLimit,`$Worker,`$OnIdle,[Threading.CancellationToken]`$StopToken)
+    [IO.File]::WriteAllText((Join-Path `$PSScriptRoot 'probe-started'), '')
+    if (`$StopToken.WaitHandle.WaitOne(3000)) {
+        [IO.File]::WriteAllText((Join-Path `$PSScriptRoot 'probe-stopped'), '')
+    }
+}
+function Get-OuiLookupData {
+    param(`$MapPath)
+    `$root = Split-Path -Parent (Split-Path -Parent `$MapPath)
+    [Threading.Thread]::Sleep(600)
+    [IO.File]::WriteAllText((Join-Path `$root 'lookup-finished'), '')
+    [pscustomobject]@{ Map = @{}; OrderedPrefixLengths = @() }
+}
+"@
+        [IO.File]::AppendAllText((Join-Path $fixtureRoot 'Network-Tools.psm1'), "`n$fixture`n")
+
+        $fixturePort = Get-WebTestPort
+        $fixtureBase = "http://127.0.0.1:$fixturePort"
+        $fixtureServer = Start-ThreadJob -ArgumentList (Join-Path $fixtureRoot 'Network-Tools.psd1'),$fixturePort,$fixtureRoot {
+            param($module,$port,$folder)
+            Import-Module $module -ErrorAction Stop
+            Start-NetworkToolsWebUI -Port $port -NoBrowser -OutputPath $folder
+        }
+        $client = [Net.Http.HttpClient]::new()
+        $client.Timeout = [timespan]::FromSeconds(5)
+        $events = $null
+        try {
+            for ($attempt = 0; $attempt -lt 40; $attempt++) {
+                try { $null = $client.GetStringAsync("$fixtureBase/tools.json").GetAwaiter().GetResult(); break }
+                catch { if ($fixtureServer.State -eq 'Failed') { Receive-Job $fixtureServer -ErrorAction Stop }; Start-Sleep -Milliseconds 100 }
+            }
+            $events = [IO.StreamReader]::new($client.GetStreamAsync("$fixtureBase/events").GetAwaiter().GetResult())
+            $headers = @{'X-Network-Tools'='1'}
+            $start = Invoke-WebRequest "$fixtureBase/tools/scan/start" -Method Post -ContentType application/json -Headers $headers -Body '{"Target":"127.0.0.0/30","TimeoutMs":5000,"ResolveDns":true,"ResolveMacVendor":true}' -TimeoutSec 5
+            $start.StatusCode | Should -Be 202
+
+            $probeStarted = Join-Path $fixtureRoot 'probe-started'
+            $deadline = [datetime]::UtcNow.AddSeconds(5)
+            while (!(Test-Path -LiteralPath $probeStarted) -and [datetime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 10
+            }
+            $probeStarted | Should -Exist
+            $stop = Invoke-WebRequest "$fixtureBase/tools/scan/stop" -Method Post -ContentType application/json -Headers $headers -Body '{}' -TimeoutSec 5
+            $stop.StatusCode | Should -Be 202
+
+            $stopped = $null
+            $deadline = [datetime]::UtcNow.AddSeconds(8)
+            while (!$stopped -and [datetime]::UtcNow -lt $deadline) {
+                $read = $events.ReadLineAsync()
+                if (!$read.Wait(5000) -or $null -eq $read.Result) { throw 'Scan event stream closed during Stop.' }
+                if (!$read.Result.StartsWith('data: ')) { continue }
+                $stopped = (ConvertFrom-Json $read.Result.Substring(6)).runs |
+                    Where-Object { $_.tool -eq 'scan' -and $_.status -eq 'Stopped' }
+            }
+            $stopped.status | Should -BeExactly 'Stopped'
+            $stopped.rows.Count | Should -Be 0
+            (Join-Path $fixtureRoot 'probe-stopped') | Should -Exist
+            (Join-Path $fixtureRoot 'lookup-finished') | Should -Exist
+            $client.GetStringAsync("$fixtureBase/tools.json").GetAwaiter().GetResult() | Should -Match 'Invoke-NetworkScan'
+        } finally {
+            if ($events) { $events.Dispose() }
+            $client.Dispose()
+            Stop-Job $fixtureServer
+            Remove-Job $fixtureServer -Force
+        }
     }
 
     It 'stops a DNS watch while its requests are waiting for a reply' {

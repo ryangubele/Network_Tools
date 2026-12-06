@@ -1,6 +1,6 @@
 # Invoke-NetworkScan
 
-Runs a parallel IPv4 ping sweep and returns each responding host's IP address, MAC address (from the local ARP/neighbor cache), and latency. Results stream as lookups for each host finish. It can also resolve hostnames and MAC vendors.
+Runs a parallel IPv4 ping sweep and returns each responding host's IP address, MAC address, and latency. Local IPs use their interface MAC address. Other hosts use the neighbor cache when available. Results stream as lookups for each host finish. It can also resolve hostnames and MAC vendors.
 
 Requires PowerShell 7.
 
@@ -10,7 +10,7 @@ Requires PowerShell 7.
 |---|---|---|---|
 | `-Target` | string | Attached IPv4 subnets, position 0 | Network as CIDR (`192.168.1.0/24`) or address plus mask (`'192.168.1.0 255.255.255.0'`). |
 | `-TimeoutMs` | int | `300` | Native ICMP timeout. The worker retries a probe once if it is still pending 50 ms after this timeout. |
-| `-ThrottleLimit` | int | 1,024 on Windows, 50 elsewhere | Maximum concurrent pings, up to 1,024. |
+| `-ThrottleLimit` | int | 1,024 on Windows and Linux with raw ICMP access, 256 on the Linux subprocess fallback, 50 on other platforms | Maximum concurrent pings, up to 1,024. |
 | `-ResolveMacVendor` | switch | | Look up the vendor of each discovered MAC address (see [Resolve-MacVendor](resolve-macvendor.md)). |
 | `-ResolveDns` | switch | | Reverse DNS (PTR) lookup for each host. |
 | `-DnsTimeout` | int | `5` | Timeout in seconds for each reverse DNS lookup. Increase it if hostnames are missed on slow DNS. |

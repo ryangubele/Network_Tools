@@ -525,13 +525,14 @@ function Get-NetworkScanAttachedRange {
 }
 
 function Get-NetworkScanAddressBatch {
-    param ([object[]]$Ranges)
+    param ([object[]]$Ranges, [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None)
 
     # Feed several waves to the rolling probe pool while bounding the retry list.
     $batchSize = 10240
     $batch = [System.Collections.Generic.List[string]]::new($batchSize)
     foreach ($range in $Ranges) {
         for ($i = [long]$range.First; $i -le $range.Last; $i++) {
+            if ($StopToken.IsCancellationRequested) { return }
             $bytes = [BitConverter]::GetBytes([uint32]$i)
             if ([BitConverter]::IsLittleEndian) {
                 [Array]::Reverse($bytes)
@@ -639,7 +640,7 @@ namespace NetworkTools
 '@
 
 function Start-NetworkScanWorker {
-    param ([hashtable]$Worker)
+    param ([hashtable]$Worker, [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None)
 
     if (!$Worker.Assembly) {
         $Worker.Directory = Join-Path ([IO.Path]::GetTempPath()) ('network-tools-scan-' + [guid]::NewGuid().ToString('N'))
@@ -647,6 +648,7 @@ function Start-NetworkScanWorker {
         $Worker.Assembly = Join-Path $Worker.Directory 'IPv4ProbeWorker.dll'
         Add-Type -TypeDefinition $script:NetworkScanWorkerCode -OutputAssembly $Worker.Assembly -ErrorAction Stop
     }
+    if ($StopToken.IsCancellationRequested) { return }
 
     $workerScript = {
         $ErrorActionPreference = 'Stop'
@@ -696,11 +698,13 @@ function Invoke-NetworkScanProbe {
         [int]$TimeoutMs,
         [int]$ThrottleLimit,
         [hashtable]$Worker,
-        [scriptblock]$OnIdle
+        [scriptblock]$OnIdle,
+        [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
-    for ($attempt = 0; $attempt -lt 2 -and $Addresses.Count; $attempt++) {
-        if (!$Worker.Process) { Start-NetworkScanWorker $Worker }
+    for ($attempt = 0; $attempt -lt 2 -and $Addresses.Count -and !$StopToken.IsCancellationRequested; $attempt++) {
+        if (!$Worker.Process) { Start-NetworkScanWorker $Worker $StopToken }
+        if ($StopToken.IsCancellationRequested) { return }
         $inputLine = ConvertTo-Json -InputObject @{ addresses = $Addresses; timeout = $TimeoutMs; limit = $ThrottleLimit } -Compress
         $Worker.Process.StandardInput.WriteLine($inputLine)
         $Worker.Process.StandardInput.Flush()
@@ -708,11 +712,11 @@ function Invoke-NetworkScanProbe {
         $maxWaitMs = 5000 + $Addresses.Count * ([long]$TimeoutMs + 50)
         $clock = [Diagnostics.Stopwatch]::new()
         $pollMs = if ($OnIdle) { 25 } else { 100 }
-        while ($true) {
+        while (!$StopToken.IsCancellationRequested) {
             $clock.Restart()
             $read = $Worker.Process.StandardOutput.ReadLineAsync()
             while (!$read.Wait($pollMs)) {
-                if ($PSCmdlet.Stopping) { return }
+                if ($StopToken.IsCancellationRequested -or $PSCmdlet.Stopping) { return }
                 if ($clock.ElapsedMilliseconds -gt $maxWaitMs) { throw 'The IPv4 probe worker stopped responding.' }
                 if ($OnIdle) { & $OnIdle }
             }
@@ -732,7 +736,7 @@ function Invoke-NetworkScanProbe {
             [PSCustomObject]@{ IPAddress = $Addresses[[int]$index]; LatencyMs = [long]$latency }
         }
     }
-    if ($Addresses.Count) { Write-Verbose "$($Addresses.Count) IPv4 probes did not complete after retry." }
+    if ($Addresses.Count -and !$StopToken.IsCancellationRequested) { Write-Verbose "$($Addresses.Count) IPv4 probes did not complete after retry." }
 }
 
 
@@ -755,13 +759,47 @@ function New-NetworkScanResult {
     }
 }
 
+function Get-NetworkScanLocalMacTable {
+    param ([object[]]$Adapters = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces())
+
+    $table = @{}
+    foreach ($adapter in $Adapters) {
+        if ($adapter.OperationalStatus -ne 'Up' -or $adapter.NetworkInterfaceType -eq 'Loopback') { continue }
+        try {
+            $mac = $adapter.GetPhysicalAddress().ToString()
+            if ($mac -notmatch '^[0-9A-F]{12}$' -or $mac -eq '000000000000') { continue }
+            $addresses = $adapter.GetIPProperties().UnicastAddresses
+        } catch {
+            continue
+        }
+        $formatted = $mac -replace '(..)(?=.)', '$1:'
+        foreach ($entry in $addresses) {
+            if ($entry.Address.AddressFamily -eq 'InterNetwork') {
+                $table[$entry.Address.IPAddressToString] = $formatted
+            }
+        }
+    }
+    $table
+}
+
 function New-NetworkScanLookupReader {
     param ([ValidateSet('Arp','Oui')][string]$Kind, [string]$OuiPath)
 
     $shell = [PowerShell]::Create()
     try {
         if ($Kind -eq 'Arp') {
-            [void]$shell.AddScript((Get-Item Function:Get-ArpTable).Definition)
+            [void]$shell.AddScript({
+                param ([string]$LocalSource, [string]$NeighborSource)
+                if ($null -eq $script:LocalMacs) {
+                    $script:LocalMacs = & ([scriptblock]::Create($LocalSource))
+                }
+                $table = & ([scriptblock]::Create($NeighborSource))
+                foreach ($entry in $script:LocalMacs.GetEnumerator()) {
+                    $table[$entry.Key] = $entry.Value
+                }
+                $table
+            }.ToString()).AddParameter('LocalSource', (Get-Item Function:Get-NetworkScanLocalMacTable).Definition).
+                AddParameter('NeighborSource', (Get-Item Function:Get-ArpTable).Definition)
         } else {
             [void]$shell.AddScript('$script:OuiLookupCache = @{}').AddStatement()
             [void]$shell.AddScript((Get-Item Function:Get-OuiLookupData).Definition).
@@ -910,6 +948,20 @@ function Update-NetworkScanLookups {
     $State.NextPoll = $State.Clock.ElapsedMilliseconds + 20
 }
 
+function Get-NetworkScanDefaultThrottleLimit {
+    if ($IsWindows) { return 1024 }
+    if ($IsLinux) {
+        try {
+            [Net.Sockets.Socket]::new('InterNetwork','Raw','Icmp').Dispose()
+            return 1024
+        } catch [Net.Sockets.SocketException] {
+            # .NET uses a ping subprocess for each probe when raw sockets are unavailable.
+            return 256
+        }
+    }
+    return 50
+}
+
 function Invoke-NetworkScan {
     <#
     .SYNOPSIS
@@ -931,7 +983,9 @@ function Invoke-NetworkScan {
     Native ICMP timeout in milliseconds. A probe that does not complete within an additional 50 ms is retried once.
 
     .PARAMETER ThrottleLimit
-    Maximum concurrent IPv4 pings, up to 1,024. Defaults to 1,024 on Windows and 50 elsewhere.
+    Maximum concurrent IPv4 pings, up to 1,024. Defaults to 1,024 on Windows and on Linux
+    when raw ICMP sockets are available. Linux defaults to 256 when .NET uses the ping
+    subprocess fallback. Other platforms default to 50.
 
     .PARAMETER ResolveMacVendor
     When set, resolves discovered MAC addresses to likely vendors using Resolve-MacVendor.
@@ -958,13 +1012,15 @@ function Invoke-NetworkScan {
         [ValidateRange(0, 2147483597)]
         [int]$TimeoutMs = 300,
         [ValidateRange(1, 2147483647)]
-        [int]$ThrottleLimit = $(if ($IsWindows) { 1024 } else { 50 }),
+        [int]$ThrottleLimit = (Get-NetworkScanDefaultThrottleLimit),
         [int]$DnsTimeout = 5,
         [switch]$ResolveMacVendor,
         [switch]$ResolveDns,
-        [Parameter(DontShow)][switch]$StreamLookups
+        [Parameter(DontShow)][switch]$StreamLookups,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
+    if ($StopToken.IsCancellationRequested) { return }
     if ([string]::IsNullOrWhiteSpace($Target)) {
         $ranges = @(Get-NetworkScanAttachedRange)
         if (!$ranges.Count) {
@@ -1036,10 +1092,11 @@ function Invoke-NetworkScan {
                 Write-Verbose 'OUI map load failed. MAC vendor lookup will fall back to Unknown.'
             }
         }
-        Get-NetworkScanAddressBatch -Ranges $ranges | ForEach-Object {
+        Get-NetworkScanAddressBatch -Ranges $ranges -StopToken $StopToken | ForEach-Object {
             Write-Verbose "Pinging batch of $($_.Count) IPs..."
-            Invoke-NetworkScanProbe -Addresses $_ -TimeoutMs $TimeoutMs -ThrottleLimit $probeLimit -Worker $worker -OnIdle $advance |
+            Invoke-NetworkScanProbe -Addresses $_ -TimeoutMs $TimeoutMs -ThrottleLimit $probeLimit -Worker $worker -OnIdle $advance -StopToken $StopToken |
                 ForEach-Object {
+                    if ($StopToken.IsCancellationRequested) { return }
                     if ($_.PSObject.TypeNames[0] -in 'NetworkTools.ScanResult','NetworkTools.ScanUpdate') {
                         $_
                         return
@@ -1059,20 +1116,30 @@ function Invoke-NetworkScan {
                 }
             # Let web scans carry one batch of pending lookups into the next set of probes.
             $pendingLimit = if ($StreamLookups) { $_.Count } else { 0 }
-            while ($state.Pending.Count -gt $pendingLimit) {
+            while ($state.Pending.Count -gt $pendingLimit -and !$StopToken.IsCancellationRequested) {
                 Update-NetworkScanLookups $state
                 if ($state.Pending.Count -gt $pendingLimit) { Start-Sleep -Milliseconds 20 }
             }
         }
-        while ($state.Pending.Count) {
+        while ($state.Pending.Count -and !$StopToken.IsCancellationRequested) {
             Update-NetworkScanLookups $state
             if ($state.Pending.Count) { Start-Sleep -Milliseconds 20 }
         }
     } finally {
         try { Stop-NetworkScanWorker $worker }
         finally {
-            if ($state.ArpReader) { $state.ArpReader.Dispose() }
-            if ($state.OuiReader) { $state.OuiReader.Dispose() }
+            foreach ($kind in 'Arp','Oui') {
+                $reader = $state["${kind}Reader"]
+                if (!$reader) { continue }
+                try {
+                    # Closing a runspace with queued work can tear down the host process.
+                    if ($state["${kind}Read"]) { $null = $reader.EndInvoke($state["${kind}Read"]) }
+                } catch {
+                    Write-Verbose "Could not finish the $kind lookup: $($_.Exception.Message)"
+                } finally {
+                    $reader.Dispose()
+                }
+            }
             if ($worker.Directory) {
                 [IO.File]::Delete($worker.Assembly)
                 [IO.Directory]::Delete($worker.Directory)
@@ -24309,10 +24376,10 @@ function Start-NetworkToolsWebUI {
                             $argsMap.StopToken = $stopSource.Token
                         }
                         if ($id -eq 'scan') { $argsMap.StreamLookups = $true }
-                        if ($owner) {
-                            if (!$run -and $runs.Values.Where({ $_.Owner }).Count -ge $dhcpTabLimit) {
-                                throw 'The DHCP session limit is full. Close a DHCP tab with a session to start another.'
-                            }
+                        if ($owner -and !$run -and $runs.Values.Where({ $_.Owner }).Count -ge $dhcpTabLimit) {
+                            throw 'The DHCP session limit is full. Close a DHCP tab with a session to start another.'
+                        }
+                        if ($owner -or $id -eq 'scan') {
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
@@ -24366,11 +24433,14 @@ function Start-NetworkToolsWebUI {
         }
         $tftpShutdown.Dispose()
         if ($elevation) { $elevation.Response.Abort(); $elevation.Process.Dispose() }
-        foreach ($r in $runs.Values) { if (($r.Owner -or $r.View.tool -eq 'tftpserver') -and $r.StopSource) { $r.StopSource.Cancel() } }
+        foreach ($r in $runs.Values) {
+            if ($r.StopSource -and ($r.Owner -or $r.View.tool -eq 'scan' -or $r.View.tool -eq 'tftpserver')) { $r.StopSource.Cancel() }
+        }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }
             if ($r.Job) {
-                if ($r.Owner -or $r.View.tool -eq 'tftpserver') { [void]$r.Job.Finished.WaitOne(1000) }
+                if ($r.View.tool -eq 'scan') { [void]$r.Job.Finished.WaitOne(5000) }
+                elseif ($r.Owner -or $r.View.tool -eq 'tftpserver') { [void]$r.Job.Finished.WaitOne(1000) }
                 Remove-Job $r.Job -Force -ErrorAction SilentlyContinue
             }
             if ($r.StopSource) { $r.StopSource.Dispose() }
