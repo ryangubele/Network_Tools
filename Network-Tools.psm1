@@ -16256,6 +16256,7 @@ namespace NetworkTools.DnsClient
         internal ushort Code;
         internal uint? Minimum;
         internal string Target;
+        internal byte[] WireData;
         internal string Key { get { return Name + "\t" + Class + "\t" + Type + "\t" + Data; } }
     }
 
@@ -16388,10 +16389,39 @@ namespace NetworkTools.DnsClient
             }
         }
 
-        private static void Write16(Stream stream, int value)
+        internal static void Write16(Stream stream, int value)
         {
             stream.WriteByte((byte)(value >> 8));
             stream.WriteByte((byte)value);
+        }
+
+        internal static void Write32(Stream stream, uint value)
+        {
+            Write16(stream, (int)(value >> 16));
+            Write16(stream, (int)(value & 65535));
+        }
+
+        internal static void WriteName(Stream stream, string name, Dictionary<string, int> offsets = null)
+        {
+            for (int start = 0; start < name.Length - 1;)
+            {
+                if (offsets != null)
+                {
+                    string suffix = name.Substring(start);
+                    if (offsets.TryGetValue(suffix, out int offset))
+                    {
+                        Write16(stream, 0xc000 | offset);
+                        return;
+                    }
+                    if (stream.Position <= 0x3fff) offsets.Add(suffix, (int)stream.Position);
+                }
+                int end = name.IndexOf('.', start);
+                byte[] bytes = DnsZone.ReadText(name.Substring(start, end - start));
+                stream.WriteByte((byte)bytes.Length);
+                stream.Write(bytes, 0, bytes.Length);
+                start = end + 1;
+            }
+            stream.WriteByte(0);
         }
 
         private static byte[] Question(string name, ushort type, ushort id, bool rd, bool dnssec, bool edns)
@@ -16404,16 +16434,7 @@ namespace NetworkTools.DnsClient
                 Write16(stream, 0);
                 Write16(stream, 0);
                 Write16(stream, edns ? 1 : 0);
-                if (name != ".")
-                {
-                    foreach (string label in name.Substring(0, name.Length - 1).Split('.'))
-                    {
-                        stream.WriteByte((byte)label.Length);
-                        byte[] bytes = Encoding.ASCII.GetBytes(label);
-                        stream.Write(bytes, 0, bytes.Length);
-                    }
-                }
-                stream.WriteByte(0);
+                WriteName(stream, name);
                 Write16(stream, type);
                 Write16(stream, 1);
                 if (edns)
@@ -16429,7 +16450,7 @@ namespace NetworkTools.DnsClient
             }
         }
 
-        private sealed class Reader
+        internal sealed class Reader
         {
             internal readonly byte[] Bytes;
             internal int Position;
@@ -16626,7 +16647,53 @@ namespace NetworkTools.DnsClient
             return key < names.Length ? names[key] : "key" + key;
         }
 
-        private static Record[] ReadRecords(Reader reader, int count, DateTime receivedAt, long age, bool additional, ref int extended)
+        private static byte[] ReadWireData(Reader reader, ushort type)
+        {
+            int prefix, names;
+            switch (type)
+            {
+                case 2: case 3: case 4: case 5: case 7: case 8: case 9: case 12: case 23: case 39:
+                    prefix = 0; names = 1; break;
+                case 6: case 14: case 17:
+                    prefix = 0; names = 2; break;
+                case 15: case 18: case 21: case 36:
+                    prefix = 2; names = 1; break;
+                case 26:
+                    prefix = 2; names = 2; break;
+                case 24:
+                    prefix = 18; names = 1; break;
+                case 30:
+                    prefix = 0; names = 1; break;
+                case 33:
+                    prefix = 6; names = 1; break;
+                case 35:
+                    int start = reader.Position;
+                    reader.Require(4);
+                    reader.Position += 4;
+                    for (int i = 0; i < 3; i++)
+                    {
+                        int size = reader.Byte();
+                        reader.Require(size);
+                        reader.Position += size;
+                    }
+                    prefix = reader.Position - start;
+                    reader.Position = start;
+                    names = 1;
+                    break;
+                default:
+                    return reader.Take(reader.End - reader.Position);
+            }
+            using (var output = new MemoryStream())
+            {
+                output.Write(reader.Take(prefix), 0, prefix);
+                for (int i = 0; i < names; i++) WriteName(output, reader.Name());
+                byte[] tail = reader.Take(reader.End - reader.Position);
+                output.Write(tail, 0, tail.Length);
+                return output.ToArray();
+            }
+        }
+
+        private static Record[] ReadRecords(Reader reader, int count, DateTime receivedAt, long age, bool additional, ref int extended, bool wire)
         {
             var records = new List<Record>();
             for (int i = 0; i < count; i++)
@@ -16648,15 +16715,21 @@ namespace NetworkTools.DnsClient
                 var record = new Record { Name = name, Code = type, Type = TypeName(type),
                     Class = @class == 1 ? "IN" : "CLASS" + @class, Ttl = Math.Max(0, (ttl & 0x80000000u) == 0 ? ttl - age : 0) };
                 record.ExpiresAt = receivedAt.AddSeconds(record.Ttl);
+                int start = reader.Position;
                 record.Data = @class == 1 ? ReadData(reader, record, length) : $"\\# {length} {reader.Hex(length)}";
                 if (reader.Position != reader.End) throw new InvalidDataException("Invalid DNS record data length.");
+                if (wire && @class == 1)
+                {
+                    reader.Position = start;
+                    record.WireData = ReadWireData(reader, type);
+                }
                 reader.End = end;
                 records.Add(record);
             }
             return records.ToArray();
         }
 
-        private static Reader CheckQuestion(byte[] bytes, string name, ushort type, ushort id, out ushort flags)
+        internal static Reader CheckQuestion(byte[] bytes, string name, ushort type, ushort id, out ushort flags)
         {
             var reader = new Reader(bytes);
             if (reader.U16() != id) throw new InvalidDataException("DNS transaction ID did not match.");
@@ -16671,6 +16744,11 @@ namespace NetworkTools.DnsClient
 
         public static Response Decode(byte[] bytes, string name, ushort type, ushort id, long age)
         {
+            return Decode(bytes, name, type, id, age, false);
+        }
+
+        private static Response Decode(byte[] bytes, string name, ushort type, ushort id, long age, bool wire)
+        {
             Reader reader = CheckQuestion(bytes, name, type, id, out var flags);
             if ((flags & 0x200) != 0) throw new InvalidDataException("DNS reply was truncated.");
             ushort answers = (ushort)((bytes[6] << 8) | bytes[7]);
@@ -16684,9 +16762,9 @@ namespace NetworkTools.DnsClient
                     "qr", (flags & 0x400) != 0 ? "aa" : null, (flags & 0x100) != 0 ? "rd" : null,
                     (flags & 0x80) != 0 ? "ra" : null, (flags & 0x20) != 0 ? "ad" : null,
                     (flags & 0x10) != 0 ? "cd" : null }.Where(f => f != null)) };
-            result.Answer = ReadRecords(reader, answers, result.ReceivedAt, age, false, ref extended);
-            result.Authority = ReadRecords(reader, authority, result.ReceivedAt, age, false, ref extended);
-            result.Additional = ReadRecords(reader, additional, result.ReceivedAt, age, true, ref extended);
+            result.Answer = ReadRecords(reader, answers, result.ReceivedAt, age, false, ref extended, wire);
+            result.Authority = ReadRecords(reader, authority, result.ReceivedAt, age, false, ref extended, wire);
+            result.Additional = ReadRecords(reader, additional, result.ReceivedAt, age, true, ref extended, wire);
             if (reader.Position != bytes.Length) throw new InvalidDataException("Trailing bytes in DNS response.");
             result.Rcode = (flags & 15) | (Math.Max(0, extended) << 4);
             SetLifetime(result, type, age);
@@ -16729,7 +16807,7 @@ namespace NetworkTools.DnsClient
                 !referenceSet.SetEquals(r.SpfReferences.Select(s => s.Key))) ? "Different" : "Match";
         }
 
-        private static async Task ReadExactly(Stream stream, byte[] bytes, CancellationToken token)
+        internal static async Task ReadExactly(Stream stream, byte[] bytes, CancellationToken token)
         {
             int read = 0;
             while (read < bytes.Length)
@@ -16740,7 +16818,7 @@ namespace NetworkTools.DnsClient
             }
         }
 
-        private static async Task<byte[]> Tcp(IPEndPoint endpoint, byte[] question, CancellationToken token)
+        internal static async Task<byte[]> Tcp(IPEndPoint endpoint, byte[] question, CancellationToken token)
         {
             using (var client = new TcpClient(endpoint.AddressFamily))
             using (token.Register(client.Dispose))
@@ -16762,7 +16840,7 @@ namespace NetworkTools.DnsClient
             }
         }
 
-        private static async Task<byte[]> Udp(IPEndPoint endpoint, byte[] question, string name, ushort type, ushort id, CancellationToken token)
+        internal static async Task<byte[]> Udp(IPEndPoint endpoint, byte[] question, string name, ushort type, ushort id, CancellationToken token)
         {
             using (var client = new UdpClient(endpoint.AddressFamily))
             using (token.Register(client.Dispose))
@@ -16780,7 +16858,56 @@ namespace NetworkTools.DnsClient
             }
         }
 
-        private static async Task<Response> Plain(IPEndPoint endpoint, string name, ushort type, bool tcp, bool rd, bool dnssec, CancellationToken token)
+        internal static async Task<(byte[] Bytes, bool Tcp)> Exchange(IPEndPoint endpoint, byte[] question, string name, ushort type,
+            ushort id, CancellationToken token)
+        {
+            using (var race = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                var tryToken = race.Token;
+                async Task<byte[]> ReadAttempt(bool tcp)
+                {
+                    try
+                    {
+                        tryToken.ThrowIfCancellationRequested();
+                        byte[] bytes = tcp ? await Tcp(endpoint, question, tryToken).ConfigureAwait(false) :
+                            await Udp(endpoint, question, name, type, id, tryToken).ConfigureAwait(false);
+                        if (tcp) CheckQuestion(bytes, name, type, id, out _);
+                        return (bytes[2] & 2) == 0 ? bytes : null;
+                    }
+                    catch (Exception error) when (IsQueryError(error)) { return null; }
+                }
+                try
+                {
+                    var udp = ReadAttempt(false);
+                    if (await Task.WhenAny(udp, Task.Delay(750, tryToken)).ConfigureAwait(false) == udp)
+                    {
+                        byte[] early = await udp.ConfigureAwait(false);
+                        if (early != null) return (early, false);
+                    }
+                    var tcp = ReadAttempt(true);
+                    var first = await Task.WhenAny(udp, tcp).ConfigureAwait(false);
+                    byte[] reply = await first.ConfigureAwait(false);
+                    if (UsefulReply(reply)) return (reply, first == tcp);
+                    var other = first == udp ? tcp : udp;
+                    byte[] alternate = await other.ConfigureAwait(false);
+                    if (UsefulReply(alternate)) return (alternate, other == tcp);
+                    if (reply != null) return (reply, first == tcp);
+                    if (alternate != null) return (alternate, other == tcp);
+                    token.ThrowIfCancellationRequested();
+                    throw new IOException("No usable DNS response over UDP or TCP.");
+                }
+                finally { race.Cancel(); }
+            }
+        }
+
+        private static bool UsefulReply(byte[] reply)
+        {
+            if (reply == null) return false;
+            int code = reply[3] & 15;
+            return code == 0 || code == 3;
+        }
+
+        internal static async Task<Response> Plain(IPEndPoint endpoint, string name, ushort type, bool tcp, bool rd, bool dnssec, CancellationToken token, bool wire = false)
         {
             var timer = Stopwatch.StartNew();
             bool edns = true;
@@ -16788,15 +16915,19 @@ namespace NetworkTools.DnsClient
             {
                 ushort id = (ushort)RandomNumberGenerator.GetInt32(65536);
                 byte[] question = Question(name, type, id, rd, dnssec, edns);
+                byte[] bytes;
                 bool usedTcp = tcp;
-                byte[] bytes = usedTcp ? await Tcp(endpoint, question, token).ConfigureAwait(false) :
-                    await Udp(endpoint, question, name, type, id, token).ConfigureAwait(false);
+                if (wire && !tcp)
+                    (bytes, usedTcp) = await Exchange(endpoint, question, name, type, id, token).ConfigureAwait(false);
+                else
+                    bytes = tcp ? await Tcp(endpoint, question, token).ConfigureAwait(false) :
+                        await Udp(endpoint, question, name, type, id, token).ConfigureAwait(false);
                 if (!usedTcp && (bytes[2] & 2) != 0)
                 {
                     bytes = await Tcp(endpoint, question, token).ConfigureAwait(false);
                     usedTcp = true;
                 }
-                var reply = Decode(bytes, name, type, id, 0);
+                var reply = Decode(bytes, name, type, id, 0, wire);
                 if (edns && !dnssec && (reply.Rcode == 1 || reply.Rcode == 4 || reply.Rcode == 16))
                 {
                     edns = false;
@@ -16965,7 +17096,7 @@ namespace NetworkTools.DnsClient
                 QueryDoh(Http, resolver, uri, name, type, dnssec, timeoutMs, cancel);
         }
 
-        private static CancellationTokenSource QueryDeadline(CancellationToken cancel, int timeoutMs)
+        internal static CancellationTokenSource QueryDeadline(CancellationToken cancel, int timeoutMs)
         {
             var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             stop.CancelAfter(timeoutMs);
@@ -17005,7 +17136,7 @@ namespace NetworkTools.DnsClient
             }
         }
 
-        private static bool IsQueryError(Exception error)
+        internal static bool IsQueryError(Exception error)
         {
             return error is IOException || error is InvalidDataException || error is SocketException ||
                 error is ObjectDisposedException || error is HttpRequestException || error is OperationCanceledException;
@@ -17025,13 +17156,13 @@ namespace NetworkTools.DnsClient
         };
 
         public static async Task<Response> Trace(string name, ushort type, bool tcp, bool dnssec, int timeoutMs,
-            IPEndPoint[] roots, CancellationToken cancel)
+            IPEndPoint[] roots, CancellationToken cancel, bool wire = false)
         {
             using (var stop = QueryDeadline(cancel, timeoutMs))
             {
                 bool fixture = roots != null;
-                if (roots == null) roots = RootAddresses.Select(ip => new IPEndPoint(IPAddress.Parse(ip), 53)).ToArray();
-                var walk = new Walker(roots, fixture, tcp, dnssec, stop.Token);
+                if (roots == null) roots = PublicRoots();
+                var walk = new Walker(roots, fixture, tcp, dnssec, stop.Token, wire);
                 var timer = Stopwatch.StartNew();
                 var result = await walk.Resolve(name, type, 0).ConfigureAwait(false) ??
                     Failure("Root trace", null, null, stop.IsCancellationRequested ? "Trace timed out." :
@@ -17043,30 +17174,41 @@ namespace NetworkTools.DnsClient
             }
         }
 
-        private sealed class Walker
+        internal static IPEndPoint[] PublicRoots()
+        {
+            return RootAddresses.Select(ip => new IPEndPoint(IPAddress.Parse(ip), 53)).ToArray();
+        }
+
+        internal sealed class Walker
         {
             private readonly IPEndPoint[] roots;
-            private readonly bool fixture, tcp, dnssec;
+            private readonly bool fixture, tcp, dnssec, wire, deferAliases;
             private readonly CancellationToken stop;
+            private readonly Func<string, ushort, Task<(Response Reply, bool Local)>> lookupAddress;
             private readonly HashSet<string> resolving = new HashSet<string>(StringComparer.Ordinal);
             internal readonly List<TraceStep> Steps = new List<TraceStep>();
 
-            internal Walker(IPEndPoint[] roots, bool fixture, bool tcp, bool dnssec, CancellationToken stop)
+            internal Walker(IPEndPoint[] roots, bool fixture, bool tcp, bool dnssec, CancellationToken stop, bool wire,
+                bool deferAliases = false, Func<string, ushort, Task<(Response Reply, bool Local)>> lookupAddress = null)
             {
                 this.roots = roots;
                 this.fixture = fixture;
                 this.tcp = tcp;
                 this.dnssec = dnssec;
                 this.stop = stop;
+                this.wire = wire;
+                this.deferAliases = deferAliases;
+                this.lookupAddress = lookupAddress;
             }
 
-            private static bool Within(string name, string zone)
+            internal static bool Within(string name, string zone)
             {
                 return zone == "." || name == zone || name.EndsWith("." + zone, StringComparison.Ordinal);
             }
 
-            private IPEndPoint Address(Record record)
+            private IPEndPoint Address(Record record, bool local = false)
             {
+                if (local) return new IPEndPoint(new IPAddress(record.WireData), roots[0].Port);
                 if (!IPAddress.TryParse(record.Data, out var ip)) return null;
                 if (!fixture)
                 {
@@ -17074,7 +17216,7 @@ namespace NetworkTools.DnsClient
                     if (bytes.Length == 4 && (bytes[0] == 0 || bytes[0] == 10 || bytes[0] == 127 || bytes[0] >= 224 ||
                         bytes[0] == 169 && bytes[1] == 254 || bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31 ||
                         bytes[0] == 192 && bytes[1] == 168 || bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127)) return null;
-                    if (bytes.Length == 16 && (bytes[0] & 0xe0) != 0x20) return null;
+                    if (bytes.Length == 16 && ((bytes[0] & 0xe0) != 0x20 || ip.IsIPv4MappedToIPv6)) return null;
                 }
                 return new IPEndPoint(ip, roots[0].Port);
             }
@@ -17084,24 +17226,24 @@ namespace NetworkTools.DnsClient
                 if (depth >= 12 || stop.IsCancellationRequested) return null;
                 string key = name + " " + type;
                 if (!resolving.Add(key)) return null;
-                try { return await Follow(name, type, ".", roots, new HashSet<IPEndPoint>(), depth, 0).ConfigureAwait(false); }
+                try { return await Follow(name, type, ".", roots, new HashSet<string>(), depth, 0).ConfigureAwait(false); }
                 finally { resolving.Remove(key); }
             }
 
-            private async Task<Response> Follow(string name, ushort type, string zone, IEnumerable<IPEndPoint> endpoints,
-                HashSet<IPEndPoint> visited, int depth, int delegations)
+            internal async Task<Response> Follow(string name, ushort type, string zone, IEnumerable<IPEndPoint> endpoints,
+                HashSet<string> visited, int depth, int delegations)
             {
                 if (delegations >= 24) return null;
                 foreach (var endpoint in endpoints)
                 {
                     if (Steps.Count >= 64 || stop.IsCancellationRequested) break;
-                    if (!visited.Add(endpoint)) continue;
+                    if (!visited.Add(zone + " " + endpoint)) continue;
                     var step = new TraceStep { Name = name, Type = TypeName(type), Server = endpoint.ToString(), Transport = tcp ? "TCP" : "UDP" };
                     Steps.Add(step);
                     Response reply;
                     using (var attempt = QueryDeadline(stop, 1400))
                     {
-                        try { reply = await Plain(endpoint, name, type, tcp, false, dnssec, attempt.Token).ConfigureAwait(false); }
+                        try { reply = await Plain(endpoint, name, type, tcp, false, dnssec, attempt.Token, wire).ConfigureAwait(false); }
                         catch (Exception error) when (IsQueryError(error))
                         {
                             step.Status = attempt.IsCancellationRequested ? "TIMEOUT" : "ERROR";
@@ -17113,13 +17255,36 @@ namespace NetworkTools.DnsClient
                     step.Transport = reply.Transport;
                     if (reply.Authoritative && (reply.Rcode == 0 || reply.Rcode == 3))
                     {
-                        if (reply.Rcode == 3 || type == 5 || type == 255 || reply.Answer.Any(r => r.Code == type)) return reply;
-                        var alias = reply.Answer.FirstOrDefault(r => r.Code == 5 && r.Name == name && r.Target != null);
+                        if (wire)
+                        {
+                            string owner = name;
+                            var chain = new List<Record>();
+                            var aliases = new HashSet<string>();
+                            while (Within(owner, zone) && aliases.Add(owner))
+                            {
+                                chain.AddRange(reply.Answer.Where(r => r.Name == owner && r.Class == "IN" &&
+                                    (r.Code == type || type == 255 || r.Code == 46 || r.Code == 5)));
+                                var link = chain.LastOrDefault(r => r.Code == 5 && r.Name == owner);
+                                if (link == null || type == 5 || type == 255) break;
+                                owner = link.Target;
+                            }
+                            reply.Answer = chain.ToArray();
+                            var authority = reply.Authority.Where(r => r.Class == "IN" && Within(r.Name, zone)).ToArray();
+                            var proofOwners = new HashSet<string>(authority.Where(r => dnssec && (r.Code == 47 || r.Code == 50))
+                                .Select(r => r.Name), StringComparer.Ordinal);
+                            reply.Authority = authority.Where(r => r.Code == 6 && Within(owner, r.Name) ||
+                                (r.Code == 47 || r.Code == 50) && proofOwners.Contains(r.Name) ||
+                                r.Code == 46 && (Within(owner, r.Name) || proofOwners.Contains(r.Name))).ToArray();
+                        }
+                        if (type == 5 || type == 255 || reply.Answer.Any(r => r.Code == type) || reply.Rcode == 3 && !wire) return reply;
+                        var alias = wire ? reply.Answer.LastOrDefault(r => r.Code == 5 && r.Target != null) :
+                            reply.Answer.FirstOrDefault(r => r.Code == 5 && r.Name == name && r.Target != null);
                         if (alias == null) return reply;
                         step.Detail = "CNAME → " + alias.Target;
                         string target;
-                        try { target = Normalize(alias.Target); }
+                        try { target = wire ? alias.Target : Normalize(alias.Target); }
                         catch (ArgumentException) { continue; }
+                        if (deferAliases || wire && reply.Authority.Any(r => r.Code == 6)) return reply;
                         var final = await Resolve(target, type, depth + 1).ConfigureAwait(false);
                         if (final == null) continue;
                         final.Answer = reply.Answer.Concat(final.Answer).ToArray();
@@ -17131,33 +17296,954 @@ namespace NetworkTools.DnsClient
                         return final;
                     }
                     if (reply.Rcode != 0) continue;
-                    var referral = reply.Authority.Where(r => r.Code == 2 && r.Target != null && r.Name != zone &&
+                    var referral = reply.Authority.Where(r => r.Code == 2 && r.Class == "IN" && r.Target != null && r.Name != zone &&
                         Within(r.Name, zone) && Within(name, r.Name)).GroupBy(r => r.Name)
                         .OrderByDescending(g => g.Key.Length).FirstOrDefault();
                     if (referral == null) continue;
                     string child = referral.Key;
                     var servers = new HashSet<string>(referral.Select(r => r.Target), StringComparer.Ordinal);
                     step.Detail = child + " → " + string.Join(", ", servers);
-                    var glue = reply.Additional.Where(r => (r.Code == 1 || r.Code == 28) && Within(r.Name, zone) && servers.Contains(r.Name))
-                        .OrderByDescending(r => Within(r.Name, child)).ThenBy(r => r.Code).Select(Address).Where(ip => ip != null);
+                    var glue = reply.Additional.Where(r => (r.Code == 1 || r.Code == 28) && r.Class == "IN" &&
+                        Within(r.Name, zone) && servers.Contains(r.Name))
+                        .OrderByDescending(r => Within(r.Name, child)).ThenBy(r => r.Code).Select(r => Address(r)).Where(ip => ip != null);
                     var answer = await Follow(name, type, child, glue, visited, depth, delegations + 1).ConfigureAwait(false);
                     if (answer != null) return answer;
                     foreach (string server in servers.Where(s => !Within(s, child)))
                     {
                         string host;
-                        try { host = Normalize(server); }
+                        try { host = wire ? server : Normalize(server); }
                         catch (ArgumentException) { continue; }
                         foreach (ushort addressType in new ushort[] { 1, 28 })
                         {
-                            var resolved = await Resolve(host, addressType, depth + 1).ConfigureAwait(false);
+                            var (resolved, local) = lookupAddress == null ?
+                                (await Resolve(host, addressType, depth + 1).ConfigureAwait(false), false) :
+                                await lookupAddress(host, addressType).ConfigureAwait(false);
                             if (resolved == null || resolved.Rcode != 0) continue;
-                            var ips = resolved.Answer.Where(r => r.Code == addressType).Select(Address).Where(ip => ip != null);
+                            var ips = resolved.Answer.Where(r => r.Code == addressType).Select(r => Address(r, local)).Where(ip => ip != null);
                             answer = await Follow(name, type, child, ips, visited, depth, delegations + 1).ConfigureAwait(false);
                             if (answer != null) return answer;
                         }
                     }
                 }
                 return null;
+            }
+        }
+    }
+    internal sealed class DnsZone
+    {
+        private static readonly HashSet<ushort> SupportedTypes = new HashSet<ushort> { 1, 2, 5, 6, 12, 15, 16, 28, 33, 257 };
+        private readonly Dictionary<string, Record[]> records;
+        private readonly HashSet<string> names;
+        private readonly Dictionary<string, Record> apices;
+
+        private DnsZone(List<Record> entries)
+        {
+            records = new Dictionary<string, Record[]>(StringComparer.Ordinal);
+            names = new HashSet<string>(StringComparer.Ordinal);
+            apices = new Dictionary<string, Record>(StringComparer.Ordinal);
+            foreach (var owner in entries.GroupBy(r => r.Name, StringComparer.Ordinal))
+            {
+                var sets = owner.GroupBy(r => r.Code).ToArray();
+                if (sets.Length > 1 && sets.Any(s => s.Key == 5))
+                    throw new FormatException("A CNAME cannot share an owner with other records: " + owner.Key);
+                var unique = new List<Record>();
+                foreach (var set in sets)
+                {
+                    var distinct = set.GroupBy(r => Convert.ToBase64String(r.WireData), StringComparer.Ordinal)
+                        .Select(g => g.First()).ToArray();
+                    if ((set.Key == 5 || set.Key == 6) && distinct.Length != 1)
+                        throw new FormatException("Expected one " + Client.TypeName(set.Key) + " at " + owner.Key);
+                    long ttl = set.Min(r => r.Ttl);
+                    foreach (var record in distinct) record.Ttl = ttl;
+                    unique.AddRange(distinct);
+                }
+                records.Add(owner.Key, unique.ToArray());
+                foreach (string parent in Parents(owner.Key)) names.Add(parent);
+                var soa = unique.FirstOrDefault(r => r.Code == 6);
+                if (soa != null) apices.Add(owner.Key, soa);
+            }
+        }
+
+        internal static DnsZone Parse(string[] sources)
+        {
+            var entries = new List<Record>();
+            int bytes = 0;
+            for (int i = 0; i < sources.Length; i++)
+            {
+                bytes += Encoding.UTF8.GetByteCount(sources[i]);
+                if (bytes > 262144) throw new FormatException("Zone text is limited to 256 KiB.");
+                ParseFile(sources[i], i + 1, entries);
+            }
+            return new DnsZone(entries);
+        }
+
+        private static void ParseFile(string text, int file, List<Record> entries)
+        {
+            var fields = new List<string>();
+            var word = new StringBuilder();
+            string origin = ".", owner = null;
+            uint defaultTtl = 300;
+            int line = 1, start = 1;
+            bool quoted = false, grouped = false, omitted = false, comment = false;
+            void FinishWord()
+            {
+                if (word.Length == 0) return;
+                fields.Add(word.ToString());
+                word.Clear();
+            }
+            try
+            {
+                text = text.TrimStart('\ufeff').Replace("\r\n", "\n").Replace('\r', '\n') + "\n";
+                for (int i = 0; i < text.Length; i++)
+                {
+                    char ch = text[i];
+                    if (ch == '\n')
+                    {
+                        if (quoted) throw new FormatException("Unclosed quoted field.");
+                        FinishWord();
+                        comment = false;
+                        if (!grouped)
+                        {
+                            if (fields.Count > 0)
+                            {
+                                if (fields[0].Equals("$ORIGIN", StringComparison.OrdinalIgnoreCase) && fields.Count == 2)
+                                    origin = Domain(fields[1], origin);
+                                else if (fields[0].Equals("$TTL", StringComparison.OrdinalIgnoreCase) && fields.Count == 2)
+                                    defaultTtl = Duration(fields[1]);
+                                else
+                                {
+                                    if (fields[0].StartsWith("$", StringComparison.Ordinal))
+                                        throw new FormatException("Expected $ORIGIN or $TTL with one value.");
+                                    if (entries.Count >= 4096) throw new FormatException("Zone files may contain up to 4096 records.");
+                                    entries.Add(ParseRecord(fields, omitted, origin, ref owner, defaultTtl));
+                                }
+                                fields.Clear();
+                            }
+                            start = line + 1;
+                            omitted = false;
+                        }
+                        line++;
+                        continue;
+                    }
+                    if (comment) continue;
+                    if (ch == '\\')
+                    {
+                        if (i + 1 >= text.Length || text[i + 1] == '\n') throw new FormatException("Incomplete escape.");
+                        word.Append(ch).Append(text[++i]);
+                    }
+                    else if (ch == '"') { quoted = !quoted; word.Append(ch); }
+                    else if (quoted) word.Append(ch);
+                    else if (ch == ';') { FinishWord(); comment = true; }
+                    else if (ch == '(' || ch == ')')
+                    {
+                        FinishWord();
+                        if (grouped == (ch == '(')) throw new FormatException("Unexpected parenthesis.");
+                        grouped = ch == '(';
+                    }
+                    else if (char.IsWhiteSpace(ch))
+                    {
+                        if (fields.Count == 0 && word.Length == 0 && !grouped) omitted = true;
+                        FinishWord();
+                    }
+                    else word.Append(ch);
+                }
+                if (grouped) throw new FormatException("Unclosed parenthesized record.");
+            }
+            catch (Exception error) when (error is ArgumentException || error is FormatException || error is OverflowException)
+            {
+                throw new FormatException($"Zone file {file}, line {start}: {error.Message}", error);
+            }
+        }
+
+        private static string Domain(string value, string origin)
+        {
+            if (value == "@") return origin;
+            if (value.EndsWith(".", StringComparison.Ordinal)) return Client.Normalize(value);
+            return Client.Normalize(value + "." + (origin == "." ? "" : origin));
+        }
+
+        private static uint Number(string value, uint max)
+        {
+            if (uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out uint number) && number <= max) return number;
+            throw new FormatException("Invalid number: " + value);
+        }
+
+        private static uint Duration(string value)
+        {
+            long sum = 0;
+            for (int start = 0, end = 0; start < value.Length; start = end)
+            {
+                while (end < value.Length && value[end] >= '0' && value[end] <= '9') end++;
+                uint unit = Number(value.Substring(start, end - start), int.MaxValue);
+                int multiplier = 1;
+                if (end < value.Length)
+                {
+                    switch (char.ToLowerInvariant(value[end++]))
+                    {
+                        case 'w': multiplier = 604800; break;
+                        case 'd': multiplier = 86400; break;
+                        case 'h': multiplier = 3600; break;
+                        case 'm': multiplier = 60; break;
+                        case 's': break;
+                        default: throw new FormatException("Invalid DNS duration: " + value);
+                    }
+                }
+                sum += (long)unit * multiplier;
+                if (sum > int.MaxValue) throw new FormatException("DNS duration exceeds 2147483647 seconds.");
+            }
+            return (uint)sum;
+        }
+
+        internal static byte[] ReadText(string value)
+        {
+            if (!value.Contains('\\') && !value.Contains('"')) return Encoding.UTF8.GetBytes(value);
+            using (var output = new MemoryStream())
+            {
+                var plain = new StringBuilder();
+                for (int i = 0; i < value.Length; i++)
+                {
+                    char ch = value[i];
+                    if (ch == '"') continue;
+                    if (ch != '\\') { plain.Append(ch); continue; }
+                    byte[] bytes = Encoding.UTF8.GetBytes(plain.ToString());
+                    output.Write(bytes, 0, bytes.Length);
+                    plain.Clear();
+                    if (++i == value.Length) throw new FormatException("Incomplete escape.");
+                    ch = value[i];
+                    if (ch >= '0' && ch <= '9')
+                    {
+                        if (i + 2 >= value.Length) throw new FormatException("Use three digits for a byte escape.");
+                        output.WriteByte((byte)Number(value.Substring(i, 3), 255));
+                        i += 2;
+                    }
+                    else plain.Append(ch);
+                }
+                byte[] rest = Encoding.UTF8.GetBytes(plain.ToString());
+                output.Write(rest, 0, rest.Length);
+                return output.ToArray();
+            }
+        }
+
+        private static Record ParseRecord(List<string> fields, bool omitted, string origin, ref string owner, uint defaultTtl)
+        {
+            int i = 0;
+            if (!omitted) owner = Domain(fields[i++], origin);
+            if (owner == null) throw new FormatException("Set the owner before using an indented record.");
+            uint ttl = defaultTtl;
+            bool hasTtl = false, hasClass = false;
+            while (i < fields.Count)
+            {
+                string field = fields[i];
+                if (!hasClass && field.Equals("IN", StringComparison.OrdinalIgnoreCase)) hasClass = true;
+                else if (!hasTtl && field[0] >= '0' && field[0] <= '9') { ttl = Duration(field); hasTtl = true; }
+                else break;
+                i++;
+            }
+            if (i >= fields.Count) throw new FormatException("Missing record type.");
+            string type = fields[i++].ToUpperInvariant();
+            ushort code = Client.TypeCode(type);
+            if (!SupportedTypes.Contains(code)) throw new FormatException("Unsupported zone record type: " + type);
+            string[] data = fields.Skip(i).ToArray();
+            int required = code == 6 ? 7 : code == 33 ? 4 : code == 257 ? 3 : code == 15 ? 2 : 1;
+            if (code == 16 ? data.Length == 0 : data.Length != required)
+                throw new FormatException("Wrong number of data fields for " + type + ".");
+            var record = new Record { Name = owner, Code = code, Class = "IN", Ttl = ttl };
+            using (var output = new MemoryStream())
+            {
+                switch (code)
+                {
+                    case 1: case 28:
+                        if (!IPAddress.TryParse(data[0], out var address) || address.AddressFamily != (code == 1 ? AddressFamily.InterNetwork : AddressFamily.InterNetworkV6) ||
+                            code == 1 && address.ToString() != data[0] || code == 28 && (data[0].Contains('%') || data[0].Contains('[')))
+                            throw new FormatException("Invalid address for " + type + ".");
+                        byte[] ip = address.GetAddressBytes();
+                        output.Write(ip, 0, ip.Length);
+                        break;
+                    case 2: case 5: case 12:
+                        record.Target = Domain(data[0], origin);
+                        Client.WriteName(output, record.Target);
+                        break;
+                    case 6:
+                        Client.WriteName(output, Domain(data[0], origin));
+                        Client.WriteName(output, Domain(data[1], origin));
+                        Client.Write32(output, Number(data[2], uint.MaxValue));
+                        for (int part = 3; part < 7; part++) Client.Write32(output, Duration(data[part]));
+                        record.Minimum = Duration(data[6]);
+                        break;
+                    case 15: case 33:
+                        for (int part = 0; part < data.Length - 1; part++) Client.Write16(output, (int)Number(data[part], ushort.MaxValue));
+                        Client.WriteName(output, Domain(data[data.Length - 1], origin));
+                        break;
+                    case 16:
+                        foreach (string chunk in data) WriteText(output, ReadText(chunk));
+                        break;
+                    case 257:
+                        output.WriteByte((byte)Number(data[0], byte.MaxValue));
+                        byte[] tag = ReadText(data[1]), value = ReadText(data[2]);
+                        if (tag.Length < 1 || tag.Length > 15 || tag.Any(b => !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9')))
+                            throw new FormatException("Invalid CAA tag.");
+                        WriteText(output, tag);
+                        output.Write(value, 0, value.Length);
+                        break;
+                }
+                if (output.Length > 65535) throw new FormatException("DNS record data exceeds 65535 bytes.");
+                record.WireData = output.ToArray();
+            }
+            return record;
+        }
+
+        private static void WriteText(Stream output, byte[] bytes)
+        {
+            if (bytes.Length > 255) throw new FormatException("Each DNS text field is limited to 255 bytes.");
+            output.WriteByte((byte)bytes.Length);
+            output.Write(bytes, 0, bytes.Length);
+        }
+
+        private static IEnumerable<string> Parents(string name)
+        {
+            while (name != ".")
+            {
+                yield return name;
+                name = name.Substring(name.IndexOf('.') + 1);
+                if (name.Length == 0) break;
+            }
+            yield return ".";
+        }
+
+        internal Response Lookup(string name, ushort type)
+        {
+            var parents = Parents(name).ToArray();
+            string apex = parents.FirstOrDefault(apices.ContainsKey);
+            if (apex != null)
+            {
+                foreach (string cut in parents.TakeWhile(p => p != apex).Reverse())
+                {
+                    if (!records.TryGetValue(cut, out var node)) continue;
+                    var ns = node.Where(r => r.Code == 2).ToArray();
+                    if (ns.Length == 0) continue;
+                    if (cut == name && type == 43) return Negative(apices[apex], 0);
+                    var glue = ns.Select(r => r.Target).Distinct().Where(target => Parents(target).Contains(cut) && records.ContainsKey(target))
+                        .SelectMany(target => records[target].Where(r => r.Code == 1 || r.Code == 28)).ToArray();
+                    return new Response { Authority = ns, Additional = glue };
+                }
+            }
+            if (records.TryGetValue(name, out var exact))
+                return Select(exact, type, null, apex);
+            if (!names.Contains(name))
+            {
+                string closest = parents.Skip(1).FirstOrDefault(names.Contains) ?? ".";
+                string wildcard = closest == "." ? "*." : "*." + closest;
+                if (records.TryGetValue(wildcard, out var source)) return Select(source, type, name, apex);
+                return apex == null ? null : Negative(apices[apex], 3);
+            }
+            return apex == null ? null : Negative(apices[apex], 0);
+        }
+
+        private Response Select(Record[] set, ushort type, string synthesized, string apex)
+        {
+            var answers = set.Where(r => r.Code == type || r.Code == 5 || type == 255);
+            if (synthesized != null) answers = answers.Select(r => new Record { Name = synthesized, Code = r.Code,
+                Ttl = r.Ttl, Target = r.Target, WireData = r.WireData });
+            var result = answers.ToArray();
+            if (result.Length == 0) return apex == null ? null : Negative(apices[apex], 0);
+            return new Response { Authoritative = true, Answer = result };
+        }
+
+        private static Response Negative(Record soa, int code)
+        {
+            var record = new Record { Name = soa.Name, Code = soa.Code, WireData = soa.WireData,
+                Ttl = Math.Min(soa.Ttl, soa.Minimum.Value) };
+            return new Response { Authoritative = true, Rcode = code, Authority = new[] { record } };
+        }
+    }
+
+    public sealed class DnsServerSettings
+    {
+        internal readonly string Mode;
+        internal readonly DnsZone Zone;
+        internal readonly IPEndPoint[] Forwarders, Roots;
+
+        public DnsServerSettings(string mode, string[] zoneFiles, IPEndPoint[] forwarders, IPEndPoint[] roots)
+        {
+            if (mode != "Forward" && mode != "Recursive" && mode != "Authoritative")
+                throw new ArgumentException("Choose Forward, Recursive, or Authoritative mode.");
+            if (mode == "Forward" && forwarders.Length == 0)
+                throw new ArgumentException("No system DNS resolvers found. Enter at least one forwarder IP address.");
+            if (forwarders.Any(ep => ep.Address.Equals(IPAddress.Any) || ep.Address.Equals(IPAddress.IPv6Any) ||
+                ep.Address.Equals(IPAddress.Broadcast) || ep.Address.IsIPv6Multicast ||
+                ep.AddressFamily == AddressFamily.InterNetwork && ep.Address.GetAddressBytes()[0] >= 224))
+                throw new ArgumentException("Forwarders must use unicast IP addresses.");
+            Mode = mode;
+            Zone = DnsZone.Parse(zoneFiles);
+            Forwarders = (IPEndPoint[])forwarders.Clone();
+            Roots = roots == null ? null : (IPEndPoint[])roots.Clone();
+        }
+    }
+
+    public sealed class DnsServer : IDisposable
+    {
+        private const int QueryTimeoutMs = 4000;
+        private const int MaxUdpPayload = 1232;
+        private readonly TcpListener tcp;
+        private readonly Dictionary<IPAddress, (UdpClient Socket, Task Loop)> udp =
+            new Dictionary<IPAddress, (UdpClient Socket, Task Loop)>();
+        private readonly CancellationTokenSource quit = new CancellationTokenSource();
+        private readonly CancellationToken stop;
+        private readonly SemaphoreSlim udpSlots = new SemaphoreSlim(64), tcpSlots = new SemaphoreSlim(32);
+        private readonly Task tcpLoop;
+        private DnsServerSettings settings;
+        private bool observingInterfaces;
+        private int disposed;
+        public IPEndPoint Endpoint { get; }
+        public string Error
+        {
+            get
+            {
+                lock (udp)
+                    return (tcpLoop.Exception ?? udp.Values.FirstOrDefault(binding => binding.Loop.IsFaulted).Loop?.Exception)?.GetBaseException().Message;
+            }
+        }
+
+        public DnsServer(IPAddress address, int port, DnsServerSettings configuration)
+        {
+            stop = quit.Token;
+            tcp = new TcpListener(address, port);
+            try
+            {
+                if (address.AddressFamily == AddressFamily.InterNetworkV6) tcp.Server.DualMode = false;
+                tcp.ExclusiveAddressUse = true;
+                tcp.Start(64);
+                Endpoint = (IPEndPoint)tcp.LocalEndpoint;
+                Apply(configuration);
+                if (IsWildcard(address))
+                {
+                    observingInterfaces = true;
+                    System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnAddressChanged;
+                    RefreshUdp(InterfaceAddresses(address.AddressFamily), true);
+                }
+                else RefreshUdp(new[] { address }, true);
+                tcpLoop = AcceptTcp();
+            }
+            catch { Dispose(); throw; }
+        }
+
+        public void Apply(DnsServerSettings configuration)
+        {
+            CheckForwarding(Endpoint, configuration, Array.Empty<DnsServer>());
+            Volatile.Write(ref settings, configuration);
+        }
+
+        private static bool IsWildcard(IPAddress address)
+        {
+            return address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any);
+        }
+
+        private static IEnumerable<IPAddress> InterfaceAddresses(AddressFamily family)
+        {
+            return System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+                .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses).Select(ip => ip.Address)
+                .Where(address => address.AddressFamily == family).Distinct();
+        }
+
+        private void OnAddressChanged(object sender, EventArgs args)
+        {
+            try { RefreshUdp(InterfaceAddresses(Endpoint.AddressFamily), false); }
+            catch (System.Net.NetworkInformation.NetworkInformationException) { }
+        }
+
+        private void RefreshUdp(IEnumerable<IPAddress> addresses, bool starting)
+        {
+            lock (udp)
+            {
+                if (disposed != 0) return;
+                var wanted = new HashSet<IPAddress>(addresses);
+                foreach (var address in udp.Keys.Where(address => !wanted.Contains(address)).ToArray())
+                {
+                    var socket = udp[address].Socket;
+                    udp.Remove(address);
+                    socket.Dispose();
+                }
+                foreach (var address in wanted.Where(address => !udp.ContainsKey(address)))
+                {
+                    UdpClient socket = null;
+                    try
+                    {
+                        socket = new UdpClient(address.AddressFamily);
+                        if (address.AddressFamily == AddressFamily.InterNetworkV6) socket.Client.DualMode = false;
+                        socket.ExclusiveAddressUse = true;
+                        socket.Client.Bind(new IPEndPoint(address, Endpoint.Port));
+                        udp.Add(address, (socket, ReceiveUdp(socket)));
+                    }
+                    catch (SocketException error) when (!starting || observingInterfaces && error.SocketErrorCode == SocketError.AddressNotAvailable)
+                    {
+                        socket?.Dispose();
+                    }
+                    catch { socket?.Dispose(); throw; }
+                }
+                if (starting && udp.Count == 0) throw new SocketException((int)SocketError.AddressNotAvailable);
+            }
+        }
+
+        private static bool MatchesEndpoint(IPEndPoint listener, IPEndPoint forwarder)
+        {
+            if (listener.Port != forwarder.Port) return false;
+            var bind = listener.Address;
+            var address = forwarder.Address.IsIPv4MappedToIPv6 ? forwarder.Address.MapToIPv4() : forwarder.Address;
+            if (bind.Equals(address)) return true;
+            return bind.AddressFamily == address.AddressFamily && IsWildcard(bind) &&
+                (IPAddress.IsLoopback(address) || InterfaceAddresses(bind.AddressFamily).Contains(address));
+        }
+
+        public static void CheckForwarding(IPEndPoint endpoint, DnsServerSettings configuration, DnsServer[] listeners)
+        {
+            if (configuration.Forwarders.Any(forwarder => MatchesEndpoint(endpoint, forwarder)))
+                throw new ArgumentException("A DNS listener cannot forward to itself.");
+            var pending = new Queue<IPEndPoint>(configuration.Forwarders);
+            var visited = new HashSet<DnsServer>();
+            while (pending.Count != 0)
+            {
+                var forwarder = pending.Dequeue();
+                if (MatchesEndpoint(endpoint, forwarder))
+                    throw new ArgumentException("The DNS listeners would form a forwarding cycle.");
+                foreach (var listener in listeners)
+                    if (MatchesEndpoint(listener.Endpoint, forwarder) && visited.Add(listener))
+                        foreach (var next in Volatile.Read(ref listener.settings).Forwarders)
+                            pending.Enqueue(next);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+            if (observingInterfaces) System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnAddressChanged;
+            quit.Cancel();
+            tcp.Stop();
+            lock (udp)
+            {
+                foreach (var binding in udp.Values) binding.Socket.Dispose();
+                udp.Clear();
+            }
+            quit.Dispose();
+        }
+
+        private async Task ReceiveUdp(UdpClient socket)
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                UdpReceiveResult packet;
+                try { packet = await socket.ReceiveAsync().ConfigureAwait(false); }
+                catch (Exception error) when (stop.IsCancellationRequested && Client.IsQueryError(error)) { return; }
+                catch (SocketException error) when (error.SocketErrorCode == SocketError.ConnectionReset) { continue; }
+                if (udpSlots.Wait(0)) _ = ServeUdp(socket, packet);
+            }
+        }
+
+        private async Task ServeUdp(UdpClient socket, UdpReceiveResult packet)
+        {
+            try
+            {
+                byte[] reply = await Answer(packet.Buffer, false, stop).ConfigureAwait(false);
+                if (reply != null) await socket.SendAsync(reply, reply.Length, packet.RemoteEndPoint).ConfigureAwait(false);
+            }
+            catch (Exception error) when (Client.IsQueryError(error)) { }
+            finally { udpSlots.Release(); }
+        }
+
+        private async Task AcceptTcp()
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                TcpClient peer;
+                try { peer = await tcp.AcceptTcpClientAsync().ConfigureAwait(false); }
+                catch (Exception error) when (stop.IsCancellationRequested && (Client.IsQueryError(error) || error is InvalidOperationException)) { return; }
+                catch (SocketException error) when (ShouldRetryTcpAccept(error.SocketErrorCode))
+                {
+                    if (error.SocketErrorCode != SocketError.ConnectionReset && error.SocketErrorCode != SocketError.ConnectionAborted)
+                        await Task.Delay(100, stop).ConfigureAwait(false);
+                    continue;
+                }
+                if (tcpSlots.Wait(0)) _ = ServeTcp(peer);
+                else peer.Dispose();
+            }
+        }
+
+        private static bool ShouldRetryTcpAccept(SocketError error)
+        {
+            switch (error)
+            {
+                case SocketError.ConnectionReset: case SocketError.ConnectionAborted: case SocketError.Interrupted:
+                case SocketError.WouldBlock: case SocketError.TryAgain: case SocketError.TooManyOpenSockets:
+                case SocketError.NoBufferSpaceAvailable: case SocketError.NetworkDown: case SocketError.NetworkReset:
+                case SocketError.NetworkUnreachable: case SocketError.HostDown: case SocketError.HostUnreachable:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private async Task ServeTcp(TcpClient peer)
+        {
+            try
+            {
+                using (peer)
+                using (stop.Register(peer.Dispose))
+                using (var stream = peer.GetStream())
+                {
+                    var prefix = new byte[2];
+                    while (!stop.IsCancellationRequested)
+                    {
+                        using (var idle = Client.QueryDeadline(stop, 10000))
+                        {
+                            await Client.ReadExactly(stream, prefix, idle.Token).ConfigureAwait(false);
+                            var query = new byte[(prefix[0] << 8) | prefix[1]];
+                            if (query.Length < 12) return;
+                            await Client.ReadExactly(stream, query, idle.Token).ConfigureAwait(false);
+                            byte[] reply = await Answer(query, true, idle.Token).ConfigureAwait(false);
+                            if (reply == null) return;
+                            prefix[0] = (byte)(reply.Length >> 8);
+                            prefix[1] = (byte)reply.Length;
+                            await stream.WriteAsync(prefix, 0, 2, idle.Token).ConfigureAwait(false);
+                            await stream.WriteAsync(reply, 0, reply.Length, idle.Token).ConfigureAwait(false);
+                        }
+                    }
+                }
+            }
+            catch (Exception error) when (Client.IsQueryError(error) || stop.IsCancellationRequested && error is InvalidOperationException) { }
+            finally { tcpSlots.Release(); }
+        }
+
+        private sealed class Request
+        {
+            internal readonly byte[] Bytes;
+            internal readonly ushort Id, Flags;
+            internal ushort Type, Class;
+            internal string Name;
+            internal int QuestionEnd, UdpSize = 512, UdpSizeOffset, Version;
+            internal bool Edns, Dnssec;
+            internal bool Recursive { get { return (Flags & 0x100) != 0; } }
+
+            internal Request(byte[] bytes)
+            {
+                Bytes = bytes;
+                Id = (ushort)((bytes[0] << 8) | bytes[1]);
+                Flags = (ushort)((bytes[2] << 8) | bytes[3]);
+            }
+
+            internal void Read()
+            {
+                var reader = new Client.Reader(Bytes) { Position = 4 };
+                int questions = reader.U16(), answers = reader.U16(), authority = reader.U16(), additional = reader.U16();
+                if (questions != 1 || answers != 0 || authority != 0 || additional > 1)
+                    throw new InvalidDataException("Invalid DNS query counts.");
+                Name = reader.Name();
+                Type = reader.U16();
+                Class = reader.U16();
+                QuestionEnd = reader.Position;
+                if (additional == 1)
+                {
+                    if (reader.Name() != "." || reader.U16() != 41) throw new InvalidDataException("Expected an EDNS OPT record.");
+                    UdpSizeOffset = reader.Position;
+                    int size = Math.Max(512, Math.Min((int)reader.U16(), MaxUdpPayload));
+                    uint ttl = reader.U32();
+                    int length = reader.U16();
+                    if (length != reader.End - reader.Position) throw new InvalidDataException("Invalid OPT record length.");
+                    while (reader.Position < reader.End)
+                    {
+                        reader.U16();
+                        int option = reader.U16();
+                        reader.Require(option);
+                        reader.Position += option;
+                    }
+                    Edns = true;
+                    UdpSize = size;
+                    Version = (int)((ttl >> 16) & 255);
+                    Dnssec = (ttl & 0x8000) != 0;
+                }
+                if (reader.Position != reader.End) throw new InvalidDataException("Trailing bytes in DNS query.");
+            }
+        }
+
+        private async Task<byte[]> Answer(byte[] bytes, bool viaTcp, CancellationToken cancel)
+        {
+            if (bytes.Length < 12 || (bytes[2] & 128) != 0) return null;
+            var config = Volatile.Read(ref settings);
+            bool available = config.Mode != "Authoritative";
+            var query = new Request(bytes);
+            if ((query.Flags & 0x7800) != 0) return Encode(query, new Response { Rcode = 4 }, available, viaTcp);
+            try { query.Read(); }
+            catch (InvalidDataException) { return Encode(query, new Response { Rcode = 1 }, available, viaTcp); }
+            if (query.Version != 0) return Encode(query, new Response { Rcode = 16 }, available, viaTcp);
+            if (query.Class != 1 || query.Type == 0 || query.Type == 41 || query.Type >= 249 && query.Type <= 254)
+                return Encode(query, new Response { Rcode = 4 }, available, viaTcp);
+            var local = config.Zone.Lookup(query.Name, query.Type);
+            using (var deadline = Client.QueryDeadline(cancel, QueryTimeoutMs))
+            {
+                if (local != null)
+                {
+                    if (available && query.Recursive && IsReferral(local))
+                        local = await ResolveDelegation(query.Name, query, config, local, deadline.Token).ConfigureAwait(false) ??
+                            new Response { Rcode = 2 };
+                    await FollowLocalAlias(query, config, local, deadline.Token).ConfigureAwait(false);
+                    return Encode(query, local, available, viaTcp);
+                }
+                if (!available || !query.Recursive) return Encode(query, new Response { Rcode = 5 }, available, viaTcp);
+                if (config.Mode == "Forward")
+                {
+                    byte[] upstream = await Forward(query, config.Forwarders, deadline.Token).ConfigureAwait(false);
+                    if (upstream != null)
+                    {
+                        if (!viaTcp && upstream.Length > query.UdpSize)
+                            return Encode(query, new Response { Rcode = upstream[3] & 15 }, true, false, true);
+                        return upstream;
+                    }
+                }
+                else
+                {
+                    var resolved = await Resolve(query.Name, query.Type, query.Dnssec, config, deadline.Token).ConfigureAwait(false);
+                    if (resolved != null)
+                    {
+                        resolved.Authoritative = false;
+                        resolved.Additional = Array.Empty<Record>();
+                        return Encode(query, resolved, true, viaTcp);
+                    }
+                }
+            }
+            return Encode(query, new Response { Rcode = 2 }, available, viaTcp);
+        }
+
+        private static async Task FollowLocalAlias(Request query, DnsServerSettings config, Response result, CancellationToken stop)
+        {
+            var alias = UnresolvedAlias(result, query.Type);
+            if (alias == null) return;
+            var chain = result.Answer.ToList();
+            var seen = new HashSet<string>(StringComparer.Ordinal) { query.Name };
+            string target = alias.Target;
+            while (seen.Count < 16 && seen.Add(target))
+            {
+                var next = config.Zone.Lookup(target, query.Type);
+                if (next != null && IsReferral(next))
+                {
+                    if (!query.Recursive || config.Mode == "Authoritative")
+                    {
+                        result.Answer = chain.ToArray();
+                        result.Authority = next.Authority;
+                        result.Additional = next.Additional;
+                        return;
+                    }
+                    next = await ResolveDelegation(target, query, config, next, stop).ConfigureAwait(false);
+                    if (next == null) break;
+                }
+                if (next == null)
+                {
+                    if (!query.Recursive || config.Mode == "Authoritative")
+                    {
+                        result.Answer = chain.ToArray();
+                        return;
+                    }
+                    next = await Resolve(target, query.Type, query.Dnssec, config, stop).ConfigureAwait(false);
+                    if (next == null) break;
+                }
+                chain.AddRange(next.Answer);
+                alias = UnresolvedAlias(next, query.Type);
+                if (alias != null)
+                {
+                    target = alias.Target;
+                    continue;
+                }
+                result.Answer = chain.ToArray();
+                result.Rcode = next.Rcode;
+                result.Authority = next.Authority;
+                return;
+            }
+            result.Answer = Array.Empty<Record>();
+            result.Authoritative = false;
+            result.Rcode = 2;
+        }
+
+        private static Record UnresolvedAlias(Response reply, ushort type)
+        {
+            if (type == 5 || type == 255 || reply.Rcode != 0 || reply.Answer.Any(r => r.Code == type) ||
+                reply.Authority.Any(r => r.Code == 6)) return null;
+            return reply.Answer.LastOrDefault(r => r.Code == 5);
+        }
+
+        private static bool IsReferral(Response reply)
+        {
+            return !reply.Authoritative && reply.Answer.Length == 0 && reply.Authority.Any(r => r.Code == 2);
+        }
+
+        private static IEnumerable<IPEndPoint> DelegationAddresses(IEnumerable<Record> records, int port)
+        {
+            return records.Where(r => (r.Code == 1 || r.Code == 28) && r.WireData != null)
+                .Select(r => new IPEndPoint(new IPAddress(r.WireData), port)).Distinct();
+        }
+
+        private static async Task<Response> ResolveDelegation(string name, Request query, DnsServerSettings config, Response referral, CancellationToken stop)
+        {
+            string cut = referral.Authority.First(r => r.Code == 2).Name;
+            var visited = new HashSet<string>();
+            var roots = config.Roots ?? Client.PublicRoots();
+            int port = roots[0].Port;
+            async Task<(Response Reply, bool Local)> LookupAddress(string host, ushort type)
+            {
+                var local = config.Zone.Lookup(host, type);
+                if (local != null && !IsReferral(local)) return (local, true);
+                return (await Resolve(host, type, query.Dnssec, config, stop).ConfigureAwait(false), false);
+            }
+            var walk = new Client.Walker(roots, config.Roots != null, false, query.Dnssec, stop, true,
+                deferAliases: true, lookupAddress: LookupAddress);
+            var response = await walk.Follow(name, query.Type, cut, DelegationAddresses(referral.Additional, port), visited, 0, 0).ConfigureAwait(false);
+            if (response == null)
+            {
+                var hosts = referral.Authority.Where(r => r.Code == 2 && !Client.Walker.Within(r.Target, cut))
+                    .Select(r => r.Target).Distinct(StringComparer.Ordinal);
+                foreach (string host in hosts)
+                {
+                    foreach (ushort type in new ushort[] { 1, 28 })
+                    {
+                        var (addresses, _) = await LookupAddress(host, type).ConfigureAwait(false);
+                        if (addresses == null || addresses.Rcode != 0) continue;
+                        response = await walk.Follow(name, query.Type, cut, DelegationAddresses(addresses.Answer, port), visited, 0, 0).ConfigureAwait(false);
+                        if (response != null) break;
+                    }
+                    if (response != null || stop.IsCancellationRequested) break;
+                }
+            }
+            if (response != null)
+            {
+                response.Authoritative = false;
+                response.Additional = Array.Empty<Record>();
+            }
+            return response;
+        }
+
+        private static async Task<Response> Resolve(string name, ushort type, bool dnssec, DnsServerSettings config, CancellationToken stop)
+        {
+            if (config.Mode == "Recursive")
+            {
+                var resolved = await Client.Trace(name, type, false, dnssec, QueryTimeoutMs, config.Roots, stop, true).ConfigureAwait(false);
+                return resolved.Error == null ? resolved : null;
+            }
+            var result = await FirstReply(config.Forwarders,
+                (upstream, token) => Client.Plain(upstream, name, type, false, true, dnssec, token, true),
+                reply => reply.Rcode == 0 || reply.Rcode == 3, stop).ConfigureAwait(false);
+            if (result == null || result.Rcode != 0 && result.Rcode != 3) return null;
+            result.Authoritative = false;
+            result.Answer = result.Answer.Where(r => r.WireData != null).ToArray();
+            result.Authority = result.Authority.Where(r => r.WireData != null).ToArray();
+            return result;
+        }
+
+        private static async Task<T> TryUpstream<T>(IPEndPoint upstream, Func<IPEndPoint, CancellationToken, Task<T>> send,
+            CancellationToken token) where T : class
+        {
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                return await send(upstream, token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (Client.IsQueryError(error)) { return null; }
+        }
+
+        private static async Task<T> FirstReply<T>(IPEndPoint[] endpoints, Func<IPEndPoint, CancellationToken, Task<T>> send,
+            Func<T, bool> usable, CancellationToken token) where T : class
+        {
+            using (var race = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                var pending = endpoints.Select(upstream => TryUpstream(upstream, send, race.Token)).ToList();
+                T fallback = null;
+                try
+                {
+                    while (pending.Count != 0)
+                    {
+                        var finished = await Task.WhenAny(pending).ConfigureAwait(false);
+                        pending.Remove(finished);
+                        var reply = await finished.ConfigureAwait(false);
+                        if (reply == null) continue;
+                        if (usable(reply)) return reply;
+                        if (fallback == null) fallback = reply;
+                    }
+                    return fallback;
+                }
+                finally { race.Cancel(); }
+            }
+        }
+
+        private static Task<byte[]> Forward(Request query, IPEndPoint[] endpoints, CancellationToken stop)
+        {
+            return FirstReply(endpoints, async (upstream, token) =>
+                {
+                    ushort id = (ushort)RandomNumberGenerator.GetInt32(65536);
+                    byte[] request = (byte[])query.Bytes.Clone();
+                    request[0] = (byte)(id >> 8);
+                    request[1] = (byte)id;
+                    if (query.Edns)
+                    {
+                        request[query.UdpSizeOffset] = (byte)(query.UdpSize >> 8);
+                        request[query.UdpSizeOffset + 1] = (byte)query.UdpSize;
+                    }
+                    var exchange = await Client.Exchange(upstream, request, query.Name, query.Type, id, token).ConfigureAwait(false);
+                    byte[] reply = exchange.Bytes;
+                    Client.CheckQuestion(reply, query.Name, query.Type, id, out ushort flags);
+                    if ((flags & 0x200) != 0) return null;
+                    reply[0] = (byte)(query.Id >> 8);
+                    reply[1] = (byte)query.Id;
+                    reply[2] = (byte)((reply[2] & 0xfa) | ((query.Flags >> 8) & 1));
+                    reply[3] = (byte)((reply[3] & 0x0f) | 0x80 | (query.Flags & 0x10));
+                    return reply;
+                },
+                reply =>
+                {
+                    int code = reply[3] & 15;
+                    return code == 0 || code == 3;
+                }, stop);
+        }
+
+        private static byte[] Encode(Request query, Response reply, bool available, bool viaTcp, bool truncated = false)
+        {
+            int limit = viaTcp ? 65535 : query.UdpSize;
+            using (var stream = new MemoryStream())
+            {
+                int flags = 0x8000 | (query.Flags & 0x7910) | (available ? 0x80 : 0) |
+                    (reply.Authoritative ? 0x400 : 0) | (truncated ? 0x200 : 0) | (reply.Rcode & 15);
+                Client.Write16(stream, query.Id);
+                Client.Write16(stream, flags);
+                Client.Write16(stream, query.QuestionEnd == 0 ? 0 : 1);
+                Client.Write16(stream, truncated ? 0 : reply.Answer.Length);
+                Client.Write16(stream, truncated ? 0 : reply.Authority.Length);
+                Client.Write16(stream, (truncated ? 0 : reply.Additional.Length) + (query.Edns ? 1 : 0));
+                if (query.QuestionEnd > 0) stream.Write(query.Bytes, 12, query.QuestionEnd - 12);
+                if (!truncated)
+                {
+                    var offsets = new Dictionary<string, int>(StringComparer.Ordinal);
+                    int suffix = 0;
+                    for (int offset = 12; offset < query.QuestionEnd - 4; offset += query.Bytes[offset] + 1)
+                    {
+                        if (query.Bytes[offset] == 0 || query.Bytes[offset] > 63) break;
+                        offsets.Add(query.Name.Substring(suffix), offset);
+                        suffix = query.Name.IndexOf('.', suffix) + 1;
+                    }
+                    foreach (var record in reply.Answer.Concat(reply.Authority).Concat(reply.Additional))
+                    {
+                        Client.WriteName(stream, record.Name, offsets);
+                        Client.Write16(stream, record.Code);
+                        Client.Write16(stream, 1);
+                        Client.Write32(stream, (uint)record.Ttl);
+                        Client.Write16(stream, record.WireData.Length);
+                        stream.Write(record.WireData, 0, record.WireData.Length);
+                        if (stream.Length + (query.Edns ? 11 : 0) > limit)
+                            return Encode(query, reply, available, viaTcp, true);
+                    }
+                }
+                if (query.Edns)
+                {
+                    stream.WriteByte(0);
+                    Client.Write16(stream, 41);
+                    Client.Write16(stream, MaxUdpPayload);
+                    Client.Write32(stream, (uint)((reply.Rcode >> 4) << 24) | (query.Dnssec ? 0x8000u : 0));
+                    Client.Write16(stream, 0);
+                }
+                return stream.ToArray();
             }
         }
     }
@@ -17233,10 +18319,10 @@ function Get-DnsSources {
         $uri = $null
         $endpoint = $null
         $address = $null
-        if ([Net.IPAddress]::TryParse($value, [ref]$address)) {
-            $endpoint = [Net.IPEndPoint]::new($address, 53)
-        } elseif ([Net.IPEndPoint]::TryParse($value, [ref]$endpoint) -and $endpoint.Port -gt 0) {
+        if ([Net.IPEndPoint]::TryParse($value, [ref]$endpoint) -and $endpoint.Port -gt 0) {
             $value = $endpoint.ToString()
+        } elseif ($value -notmatch '\]:' -and [Net.IPAddress]::TryParse($value, [ref]$address)) {
+            $endpoint = [Net.IPEndPoint]::new($address, 53)
         } elseif ([uri]::TryCreate($value, [UriKind]::Absolute, [ref]$uri) -and $uri.Scheme -eq 'https' -and
             $uri.Host -and !$uri.UserInfo -and !$uri.Fragment) {
             $value = $uri.AbsoluteUri
@@ -17823,6 +18909,95 @@ function Invoke-DnsQuery {
 }
 
 #endregion DNS client
+
+#region DNS server
+
+function New-DnsServerSettings {
+    param ([string]$Mode, [string[]]$ZoneText = @(), [string[]]$Forwarder)
+
+    if ($Mode -ne 'Forward' -and $Forwarder) { throw 'Forwarders require Forward mode.' }
+    $endpoints = [Collections.Generic.List[Net.IPEndPoint]]::new()
+    if ($Mode -eq 'Forward') {
+        if (!$Forwarder) { $Forwarder = @('local') }
+        foreach ($source in @(Get-DnsSources -Server $Forwarder)) {
+            if ($source.Uri) { throw 'DNS server forwarders use IP addresses and optional ports.' }
+            if ($source.Endpoint) { $endpoints.Add($source.Endpoint) }
+        }
+    }
+    $client = Initialize-DnsClient
+    $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
+    try { $settingsType::new($Mode, $ZoneText, $endpoints.ToArray(), $null) }
+    catch [Management.Automation.MethodInvocationException] {
+        $detail = $_.Exception.InnerException
+        if ($detail -is [ArgumentException] -or $detail -is [FormatException]) { throw $detail.Message }
+        throw
+    }
+}
+
+function Start-DnsServerListener {
+    param ([Net.IPAddress]$ListenAddress, [int]$Port, $Settings)
+
+    $serverType = "$($Settings.GetType().Namespace).DnsServer" -as [type]
+    try { $serverType::new($ListenAddress, $Port, $Settings) }
+    catch {
+        if ($_.Exception.InnerException -is [ArgumentException]) { throw $_.Exception.InnerException.Message }
+        $errorDetails = $_.Exception.GetBaseException()
+        if ($errorDetails -isnot [Net.Sockets.SocketException]) { throw }
+        $endpoint = [Net.IPEndPoint]::new($ListenAddress, $Port)
+        throw "Could not bind DNS over UDP and TCP at $endpoint. $($errorDetails.Message)"
+    }
+}
+
+function Invoke-DnsServer {
+    <#
+    .SYNOPSIS
+    Listen for DNS queries over UDP and TCP until stopped.
+    .DESCRIPTION
+    Serve DNS zones or individual overrides, and optionally forward unmatched queries or resolve them from the roots.
+    Press Ctrl+C to stop the listener.
+    .PARAMETER ListenAddress
+    IPv4 or IPv6 address of the local interface. Defaults to 127.0.0.1.
+    .PARAMETER Port
+    UDP and TCP port. Defaults to 53.
+    .PARAMETER Mode
+    Forward uses DNS forwarders, Recursive starts at the public root servers, and Authoritative serves local records only.
+    .PARAMETER Forwarder
+    DNS IP addresses with optional ports, or local to use the system DNS servers. Defaults to local in Forward mode.
+    .PARAMETER ZoneFile
+    One or more UTF-8 DNS master files. An SOA establishes an authoritative zone. Records outside those zones act as overrides.
+    .EXAMPLE
+    Invoke-DnsServer -Mode Recursive -Port 5353
+    .EXAMPLE
+    Invoke-DnsServer -ListenAddress 192.0.2.10 -Mode Forward -Forwarder 192.0.2.53 -ZoneFile ./lab.zone
+    #>
+    [CmdletBinding()]
+    param (
+        [Net.IPAddress]$ListenAddress = [Net.IPAddress]::Loopback,
+        [ValidateRange(1, 65535)][int]$Port = 53,
+        [ValidateSet('Forward','Recursive','Authoritative')][string]$Mode = 'Forward',
+        [string[]]$Forwarder,
+        [string[]]$ZoneFile
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $zoneText = @(foreach ($path in $ZoneFile) {
+        $file = Get-Item -LiteralPath $path -ErrorAction Stop
+        if ($file -isnot [IO.FileInfo] -or $file.Length -gt 262144) { throw "Expected a zone file of up to 256 KiB: $path" }
+        [IO.File]::ReadAllText($file.FullName, [Text.UTF8Encoding]::new($false, $true))
+    })
+    $Mode = [cultureinfo]::InvariantCulture.TextInfo.ToTitleCase($Mode.ToLowerInvariant())
+    $settings = New-DnsServerSettings -Mode $Mode -ZoneText $zoneText -Forwarder $Forwarder
+    $server = Start-DnsServerListener -ListenAddress $ListenAddress -Port $Port -Settings $settings
+    try {
+        Write-Host "DNS is listening on $($server.Endpoint) over UDP and TCP ($Mode). Press Ctrl+C to stop."
+        while (!$server.Error) { Start-Sleep -Milliseconds 250 }
+        throw $server.Error
+    } finally {
+        $server.Dispose()
+    }
+}
+
+#endregion DNS server
 
 #region DHCP client
 
@@ -20810,7 +21985,9 @@ function Start-NetworkToolsWebUI {
     $hostCollectedAt = [datetime]::MinValue
     $clients = [Collections.Generic.List[object]]::new()
     $runs = @{}
-    $tabLists = @{ monitor = [Collections.Generic.List[string]]::new(); dns = [Collections.Generic.List[string]]::new() }
+    $tabLists = @{ monitor = [Collections.Generic.List[string]]::new(); dns = [Collections.Generic.List[string]]::new()
+        dnsserver = [Collections.Generic.List[string]]::new() }
+    $slotPrefixes = @{ monitor = 'm'; dns = 'd'; dnsserver = 's' }
     foreach ($key in $tabLists.Keys) { $tabLists[$key].Add($key) }
     $version = 0L
     $folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
@@ -20933,6 +22110,13 @@ function Start-NetworkToolsWebUI {
             }
             foreach ($run in @($runs.Values)) {
                 $before = $version
+                if ($run.DnsListener -and $run.DnsListener.Error) {
+                    $run.View.status = 'Failed'
+                    $run.View.message = $run.DnsListener.Error
+                    $run.DnsListener.Dispose()
+                    $run.DnsListener = $null
+                    $run.Version = ++$version
+                }
                 if ($run.Owner) {
                     $now = [datetime]::UtcNow
                     if ($clients.Where({ $_.Owner -ceq $run.Owner }, 'First').Count) { $run.OwnerUntil = $now.AddSeconds(20) }
@@ -21013,7 +22197,8 @@ function Start-NetworkToolsWebUI {
                             if (!$r.Closing -and (!$r.Owner -or $r.Owner -ceq $client.Owner) -and $r.Version -gt $client.Version) { $r.View }
                         })
                         $json = ConvertTo-Json -InputObject @{
-                            reset = ($client.Version -lt 0); monitors = $tabLists.monitor.ToArray(); dnsTabs = $tabLists.dns.ToArray(); runs = $views
+                            reset = ($client.Version -lt 0); monitors = $tabLists.monitor.ToArray(); dnsTabs = $tabLists.dns.ToArray()
+                            dnsServers = $tabLists.dnsserver.ToArray(); runs = $views
                             tftp = @(foreach ($transfer in $tftpTransfers.Values) { $transfer.View })
                         } -Depth 10 -Compress
                         $packet = "data: $json`n`n"
@@ -21103,6 +22288,14 @@ function Start-NetworkToolsWebUI {
                         $catalog.fields.InterfaceName.options = @($adapters | ForEach-Object Name)
                         $automatic = Select-DhcpAutomaticAdapter $adapters
                         $catalog.dhcpAccess.automaticAdapter = $automatic.Name
+                        $catalog.fields.ListenAddress.suggestions = @(
+                            foreach ($adapter in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+                                if ($adapter.OperationalStatus -ne 'Up') { continue }
+                                foreach ($ip in $adapter.GetIPProperties().UnicastAddresses) {
+                                    @{ value = $ip.Address.ToString(); label = $adapter.Name }
+                                }
+                            }
+                        )
                         $response.ContentType = 'application/json; charset=utf-8'
                         $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $catalog -Depth 10 -Compress))
                         $response.OutputStream.Write($bytes,0,$bytes.Length)
@@ -21250,7 +22443,7 @@ function Start-NetworkToolsWebUI {
                     if ($elevation) { $response.StatusCode = 409; continue }
                     $elevation = @{ Process = Start-DhcpElevation -Manifest $manifest -OutputPath $folder; Response = $response }
                     $isStream = $true
-                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/([mdh]-[a-f0-9]{32}))?/(start|stop|add|close|leave|elevate)$') {
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/([mdhs]-[a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply)$') {
                     $id = $Matches[1]
                     $slot = if ($Matches[2]) { $Matches[2] } else { $id }
                     $action = $Matches[3]
@@ -21262,6 +22455,7 @@ function Start-NetworkToolsWebUI {
                     }
                     $tool = $catalog.tools.Where({ $_.id -ceq $id }) | Select-Object -First 1
                     if (!$tool -or $id -eq 'tftpclient') { $response.StatusCode = 404; continue }
+                    if ($action -eq 'apply' -and $id -ne 'dnsserver') { $response.StatusCode = 404; continue }
                     if ($request.Headers['X-Network-Tools'] -cne '1' -or $request.ContentType -notmatch '^application/json(;|$)') {
                         $response.StatusCode = 403; continue
                     }
@@ -21300,7 +22494,7 @@ function Start-NetworkToolsWebUI {
                     if ($action -eq 'add') {
                         if ($slot -ne $id) { $response.StatusCode = 404; continue }
                         if ($tabs.Count -ge 9) { throw 'Nine tabs are already open for this tool.' }
-                        $newSlot = $id.Substring(0,1) + '-' + [guid]::NewGuid().ToString('N')
+                        $newSlot = $slotPrefixes[$id] + '-' + [guid]::NewGuid().ToString('N')
                         $tabs.Add($newSlot)
                         $version++
                         $response.ContentType = 'application/json'
@@ -21310,6 +22504,7 @@ function Start-NetworkToolsWebUI {
                     }
                     $run = $runs[$slot]
                     if ($action -eq 'close') {
+                        if ($run.DnsListener) { $run.DnsListener.Dispose() }
                         if ($run.Job) {
                             $run.Closing = $true
                             if ($run.StopSource) { $run.StopSource.Cancel() }
@@ -21317,13 +22512,19 @@ function Start-NetworkToolsWebUI {
                         } else { $runs.Remove($slot) }
                         if ($null -ne $tabs) {
                             [void]$tabs.Remove($slot)
-                            if (!$tabs.Count) { $tabs.Add($id.Substring(0,1) + '-' + [guid]::NewGuid().ToString('N')) }
+                            if (!$tabs.Count) { $tabs.Add($slotPrefixes[$id] + '-' + [guid]::NewGuid().ToString('N')) }
                         }
                         $version++
                         $response.StatusCode = 204
                         continue
                     }
                     if ($action -eq 'stop') {
+                        if ($run.DnsListener) {
+                            $run.DnsListener.Dispose()
+                            $run.DnsListener = $null
+                            $run.View.status = 'Stopped'
+                            $run.Version = ++$version
+                        }
                         if ($run.Job -and $run.View.status -ne 'Stopping' -and $run.Job.State -in 'Running','NotStarted') {
                             $run.View.status = 'Stopping'
                             if ($run.StopSource) { $run.StopSource.Cancel() }
@@ -21332,8 +22533,12 @@ function Start-NetworkToolsWebUI {
                             $run.Version = $version
                         }
                     } else {
-                        if ($run.Job) { $response.StatusCode = 409; continue }
-                        if ($request.ContentLength64 -lt 2 -or $request.ContentLength64 -gt 16384) { $response.StatusCode = 400; continue }
+                        if ($run.Job -or ($id -eq 'dnsserver' -and [bool]$run.DnsListener -ne ($action -eq 'apply'))) {
+                            $response.StatusCode = 409
+                            continue
+                        }
+                        $bodyLimit = if ($id -eq 'dnsserver') { 1600000 } else { 16384 }
+                        if ($request.ContentLength64 -lt 2 -or $request.ContentLength64 -gt $bodyLimit) { $response.StatusCode = 400; continue }
                         $reader = [IO.StreamReader]::new($request.InputStream,[Text.Encoding]::UTF8)
                         try {
                             $read = $reader.ReadToEndAsync()
@@ -21341,6 +22546,20 @@ function Start-NetworkToolsWebUI {
                             $argsMap = ConvertFrom-Json -InputObject $read.Result -AsHashtable -Depth 4
                         } finally { $reader.Dispose() }
                         if ($argsMap -isnot [Collections.IDictionary]) { throw 'Expected a JSON object.' }
+                        if ($action -eq 'apply') {
+                            $baseRevision = $argsMap.BaseRevision
+                            if ($baseRevision -isnot [string] -or $baseRevision -cnotmatch '^[a-f0-9]{32}:[0-9]+$') {
+                                throw 'Apply requires the DNS configuration revision.'
+                            }
+                            if ($baseRevision -cne "$($run.View.id):$($run.View.revision)") {
+                                $response.StatusCode = 409
+                                $response.ContentType = 'text/plain; charset=utf-8'
+                                $bytes = [Text.Encoding]::UTF8.GetBytes('The active configuration changed. Download your draft and reload the page before applying it.')
+                                $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                                continue
+                            }
+                            [void]$argsMap.Remove('BaseRevision')
+                        }
                         foreach ($key in $argsMap.Keys) {
                             if ($key -cnotin $tool.fields) { throw "Unknown field: $key" }
                             $field = if ($tool.overrides -and $tool.overrides[$key]) { $tool.overrides[$key] } else { $catalog.fields[$key] }
@@ -21366,6 +22585,48 @@ function Start-NetworkToolsWebUI {
                                 continue
                             }
                             if ($elevateTftp -and !$requiresElevation) { $response.StatusCode = 400; continue }
+                        }
+                        if ($id -eq 'dnsserver') {
+                            $mode = $argsMap.Mode ?? 'Forward'
+                            $zone = [string]$argsMap.ZoneText
+                            $config = New-DnsServerSettings -Mode $mode -ZoneText @($zone) -Forwarder $argsMap.Forwarder
+                            $settings = @{ Mode = $mode; ZoneText = $zone; Forwarder = @($argsMap.Forwarder ?? @()) }
+                            $serverType = "$($config.GetType().Namespace).DnsServer" -as [type]
+                            $otherListeners = @($runs.Values.Where({ $_.DnsListener -and $_.DnsListener -ne $run.DnsListener }).ForEach({ $_.DnsListener }))
+                            if ($action -eq 'apply') {
+                                if ($argsMap.Contains('ListenAddress') -or $argsMap.Contains('Port')) {
+                                    throw 'Stop the DNS server before changing the listen address or port.'
+                                }
+                                $serverType::CheckForwarding($run.DnsListener.Endpoint, $config, $otherListeners)
+                                $run.DnsListener.Apply($config)
+                                $settings.ListenAddress = $run.View.settings.ListenAddress
+                                $settings.Port = $run.View.settings.Port
+                                $run.View.settings = $settings
+                            } else {
+                                $ip = $null
+                                $listenAddress = $argsMap.ListenAddress ?? '127.0.0.1'
+                                if ($listenAddress -match '\]:' -or ![Net.IPAddress]::TryParse($listenAddress, [ref]$ip)) {
+                                    throw 'Enter a local IPv4 or IPv6 listen address.'
+                                }
+                                $portValue = $argsMap.Port ?? 53
+                                if ($portValue -lt 1 -or $portValue -gt 65535 -or $portValue -ne [math]::Truncate($portValue)) {
+                                    throw 'Enter a whole-number port from 1 to 65535.'
+                                }
+                                $serverType::CheckForwarding([Net.IPEndPoint]::new($ip, [int]$portValue), $config, $otherListeners)
+                                $dnsListener = Start-DnsServerListener -ListenAddress $ip -Port $portValue -Settings $config
+                                $settings.ListenAddress = $ip.ToString()
+                                $settings.Port = $dnsListener.Endpoint.Port
+                                $run = @{ DnsListener = $dnsListener; View = @{
+                                    id = [guid]::NewGuid().ToString('N'); slot = $slot; tool = $id; settings = $settings
+                                    endpoint = $dnsListener.Endpoint.ToString(); status = 'Running'; rows = @(); started = [datetime]::UtcNow.ToString('o')
+                                } }
+                                $runs[$slot] = $run
+                            }
+                            $run.Version = ++$version
+                            $run.View.revision = $version
+                            $response.Headers['X-Network-Tools-Revision'] = "$($run.View.id):$($run.View.revision)"
+                            $response.StatusCode = 202
+                            continue
                         }
                         $runId = [guid]::NewGuid().ToString('N')
                         $dir = $null
@@ -21451,7 +22712,11 @@ function Start-NetworkToolsWebUI {
             } catch {
                 try {
                     $response.StatusCode = 400
-                    $body = [Text.Encoding]::UTF8.GetBytes($_.Exception.Message)
+                    $response.ContentType = 'text/plain; charset=utf-8'
+                    $message = $_.Exception.Message
+                    if ($id -eq 'dnsserver' -and $_.Exception -is [Management.Automation.MethodInvocationException] -and
+                        $_.Exception.InnerException -is [ArgumentException]) { $message = $_.Exception.InnerException.Message }
+                    $body = [Text.Encoding]::UTF8.GetBytes($message)
                     $response.OutputStream.Write($body,0,$body.Length)
                 } catch {}
             } finally {
@@ -21476,6 +22741,7 @@ function Start-NetworkToolsWebUI {
         if ($elevation) { $elevation.Response.Abort(); $elevation.Process.Dispose() }
         foreach ($r in $runs.Values) { if (($r.Owner -or $r.View.tool -eq 'tftpserver') -and $r.StopSource) { $r.StopSource.Cancel() } }
         foreach ($r in $runs.Values) {
+            if ($r.DnsListener) { $r.DnsListener.Dispose() }
             if ($r.Job) {
                 if ($r.Owner -or $r.View.tool -eq 'tftpserver') { [void]$r.Job.Finished.WaitOne(1000) }
                 Remove-Job $r.Job -Force -ErrorAction SilentlyContinue
@@ -21486,5 +22752,5 @@ function Start-NetworkToolsWebUI {
     }
 }
 
-Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Update-DnsTxtProviderList, Invoke-DhcpClient, Start-TftpServer, Invoke-TftpClient -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
+Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Invoke-DnsServer, Update-DnsTxtProviderList, Invoke-DhcpClient, Start-TftpServer, Invoke-TftpClient -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
 Export-ModuleMember -Function Get-NetworkHostInfo

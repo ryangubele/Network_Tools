@@ -92,6 +92,7 @@ namespace NetworkTools.Tests
                 while (true)
                 {
                     var request = await udp.ReceiveAsync().ConfigureAwait(false);
+                    if (variant == 5 || variant == 6) await Task.Delay(900).ConfigureAwait(false);
                     byte[] reply = Respond(request.Buffer, "UDP");
                     if (reply == null) continue;
                     if (request.Buffer.Length > 21 && Encoding.ASCII.GetString(request.Buffer, 13, 8) == "mismatch")
@@ -213,6 +214,9 @@ namespace NetworkTools.Tests
             int ttl = type == shortType ? 1 : variant == 1 ? 120 : 60;
             if (name == "zero.example.test.") ttl = 0;
             if (name == "silent.example.test.") return null;
+            if (variant == 5 && transport == "TCP") return null;
+            if (name == "tcp-only.example.test." && transport == "UDP") return null;
+            if (name == "parallel.example.test." && variant == 4) return null;
             if (role == 1)
             {
                 string zone = name.EndsWith(".net.", StringComparison.Ordinal) ? "net." : "test.";
@@ -236,9 +240,17 @@ namespace NetworkTools.Tests
                 bool invalid = name.Contains("invalid.example.test.");
                 flags |= role == 3 ? 0x400 : 0x80 | (dnssec ? 0x20 : 0);
                 if (variant == 3) flags |= 2;
-                else if (name == "missing.example.test.") flags |= 3;
+                else if (variant == 6 && transport == "TCP") flags |= 2;
+                else if (name == "missing.example.test." || variant == 2 && name == "ns.test.") flags |= 3;
                 else if (name == "truncated.example.test." && transport == "UDP") flags |= 0x200;
                 else if (name == "alias.example.test." && type != 5) answer.Add(Rr(5, 17, Name("example.test.")));
+                else if (role == 3 && name == "local-edge.example.test.") answer.Add(Rr(5, 17, Name("local-service.test.")));
+                else if (role == 3 && name == "forward-edge.example.test.") answer.Add(Rr(5, 17, Name("forward.lab.")));
+                else if (variant == 7 && name == "host.grand.example.test.")
+                {
+                    flags &= ~0x400;
+                    authority.Add(Rr(2, ttl, Name("service.test."), "grand.example.test."));
+                }
                 else if (name != "empty.example.test.")
                 {
                     switch (type)
@@ -377,7 +389,14 @@ namespace NetworkTools.Tests
                         case 65280: answer.Add(Rr(65280, ttl, new byte[] { 1, 2, 3 })); break;
                     }
                 }
-                if (answer.Count == 0 && (flags & 0x200) == 0) authority.Add(Rr(6, 40, Soa(), "example.test."));
+                if (answer.Count == 0 && authority.Count == 0 && (flags & 0x200) == 0) authority.Add(Rr(6, 40, Soa(), "example.test."));
+                if (role == 3 && dnssec && name == "missing.example.test.")
+                {
+                    authority.Add(Rr(47, ttl, Cat(Name("next.example.test."), new byte[] { 0, 2, 0x60, 0 }), "before.example.test."));
+                    authority.Add(Rr(50, ttl, new byte[] { 1, 0, 0, 0, 0, 1, 0xaf, 0, 1, 0x40 }, "hash.example.test."));
+                    authority.Add(Rr(46, ttl, Signature(), "before.example.test."));
+                    authority.Add(Rr(46, ttl, Signature(), "hash.example.test."));
+                }
             }
             return Cat(Word(U16(query, 0)), Word(flags), Word(1), Word(answer.Count), Word(authority.Count), Word(additional.Count),
                 query.Skip(12).Take(end - 12).ToArray(), Cat(answer.ToArray()), Cat(authority.ToArray()), Cat(additional.ToArray()));

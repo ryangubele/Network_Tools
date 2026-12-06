@@ -20,6 +20,7 @@ The module provides network tools, local host information, and a browser UI.
 | `Send-Stimulus` | `Send-InterfaceStimulus` | Utilities | Sends UDP broadcast traffic from a chosen local interface and source port. | [UDP stimulus](tools/send-stimulus.md) |
 | `Start-TftpServer` | | Servers | Shares a file or folder over TFTP, with optional uploads to folders. | [TFTP](tools/tftp.md) |
 | `Invoke-TftpClient` | | Discover | Downloads and uploads files by remote path, with a one-shot command or an interactive prompt. | [TFTP](tools/tftp.md) |
+| `Invoke-DnsServer` | | Servers | Listens on UDP and TCP, serves local zones and overrides, and can forward or resolve queries recursively. | [DNS server](tools/invoke-dnsserver.md) |
 | `Get-NetworkHostInfo` | | | Reports local interfaces, addresses, routes, and system information. | [Host information](tools/get-networkhostinfo.md) |
 | `Start-NetworkToolsWebUI` | | | Opens the network tools in a browser. | [Web UI](web-ui.md) |
 | `Update-DnsTxtProviderList` | | | Refreshes the domain verification vendor list that `Invoke-DnsQuery` uses to label TXT records. | [Vendor list](tools/invoke-dnsquery.md#domain-verification-vendor-list) |
@@ -42,7 +43,7 @@ The groups match the sections of the web UI's tool menu.
 
 ## How it fits together
 
-- Every tool is an ordinary PowerShell function that writes objects to the pipeline, so results can be filtered, sorted, and exported with standard cmdlets.
+- Diagnostic tools that return objects can be filtered, sorted, and exported with standard PowerShell cmdlets. The DNS server runs in the foreground until stopped.
 - The SNMP tools (`Get-SnmpInterface`, `Invoke-BandwidthMonitor`) use a built-in SNMP v1/v2c/v3 client; no external SNMP library is required.
 - `Invoke-BandwidthTest` runs on both endpoints and talks to its peers over TCP and UDP (port 5301 by default).
 - `Start-NetworkToolsWebUI` serves the `web/` folder on IPv4 loopback and runs the same commands in the PowerShell process, streaming results to the browser.

@@ -14,6 +14,8 @@ Use Invoke-BandwidthMonitor (Invoke-BwMon) for live SNMP interface monitoring wi
 Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams results and can resolve DNS names and MAC vendors. Test TCP connectivity with Test-TcpPort, identify MAC vendors with Resolve-MacVendor, convert CIDR prefixes with Convert-FromCidr, and send UDP broadcast traffic with Send-Stimulus.
 
 Compare DNS and DNS-over-HTTPS answers with Invoke-DnsQuery, trace delegations from the roots, and check mail policy records. Domain-verification TXT records are labeled from a schema-versioned vendor list that refreshes itself (opt out with NETWORK_TOOLS_NO_AUTO_UPDATE=1; refresh on demand with Update-DnsTxtProviderList). Start-NetworkToolsWebUI runs independent DNS watches alongside the other tools.
+
+Run a temporary DNS server with Invoke-DnsServer. Serve authoritative zones or individual overrides, forward queries to existing resolvers, or resolve them from the public roots. The web UI can run and edit multiple DNS listeners.
 '@
     PowerShellVersion = '7.0'
 
@@ -29,6 +31,7 @@ Compare DNS and DNS-over-HTTPS answers with Invoke-DnsQuery, trace delegations f
         'Invoke-BandwidthTest',
         'Start-NetworkToolsWebUI',
         'Invoke-DnsQuery',
+        'Invoke-DnsServer',
         'Update-DnsTxtProviderList',
         'Invoke-DhcpClient',
         'Start-TftpServer',

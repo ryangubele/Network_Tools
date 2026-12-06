@@ -58,8 +58,9 @@ let catalog, tool, online = false, runs = {}, pending = false;
 let elevating = false;
 const randomId = () => crypto.randomUUID().replaceAll('-','');
 const dhcpOwner = randomId();
-const tabs = {monitor:[], dns:[], dhcp:['h-' + randomId()]};
-const selected = {monitor:sessionStorage.getItem('network-tools.monitor'), dns:sessionStorage.getItem('network-tools.dns'), dhcp:tabs.dhcp[0]};
+const tabs = {monitor:[], dns:[], dnsserver:[], dhcp:['h-' + randomId()]};
+const selected = {monitor:sessionStorage.getItem('network-tools.monitor'), dns:sessionStorage.getItem('network-tools.dns'),
+    dnsserver:sessionStorage.getItem('network-tools.dnsserver'), dhcp:tabs.dhcp[0]};
 const activeSlot = () => Object.hasOwn(tabs,tool.id) ? selected[tool.id] : tool.id;
 const forms = new Map();
 const rowFilters = new Map();
@@ -234,7 +235,7 @@ function buildForm(t,slot) {
     for (const [index,key] of t.fields.entries()) {
         const f = fieldDef(t,key);
         const label = el('label',undefined,f.type === 'switch' ? 'check' : 'field');
-        const input = el(f.type === 'select' ? 'select' : 'input');
+        const input = el(['select','textarea'].includes(f.type) ? f.type : 'input');
         input.name = key;
         if (f.type === 'select') {
             if (f.defaultValue === undefined) {
@@ -243,9 +244,10 @@ function buildForm(t,slot) {
             for (const v of f.options) input.append(new Option(snmp && key === 'Version' ? 'v' + v : v,v));
             input.value = f.defaultValue ?? '';
         } else {
-            input.type = {switch:'checkbox',number:'number',password:'password',file:'file'}[f.type] || 'text';
+            if (f.type !== 'textarea') input.type = {switch:'checkbox',number:'number',password:'password',file:'file'}[f.type] || 'text';
             if (f.type === 'password') input.autocomplete = 'off';
             for (const attr of ['min','max','step','placeholder']) if (f[attr] !== undefined) input[attr] = f[attr];
+            if (f.defaultValue !== undefined) input.value = f.defaultValue;
         }
         input.required = t.required.includes(key);
         const caption = el('span',f.label);
@@ -273,6 +275,13 @@ function buildForm(t,slot) {
             field.append(label,browse);
             section.append(field);
         } else section.append(label);
+        if (f.suggestions?.length) {
+            const list = el('datalist');
+            list.id = `${slot || t.id}-${key}-choices`;
+            for (const item of f.suggestions) list.append(new Option(item.label,item.value));
+            input.setAttribute('list',list.id);
+            label.append(list);
+        }
         if (f.disabledReason) {
             const hint = el('p',f.disabledReason,'field-note field-hint');
             hint.id = `${slot || t.id}-${key}-hint`;
@@ -375,11 +384,75 @@ function buildForm(t,slot) {
         form.addEventListener('change',update);
         update();
     }
+    if (t.id === 'dnsserver') {
+        const {ListenAddress,Port,Mode,Forwarder,ZoneText} = form.elements;
+        const listenerFields = el('div',undefined,'dns-listener-fields');
+        listenerFields.append(...[ListenAddress,Port,Mode,Forwarder].map(input => input.closest('label')));
+        form.prepend(listenerFields);
+        const update = () => {
+            Forwarder.disabled = Mode.value !== 'Forward';
+            Forwarder.closest('label').hidden = Forwarder.disabled;
+            setHint({Forward:'Queries without a local answer go to the forwarders. Leave them blank to use system DNS.',
+                Recursive:'Queries without a local answer are resolved from the public roots.',
+                Authoritative:'Only local records are served.'}[Mode.value]);
+        };
+        const zoneField = ZoneText.closest('label');
+        const zoneEditor = el('div',undefined,'zone-editor');
+        const zoneBar = el('div',undefined,'zone-bar');
+        const zoneLabel = el('label',fieldDef(t,'ZoneText').label);
+        ZoneText.id = (slot || 'dnsserver-loading') + '-zone';
+        zoneLabel.htmlFor = ZoneText.id;
+        ZoneText.rows = 15;
+        ZoneText.wrap = 'off';
+        ZoneText.spellcheck = false;
+        const zoneHint = el('p','Use $ORIGIN for relative names. An SOA marks an authoritative zone.','field-note');
+        zoneHint.id = ZoneText.id + '-hint';
+        ZoneText.setAttribute('aria-describedby',zoneHint.id);
+        const zoneActions = el('div',undefined,'zone-actions');
+        const file = el('input');
+        file.type = 'file';
+        file.hidden = true;
+        const open = el('button','Import zone');
+        open.type = 'button';
+        open.onclick = () => file.click();
+        file.onchange = async () => {
+            const source = file.files[0];
+            file.value = '';
+            if (!source) return;
+            try {
+                if (source.size > 262144) throw Error('Zone files are limited to 256 KiB.');
+                ZoneText.value = new TextDecoder('utf-8',{fatal:true}).decode(await source.arrayBuffer());
+                ZoneText.dispatchEvent(new Event('input',{bubbles:true}));
+                if (activeSlot() === slot) byId('problem').textContent = '';
+            } catch (error) {
+                if (activeSlot() === slot) byId('problem').textContent = error.message;
+            }
+        };
+        const save = el('button','Download zone');
+        save.type = 'button';
+        save.onclick = () => {
+            const url = URL.createObjectURL(new Blob([ZoneText.value],{type:'text/plain;charset=utf-8'}));
+            link('Download zone',url,'dns-server.zone').click();
+            setTimeout(() => URL.revokeObjectURL(url),1000);
+        };
+        zoneActions.append(open,save,file);
+        zoneBar.append(zoneLabel,zoneActions);
+        zoneEditor.append(zoneBar,ZoneText,zoneHint);
+        zoneField.replaceWith(zoneEditor);
+        form.addEventListener('input',() => {
+            form.dataset.edits = Number(form.dataset.edits || 0) + 1;
+            form.dataset.dirty = 'true';
+            update();
+        });
+        form.addEventListener('change',update);
+        update();
+    }
     const buttons = el('div',undefined,'actions');
     const start = el('button',t.action,'primary');
     start.type = 'submit';
     const stop = el('button',({dns:'Stop refresh',dhcp:'Stop and release'})[t.id] || 'Stop');
     stop.type = 'button';
+    stop.name = 'stop';
     stop.onclick = () => send(t,slot,'stop',{});
     buttons.append(start,stop);
     if (t.id === 'tftpserver') {
@@ -395,7 +468,7 @@ function buildForm(t,slot) {
         form.elements.Port.addEventListener('input',() => { if (form.isConnected) controls(); });
     }
     form.append(buttons);
-    form.onsubmit = e => {
+    form.onsubmit = async e => {
         e.preventDefault();
         if (t.id === 'dhcp' && !catalog.dhcpAccess.available) return;
         const elevate = e.submitter?.name === 'TftpElevate';
@@ -403,9 +476,10 @@ function buildForm(t,slot) {
         const args = {};
         for (const key of t.fields) {
             const input = form.elements.namedItem(key), type = fieldDef(t,key).type;
-            if (input.disabled || input.closest('label').hidden) continue;
+            if (input.disabled || input.closest('label')?.hidden) continue;
             if (type === 'switch') { if (input.checked) args[key] = true; }
             else if (key === 'InteropPassword' && form.elements.namedItem('InteropUsername').value.trim()) args[key] = input.value;
+            else if (type === 'textarea') args[key] = input.value;
             else if (input.value.trim()) {
                 if (type === 'list') args[key] = input.value.trim().split(/[\s,]+/).filter(Boolean);
                 else if (type === 'number') args[key] = Number(input.value);
@@ -422,6 +496,20 @@ function buildForm(t,slot) {
                 return;
             }
         }
+        if (t.id === 'dnsserver') {
+            const edits = form.dataset.edits;
+            const action = running(runs[slot]) ? 'apply' : 'start';
+            if (action === 'apply') args.BaseRevision = form.dataset.revision;
+            const savedRevision = await send(t,slot,action,args);
+            if (savedRevision) {
+                form.dataset.revision = savedRevision;
+                if (edits === form.dataset.edits) {
+                    form.dataset.dirty = 'false';
+                    if (runs[slot] && dnsServerRevision(runs[slot]) === savedRevision) syncDnsServer(form,runs[slot]);
+                }
+            }
+            return;
+        }
         send(t,slot,elevate ? 'elevate' : 'start',args);
     };
     return form;
@@ -435,6 +523,7 @@ async function send(t,slot,action,args) {
         if (!response.ok) throw Error(await response.text() || 'Request failed (' + response.status + ')');
         if (t === tool && activeSlot() === slot) byId('problem').textContent = '';
         if (action === 'add') return (await response.json()).slot;
+        if (t.id === 'dnsserver' && (action === 'apply' || action === 'start')) return response.headers.get('X-Network-Tools-Revision');
         return true;
     } catch (e) {
         if (t === tool && (activeSlot() === slot || action === 'add')) byId('problem').textContent = e.message;
@@ -520,7 +609,12 @@ function controls() {
         extra.disabled = !online || tftpClient.stopping || transfer?.status === 'Stopping';
         byId('state').textContent = transfer?.status || (tftpClient.submitting || tftpClient.awaiting ? 'Starting' : tftpClient.error ? 'Failed' : 'Idle');
     } else {
-        start.disabled = locked || !online || (tabs[tool.id] && !tabs[tool.id].includes(activeSlot())) || pending || Boolean(running(run));
+        start.disabled = locked || !online || (tabs[tool.id] && !tabs[tool.id].includes(activeSlot())) || pending ||
+            (tool.id !== 'dnsserver' && Boolean(running(run)));
+        if (tool.id === 'dnsserver') {
+            form.elements.ListenAddress.disabled = form.elements.Port.disabled = Boolean(running(run));
+            start.textContent = running(run) ? 'Apply changes' : tool.action;
+        }
         stop.hidden = !running(run);
         stop.disabled = !online || pending || run?.status === 'Stopping';
         let state = tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status;
@@ -562,6 +656,11 @@ async function elevateDhcp() {
 }
 function openTool() {
     tool = catalog.tools.find(t => '#' + t.id === location.hash) || catalog.tools[0];
+    const resultCard = byId('results').closest('.output');
+    const dnsServer = tool.id === 'dnsserver';
+    resultCard.hidden = dnsServer;
+    resultCard.parentElement.classList.toggle('dns-server-workspace',dnsServer);
+    (dnsServer ? byId('settings') : byId('results')).before(byId('problem'));
     showForm();
     renderTabs();
     byId('title').textContent = tool.title;
@@ -575,15 +674,8 @@ function showForm() {
     const key = slot || tool.id + '-loading';
     if (!forms.has(key)) {
         const form = buildForm(tool,slot);
-        const settings = runs[slot]?.settings;
-        for (const [name,value] of Object.entries(settings || {})) {
-            const input = form.elements.namedItem(name);
-            if (input.type === 'checkbox') input.checked = value;
-            else if (name === 'Version' && value === '2') input.value = '2c';
-            else input.value = Array.isArray(value) ? value.join(', ') : value;
-        }
-        if (tool.id === 'monitor' && settings?.UserName && !settings.Version) form.elements.Version.value = '3';
-        form.dispatchEvent(new Event('change'));
+        if (tool.id === 'dnsserver') syncDnsServer(form,runs[slot]);
+        else fillForm(form,runs[slot]?.settings,tool.id === 'monitor');
         forms.set(key,form);
     }
     const form = forms.get(key);
@@ -591,6 +683,26 @@ function showForm() {
     form.refreshTftpOverwrite?.();
     renderToolHint(form);
 }
+function fillForm(form,settings,monitor = false) {
+    for (const [name,value] of Object.entries(settings || {})) {
+        const input = form.elements.namedItem(name);
+        if (input.type === 'checkbox') input.checked = value;
+        else if (name === 'Version' && value === '2') input.value = '2c';
+        else input.value = Array.isArray(value) ? value.join(', ') : value;
+    }
+    if (monitor && settings?.UserName && !settings.Version) form.elements.Version.value = '3';
+    form.dispatchEvent(new Event('change'));
+}
+function syncDnsServer(form,run) {
+    if (!form || !run?.revision || form.dataset.dirty === 'true') return;
+    const revision = dnsServerRevision(run);
+    if (form.dataset.syncedRevision === revision) return;
+    fillForm(form,run.settings);
+    form.dataset.revision = revision;
+    form.dataset.syncedRevision = revision;
+    if (form.isConnected) renderToolHint(form);
+}
+function dnsServerRevision(run) { return run.id + ':' + run.revision; }
 function selectTab(id,slot) {
     selected[id] = slot;
     if (id !== 'dhcp') sessionStorage.setItem('network-tools.' + id,slot);
@@ -603,11 +715,12 @@ function renderTabs() {
     const strip = byId('tool-tabs'), t = tool, list = tabs[t.id];
     strip.hidden = !list;
     if (strip.hidden) return;
-    const noun = {monitor:'monitor',dns:'DNS query',dhcp:'DHCP client'}[t.id];
+    const noun = {monitor:'monitor',dns:'DNS query',dnsserver:'DNS server',dhcp:'DHCP client'}[t.id];
     strip.setAttribute('aria-label',noun + ' tabs');
     const names = list.map((slot,i) => {
         const config = runs[slot]?.settings;
         if (t.id === 'dhcp') return config?.InterfaceName || 'Client ' + (i + 1);
+        if (t.id === 'dnsserver') return runs[slot]?.endpoint || 'Server ' + (i + 1);
         return t.id === 'dns' ? (config?.Name ? [config.Name,config.Type].filter(Boolean).join(' · ') : 'Query ' + (i + 1)) :
             config?.ComputerName || 'Monitor ' + (i + 1);
     });
@@ -1196,6 +1309,13 @@ function render() {
         return;
     }
     monitorView = null;
+    if (tool.id === 'dnsserver') {
+        const draft = forms.get(activeSlot())?.dataset;
+        if (running(run) && draft?.dirty === 'true' && draft.revision && draft.revision !== dnsServerRevision(run)) {
+            byId('problem').textContent = 'The active configuration changed. Download your draft and reload the page before applying it.';
+        }
+        return;
+    }
     byId('updated').textContent = '';
     const oldImg = box.querySelector('img');
     const previousScroll = box.querySelector('.scroll')?.scrollTop || 0;
@@ -1314,8 +1434,9 @@ async function init() {
         }
         for (const run of change.runs) {
             if (run.tool !== 'dhcp' || tabs.dhcp.includes(run.slot)) runs[run.slot || run.tool] = run;
+            if (run.tool === 'dnsserver') syncDnsServer(forms.get(run.slot),run);
         }
-        for (const [id,next] of [['monitor',change.monitors],['dns',change.dnsTabs]]) {
+        for (const [id,next] of [['monitor',change.monitors],['dns',change.dnsTabs],['dnsserver',change.dnsServers ?? []]]) {
             for (const slot of tabs[id].filter(slot => !next.includes(slot))) {
                 delete runs[slot]; forms.delete(slot); rowFilters.delete(slot);
             }

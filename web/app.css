@@ -75,6 +75,20 @@ button,.downloads a{cursor:pointer;border-radius:5px;padding:8px 14px;border:1px
 
 .field-note{font-size:12px;line-height:1.5;color:var(--sub)}.filterbar{gap:18px;font-size:13px}.filterbar label{display:flex;align-items:center;gap:6px}.filterbar select{width:auto;padding:4px 8px;font-size:13px}.filterbar input{margin:0}
 .field[hidden]{display:none}.check.unavailable{color:var(--sub)}
+.dns-server-workspace{grid-template-columns:minmax(0,1fr)}
+.dns-server-workspace #settings{display:grid;grid-template-columns:minmax(0,1fr);gap:18px}
+.dns-server-workspace #problem:not(:empty){margin-bottom:14px;border-radius:4px;overflow-wrap:anywhere}
+.dns-listener-fields{display:flex;flex-wrap:wrap;gap:12px 16px}
+.dns-listener-fields .field{flex:1 1 11rem;min-width:0;margin:0}
+.dns-listener-fields .field:nth-child(2){flex:0 1 7rem}
+.dns-listener-fields .field:last-child{flex:2 1 18rem}
+.zone-editor{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
+.zone-bar,.zone-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.zone-bar{justify-content:space-between}
+.zone-bar label{font-size:13px;font-weight:550}
+.zone-editor textarea{width:100%;min-width:0;min-height:clamp(17rem,42vh,30rem);resize:vertical;overflow:auto;white-space:pre;font:13px/1.6 var(--mono);color:var(--ink);background:#111820;border:1px solid #475565;border-radius:4px;padding:10px 12px}
+.dns-server-workspace .actions{margin-top:0;flex-wrap:wrap}
+@media(max-width:560px){.dns-listener-fields .field{flex-basis:12rem}.dns-listener-fields .field:nth-child(2){flex-basis:6rem}}
 .field-hint{margin-inline-start:21px;color:#ffd392}
 #tool-hint{margin-inline-start:6px;color:var(--sub);font-size:13px;line-height:1.4}
 @media(max-width:680px){.heading{flex-wrap:wrap;row-gap:6px}#tool-hint{flex:0 0 100%;margin-inline-start:0}}

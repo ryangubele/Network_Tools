@@ -65,6 +65,10 @@ Use **Stop** to cancel a running transfer. Transfers can continue after you clos
 
 See [TFTP](tools/tftp.md) for CLI examples and share settings.
 
+### DNS server
+
+Open **Servers → DNS server**. Use **+** to create a listener tab with its own address, port, resolution mode, and zone. **Import zone** opens a file in the editor. **Apply changes** updates a running listener, and **Download zone** saves the editor text for reuse. Stop a listener before changing its address or port. Closing its tab stops that listener. [DNS server examples and zone syntax](tools/invoke-dnsserver.md)
+
 ## Security
 
-The server binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the web UI's origin can control the same runs.
+The HTTP dashboard binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the web UI's origin can control the same runs. Each DNS server tab opens separate UDP and TCP sockets on the address and port in its form. Clients that can reach those sockets can query the DNS listener.

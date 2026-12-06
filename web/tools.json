@@ -20,6 +20,10 @@
     "Trace": {"label": "Trace from the root servers", "type": "switch"},
     "Dnssec": {"label": "Request DNSSEC records", "type": "switch"},
     "Tcp": {"label": "Use TCP for plain DNS", "type": "switch"},
+    "ListenAddress": {"label": "Listen address", "type": "text", "defaultValue": "127.0.0.1", "suggestions": []},
+    "Mode": {"label": "Resolution mode", "type": "select", "defaultValue": "Forward", "options": ["Forward", "Recursive", "Authoritative"]},
+    "Forwarder": {"label": "Forwarders", "type": "list", "placeholder": "System DNS (or enter IP addresses)"},
+    "ZoneText": {"label": "Zone records", "type": "textarea", "placeholder": "adopt.lab.test. 60 IN A 192.0.2.10"},
     "Target": {
       "label": "Subnet or address and mask",
       "type": "text",
@@ -594,6 +598,16 @@
       "overrides": {
         "Port": {"label": "UDP port", "type": "number", "min": 1, "max": 65535, "placeholder": "69"}
       }
+    },
+    {
+      "id": "dnsserver",
+      "title": "DNS server",
+      "command": "Invoke-DnsServer",
+      "group": "Servers",
+      "action": "Start server",
+      "fields": ["ListenAddress", "Port", "Mode", "Forwarder", "ZoneText"],
+      "required": [],
+      "overrides": {"Port": {"label": "DNS port", "type": "number", "min": 1, "max": 65535, "defaultValue": 53, "placeholder": "53"}}
     }
   ]
 }

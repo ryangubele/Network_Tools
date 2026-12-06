@@ -8284,6 +8284,325 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
     }
 }
 
+Describe 'DNS server' -Tag 'Dns','DnsServer' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'DnsTestServer.ps1')
+        $dnsModule = Get-Module Network-Tools
+        function Read-DnsServerAnswer($Endpoint, $Name, $Type, [switch]$Tcp, [switch]$Dnssec, $TimeoutMs = 4500) {
+            (Invoke-DnsQuery $Name $Type -Server $Endpoint -Tcp:$Tcp -Dnssec:$Dnssec -TimeoutMs $TimeoutMs -NoUpdate -AsObject).Queries[0].Responses[0]
+        }
+    }
+
+    It 'imports a master file through the CLI and answers authoritatively over UDP and TCP' {
+        $zonePath = Join-Path $TestDrive 'lab.zone'
+        @'
+$ORIGIN lab.test.
+$TTL 5m
+@ IN SOA ns hostmaster ( 1 1h 15m 1d 45 )
+  IN NS ns
+ns IN A 192.0.2.53
+adopt IN A 192.0.2.10
+      IN AAAA 2001:db8::10
+alias IN CNAME adopt
+node.branch IN A 192.0.2.11
+*.lab.test. IN A 192.0.2.20
+child IN NS ns.child
+ns.child IN A 192.0.2.30
+'@ | Set-Content -LiteralPath $zonePath -Encoding utf8
+        $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $probe.Start()
+        $dnsPort = $probe.LocalEndpoint.Port
+        $probe.Stop()
+        $endpoint = "127.0.0.1:$dnsPort"
+        $job = Start-ThreadJob -ArgumentList (Resolve-Path $modulePath).Path,$dnsPort,$zonePath {
+            param ($manifest, $port, $zone)
+            Import-Module $manifest -ErrorAction Stop
+            Invoke-DnsServer -Mode Authoritative -Port $port -ZoneFile $zone -ErrorAction Stop
+        }
+        try {
+            $startup = @()
+            for ($i = 0; $i -lt 100 -and !$startup; $i++) {
+                Receive-Job $job -InformationVariable startup -InformationAction Ignore -ErrorAction Stop
+                if (!$startup) { Start-Sleep -Milliseconds 100 }
+            }
+            $startup | Should -Match 'DNS is listening'
+            $a = Read-DnsServerAnswer $endpoint adopt.lab.test A
+            $a.Answer.Data | Should -Be '192.0.2.10'
+            $a.Answer.Ttl | Should -Be 300
+            $a.Flags | Should -Match '\baa\b'
+            $a.Flags | Should -Not -Match '\bra\b'
+            (Read-DnsServerAnswer $endpoint adopt.lab.test AAAA -Tcp).Answer.Data | Should -Be '2001:db8::10'
+            (Read-DnsServerAnswer $endpoint alias.lab.test A).Answer.Type | Should -Be @('CNAME','A')
+            (Read-DnsServerAnswer $endpoint some.lab.test A).Answer.Data | Should -Be '192.0.2.20'
+            (Read-DnsServerAnswer $endpoint a.b.lab.test A).Answer.Data | Should -Be '192.0.2.20'
+            (Read-DnsServerAnswer $endpoint branch.lab.test A).Status | Should -Be 'NODATA'
+            $missing = Read-DnsServerAnswer $endpoint missing.branch.lab.test A
+            $missing.Status | Should -Be 'NXDOMAIN'
+            $missing.Authority[0].Type | Should -Be 'SOA'
+            $missing.Authority[0].Ttl | Should -Be 45
+            $referral = Read-DnsServerAnswer $endpoint host.child.lab.test A
+            $referral.Status | Should -Be 'REFERRAL'
+            $referral.Additional[0].Data | Should -Be '192.0.2.30'
+            (Read-DnsServerAnswer $endpoint outside.test A).Status | Should -Be 'REFUSED'
+        } finally { Remove-Job $job -Force }
+        $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $dnsPort)
+        try { $probe.Start() } finally { $probe.Stop() }
+    }
+
+    It 'serves overrides, forwards other requests, and retries truncated replies on TCP' {
+        $upstream = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 0, $false)
+        $config = & $dnsModule {
+            param($forwarder)
+            $large = (1..8).ForEach({ 'large.test. TXT "' + $_ + ('x' * 200) + '"' }) -join "`n"
+            New-DnsServerSettings Forward -Forwarder $forwarder -ZoneText @("adopt.example.test. 30 A 192.0.2.10`n$large")
+        } $upstream.Endpoint.ToString()
+        $listener = & $dnsModule { param($settings) Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings } $config
+        try {
+            $endpoint = $listener.Endpoint.ToString()
+            (Read-DnsServerAnswer $endpoint adopt.example.test A).Answer.Data | Should -Be '192.0.2.10'
+            $upstream.Requests.Count | Should -Be 0
+            (Read-DnsServerAnswer $endpoint adopt.example.test AAAA).Answer.Data | Should -Be '2001:db8::7'
+            (Read-DnsServerAnswer $endpoint missing.example.test A).Status | Should -Be 'NXDOMAIN'
+            (Read-DnsServerAnswer $endpoint truncated.example.test A).Answer.Data | Should -Contain '192.0.2.7'
+            $upstream.Requests.Where({ $_.Name -eq 'truncated.example.test.' }).Transport | Should -Be @('UDP','TCP')
+            $largeReply = Read-DnsServerAnswer $endpoint large.test TXT
+            $largeReply.Transport | Should -Be 'TCP'
+            $largeReply.Answer.Count | Should -Be 8
+        } finally { $listener.Dispose(); $upstream.Dispose() }
+    }
+
+    It 'uses the first useful parallel reply and falls back to upstream TCP when UDP is silent' {
+        $silent = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 4, 0, 0, $false)
+        $upstream = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 0, $false)
+        try {
+            $listener = & $dnsModule {
+                param($first, $second)
+                $settings = New-DnsServerSettings Forward -Forwarder @($first, $second) -ZoneText @('alias.lab.test. CNAME parallel.example.test.')
+                Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings
+            } $silent.Endpoint.ToString() $upstream.Endpoint.ToString()
+            $endpoint = $listener.Endpoint.ToString()
+            (Read-DnsServerAnswer $endpoint parallel.example.test A -TimeoutMs 1200).Answer.Data | Should -Contain '192.0.2.7'
+            (Read-DnsServerAnswer $endpoint alias.lab.test A -TimeoutMs 1200).Answer.Type | Should -Be @('CNAME','A','A')
+            $forwarded = Read-DnsServerAnswer $endpoint tcp-only.example.test A -TimeoutMs 3000
+            $forwarded.Answer.Data | Should -Contain '192.0.2.7'
+            $forwarded.Transport | Should -Be 'UDP'
+            $upstream.Requests.Where({ $_.Name -eq 'tcp-only.example.test.' }).Transport | Should -Contain 'TCP'
+            (Read-DnsServerAnswer $endpoint example.test A -Dnssec).AuthenticatedData | Should -BeFalse
+        } finally {
+            if ($listener) { $listener.Dispose() }
+            $upstream.Dispose()
+            $silent.Dispose()
+        }
+    }
+
+    It 'serves a near-limit TCP response that fits with owner compression' {
+        $owner = ('a' * 60) + '.' + ('b' * 60) + '.' + ('c' * 60) + '.example.test.'
+        $zone = (1..190).ForEach({ "$owner TXT `"" + $_ + ('x' * 220) + '"' }) -join "`n"
+        $listener = & $dnsModule {
+            param($text)
+            $settings = New-DnsServerSettings Authoritative -ZoneText @($text)
+            Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings
+        } $zone
+        try {
+            (Read-DnsServerAnswer $listener.Endpoint.ToString() $owner TXT -Tcp).Answer.Count | Should -Be 190
+        } finally { $listener.Dispose() }
+    }
+
+    It 'keeps waiting for usable UDP when fallback TCP fails first (fixture <Variant>)' -ForEach @(
+        @{ Variant = 5 }
+        @{ Variant = 6 }
+    ) {
+        $upstream = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, $Variant, 0, 0, $false)
+        try {
+            $listener = & $dnsModule {
+                param($forwarder)
+                $settings = New-DnsServerSettings Forward -Forwarder $forwarder
+                Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings
+            } $upstream.Endpoint.ToString()
+            (Read-DnsServerAnswer $listener.Endpoint.ToString() example.test A).Answer.Data | Should -Contain '192.0.2.7'
+            $upstream.Requests.Transport | Should -Contain 'TCP'
+        } finally {
+            if ($listener) { $listener.Dispose() }
+            $upstream.Dispose()
+        }
+    }
+
+    It 'compresses a long UDP answer owner against the question without EDNS' {
+        $labels = @(('a' * 63), ('b' * 63), ('c' * 63), ('d' * 57))
+        $owner = ($labels -join '.') + '.'
+        $listener = & $dnsModule {
+            param($name)
+            $settings = New-DnsServerSettings Authoritative -ZoneText @("$name A 192.0.2.10")
+            Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings
+        } $owner
+        $peer = [Net.Sockets.UdpClient]::new()
+        try {
+            $peer.Connect($listener.Endpoint)
+            $peer.Client.ReceiveTimeout = 1500
+            $query = [Collections.Generic.List[byte]]::new()
+            $query.AddRange([byte[]](0,1,0,0,0,1,0,0,0,0,0,0))
+            foreach ($label in $labels) {
+                $query.Add([byte]$label.Length)
+                $query.AddRange([Text.Encoding]::ASCII.GetBytes($label))
+            }
+            $query.AddRange([byte[]](0,0,1,0,1))
+            [void]$peer.Send($query.ToArray(), $query.Count)
+            $source = [Net.IPEndPoint]::new([ipaddress]::Any, 0)
+            $reply = $peer.Receive([ref]$source)
+            ($reply[2] -band 2) | Should -Be 0
+            $reply[7] | Should -Be 1
+            $reply.Length | Should -BeLessOrEqual 512
+        } finally { $peer.Dispose(); $listener.Dispose() }
+    }
+
+    It 'answers wildcard UDP queries from the address the client contacted' {
+        $addresses = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+            Where-Object OperationalStatus -eq Up |
+            ForEach-Object { $_.GetIPProperties().UnicastAddresses } |
+            ForEach-Object Address |
+            Where-Object { $_.AddressFamily -eq 'InterNetwork' -and ![ipaddress]::IsLoopback($_) })
+        if (!$addresses.Count) { Set-ItResult -Skipped -Because 'No active non-loopback IPv4 address'; return }
+        $listener = & $dnsModule {
+            $settings = New-DnsServerSettings Authoritative -ZoneText @('host.lab.test. A 192.0.2.10')
+            Start-DnsServerListener ([ipaddress]::Any) 0 $settings
+        }
+        try {
+            $flags = [Reflection.BindingFlags]'Instance, NonPublic'
+            $binds = $listener.GetType().GetField('udp', $flags).GetValue($listener)
+            $boundAddresses = @(foreach ($address in $binds.Keys) { $address.ToString() })
+            $boundAddresses | Should -Contain $addresses[0].ToString()
+            $boundAddresses | Should -Contain '127.0.0.1'
+            $boundAddresses | Should -Not -Contain '0.0.0.0'
+            $sync = $listener.GetType().GetMethod('RefreshUdp', $flags)
+            $sync | Should -Not -BeNullOrEmpty
+            $sync.Invoke($listener, @([ipaddress[]]@([ipaddress]::Loopback), $false))
+            $binds.ContainsKey($addresses[0]) | Should -BeFalse
+            $sync.Invoke($listener, @([ipaddress[]]@([ipaddress]::Loopback, $addresses[0]), $false))
+            $binds.ContainsKey($addresses[0]) | Should -BeTrue
+            $peer = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new($addresses[0], 0))
+            try {
+                $destination = [Net.IPEndPoint]::new($addresses[0], $listener.Endpoint.Port)
+                $peer.Client.ReceiveTimeout = 1500
+                $query = [byte[]](0,1,0,0,0,1,0,0,0,0,0,0,4,104,111,115,116,3,108,97,98,4,116,101,115,116,0,0,1,0,1)
+                [void]$peer.Send($query, $query.Length, $destination)
+                $source = [Net.IPEndPoint]::new([ipaddress]::Any, 0)
+                [void]$peer.Receive([ref]$source)
+                $source.ToString() | Should -Be $destination.ToString()
+            } finally { $peer.Dispose() }
+        } finally { $listener.Dispose() }
+    }
+
+    It 'classifies transient TCP accept errors without needing a failing live socket' {
+        $client = & $dnsModule { Initialize-DnsClient }
+        $serverType = "$($client.Namespace).DnsServer" -as [type]
+        $classify = $serverType.GetMethod('ShouldRetryTcpAccept', [Reflection.BindingFlags]'Static, NonPublic')
+        $classify | Should -Not -BeNullOrEmpty
+        $classify.Invoke($null, @([Net.Sockets.SocketError]::ConnectionReset)) | Should -BeTrue
+        $classify.Invoke($null, @([Net.Sockets.SocketError]::ConnectionAborted)) | Should -BeTrue
+        $classify.Invoke($null, @([Net.Sockets.SocketError]::TooManyOpenSockets)) | Should -BeTrue
+        $classify.Invoke($null, @([Net.Sockets.SocketError]::NotSocket)) | Should -BeFalse
+    }
+
+    It 'expands legacy compressed NAPTR replacement data before rebuilding the response' {
+        $client = & $dnsModule { Initialize-DnsClient }
+        $readerType = $client.GetNestedType('Reader', [Reflection.BindingFlags]::NonPublic)
+        $flags = [Reflection.BindingFlags]'Instance, NonPublic'
+        $reader = $readerType.GetConstructors($flags)[0].Invoke(@(,[byte[]](
+            0,0,0,0,0,0,0,0,0,0,0,0,3,108,97,98,0,0,1,0,1,0,0,0,192,12
+        )))
+        $readerType.GetField('Position', $flags).SetValue($reader, 17)
+        $read = $client.GetMethod('ReadWireData', [Reflection.BindingFlags]'Static, NonPublic')
+        $read.Invoke($null, @($reader, [uint16]35)) | Should -Be @(0,1,0,1,0,0,0,3,108,97,98,0)
+    }
+
+    It 'recurses through referrals and rebuilds a CNAME chain without recursion desired upstream' {
+        $root = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 1, $false)
+        try {
+            $tld = [NetworkTools.Tests.DnsServer]::new('127.0.0.2', $root.Endpoint.Port, 0, 0, 2, $false)
+            $leaf = [NetworkTools.Tests.DnsServer]::new('127.0.0.3', $root.Endpoint.Port, 0, 0, 3, $false)
+            $client = & $dnsModule { Initialize-DnsClient }
+            $configType = "$($client.Namespace).DnsServerSettings" -as [type]
+            $config = $configType::new('Recursive', @(), @(), @($root.Endpoint))
+            $listener = & $dnsModule { param($settings) Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings } $config
+            $endpoint = $listener.Endpoint.ToString()
+            $alias = Read-DnsServerAnswer $endpoint alias.example.test A
+            $alias.Answer.Type | Should -Be @('CNAME','A','A')
+            $alias.Answer[0].Data | Should -Be 'example.test.'
+            $alias.Flags | Should -Match '\bra\b'
+            $alias.Flags | Should -Not -Match '\baa\b'
+            (Read-DnsServerAnswer $endpoint glueless.example.test MX).Answer[0].Data | Should -Be '10 mx.example.test.'
+            (Read-DnsServerAnswer $endpoint sibling.example.test A).Answer.Data | Should -Contain '192.0.2.7'
+            (Read-DnsServerAnswer $endpoint missing.example.test A).Status | Should -Be 'NXDOMAIN'
+            $negative = Read-DnsServerAnswer $endpoint missing.example.test A -Dnssec
+            $negative.Authority.Type | Should -Contain 'NSEC'
+            $negative.Authority.Type | Should -Contain 'NSEC3'
+            $negative.Authority.Where({ $_.Type -eq 'RRSIG' }).Count | Should -Be 2
+            $root.Requests.Rd | Should -Not -Contain $true
+            $tld.Requests.Name | Should -Contain 'ns.other.net.'
+        } finally {
+            if ($listener) { $listener.Dispose() }
+            if ($leaf) { $leaf.Dispose() }
+            if ($tld) { $tld.Dispose() }
+            $root.Dispose()
+        }
+    }
+
+    It 'follows a local delegation in Forward and Recursive modes' {
+        $leaf = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 3, $false)
+        try {
+            foreach ($mode in 'Forward','Recursive') {
+                $listener = & $dnsModule {
+                    param($mode, $upstream)
+                    $client = Initialize-DnsClient
+                    $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
+                    $zone = "test. SOA ns.test. hostmaster.test. (1 300 300 300 30)`nexample.test. NS ns.example.test.`nns.example.test. A 127.0.0.1`nalias.test. CNAME example.test."
+                    $settings = $settingsType::new($mode, @($zone), @($upstream), @($upstream))
+                    Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings
+                } $mode $leaf.Endpoint
+                try {
+                    (Read-DnsServerAnswer $listener.Endpoint.ToString() host.example.test A).Answer.Data | Should -Contain '192.0.2.7'
+                    (Read-DnsServerAnswer $listener.Endpoint.ToString() alias.test A).Answer.Type | Should -Be @('CNAME','A','A')
+                    $leaf.Requests.Rd | Should -Not -Contain $true
+                } finally { $listener.Dispose() }
+            }
+        } finally { $leaf.Dispose() }
+    }
+
+    It 'uses the parent zone for delegation addresses and applies Forward mode to aliases leaving the child' {
+        $leaf = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 7, 0, 3, $false)
+        $forwarder = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 2, 0, 0, $false)
+        try {
+            $grandchild = [NetworkTools.Tests.DnsServer]::new('127.0.0.2', $leaf.Endpoint.Port, 0, 0, 3, $false)
+            $listener = & $dnsModule {
+                param($child, $forwarder)
+                $client = Initialize-DnsClient
+                $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
+                $zone = @'
+test. SOA ns.test. hostmaster.test. (1 300 300 300 30)
+example.test. NS ns.test.
+ns.test. A 127.0.0.1
+local-service.test. A 192.0.2.10
+service.test. A 127.0.0.2
+'@
+                $settings = $settingsType::new('Forward', @($zone), @($forwarder), @($child))
+                Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings
+            } $leaf.Endpoint $forwarder.Endpoint
+            $endpoint = $listener.Endpoint.ToString()
+            (Read-DnsServerAnswer $endpoint host.example.test A).Answer.Data | Should -Contain '192.0.2.7'
+            (Read-DnsServerAnswer $endpoint local-edge.example.test A).Answer.Data | Should -Be @('local-service.test.','192.0.2.10')
+            (Read-DnsServerAnswer $endpoint forward-edge.example.test A).Answer.Data | Should -Be @('forward.lab.','192.0.2.99','192.0.2.8')
+            (Read-DnsServerAnswer $endpoint host.grand.example.test A).Answer.Data | Should -Contain '192.0.2.7'
+            $grandchild.Requests.Name | Should -Be 'host.grand.example.test.'
+            $forwarder.Requests.Name | Should -Be 'forward.lab.'
+        } finally {
+            if ($listener) { $listener.Dispose() }
+            if ($grandchild) { $grandchild.Dispose() }
+            $leaf.Dispose()
+            $forwarder.Dispose()
+        }
+    }
+}
+
 Describe 'Network Tools web UI' -Tag 'WebUI' {
     BeforeAll {
         function Get-WebTestPort {
@@ -8637,6 +8956,62 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $response.Content | Should -Match 'UDP port 1 requires CAP_NET_BIND_SERVICE.*sudo'
             { Start-TftpServer $TestDrive -Port 1 -ErrorAction Stop } | Should -Throw '*CAP_NET_BIND_SERVICE*'
         }
+    }
+
+    It 'runs independent DNS server tabs and applies valid edits without changing their sockets' -Tag 'DnsServer' {
+        $dnsPort = Get-WebTestPort
+        $slot = (Send-WebToolRequest 'dnsserver/add' @{}).slot
+        $slot | Should -Match '^s-[a-f0-9]{32}$'
+        try {
+            $catalog.tools.Where({ $_.id -eq 'dnsserver' })[0].group | Should -Be 'Servers'
+            $catalog.tools.Where({ $_.id -eq 'dnsserver' })[0].overrides.Port.placeholder | Should -Be '53'
+            Send-WebToolRequest 'dnsserver/start' @{ Mode = 'Authoritative'; Port = $dnsPort; ZoneText = 'adopt. A 192.0.2.10' }
+            $initial = Wait-WebTool dnsserver {param($r) $r.status -eq 'Running'}
+            $initial.endpoint | Should -Be "127.0.0.1:$dnsPort"
+            $settings = @{ Mode = 'Authoritative'; Port = $dnsPort; ListenAddress = '::1'; ZoneText = 'adopt. A 192.0.2.20' }
+            Send-WebToolRequest "dnsserver/$slot/start" $settings
+            $other = Wait-WebTool $slot {param($r) $r.status -eq 'Running'}
+            $other.endpoint | Should -Be "[::1]:$dnsPort"
+            $bad = Invoke-WebRequest "$base/tools/dnsserver/apply" -Method Post -ContentType application/json `
+                -Headers @{'X-Network-Tools'='1'} -Body (@{Mode='Authoritative'; ZoneText='adopt. A invalid'; BaseRevision="$($initial.id):$($initial.revision)"} | ConvertTo-Json) -SkipHttpErrorCheck
+            $bad.StatusCode | Should -Be 400
+            $bad.Content | Should -Match '^Zone file 1, line 1: Invalid address'
+            $reply = Invoke-DnsQuery adopt A -Server $initial.endpoint -AsObject
+            $reply.Queries[0].Responses[0].Answer[0].Data | Should -Be '192.0.2.10'
+            Send-WebToolRequest 'dnsserver/apply' @{ Mode = 'Authoritative'; ZoneText = 'adopt. A 192.0.2.11'; BaseRevision = "$($initial.id):$($initial.revision)" }
+            $updated = Wait-WebTool dnsserver {param($r) $r.settings.ZoneText -match '192\.0\.2\.11$'}
+            $updated.id | Should -Be $initial.id
+            $updated.endpoint | Should -Be $initial.endpoint
+            $stale = Invoke-WebRequest "$base/tools/dnsserver/apply" -Method Post -ContentType application/json `
+                -Headers @{'X-Network-Tools'='1'} -Body (@{Mode='Authoritative'; ZoneText='adopt. A 192.0.2.99'; BaseRevision="$($initial.id):$($initial.revision)"} | ConvertTo-Json) -SkipHttpErrorCheck
+            $stale.StatusCode | Should -Be 409
+            $reply = Invoke-DnsQuery adopt A -Server @($updated.endpoint, $other.endpoint) -AsObject
+            $reply.Queries[0].Responses[0].Answer[0].Data | Should -Be '192.0.2.11'
+            $reply.Queries[0].Responses[1].Answer[0].Data | Should -Be '192.0.2.20'
+        } finally {
+            Send-WebToolRequest 'dnsserver/stop' @{}
+            Send-WebToolRequest "dnsserver/$slot/close" @{}
+        }
+        (Wait-WebTool dnsserver {param($r) $r.status -eq 'Stopped'}).status | Should -Be 'Stopped'
+    }
+
+    It 'rejects a forwarding cycle at Apply while leaving the last configuration in service' -Tag 'DnsServer' {
+        $slot = (Send-WebToolRequest 'dnsserver/add' @{}).slot
+        try {
+            Send-WebToolRequest 'dnsserver/start' @{ Mode = 'Authoritative'; Port = (Get-WebTestPort); ZoneText = 'adopt. A 192.0.2.10' }
+            $first = Wait-WebTool dnsserver {param($r) $r.status -eq 'Running'}
+            Send-WebToolRequest "dnsserver/$slot/start" @{ Mode = 'Forward'; Port = (Get-WebTestPort); Forwarder = @($first.endpoint) }
+            $second = Wait-WebTool $slot {param($r) $r.status -eq 'Running'}
+            $cycle = Invoke-WebRequest "$base/tools/dnsserver/apply" -Method Post -ContentType application/json `
+                -Headers @{'X-Network-Tools'='1'} -Body (@{Mode='Forward'; Forwarder=@($second.endpoint); BaseRevision="$($first.id):$($first.revision)"} | ConvertTo-Json) -SkipHttpErrorCheck
+            $cycle.StatusCode | Should -Be 400
+            $cycle.Content | Should -Match 'forwarding cycle'
+            (Invoke-DnsQuery adopt A -Server $first.endpoint -NoUpdate -AsObject).Queries[0].Responses[0].Answer.Data | Should -Be '192.0.2.10'
+        } finally {
+            Send-WebToolRequest 'dnsserver/stop' @{}
+            Send-WebToolRequest "dnsserver/$slot/close" @{}
+        }
+        [void](Wait-WebTool dnsserver {param($r) $r.status -eq 'Stopped'})
     }
 
     It 'offers Automatic and active DHCP adapters and rejects unelevated starts before launching a job' {
