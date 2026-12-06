@@ -161,8 +161,25 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
             }
         }
 
-        Mock Get-ArpTable -ModuleName Network-Tools {
+        Mock New-NetworkScanLookupReader -ModuleName Network-Tools {
+            $reader = [pscustomobject]@{ Kind = $Kind }
+            Add-Member -InputObject $reader -MemberType ScriptMethod -Name BeginInvoke -Value {
+                $polls = if ($this.Kind -eq 'Arp') { 3 } else { 0 }
+                $job = [pscustomobject]@{ Polls = $polls }
+                Add-Member -InputObject $job -MemberType ScriptProperty -Name IsCompleted -Value {
+                    $this.Polls--
+                    $this.Polls -lt 0
+                }
+                $job
+            }
+            Add-Member -InputObject $reader -MemberType ScriptMethod -Name Dispose -Value {}
+            $reader
+        }
+        Mock Receive-NetworkScanLookup -ModuleName Network-Tools -ParameterFilter { $Reader.Kind -eq 'Arp' } {
             @{ '127.0.0.1' = '00:11:22:33:44:55' }
+        }
+        Mock Receive-NetworkScanLookup -ModuleName Network-Tools -ParameterFilter { $Reader.Kind -eq 'Oui' } {
+            [pscustomobject]@{ Map = @{ '001122' = 'Contoso Ltd' }; OrderedPrefixLengths = @(6) }
         }
     }
 
@@ -191,7 +208,7 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
         Mock Invoke-NetworkScanProbe -ModuleName Network-Tools {
             [pscustomobject]@{ IPAddress = '192.0.2.3'; LatencyMs = 1 }
         }
-        Mock Get-ArpTable -ModuleName Network-Tools { @{ '192.0.2.3' = '00:11:22:33:44:55' } }
+        Mock Receive-NetworkScanLookup -ModuleName Network-Tools -ParameterFilter { $Reader.Kind -eq 'Arp' } { @{ '192.0.2.3' = '00:11:22:33:44:55' } }
 
         $result = @(Invoke-NetworkScan -TimeoutMs 25 -ThrottleLimit 3)
         $result.Count | Should -Be 1
@@ -214,7 +231,7 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
         $result.Count | Should -Be 0
         ($warnings -join ' ') | Should -Match 'No eligible attached IPv4 subnet'
         Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 0 -Exactly
-        Should -Invoke Get-ArpTable -ModuleName Network-Tools -Times 0 -Exactly
+        Should -Invoke New-NetworkScanLookupReader -ModuleName Network-Tools -Times 0 -Exactly
     }
 
     It 'accepts an explicit mask with <Name> without discovering subnets' -TestCases @(
@@ -340,7 +357,7 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
         param ($Target)
         { Invoke-NetworkScan -Target $Target } | Should -Throw '*Network scan supports IPv4 targets and subnet masks*'
         Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 0 -Exactly
-        Should -Invoke Get-ArpTable -ModuleName Network-Tools -Times 0 -Exactly
+        Should -Invoke New-NetworkScanLookupReader -ModuleName Network-Tools -Times 0 -Exactly
     }
 
     It 'streams results from a bounded batch before probing the rest of an explicit /16' {
@@ -411,7 +428,7 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
     It 'retries ARP lookup when the first snapshot is empty' {
         InModuleScope Network-Tools {
             $script:arpSnapshotCallCount = 0
-            Mock Get-ArpTable {
+            Mock Receive-NetworkScanLookup -ParameterFilter { $Reader.Kind -eq 'Arp' } {
                 $script:arpSnapshotCallCount++
                 if ($script:arpSnapshotCallCount -eq 1) {
                     @{}
@@ -421,21 +438,88 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
                 }
             }
 
-            Mock Get-OuiLookupData {
-                [pscustomobject]@{
-                    Map = @{ '001122' = 'Contoso Ltd' }
-                    OrderedPrefixLengths = @(6)
-                }
-            }
+
         }
 
         $result = Invoke-NetworkScan -Target '127.0.0.1/30' -TimeoutMs 100 -ThrottleLimit 4 -ResolveMacVendor
 
         $hostResult = @($result) | Where-Object { $_.IPAddress -eq '127.0.0.1' }
         $hostResult.Count | Should -Be 1
-        Should -Invoke Get-ArpTable -ModuleName Network-Tools -Scope It -Times 2 -Exactly
+        Should -Invoke Receive-NetworkScanLookup -ModuleName Network-Tools -Scope It -Times 2 -Exactly -ParameterFilter { $Reader.Kind -eq 'Arp' }
         $hostResult[0].MACAddress | Should -Be '00:11:22:33:44:55'
         $hostResult[0].MACVendor | Should -Be 'Contoso Ltd'
+    }
+
+    It 'streams the IP and hostname while the first MAC snapshot is pending' {
+        Mock Start-NetworkScanDnsLookup -ModuleName Network-Tools {
+            [Threading.Tasks.Task]::FromResult([pscustomobject]@{ HostName = 'host.example' })
+        }
+        $records = @(Invoke-NetworkScan -Target '127.0.0.0/30' -ResolveDns -ResolveMacVendor -StreamLookups)
+        $records[0].IPAddress | Should -Be '127.0.0.1'
+        $records[0].Hostname | Should -BeNullOrEmpty
+        $records[0].MACAddress | Should -BeNullOrEmpty
+        $records[1].Hostname | Should -Be 'host.example'
+        $records[1].MACAddress | Should -BeNullOrEmpty
+        $records[-1].MACAddress | Should -Be '00:11:22:33:44:55'
+        $records[-1].MACVendor | Should -Be 'Contoso Ltd'
+        $records[-1].PSObject.TypeNames[0] | Should -Be 'NetworkTools.ScanUpdate'
+        Should -Invoke Receive-NetworkScanLookup -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter { $Reader.Kind -eq 'Oui' }
+    }
+
+    It 'keeps a DNS result when lookup completion coincides with polling' {
+        Mock Start-NetworkScanDnsLookup -ModuleName Network-Tools {
+            $task = [pscustomobject]@{
+                Finished = $false
+                IsFaulted = $false
+                Result = [pscustomobject]@{ HostName = 'host.example' }
+            }
+            Add-Member -InputObject $task -MemberType ScriptProperty -Name IsCompleted -Value {
+                $this.Finished = $true
+                $true
+            }
+            Add-Member -InputObject $task -MemberType ScriptProperty -Name IsCompletedSuccessfully -Value {
+                $this.Finished
+            }
+            Add-Member -InputObject $task -MemberType ScriptProperty -Name Status -Value {
+                if ($this.Finished) { 'RanToCompletion' } else { 'Running' }
+            }
+            $task
+        }
+
+        $result = @(Invoke-NetworkScan -Target '127.0.0.0/30' -ResolveDns)
+        $result.Count | Should -Be 1
+        $result[0].Hostname | Should -Be 'host.example'
+    }
+
+    It 'streams the next ping batch while web lookups from the first are pending' {
+        Mock Get-NetworkScanAddressBatch -ModuleName Network-Tools {
+            ,@('127.0.0.1')
+            ,@('127.0.0.2')
+        }
+        Mock Invoke-NetworkScanProbe -ModuleName Network-Tools {
+            [pscustomobject]@{ IPAddress = $Addresses[0]; LatencyMs = 1 }
+        }
+
+        $records = @(Invoke-NetworkScan -Target '127.0.0.0/30' -StreamLookups)
+        $records[0].IPAddress | Should -Be '127.0.0.1'
+        $records[1].IPAddress | Should -Be '127.0.0.2'
+        $records[1].MACAddress | Should -BeNullOrEmpty
+        $records[2].IPAddress | Should -Be '127.0.0.1'
+        $records[2].MACAddress | Should -Be '00:11:22:33:44:55'
+    }
+
+    It 'shares the initial snapshot and three retries across all hosts without a MAC' {
+        Mock Invoke-NetworkScanProbe -ModuleName Network-Tools {
+            [pscustomobject]@{ IPAddress='127.0.0.1'; LatencyMs=1 }
+            [pscustomobject]@{ IPAddress='127.0.0.2'; LatencyMs=1 }
+        }
+        Mock Receive-NetworkScanLookup -ModuleName Network-Tools -ParameterFilter { $Reader.Kind -eq 'Arp' } { @{} }
+
+        $records = @(Invoke-NetworkScan -Target '127.0.0.0/30')
+        $records.Count | Should -Be 2
+        $records[0].MACAddress | Should -Be 'Unknown'
+        $records[1].MACAddress | Should -Be 'Unknown'
+        Should -Invoke Receive-NetworkScanLookup -ModuleName Network-Tools -Times 4 -Exactly -ParameterFilter { $Reader.Kind -eq 'Arp' }
     }
 
     It 'places Hostname before IPAddress in the object property order' {

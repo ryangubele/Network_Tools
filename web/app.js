@@ -1507,6 +1507,9 @@ function renderSockets(box,run) {
 
 function render() {
     const box = byId('results'), run = runs[activeSlot()];
+    const scanProgress = byId('scan-progress');
+    const progress = tool.id === 'scan' && running(run) ? 'Scanning…' : '';
+    if (scanProgress.textContent !== progress) scanProgress.textContent = progress;
     setText(byId('problem'),run?.monitor?.Error || run?.live?.Error || run?.message);
     if (run?.monitor) {
         renderMonitor(box,run.monitor);

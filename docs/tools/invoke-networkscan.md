@@ -1,8 +1,8 @@
 # Invoke-NetworkScan
 
-Runs a parallel IPv4 ping sweep and returns each responding host's IP address, MAC address (from the local ARP/neighbor cache), and latency. Results stream as hosts are discovered. It can also resolve hostnames and MAC vendors.
+Runs a parallel IPv4 ping sweep and returns each responding host's IP address, MAC address (from the local ARP/neighbor cache), and latency. Results stream as lookups for each host finish. It can also resolve hostnames and MAC vendors.
 
-Requires PowerShell 7 (`ForEach-Object -Parallel`).
+Requires PowerShell 7.
 
 ## Parameters
 
@@ -31,7 +31,9 @@ A single worker reuses its asynchronous ping pool across batches of up to 10,240
 
 ## Output
 
-One object per responding host with `Hostname`, `IPAddress`, `MACAddress`, `MACVendor`, and `LatencyMs`.
+In PowerShell, one completed object per responding host with `Hostname`, `IPAddress`, `MACAddress`, `MACVendor`, and `LatencyMs`.
+
+The web UI shows each IP address and latency as soon as the host replies. The vendor table loads in the background as the sweep starts. Reverse DNS and neighbor-cache reads run independently of each other and the ping sweep. As each lookup finishes, the web UI fills in that row. The Scanning indicator stays visible until the scan and lookups finish. Hosts waiting for a MAC share up to three refreshes after their initial snapshot.
 
 ## Examples
 
