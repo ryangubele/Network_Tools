@@ -30,7 +30,9 @@ Compare DNS and DNS-over-HTTPS answers with Invoke-DnsQuery, trace delegations f
         'Start-NetworkToolsWebUI',
         'Invoke-DnsQuery',
         'Update-DnsTxtProviderList',
-        'Invoke-DhcpClient'
+        'Invoke-DhcpClient',
+        'Start-TftpServer',
+        'Invoke-TftpClient'
     )
 
     AliasesToExport = @(

@@ -19514,6 +19514,1173 @@ function Select-NetworkHostPrimary {
 
 #endregion Local host information
 
+#region TFTP
+
+$script:TftpSource = @'
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+namespace __TFTP_NAMESPACE__ {
+    internal sealed class TftpError : IOException {
+        internal readonly int Code;
+        internal readonly bool FromPeer;
+        internal TftpError(int code, string message, bool fromPeer = false) : base(message) { Code = code; FromPeer = fromPeer; }
+    }
+
+    internal static class LocalFile {
+        private const int CurrentDirectory = -100, NoFollow = 0x100, EmptyPath = 0x1000;
+        private const uint StatMode = 2, StatOwner = 0x18;
+        private const string AccessAcl = "system.posix_acl_access";
+        private static readonly bool Windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        private static readonly bool Linux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
+
+        [StructLayout(LayoutKind.Explicit, Size = 256)]
+        private struct LinuxStat {
+            [FieldOffset(0)] public uint Mask;
+            [FieldOffset(20)] public uint Uid;
+            [FieldOffset(24)] public uint Gid;
+            [FieldOffset(28)] public ushort Mode;
+        }
+
+        [DllImport("libc", SetLastError = true)]
+        private static extern int open(string path, int flags, uint mode);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int statx(SafeFileHandle fd, string path, int flags, uint mask, out LinuxStat stat);
+        [DllImport("libc", SetLastError = true, EntryPoint = "statx")]
+        private static extern int statPath(int fd, string path, int flags, uint mask, out LinuxStat stat);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int renameat2(int oldDirectory, string oldPath, int newDirectory, string newPath, uint flags);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int link(string existing, string newPath);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int chmod(string path, uint mode);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int chown(string path, uint uid, uint gid);
+        [DllImport("libc", SetLastError = true)]
+        private static extern IntPtr getxattr(string path, string name, [Out] byte[] data, UIntPtr size);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int setxattr(string path, string name, byte[] data, UIntPtr size, int flags);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int removexattr(string path, string name);
+        [DllImport("libc", SetLastError = true)]
+        private static extern IntPtr realpath(string path, IntPtr buffer);
+        [DllImport("libc")]
+        private static extern void free(IntPtr buffer);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int setgroups(UIntPtr count, uint[] groups);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int setgid(uint gid);
+        [DllImport("libc", SetLastError = true)]
+        private static extern int setuid(uint uid);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint capacity, uint flags);
+
+        private static IOException FileError(string message, int error) {
+            return new IOException(message, new Win32Exception(error));
+        }
+
+        internal static void DropBindPrivileges(uint[] identity) {
+            if (!Linux || identity.Length < 2 || identity[0] == 0 ||
+                !UInt32.TryParse(Environment.GetEnvironmentVariable("PKEXEC_UID"), out uint caller) || caller != identity[0])
+                throw new UnauthorizedAccessException("The TFTP bind requires authorization from the original Linux user.");
+            var groups = new uint[identity.Length - 2];
+            Array.Copy(identity, 2, groups, 0, groups.Length);
+            if (setgroups((UIntPtr)groups.Length, groups) != 0 || setgid(identity[1]) != 0 || setuid(caller) != 0)
+                throw FileError("Cannot return the TFTP server to the original user's permissions.", Marshal.GetLastWin32Error());
+        }
+
+        internal static string PhysicalDirectory(string path) {
+            if (!Windows) {
+                IntPtr resolved = realpath(path, IntPtr.Zero);
+                if (resolved == IntPtr.Zero) throw FileError("Cannot resolve the share directory.", Marshal.GetLastWin32Error());
+                try { return Marshal.PtrToStringUTF8(resolved); }
+                finally { free(resolved); }
+            }
+            using (var handle = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+                if (handle.IsInvalid) throw FileError("Cannot open the share directory.", Marshal.GetLastWin32Error());
+                var full = new StringBuilder(260);
+                uint length = GetFinalPathNameByHandleW(handle, full, (uint)full.Capacity, 0);
+                if (length >= full.Capacity) {
+                    full.EnsureCapacity(checked((int)length + 1));
+                    length = GetFinalPathNameByHandleW(handle, full, (uint)full.Capacity, 0);
+                }
+                if (length == 0 || length >= full.Capacity)
+                    throw FileError("Cannot resolve the share directory.", Marshal.GetLastWin32Error());
+                string resolved = full.ToString();
+                if (resolved.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + resolved.Substring(8);
+                return resolved.StartsWith(@"\\?\", StringComparison.Ordinal) && resolved.Length > 5 && resolved[5] == ':'
+                    ? resolved.Substring(4) : resolved;
+            }
+        }
+
+        internal static FileStream OpenRead(string path, bool followLink = false) {
+            if (!Linux) return File.OpenRead(path);
+            var arch = RuntimeInformation.ProcessArchitecture;
+            int noFollow = arch == Architecture.Arm || arch == Architecture.Arm64 ? 0x8000 : 0x20000;
+            const int closeOnExec = 0x80000, nonBlock = 0x800;
+            int fd = open(path, (followLink ? 0 : noFollow) | closeOnExec | nonBlock, 0);
+            if (fd < 0) {
+                int error = Marshal.GetLastWin32Error();
+                if (error == 2) throw new FileNotFoundException("File not found.", path);
+                throw FileError("Cannot open the TFTP file.", error);
+            }
+            var handle = new SafeFileHandle((IntPtr)fd, true);
+            try {
+                if (statx(handle, "", EmptyPath, StatMode, out var info) != 0)
+                    throw FileError("Cannot inspect the TFTP file.", Marshal.GetLastWin32Error());
+                if ((info.Mask & StatMode) == 0 || (info.Mode & 0xf000) != 0x8000)
+                    throw new TftpError(2, "TFTP can only read regular files.");
+                return new FileStream(handle, FileAccess.Read);
+            } catch { handle.Dispose(); throw; }
+        }
+
+        internal static FileStream CreatePrivate(string path) {
+            if (!Linux) return new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+            const int closeOnExec = 0x80000, exclusiveCreateReadWrite = 0xc2;
+            int fd = open(path, closeOnExec | exclusiveCreateReadWrite, 0x180);
+            if (fd < 0) throw FileError("Cannot create a TFTP staging file.", Marshal.GetLastWin32Error());
+            var handle = new SafeFileHandle((IntPtr)fd, true);
+            try { return new FileStream(handle, FileAccess.ReadWrite); }
+            catch { handle.Dispose(); throw; }
+        }
+
+        private static void PreserveLinuxAccess(string temp, string destination, LinuxStat original) {
+            if ((original.Mask & (StatMode | StatOwner)) != (StatMode | StatOwner) || (original.Mode & 0xf000) != 0x8000)
+                throw new IOException("The download destination must be a regular file.");
+            if (statPath(CurrentDirectory, temp, NoFollow, StatOwner, out var created) != 0)
+                throw FileError("Cannot inspect the TFTP staging file.", Marshal.GetLastWin32Error());
+            if (created.Uid != original.Uid || created.Gid != original.Gid) {
+                if (chown(temp, original.Uid, original.Gid) != 0)
+                    throw FileError("Cannot preserve the destination's owner and group.", Marshal.GetLastWin32Error());
+            }
+            long size = getxattr(destination, AccessAcl, null, UIntPtr.Zero).ToInt64();
+            if (size < 0) {
+                int error = Marshal.GetLastWin32Error();
+                if (error != 61 && error != 95) throw FileError("Cannot read the destination's access ACL.", error);
+                if (removexattr(temp, AccessAcl) != 0) {
+                    error = Marshal.GetLastWin32Error();
+                    if (error != 61 && error != 95) throw FileError("Cannot clear the staging file's inherited access ACL.", error);
+                }
+            } else {
+                var acl = new byte[checked((int)size)];
+                long read = getxattr(destination, AccessAcl, acl, (UIntPtr)acl.Length).ToInt64();
+                if (read < 0) throw FileError("Cannot read the destination's access ACL.", Marshal.GetLastWin32Error());
+                if (setxattr(temp, AccessAcl, acl, (UIntPtr)read, 0) != 0)
+                    throw FileError("Cannot preserve the destination's access ACL.", Marshal.GetLastWin32Error());
+            }
+            if (chmod(temp, (uint)original.Mode & 0x1ff) != 0)
+                throw FileError("Cannot preserve the destination's permissions.", Marshal.GetLastWin32Error());
+        }
+
+        internal static void Publish(string temp, string destination, bool overwrite) {
+            if (overwrite && Linux) {
+                if (statPath(CurrentDirectory, destination, NoFollow, StatMode | StatOwner, out var info) == 0) {
+                    PreserveLinuxAccess(temp, destination, info);
+                    File.Move(temp, destination, true);
+                    return;
+                }
+                int statError = Marshal.GetLastWin32Error();
+                if (statError != 2) throw FileError("Cannot inspect the download destination.", statError);
+            } else if (overwrite && File.Exists(destination)) {
+                File.Replace(temp, destination, null);
+                return;
+            }
+
+            if (Windows) {
+                try { File.Move(temp, destination); }
+                catch (IOException) when (File.Exists(destination)) { throw new TftpError(6, "File already exists."); }
+                return;
+            }
+            if (Linux) {
+                try {
+                    if (renameat2(CurrentDirectory, temp, CurrentDirectory, destination, 1) == 0) return;
+                    int renameError = Marshal.GetLastWin32Error();
+                    if (renameError == 17) throw new TftpError(6, "File already exists.");
+                    if (renameError != 22 && renameError != 38 && renameError != 95)
+                        throw FileError("Cannot publish the TFTP file.", renameError);
+                } catch (EntryPointNotFoundException) { }
+            }
+            if (link(temp, destination) == 0) return;
+            int error = Marshal.GetLastWin32Error();
+            if (error == 17) throw new TftpError(6, "File already exists.");
+            throw FileError("Cannot publish the TFTP file without replacing an existing file.", error);
+        }
+
+        internal static void ValidateFilePart(string part) {
+            if (String.IsNullOrEmpty(part) || part == "." || part == ".." || part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                part.IndexOf('/') >= 0 || part.IndexOf('\\') >= 0 || part.IndexOf(':') >= 0 ||
+                part.EndsWith(".", StringComparison.Ordinal) || part.EndsWith(" ", StringComparison.Ordinal) ||
+                part.StartsWith(Client.TempPrefix, StringComparison.OrdinalIgnoreCase) || Array.Exists(part.ToCharArray(), Char.IsControl))
+                throw new TftpError(2, "Invalid share-relative filename.");
+            if (!Windows) return;
+            string stem = part.Split('.')[0].TrimEnd(' ').ToUpperInvariant();
+            if (Array.IndexOf(new[] { "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" }, stem) >= 0 ||
+                (stem.Length == 4 && (stem.StartsWith("COM", StringComparison.Ordinal) || stem.StartsWith("LPT", StringComparison.Ordinal)) &&
+                 "0123456789¹²³".IndexOf(stem[3]) >= 0)) throw new TftpError(2, "Invalid share-relative filename.");
+        }
+    }
+
+    internal sealed class Transfer : IDisposable {
+        internal const int Read = 1, Write = 2, Data = 3, Ack = 4, Error = 5, BlockSize = 512;
+        internal static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+        private static readonly SemaphoreSlim FinalAckSlots = new SemaphoreSlim(128);
+        private readonly Socket socket;
+        private readonly CancellationToken stop;
+        private readonly int timeout, retries;
+        private readonly byte[] packet = new byte[65536];
+        private IPEndPoint peer;
+        private bool selectPort;
+        private bool finalAckOwnsSocket;
+
+        internal Transfer(IPEndPoint local, IPEndPoint peer, bool selectPort, int timeout, int retries, CancellationToken stop) {
+            socket = OpenSocket(local);
+            this.peer = peer;
+            this.selectPort = selectPort;
+            this.timeout = timeout;
+            this.retries = retries;
+            this.stop = stop;
+        }
+
+        internal static Socket OpenSocket(IPEndPoint local) {
+            var socket = new Socket(local.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            try {
+                if (Environment.OSVersion.Platform == PlatformID.Win32NT) socket.ExclusiveAddressUse = true;
+                socket.SendTimeout = 1000;
+                socket.Bind(local);
+                return socket;
+            } catch { socket.Dispose(); throw; }
+        }
+
+        internal static IPAddress AnyAddress(AddressFamily family) {
+            return family == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any;
+        }
+
+        internal static string DisplayText(string value) {
+            var text = new StringBuilder(value.Length);
+            foreach (char c in value) {
+                var kind = Char.GetUnicodeCategory(c);
+                if (Char.IsControl(c) || kind == UnicodeCategory.Format || kind == UnicodeCategory.LineSeparator ||
+                    kind == UnicodeCategory.ParagraphSeparator) text.Append(@"\u").Append(((int)c).ToString("x4"));
+                else text.Append(c);
+            }
+            return text.ToString();
+        }
+
+        internal static int Word(byte[] buffer, int offset) { return (buffer[offset] << 8) | buffer[offset + 1]; }
+
+        private static void Word(byte[] buffer, int offset, int value) {
+            buffer[offset] = (byte)(value >> 8);
+            buffer[offset + 1] = (byte)value;
+        }
+
+        private static byte[] Header(int opcode, int block, int length) {
+            var bytes = new byte[length];
+            Word(bytes, 0, opcode);
+            Word(bytes, 2, block);
+            return bytes;
+        }
+
+        internal static byte[] ErrorPacket(int code, string message) {
+            byte[] text = Encoding.ASCII.GetBytes(message);
+            var bytes = Header(Error, code, text.Length + 5);
+            Buffer.BlockCopy(text, 0, bytes, 4, text.Length);
+            return bytes;
+        }
+
+        internal static byte[] Request(int operation, string name) {
+            if (String.IsNullOrEmpty(name) || name.IndexOf('\0') >= 0) throw new ArgumentException("Specify a remote filename.");
+            byte[] request = Utf8.GetBytes("\0" + (char)operation + name + "\0octet\0");
+            if (request.Length > 512) throw new ArgumentException("Remote filename is too long for TFTP.");
+            return request;
+        }
+
+        internal static bool TryReadRequest(byte[] buffer, int length, out string name, out string mode) {
+            name = mode = null;
+            if (length < 6 || length > 512 || buffer[length - 1] != 0) return false;
+            int offset = 2, fields = 0;
+            try {
+                while (offset < length) {
+                    int end = Array.IndexOf(buffer, (byte)0, offset, length - offset);
+                    if (end <= offset) return false;
+                    if (fields == 0) name = Utf8.GetString(buffer, offset, end - offset);
+                    if (fields == 1) mode = Utf8.GetString(buffer, offset, end - offset);
+                    fields++;
+                    offset = end + 1;
+                }
+            } catch (DecoderFallbackException) { return false; }
+            return fields >= 2 && fields % 2 == 0;
+        }
+
+        internal static int ReceivePacket(Socket socket, byte[] buffer, ref EndPoint sender, Stopwatch timer, int timeout, CancellationToken stop) {
+            while (timer.ElapsedMilliseconds < timeout) {
+                stop.ThrowIfCancellationRequested();
+                int waitMs = (int)Math.Min(100, Math.Max(1, timeout - timer.ElapsedMilliseconds));
+                if (!socket.Poll(waitMs * 1000, SelectMode.SelectRead)) continue;
+                try { return socket.ReceiveFrom(buffer, ref sender); }
+                catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset || e.SocketErrorCode == SocketError.ConnectionRefused) { }
+            }
+            return -1;
+        }
+
+        private void Send(byte[] bytes, int length) {
+            stop.ThrowIfCancellationRequested();
+            socket.SendTo(bytes, 0, length, SocketFlags.None, peer);
+        }
+
+        internal void Fail(int code, string message) {
+            var bytes = ErrorPacket(code, message);
+            try { Send(bytes, bytes.Length); } catch (SocketException) { }
+        }
+
+        private int Receive(Stopwatch timer, int deadline, int opcode, int block, bool duplicateData, out bool duplicate) {
+            EndPoint sender = new IPEndPoint(AnyAddress(socket.AddressFamily), 0);
+            duplicate = false;
+            while (true) {
+                int length = ReceivePacket(socket, packet, ref sender, timer, deadline, stop);
+                if (length < 0) return -1;
+                if (length < 4 || length > BlockSize + 4) continue;
+                var source = (IPEndPoint)sender;
+                if (!peer.Address.Equals(source.Address)) continue;
+                int type = Word(packet, 0), number = Word(packet, 2);
+                if (!selectPort && !peer.Equals(source)) {
+                    if (type == Data || type == Ack) {
+                        var error = ErrorPacket(5, "Unknown transfer ID.");
+                        try { socket.SendTo(error, source); } catch (SocketException) { }
+                    }
+                    continue;
+                }
+                if (type == Error && length >= 5 && packet[length - 1] == 0) {
+                    string message = DisplayText(Encoding.UTF8.GetString(packet, 4, length - 5));
+                    throw new TftpError(number, "TFTP error " + number + ": " + message, true);
+                }
+                if (type != opcode || (type == Ack && length != 4)) continue;
+                if (number == block) {
+                    if (selectPort) { peer = source; selectPort = false; }
+                    return length;
+                }
+                if (duplicateData && !selectPort && number == ((block - 1) & 65535)) {
+                    duplicate = true;
+                    return length;
+                }
+            }
+        }
+
+        private int Exchange(byte[] outbound, int length, int opcode, int block, bool acceptDuplicateData = false) {
+            for (int attempt = 0; attempt <= retries; attempt++) {
+                Send(outbound, length);
+                var timer = Stopwatch.StartNew();
+                while (true) {
+                    bool duplicate;
+                    int received = Receive(timer, timeout, opcode, block, acceptDuplicateData, out duplicate);
+                    if (received < 0) break;
+                    if (!duplicate) return received;
+                    Send(outbound, length);
+                }
+            }
+            throw new TimeoutException("Timed out waiting for " + peer + " (TFTP block " + block + ").");
+        }
+
+        internal long Upload(Stream input, byte[] start) {
+            if (start != null) Exchange(start, start.Length, Ack, 0);
+            byte[] data = Header(Data, 0, BlockSize + 4);
+            long bytes = 0;
+            int block = 1;
+            while (true) {
+                stop.ThrowIfCancellationRequested();
+                int size = 0;
+                while (size < BlockSize) {
+                    int read = input.Read(data, 4 + size, BlockSize - size);
+                    if (read == 0) break;
+                    size += read;
+                }
+                Word(data, 2, block);
+                Exchange(data, size + 4, Ack, block);
+                bytes += size;
+                if (size < BlockSize) return bytes;
+                block = (block + 1) & 65535;
+            }
+        }
+
+        internal long DownloadFile(string path, byte[] start, bool overwrite, Func<string> destination,
+            CancellationToken finalAckStop, bool privateStaging = true) {
+            string temp = Client.TemporaryPath(Path.GetDirectoryName(path));
+            var output = privateStaging ? LocalFile.CreatePrivate(temp) :
+                new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            try {
+                using (output) {
+                    return Download(output, start, () => {
+                        output.Dispose();
+                        LocalFile.Publish(temp, destination(), overwrite);
+                    }, finalAckStop);
+                }
+            } finally { File.Delete(temp); }
+        }
+
+        private long Download(Stream output, byte[] start, Action commit, CancellationToken finalAckStop) {
+            long bytes = 0;
+            int block = 1;
+            byte[] ack = Header(Ack, 0, 4);
+            byte[] outbound = start ?? ack;
+            while (true) {
+                int length = Exchange(outbound, outbound.Length, Data, block, bytes != 0);
+                int size = length - 4;
+                output.Write(packet, 4, size);
+                bytes += size;
+                Word(ack, 2, block);
+                if (size < BlockSize) break;
+                outbound = ack;
+                block = (block + 1) & 65535;
+            }
+            output.Flush();
+            stop.ThrowIfCancellationRequested();
+            commit();
+            socket.SendTo(ack, SocketFlags.None, peer);
+            // Cover a peer's 60-second block timeout while releasing the completed transfer's worker.
+            if (FinalAckSlots.Wait(0)) {
+                finalAckOwnsSocket = true;
+                _ = RepeatFinalAck(ack, block, finalAckStop);
+            } else {
+                var timer = Stopwatch.StartNew();
+                try {
+                    bool duplicate;
+                    while (Receive(timer, 6000, Data, block, false, out duplicate) >= 0)
+                        socket.SendTo(ack, SocketFlags.None, peer);
+                } catch (TftpError) { }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            }
+            return bytes;
+        }
+
+        private async Task RepeatFinalAck(byte[] ack, int block, CancellationToken finalAckStop) {
+            try {
+                using (var grace = CancellationTokenSource.CreateLinkedTokenSource(finalAckStop)) {
+                    grace.CancelAfter(TimeSpan.FromSeconds(61));
+                    using (grace.Token.Register(socket.Dispose)) {
+                        while (!grace.IsCancellationRequested) {
+                            var sender = new IPEndPoint(AnyAddress(peer.AddressFamily), 0);
+                            var retry = await socket.ReceiveFromAsync(new ArraySegment<byte>(packet), SocketFlags.None, sender).ConfigureAwait(false);
+                            int length = retry.ReceivedBytes;
+                            if (peer.Equals(retry.RemoteEndPoint) && length >= 4 && length < BlockSize + 4 &&
+                                Word(packet, 0) == Data && Word(packet, 2) == block)
+                                socket.SendTo(ack, SocketFlags.None, peer);
+                        }
+                    }
+                }
+            } catch (SocketException) { }
+            catch (ObjectDisposedException) { }
+            finally {
+                socket.Dispose();
+                FinalAckSlots.Release();
+            }
+        }
+
+        public void Dispose() { if (!finalAckOwnsSocket) socket.Dispose(); }
+    }
+
+    public static class Client {
+        private static async Task<T> WaitForIo<T>(Task<T> io, int milliseconds, CancellationToken stop, string message) {
+            using (var timer = CancellationTokenSource.CreateLinkedTokenSource(stop)) {
+                if (await Task.WhenAny(io, Task.Delay(milliseconds, timer.Token)).ConfigureAwait(false) == io) {
+                    timer.Cancel();
+                    return await io.ConfigureAwait(false);
+                }
+            }
+            _ = io.ContinueWith(task => { _ = task.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            stop.ThrowIfCancellationRequested();
+            throw new TimeoutException(message);
+        }
+
+        private static Transfer Open(string server, int port, int timeout, int retries, CancellationToken stop) {
+            stop.ThrowIfCancellationRequested();
+            IPAddress address;
+            if (!IPAddress.TryParse(server, out address)) {
+                var addresses = WaitForIo(Dns.GetHostAddressesAsync(server), 10000, stop,
+                    "TFTP server name resolution timed out.").GetAwaiter().GetResult();
+                address = Array.Find(addresses, a => a.AddressFamily == AddressFamily.InterNetwork) ??
+                    Array.Find(addresses, a => a.AddressFamily == AddressFamily.InterNetworkV6);
+                if (address == null) throw new ArgumentException("No IP address found for " + server + ".");
+            }
+            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+            byte first = address.GetAddressBytes()[0];
+            if (address.Equals(Transfer.AnyAddress(address.AddressFamily)) || address.Equals(IPAddress.Broadcast) ||
+                address.IsIPv6Multicast || (address.AddressFamily == AddressFamily.InterNetwork && first >= 224))
+                throw new ArgumentException("Specify a unicast TFTP server address.");
+            return new Transfer(new IPEndPoint(Transfer.AnyAddress(address.AddressFamily), 0),
+                new IPEndPoint(address, port), true, timeout, retries, stop);
+        }
+
+        private static long Get(string server, int port, string name, string path, bool overwrite, int timeout, int retries,
+            CancellationToken stop, CancellationToken finalAckStop) {
+            byte[] request = Transfer.Request(Transfer.Read, name);
+            if (!overwrite && File.Exists(path)) throw new IOException("Destination already exists: " + path);
+            using (var transfer = Open(server, port, timeout, retries, stop)) {
+                try { return transfer.DownloadFile(path, request, overwrite, () => path, finalAckStop); }
+                catch (TftpError error) when (!error.FromPeer) {
+                    transfer.Fail(error.Code, error.Message);
+                    throw;
+                }
+            }
+        }
+
+        private static long Put(string server, int port, string name, Stream input, int timeout, int retries, CancellationToken stop) {
+            byte[] request = Transfer.Request(Transfer.Write, name);
+            using (var transfer = Open(server, port, timeout, retries, stop))
+                return transfer.Upload(input, request);
+        }
+
+        public static Task<long> StartFileTransfer(string server, int port, string name, string path, bool upload, bool overwrite,
+            int timeout, int retries, CancellationToken stop) {
+            return Task.Run(async () => {
+                if (upload) {
+                    stop.ThrowIfCancellationRequested();
+                    using (var input = LocalFile.OpenRead(path, true)) return Put(server, port, name, input, timeout, retries, stop);
+                }
+                long bytes = Get(server, port, name, path, overwrite, timeout, retries, stop, stop);
+                // Allow the first retry at the default timeout even when a one-shot shell exits immediately.
+                try { await Task.Delay(2000, stop).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+                return bytes;
+            }, stop);
+        }
+
+        internal const string TempPrefix = ".network-tools-tftp-";
+        internal static string TemporaryPath(string directory) { return Path.Combine(directory, TempPrefix + Guid.NewGuid().ToString("N")); }
+
+        public static string WebDownloadPath(string destination, string name, bool endsInSeparator) {
+            bool directory = Directory.Exists(destination);
+            if (!directory && (endsInSeparator || !Directory.Exists(Path.GetDirectoryName(destination))))
+                throw new DirectoryNotFoundException("Choose an existing folder for the download.");
+            string basename = directory ? name.Substring(Math.Max(name.LastIndexOf('/'), name.LastIndexOf('\\')) + 1) :
+                Path.GetFileName(destination);
+            try { LocalFile.ValidateFilePart(basename); }
+            catch (TftpError) { throw new ArgumentException("Specify a valid local filename."); }
+            return directory ? Path.Combine(destination, basename) : destination;
+        }
+
+        public static Task<long> StartWebTransfer(string server, int port, string name, string path, Stream upload, long length,
+            TaskCompletionSource<bool> staged, bool overwrite, CancellationToken stop, CancellationToken shutdown) {
+            Transfer.Request(upload == null ? Transfer.Read : Transfer.Write, name);
+            return Task.Run(async () => {
+                if (upload == null) return Get(server, port, name, path, overwrite, 1000, 4, stop, shutdown);
+                string temp = TemporaryPath(path);
+                var stream = LocalFile.CreatePrivate(temp);
+                try {
+                    using (stream) {
+                        var buffer = new byte[81920];
+                        long remaining = length;
+                        while (remaining > 0) {
+                            stop.ThrowIfCancellationRequested();
+                            var readTask = upload.ReadAsync(buffer, 0, (int)Math.Min(buffer.Length, remaining), stop);
+                            int read = await WaitForIo(readTask, 30000, stop, "Browser upload stalled.").ConfigureAwait(false);
+                            if (read == 0) throw new IOException("Incomplete browser upload.");
+                            await stream.WriteAsync(buffer, 0, read, stop).ConfigureAwait(false);
+                            remaining -= read;
+                        }
+                        stream.Position = 0;
+                        staged.SetResult(true);
+                        return Put(server, port, name, stream, 1000, 4, stop);
+                    }
+                } finally { File.Delete(temp); }
+            }, stop);
+        }
+    }
+
+    public sealed class Server : IDisposable {
+        private readonly Socket listener;
+        private readonly string root, singleFile;
+        private readonly bool allowWrite;
+        private readonly int timeout, retries;
+        private readonly CancellationTokenSource shutdown;
+        private readonly CancellationToken stop;
+        private readonly Dictionary<IPEndPoint, Task> transfers = new Dictionary<IPEndPoint, Task>();
+        private readonly ConcurrentQueue<Result> events = new ConcurrentQueue<Result>();
+        private readonly Task worker;
+
+        public sealed class Result {
+            public DateTime Time { get; } = DateTime.UtcNow;
+            public string Operation { get; internal set; }
+            public string RemoteFile { get; internal set; }
+            public string Peer { get; internal set; }
+            public long Bytes { get; internal set; }
+            public string Status { get; internal set; }
+        }
+
+        public IPEndPoint Endpoint { get; }
+
+        public Server(string path, IPAddress address, int port, bool allowWrite, int timeout, int retries,
+            CancellationToken token, uint[] bindIdentity) {
+            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+            if (address.Equals(Transfer.AnyAddress(address.AddressFamily)))
+                throw new ArgumentException("Specify one local interface address for the TFTP server.");
+            Socket elevatedListener = null;
+            try {
+                token.ThrowIfCancellationRequested();
+                if (bindIdentity != null) {
+                    elevatedListener = Transfer.OpenSocket(new IPEndPoint(address, port));
+                    LocalFile.DropBindPrivileges(bindIdentity);
+                }
+                if (Directory.Exists(path)) root = LocalFile.PhysicalDirectory(path);
+                else if (File.Exists(path)) {
+                    singleFile = Path.GetFileName(path);
+                    root = LocalFile.PhysicalDirectory(Path.GetDirectoryName(path));
+                }
+                else throw new FileNotFoundException("Share path does not exist: " + path);
+                if (allowWrite && singleFile != null) throw new ArgumentException("Uploads require a folder share.");
+                CheckShareRoot(root);
+                if (singleFile != null) Resolve(singleFile, false);
+                this.allowWrite = allowWrite;
+                this.timeout = timeout;
+                this.retries = retries;
+                listener = elevatedListener ?? Transfer.OpenSocket(new IPEndPoint(address, port));
+            } catch {
+                elevatedListener?.Dispose();
+                throw;
+            }
+            Endpoint = (IPEndPoint)listener.LocalEndPoint;
+            shutdown = CancellationTokenSource.CreateLinkedTokenSource(token);
+            stop = shutdown.Token;
+            worker = Task.Factory.StartNew(Listen, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+
+        public static CancellationTokenSource StopWhenInputCloses() {
+            var cancellation = new CancellationTokenSource();
+            _ = Task.Run(() => {
+                try { Console.In.ReadLine(); }
+                finally {
+                    try { cancellation.Cancel(); } catch (ObjectDisposedException) { }
+                }
+            });
+            return cancellation;
+        }
+
+        private static void CheckShareRoot(string path) {
+            for (var directory = new DirectoryInfo(path); directory != null; directory = directory.Parent) {
+                if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new TftpError(2, "The share path contains a symbolic link or reparse point.");
+            }
+        }
+
+        private string Resolve(string name, bool write) {
+            if (singleFile != null && !String.Equals(singleFile, name, StringComparison.Ordinal))
+                throw new TftpError(1, "File not found.");
+            string path = root;
+            CheckShareRoot(path);
+            string[] parts = name.Split('/');
+            for (int i = 0; i < parts.Length; i++) {
+                string part = parts[i];
+                LocalFile.ValidateFilePart(part);
+                path = Path.Combine(path, part);
+                bool leaf = i == parts.Length - 1;
+                FileAttributes attributes;
+                try { attributes = File.GetAttributes(path); }
+                catch (FileNotFoundException) when (write && leaf) { return path; }
+                if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+                    throw new TftpError(2, "Symbolic links, reparse points, and devices are outside the share.");
+                bool directory = (attributes & FileAttributes.Directory) != 0;
+                if (leaf && write) throw new TftpError(6, "File already exists.");
+                if (leaf == directory) throw new TftpError(1, "File not found.");
+            }
+            return path;
+        }
+
+        private void Listen() {
+            var buffer = new byte[65536];
+            var local = (IPEndPoint)listener.LocalEndPoint;
+            var finished = new List<IPEndPoint>();
+            EndPoint sender = new IPEndPoint(Transfer.AnyAddress(local.AddressFamily), 0);
+            try {
+                while (true) {
+                    stop.ThrowIfCancellationRequested();
+                    int length = Transfer.ReceivePacket(listener, buffer, ref sender, Stopwatch.StartNew(), 100, stop);
+                    if (length < 2) continue;
+                    int opcode = Transfer.Word(buffer, 0);
+                    if (opcode != Transfer.Read && opcode != Transfer.Write) continue;
+                    var peer = (IPEndPoint)sender;
+                    finished.Clear();
+                    foreach (var t in transfers) if (t.Value.IsCompleted) finished.Add(t.Key);
+                    foreach (var key in finished) transfers.Remove(key);
+                    if (transfers.ContainsKey(peer) || transfers.Count >= 16) continue;
+                    string name, mode;
+                    if (!Transfer.TryReadRequest(buffer, length, out name, out mode)) continue;
+                    transfers.Add(peer, Task.Run(() => Serve(local.Address, peer, opcode, name, mode)));
+                }
+            } catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            finally {
+                shutdown.Cancel();
+                foreach (var t in transfers.Values) t.GetAwaiter().GetResult();
+            }
+        }
+
+        private void Serve(IPAddress local, IPEndPoint peer, int operation, string name, string mode) {
+            bool write = operation == Transfer.Write;
+            var result = new Result { Operation = write ? "Upload" : "Download", RemoteFile = Transfer.DisplayText(name), Peer = peer.ToString() };
+            try {
+                using (var transfer = new Transfer(new IPEndPoint(local, 0), peer, false, timeout, retries, stop)) {
+                    try {
+                        if (!String.Equals(mode, "octet", StringComparison.OrdinalIgnoreCase))
+                            throw new TftpError(4, "Use octet (binary) mode.");
+                        if (write && !allowWrite) throw new TftpError(2, "The share is read-only.");
+                        string path = Resolve(name, write);
+                        if (write) {
+                            result.Bytes = transfer.DownloadFile(path, null, false, () => Resolve(name, true), stop, false);
+                        } else {
+                            using (var input = LocalFile.OpenRead(path)) result.Bytes = transfer.Upload(input, null);
+                        }
+                        result.Status = "Completed";
+                    } catch (TftpError error) {
+                        // Incoming ERROR packets terminate the transfer without a reply.
+                        if (!error.FromPeer) transfer.Fail(error.Code, error.Message);
+                        result.Status = error.Message;
+                    } catch (FileNotFoundException) { transfer.Fail(1, "File not found."); result.Status = "File not found."; }
+                    catch (DirectoryNotFoundException) { transfer.Fail(1, "Folder not found."); result.Status = "Folder not found."; }
+                    catch (UnauthorizedAccessException) { transfer.Fail(2, "Access denied."); result.Status = "Access denied."; }
+                    catch (IOException) { transfer.Fail(0, "File I/O failed."); result.Status = "File I/O failed."; }
+                }
+            } catch (OperationCanceledException) when (stop.IsCancellationRequested) { result.Status = "Stopped."; }
+            catch (TimeoutException) { result.Status = "Timed out."; }
+            catch (SocketException) { result.Status = "Socket error."; }
+            if (events.Count < 256) events.Enqueue(result);
+        }
+
+        public Result NextEvent() {
+            if (worker.IsFaulted) worker.GetAwaiter().GetResult();
+            Result result;
+            return events.TryDequeue(out result) ? result : null;
+        }
+
+        public void Dispose() {
+            shutdown.Cancel();
+            try { worker.GetAwaiter().GetResult(); }
+            finally { listener.Dispose(); shutdown.Dispose(); }
+        }
+    }
+}
+'@
+
+function Initialize-Tftp {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $digest = $hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:TftpSource)) }
+    finally { $hash.Dispose() }
+    $namespace = 'NetworkTools.Tftp.N' + ([BitConverter]::ToString($digest, 0, 8) -replace '-', '')
+    $typeName = "$namespace.Client"
+    if (!($typeName -as [type])) {
+        $compileLock = [string]::Intern($typeName)
+        [Threading.Monitor]::Enter($compileLock)
+        try {
+            if (!($typeName -as [type])) { Add-Type -TypeDefinition ($script:TftpSource.Replace('__TFTP_NAMESPACE__', $namespace)) -ErrorAction Stop }
+        } finally { [Threading.Monitor]::Exit($compileLock) }
+    }
+    $namespace
+}
+
+function Get-TftpBindAccess {
+    $access = @{ available = $true; firstUnprivilegedPort = 0; launcher = $null }
+    if (!$IsLinux) { return $access }
+    $access.firstUnprivilegedPort = 1024
+    try {
+        $threshold = [IO.File]::ReadAllText('/proc/sys/net/ipv4/ip_unprivileged_port_start').Trim()
+        if ($threshold -match '^\d{1,5}$') { $access.firstUnprivilegedPort = [int]$threshold }
+    } catch [IO.IOException], [UnauthorizedAccessException] {}
+    if (!$access.firstUnprivilegedPort) { return $access }
+    $access.available = $false
+    try {
+        $status = [IO.File]::ReadAllText('/proc/self/status')
+        if ($status -match '(?m)^CapEff:[ \t]+([0-9a-f]+)') {
+            $access.available = ([Convert]::ToUInt64($Matches[1], 16) -band 0x400) -ne 0
+        }
+    } catch [IO.IOException], [UnauthorizedAccessException] {}
+    if (!$access.available -and ($env:DISPLAY -or $env:WAYLAND_DISPLAY)) {
+        $access.launcher = (Get-Command pkexec -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    }
+    $access
+}
+
+function Get-TftpBindMessage {
+    param([int]$Port, [int]$FirstUnprivilegedPort)
+    "UDP port $Port requires CAP_NET_BIND_SERVICE on Linux. Start PowerShell with sudo or use -Port 0 or a port at or above $FirstUnprivilegedPort."
+}
+
+function Start-TftpElevation {
+    param([string]$Launcher, [string]$Manifest, [Collections.IDictionary]$Arguments)
+
+    $stopToken = $Arguments.StopToken
+    $settings = @{}
+    foreach ($key in $Arguments.Keys) {
+        if ($key -ne 'StopToken') { $settings[$key] = $Arguments[$key] }
+    }
+    $status = [IO.File]::ReadAllText('/proc/self/status')
+    $uid = [regex]::Match($status, '(?m)^Uid:[ \t]+\d+[ \t]+(\d+)').Groups[1].Value
+    $gid = [regex]::Match($status, '(?m)^Gid:[ \t]+\d+[ \t]+(\d+)').Groups[1].Value
+    $groups = [regex]::Match($status, '(?m)^Groups:[ \t]*([0-9 \t]*)').Groups[1].Value.Trim()
+    if (!$uid -or !$gid -or $uid -eq '0') { throw 'Could not identify the Linux account requesting TFTP elevation.' }
+    $settings.BindIdentity = [uint32[]]@($uid, $gid; if ($groups) { $groups -split '\s+' })
+    $encodedSettings = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $settings -Compress)))
+    $request = @"
+`$ErrorActionPreference = 'Stop'
+try {
+    `$module = Import-Module -Name '$($Manifest.Replace("'", "''"))' -PassThru
+    `$settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$encodedSettings')) | ConvertFrom-Json -AsHashtable
+    `$namespace = & `$module { Initialize-Tftp }
+    `$serverType = "`$namespace.Server" -as [type]
+    `$stop = `$serverType::StopWhenInputCloses()
+    try {
+        `$settings.StopToken = `$stop.Token
+        Start-TftpServer @settings | ForEach-Object { [Console]::WriteLine((ConvertTo-Json -InputObject `$_ -Compress)) }
+    } finally { `$stop.Dispose() }
+} catch {
+    [Console]::Error.WriteLine(`$_.Exception.Message)
+    exit 1
+}
+"@
+    $launch = [Diagnostics.ProcessStartInfo]@{
+        FileName = $Launcher; UseShellExecute = $false
+        RedirectStandardInput = $true; RedirectStandardOutput = $true; RedirectStandardError = $true
+    }
+    foreach ($arg in '--disable-internal-agent','--keep-cwd',(Join-Path $PSHOME 'pwsh'),'-NoLogo','-NoProfile','-NonInteractive',
+        '-EncodedCommand',([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($request)))) {
+        $launch.ArgumentList.Add($arg)
+    }
+    $stopToken.ThrowIfCancellationRequested()
+    $process = [Diagnostics.Process]::Start($launch)
+    try {
+        $errors = $process.StandardError.ReadToEndAsync()
+        $stopping = $null
+        $record = $process.StandardOutput.ReadLineAsync()
+        while ($true) {
+            if ($stopToken.IsCancellationRequested -and !$stopping) {
+                $process.StandardInput.Close()
+                $stopping = [Diagnostics.Stopwatch]::StartNew()
+            }
+            if ($stopping -and $stopping.ElapsedMilliseconds -ge 3000) { break }
+            if (!$record.IsCompleted) { Start-Sleep -Milliseconds 50; continue }
+            $line = $record.GetAwaiter().GetResult()
+            if ($null -eq $line) { break }
+            $line | ConvertFrom-Json
+            $record = $process.StandardOutput.ReadLineAsync()
+        }
+        if (!$stopToken.IsCancellationRequested) {
+            if (!$process.WaitForExit(1000)) { throw 'The TFTP elevation process did not exit.' }
+            switch ($process.ExitCode) {
+                0 { }
+                126 { throw 'Linux elevation was canceled.' }
+                127 { throw 'Linux elevation was unavailable. Open PowerShell with sudo or choose an unprivileged UDP port.' }
+                default {
+                    $message = $errors.GetAwaiter().GetResult().Trim()
+                    if (!$message) { $message = "The elevated TFTP server exited with code $($process.ExitCode)." }
+                    throw $message
+                }
+            }
+        }
+    } finally {
+        try { $process.StandardInput.Close() } catch {}
+        try { if (!$process.HasExited) { $process.Kill() } } catch {}
+        $process.Dispose()
+    }
+}
+
+function Start-TftpServer {
+    <#
+    .SYNOPSIS
+    Serves a local file or folder over TFTP.
+    .DESCRIPTION
+    Runs until stopped and returns a listening record followed by transfer results.
+    A folder serves files by relative path. A file share serves that file by its name.
+    .PARAMETER LocalAddress
+    One interface address to bind. Defaults to 127.0.0.1. Specify a LAN address to serve other devices.
+    .PARAMETER Port
+    UDP request port. Defaults to 69. Use 0 for an OS-assigned port.
+    .PARAMETER AllowWrite
+    Allow new files to be uploaded to an existing folder. Existing files are preserved.
+    .EXAMPLE
+    Start-TftpServer ./images -LocalAddress 192.0.2.10
+    .EXAMPLE
+    Start-TftpServer ./firmware.bin -Port 6969
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, Position=0)][ValidateNotNullOrEmpty()][string]$Path,
+        [ipaddress]$LocalAddress = [ipaddress]::Loopback,
+        [ValidateRange(0,65535)][int]$Port = 69,
+        [switch]$AllowWrite,
+        [ValidateRange(100,60000)][int]$TimeoutMs = 1000,
+        [ValidateRange(0,20)][int]$Retries = 4,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
+        [Parameter(DontShow)][uint32[]]$BindIdentity
+    )
+
+    $pathOnDisk = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $namespace = Initialize-Tftp
+    $serverType = "$namespace.Server" -as [type]
+    try {
+        $server = $serverType::new($pathOnDisk, $LocalAddress, $Port, $AllowWrite.IsPresent, $TimeoutMs, $Retries, $StopToken, $BindIdentity)
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($Port -gt 0 -and $cause -is [Net.Sockets.SocketException] -and
+            $cause.SocketErrorCode -eq [Net.Sockets.SocketError]::AddressAlreadyInUse) {
+            $message = "TFTP could not start because UDP port $Port on $LocalAddress is already in use. Stop the other listener or choose a different port. Port 0 picks a free port automatically."
+            throw [InvalidOperationException]::new($message, $cause)
+        }
+        if ($IsLinux -and $Port -gt 0 -and $cause -is [Net.Sockets.SocketException] -and
+            $cause.SocketErrorCode -eq [Net.Sockets.SocketError]::AccessDenied) {
+            $access = Get-TftpBindAccess
+            if (!$access.available -and $Port -lt $access.firstUnprivilegedPort) {
+                throw [UnauthorizedAccessException]::new((Get-TftpBindMessage $Port $access.firstUnprivilegedPort), $cause)
+            }
+        }
+        throw
+    }
+    try {
+        [pscustomobject]@{
+            Time = [datetime]::UtcNow
+            Operation = 'Listen'
+            RemoteFile = $pathOnDisk
+            Peer = $server.Endpoint.ToString()
+            Bytes = $null
+            Status = if ($AllowWrite) { 'Listening (read/write)' } else { 'Listening (read-only)' }
+            Port = $server.Endpoint.Port
+        }
+        while (!$StopToken.IsCancellationRequested) {
+            $activity = $server.NextEvent()
+            if ($activity) { $activity } else { Start-Sleep -Milliseconds 50 }
+        }
+    } finally {
+        $server.Dispose()
+    }
+    while ($activity = $server.NextEvent()) { $activity }
+}
+
+function Get-TftpFileName {
+    param([string]$Path)
+
+    $name = ($Path -split '[/\\]')[-1]
+    if (!$name -or $name -in '.', '..' -or $name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+        throw 'Specify a valid local filename.'
+    }
+    $name
+}
+
+function Invoke-TftpTransfer {
+    param([string]$Server, [int]$Port, [string]$Action, [string]$Source, [string]$Destination,
+        [bool]$Force, [int]$TimeoutMs, [int]$Retries)
+
+    if (!$Server) { throw 'Specify a TFTP server first.' }
+    if (!$Source) { throw "Specify a source filename for $Action." }
+    $namespace = Initialize-Tftp
+    $client = "$namespace.Client" -as [type]
+    $upload = $Action -eq 'put'
+    if (!$upload) {
+        $remoteFile = $Source
+        if (!$Destination) { $Destination = Get-TftpFileName $Source }
+        $localFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
+        if ([IO.Directory]::Exists($localFile)) { $localFile = Join-Path $localFile (Get-TftpFileName $Source) }
+    } else {
+        if ($Force) { throw '-Force applies to downloads.' }
+        $localFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Source)
+        $remoteFile = if ($Destination) { $Destination } else { [IO.Path]::GetFileName($localFile) }
+    }
+    $stop = [Threading.CancellationTokenSource]::new()
+    $transfer = $null
+    try {
+        $transfer = $client::StartFileTransfer($Server, $Port, $remoteFile, $localFile, $upload, $Force, $TimeoutMs, $Retries, $stop.Token)
+        while (!$transfer.IsCompleted) { Start-Sleep -Milliseconds 50 }
+        $size = $transfer.GetAwaiter().GetResult()
+    } finally {
+        if ($transfer -and !$transfer.IsCompleted) {
+            $stop.Cancel()
+            try { [void]$transfer.Wait(1500) } catch {}
+        }
+        $stop.Dispose()
+    }
+    [pscustomobject]@{
+        Operation = $Action.ToLowerInvariant()
+        Server = $Server
+        Port = $Port
+        RemoteFile = $remoteFile
+        LocalFile = $localFile
+        Bytes = $size
+    }
+}
+
+function Split-TftpCommand {
+    param([string]$Line)
+
+    $words = [regex]::Matches($Line, '\G\s*(?:"((?:[^"]|"")*)"|''((?:[^'']|'''')*)''|([^\s"'']+))(?=\s|$)')
+    $end = if ($words.Count) { $words[-1].Index + $words[-1].Length } else { 0 }
+    if ($Line.Substring($end).Trim()) { throw 'Use matching quotes around filenames with spaces.' }
+    foreach ($word in $words) {
+        if ($word.Groups[1].Success) { $word.Groups[1].Value.Replace('""', '"') }
+        elseif ($word.Groups[2].Success) { $word.Groups[2].Value.Replace("''", "'") }
+        else { $word.Groups[3].Value }
+    }
+}
+
+function Invoke-TftpClient {
+    <#
+    .SYNOPSIS
+    Downloads and uploads files over TFTP.
+    .DESCRIPTION
+    Use get or put for one transfer. Omit the action for an interactive prompt.
+    Transfers use octet mode. Downloads preserve existing files unless -Force is set.
+    .PARAMETER Source
+    Remote filename for get, local filename for put.
+    .PARAMETER Destination
+    Local filename or directory for get, remote filename for put. Defaults to the source basename.
+    .EXAMPLE
+    Invoke-TftpClient router.example get images/router.bin ./router.bin
+    .EXAMPLE
+    Invoke-TftpClient 192.0.2.10 put ./backup.cfg backups/router.cfg -Port 6969
+    .EXAMPLE
+    Invoke-TftpClient router.example
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Position=0)][ValidateNotNullOrEmpty()][string]$Server,
+        [Parameter(Position=1)][ValidateSet('get','put')][string]$Action,
+        [Parameter(Position=2)][ValidateNotNullOrEmpty()][string]$Source,
+        [Parameter(Position=3)][ValidateNotNullOrEmpty()][string]$Destination,
+        [ValidateRange(1,65535)][int]$Port = 69,
+        [ValidateRange(100,60000)][int]$TimeoutMs = 1000,
+        [ValidateRange(0,20)][int]$Retries = 4,
+        [switch]$Force
+    )
+
+    $ErrorActionPreference = 'Stop'
+    if ($Action) {
+        Invoke-TftpTransfer $Server $Port $Action $Source $Destination $Force.IsPresent $TimeoutMs $Retries
+        return
+    }
+    if ($Source -or $Destination) { throw 'Specify get or put with a source filename.' }
+
+    $help = @(
+        'connect HOST [PORT]'
+        'get REMOTE [LOCAL]'
+        'put LOCAL [REMOTE]'
+        'status'
+        'help'
+        'quit'
+    ) -join [Environment]::NewLine
+    Write-Host $help
+    while ($true) {
+        $prompt = if ($Server) { "tftp [$($Server):$Port]" } else { 'tftp' }
+        $line = Read-Host $prompt
+        if ($null -eq $line) { return }
+        try {
+            $words = @(Split-TftpCommand $line)
+            if (!$words.Count) { continue }
+            switch ($words[0]) {
+                { $_ -in 'quit','exit' } { return }
+                { $_ -in 'help','?' } { Write-Host $help; break }
+                'status' {
+                    if ($Server) { Write-Host "Server $Server, UDP port $Port" }
+                    else { Write-Host 'No server selected.' }
+                    break
+                }
+                'connect' {
+                    if ($words.Count -notin 2,3 -or !$words[1]) { throw 'Usage: connect HOST [PORT]' }
+                    $newPort = 69
+                    if ($words.Count -eq 3 -and (![int]::TryParse($words[2], [ref]$newPort) -or $newPort -lt 1 -or $newPort -gt 65535)) {
+                        throw 'Port must be between 1 and 65535.'
+                    }
+                    $Server = $words[1]
+                    $Port = $newPort
+                    break
+                }
+                { $_ -in 'get','put' } {
+                    if ($words.Count -notin 2,3) { throw "Usage: $($words[0]) SOURCE [DESTINATION]" }
+                    $localOrRemote = if ($words.Count -eq 3) { $words[2] }
+                    $overwrite = $words[0] -eq 'get' -and $Force.IsPresent
+                    $result = Invoke-TftpTransfer $Server $Port $words[0] $words[1] $localOrRemote $overwrite $TimeoutMs $Retries
+                    Write-Host "$($result.Bytes) bytes transferred ($($result.RemoteFile))."
+                    break
+                }
+                default { throw 'Unknown command. Enter help for available commands.' }
+            }
+        } catch { Write-Warning $_.Exception.GetBaseException().Message }
+    }
+}
+
+function Resolve-TftpWebPath {
+    param([string]$Path)
+
+    $provider = $null
+    $drive = $null
+    $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    if ($provider.Name -ne 'FileSystem') { throw 'Choose a filesystem path.' }
+    $fullPath
+}
+
+function Get-TftpWebDestination {
+    param([string]$Path, [string]$RemoteFile)
+
+    if ([string]::IsNullOrWhiteSpace($RemoteFile)) { throw 'Enter a remote file path.' }
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'Enter a local download path.' }
+    $namespace = Initialize-Tftp
+    $client = "$namespace.Client" -as [type]
+    $client::WebDownloadPath((Resolve-TftpWebPath $Path), $RemoteFile, ($Path -match '[/\\]$'))
+}
+
+function Get-TftpPathListing {
+    param([string]$Path, [bool]$IncludeFiles, [bool]$Locations, [int]$Offset)
+
+    $currentFolder = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+    if ($Locations) {
+        $roots = if ($IsWindows) {
+            foreach ($device in [IO.DriveInfo]::GetDrives()) {
+                if ($device.DriveType -ne [IO.DriveType]::Network -and $device.IsReady) { $device.RootDirectory.FullName }
+            }
+        } else { '/' }
+        $choices = @($currentFolder; [Environment]::GetFolderPath('UserProfile'); $roots)
+        return @{
+            path = $null; parent = $null; nextOffset = $null
+            entries = @(foreach ($choice in ($choices | Where-Object { $_ } | Select-Object -Unique)) {
+                if ($IsWindows -and ($choice.StartsWith('\\') -or
+                    [IO.DriveInfo]::new([IO.Path]::GetPathRoot($choice)).DriveType -eq [IO.DriveType]::Network)) { continue }
+                @{ name = $choice; path = $choice; directory = $true }
+            })
+        }
+    }
+
+    $fullPath = if ($Path) { Resolve-TftpWebPath $Path } else { $currentFolder }
+    if ($IsWindows -and ($fullPath.StartsWith('\\') -or
+        [IO.DriveInfo]::new([IO.Path]::GetPathRoot($fullPath)).DriveType -eq [IO.DriveType]::Network)) {
+        throw 'Choose a folder on a local drive.'
+    }
+    if ([IO.File]::Exists($fullPath)) { $fullPath = [IO.Path]::GetDirectoryName($fullPath) }
+    $directory = [IO.DirectoryInfo]::new($fullPath)
+    if (!$directory.Exists) { throw 'This folder is unavailable. Choose a different location.' }
+    $pageSize = 200
+    $items = if ($IncludeFiles) { $directory.EnumerateFileSystemInfos() } else { $directory.EnumerateDirectories() }
+    $page = @($items | Sort-Object @{ Expression = { $_ -isnot [IO.DirectoryInfo] } }, Name |
+        Select-Object -Skip $Offset -First ($pageSize + 1))
+    @{
+        path = $directory.FullName
+        parent = if ($directory.Parent) { $directory.Parent.FullName }
+        nextOffset = if ($page.Count -gt $pageSize) { $Offset + $pageSize }
+        entries = @(foreach ($item in ($page | Select-Object -First $pageSize)) {
+            @{ name = $item.Name; path = $item.FullName; directory = $item -is [IO.DirectoryInfo] }
+        })
+    }
+}
+
+#endregion TFTP
+
 function Start-NetworkToolsWebUI {
     <#
     .SYNOPSIS
@@ -19544,6 +20711,9 @@ function Start-NetworkToolsWebUI {
     $dhcpAvailable = Test-DhcpPacketPrivileges
     $canElevateDhcp = $IsWindows -and !$dhcpAvailable -and [Environment]::UserInteractive
     $catalog.dhcpAccess = @{ available = $dhcpAvailable; canElevate = $canElevateDhcp; windows = $IsWindows }
+    $tftpBind = Get-TftpBindAccess
+    $catalog.tftpBind = @{ available = $tftpBind.available; firstUnprivilegedPort = $tftpBind.firstUnprivilegedPort
+        canElevate = [bool]$tftpBind.launcher }
     $npcapAvailable = $false
     if ($IsWindows) {
         $namespace = Initialize-DhcpClient
@@ -19568,10 +20738,16 @@ function Start-NetworkToolsWebUI {
     $folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
     $downloads = [Collections.Generic.List[object]]::new()
     $capacity = $catalog.tools.Count - $tabLists.Count + (9 * $tabLists.Count) + 16 + 1
+    $tftpTransfers = @{}
+    $tftpShutdown = [Threading.CancellationTokenSource]::new()
     $worker = {
-        param ($module, $command, $arguments)
+        param ($module, $command, $arguments, $tftpLauncher)
         $ErrorActionPreference = 'Stop'
         $loaded = Import-Module $module -PassThru -ErrorAction Stop
+        if ($tftpLauncher) {
+            & $loaded { param($launcher, $manifest, $settings) Start-TftpElevation $launcher $manifest $settings } $tftpLauncher $module $arguments
+            return
+        }
         if ($command -eq 'Invoke-DhcpClient') {
             & $loaded { param ($settings) Invoke-DhcpClientSession @settings -AsObject } $arguments
             return
@@ -19649,6 +20825,32 @@ function Start-NetworkToolsWebUI {
                     try { [void]$download.Copy.GetAwaiter().GetResult(); $download.Response.Close() } catch { $download.Response.Abort() }
                     $download.File.Dispose()
                     [void]$downloads.Remove($download)
+                }
+            }
+            foreach ($transfer in $tftpTransfers.Values) {
+                if (!$transfer.Stop) { continue }
+                if ($transfer.Response -and ($transfer.Staged.Task.IsCompletedSuccessfully -or $transfer.Task.IsCompleted)) {
+                    try {
+                        if ($transfer.Staged.Task.IsCompletedSuccessfully) {
+                            $transfer.Response.StatusCode = 202
+                            $transfer.Response.Close()
+                        } else { $transfer.Response.Abort() }
+                    } catch {} finally { $transfer.Response = $null }
+                }
+                if (!$transfer.Task.IsCompleted) { continue }
+                try {
+                    $transfer.View.bytes = $transfer.Task.GetAwaiter().GetResult()
+                    $transfer.View.status = 'Completed'
+                } catch {
+                    $transfer.View.status = if ($transfer.Task.IsCanceled) { 'Stopped' } else { 'Failed' }
+                    $transfer.View.message = if ($transfer.Task.IsCanceled) { 'Transfer stopped.' }
+                        else { $_.Exception.GetBaseException().Message }
+                } finally {
+                    $transfer.Stop.Dispose()
+                    $transfer.Stop = $null
+                    $transfer.Task = $null
+                    $transfer.Staged = $null
+                    $version++
                 }
             }
             foreach ($run in @($runs.Values)) {
@@ -19734,6 +20936,7 @@ function Start-NetworkToolsWebUI {
                         })
                         $json = ConvertTo-Json -InputObject @{
                             reset = ($client.Version -lt 0); monitors = $tabLists.monitor.ToArray(); dnsTabs = $tabLists.dns.ToArray(); runs = $views
+                            tftp = @(foreach ($transfer in $tftpTransfers.Values) { $transfer.View })
                         } -Depth 10 -Compress
                         $packet = "data: $json`n`n"
                     } elseif (([datetime]::UtcNow - $client.Last).TotalSeconds -ge 10) {
@@ -19797,6 +21000,26 @@ function Start-NetworkToolsWebUI {
                         } catch { $file.Dispose(); throw }
                         continue
                     }
+                    if ($path -cin '/tftp/paths', '/tftp/destination') {
+                        if ($request.Headers['X-Network-Tools'] -cne '1') { $response.StatusCode = 403; continue }
+                        if ($path -ceq '/tftp/destination') {
+                            $destination = Get-TftpWebDestination $request.QueryString['path'] $request.QueryString['file']
+                            $listing = @{ path = $destination; exists = [IO.File]::Exists($destination) }
+                        } else {
+                            $offset = 0
+                            $requestedOffset = $request.QueryString['offset']
+                            if ($requestedOffset -and (![int]::TryParse($requestedOffset, [ref]$offset) -or $offset -lt 0)) {
+                                throw 'Invalid directory page.'
+                            }
+                            $browse = @{ Path = $request.QueryString['path']; Offset = $offset
+                                IncludeFiles = $request.QueryString['files'] -ceq '1'; Locations = $request.QueryString['locations'] -ceq '1' }
+                            $listing = Get-TftpPathListing @browse
+                        }
+                        $response.ContentType = 'application/json; charset=utf-8'
+                        $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $listing -Depth 5 -Compress))
+                        $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                        continue
+                    }
                     if ($path -eq '/tools.json') {
                         $adapters = @(Get-DhcpAdapters | Sort-Object -Property Name)
                         $catalog.fields.InterfaceName.options = @($adapters | ForEach-Object Name)
@@ -19848,6 +21071,96 @@ function Start-NetworkToolsWebUI {
                         $downloads.Add(@{ File = $file; Response = $response; Copy = $file.CopyToAsync($response.OutputStream) })
                         $isStream = $true
                     } catch { $file.Dispose(); throw }
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tftp/client/(get|put|stop)$') {
+                    $action = $Matches[1]
+                    $upload = $action -eq 'put'
+                    if ($request.Headers['X-Network-Tools'] -cne '1') { $response.StatusCode = 403; continue }
+                    $transferId = $request.QueryString['id']
+                    if ($transferId -cnotmatch '^[a-f0-9]{32}$') { $response.StatusCode = 400; continue }
+                    if ($action -eq 'stop') {
+                        if ($request.HasEntityBody) { $response.StatusCode = 400; continue }
+                        $transfer = $tftpTransfers[$transferId]
+                        if (!$transfer) { $response.StatusCode = 404; continue }
+                        if ($transfer.Stop -and !$transfer.Stop.IsCancellationRequested -and !$transfer.Task.IsCompleted) {
+                            $transfer.View.status = 'Stopping'
+                            $transfer.Stop.Cancel()
+                            $version++
+                        }
+                        $response.StatusCode = 202
+                        continue
+                    }
+                    if ($tftpTransfers.ContainsKey($transferId)) { $response.StatusCode = 409; continue }
+                    if (@($tftpTransfers.Values.Where({ $_.Stop })).Count -ge 8) { $response.StatusCode = 503; continue }
+                    $hostName = $request.QueryString['server']
+                    $remoteFile = $request.QueryString['file']
+                    $sourcePath = $request.QueryString['source']
+                    $hostUpload = $upload -and $null -ne $sourcePath
+                    $streamUpload = $upload -and !$hostUpload
+                    if ($streamUpload) { $response.KeepAlive = $false }
+                    $localPath = if ($hostUpload) { $sourcePath } else { $request.QueryString['folder'] }
+                    $tftpPort = 69
+                    if ($request.QueryString['port'] -and
+                        (![int]::TryParse($request.QueryString['port'], [ref]$tftpPort) -or $tftpPort -lt 1 -or $tftpPort -gt 65535)) {
+                        throw 'Port must be between 1 and 65535.'
+                    }
+                    if ([string]::IsNullOrWhiteSpace($hostName) -or $hostName.Length -gt 253 -or $hostName -match '\s') {
+                        throw 'Enter a TFTP server hostname or IP address.'
+                    }
+                    if ([string]::IsNullOrWhiteSpace($remoteFile)) { throw 'Enter a remote file path.' }
+                    $overwrite = $false
+                    $localFile = $null
+                    if ($upload) {
+                        if ([string]::IsNullOrWhiteSpace($localPath)) {
+                            if ($hostUpload) { throw 'Choose a file to upload.' }
+                            throw 'Choose a local folder for the transfer.'
+                        }
+                        $localPath = Resolve-TftpWebPath $localPath
+                    }
+                    if ($hostUpload) {
+                        if (![IO.File]::Exists($localPath)) { throw 'Choose an existing file to upload.' }
+                        $localFile = $localPath
+                    } elseif ($streamUpload) {
+                        if (![IO.Directory]::Exists($localPath)) { throw 'Choose an existing local folder for the transfer.' }
+                        if ($request.ContentType -cne 'application/octet-stream') { $response.StatusCode = 415; continue }
+                        if ($request.ContentLength64 -lt 0) { $response.StatusCode = 411; continue }
+                    } else {
+                        $localFile = Get-TftpWebDestination $localPath $remoteFile
+                        $confirmedPath = $request.QueryString['overwrite']
+                        if ($null -ne $confirmedPath) {
+                            if (![string]::Equals($confirmedPath, $localFile, [StringComparison]::Ordinal)) {
+                                throw 'The download destination changed. Confirm the new path.'
+                            }
+                            $overwrite = $true
+                        }
+                    }
+                    if (!$streamUpload -and $request.HasEntityBody) { $response.StatusCode = 400; continue }
+                    $namespace = Initialize-Tftp
+                    $tftpClient = "$namespace.Client" -as [type]
+                    $staged = if ($streamUpload) { [Threading.Tasks.TaskCompletionSource[bool]]::new() }
+                    $bodyStream = if ($streamUpload) { $request.InputStream }
+                    $transferStop = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($tftpShutdown.Token)
+                    try {
+                        if ($hostUpload) {
+                            $task = $tftpClient::StartFileTransfer($hostName, $tftpPort, $remoteFile, $localFile, $true, $false, 1000, 4, $transferStop.Token)
+                        } else {
+                            $transferPath = if ($streamUpload) { $localPath } else { $localFile }
+                            $task = $tftpClient::StartWebTransfer($hostName, $tftpPort, $remoteFile, $transferPath,
+                                $bodyStream, $request.ContentLength64, $staged, $overwrite, $transferStop.Token, $tftpShutdown.Token)
+                        }
+                    } catch { $transferStop.Dispose(); throw }
+                    if ($tftpTransfers.Count -ge 32) {
+                        $oldId = $tftpTransfers.Values.Where({ !$_.Stop }) | Sort-Object { $_.View.started } |
+                            Select-Object -First 1 -ExpandProperty View | Select-Object -ExpandProperty id
+                        $tftpTransfers.Remove($oldId)
+                    }
+                    $tftpTransfers[$transferId] = @{
+                        Task = $task; Response = if ($streamUpload) { $response }; Stop = $transferStop; Staged = $staged
+                        View = @{ id = $transferId; operation = $action; status = if ($upload) { 'Uploading' } else { 'Downloading' }
+                            started = [datetime]::UtcNow.ToString('o'); remoteFile = $remoteFile; localFile = $localFile; bytes = $null; message = '' }
+                    }
+                    $version++
+                    $response.StatusCode = 202
+                    $isStream = $streamUpload
                 } elseif ($request.HttpMethod -eq 'POST' -and $path -ceq '/tools/dhcp/elevate') {
                     if (!$canElevateDhcp -or $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1') {
                         $response.StatusCode = 403
@@ -19856,12 +21169,18 @@ function Start-NetworkToolsWebUI {
                     if ($elevation) { $response.StatusCode = 409; continue }
                     $elevation = @{ Process = Start-DhcpElevation -Manifest $manifest -OutputPath $folder; Response = $response }
                     $isStream = $true
-                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/([mdh]-[a-f0-9]{32}))?/(start|stop|add|close|leave)$') {
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/([mdh]-[a-f0-9]{32}))?/(start|stop|add|close|leave|elevate)$') {
                     $id = $Matches[1]
                     $slot = if ($Matches[2]) { $Matches[2] } else { $id }
                     $action = $Matches[3]
+                    $elevateTftp = $action -eq 'elevate'
+                    if ($elevateTftp) {
+                        if ($id -ne 'tftpserver' -or $slot -ne $id) { $response.StatusCode = 404; continue }
+                        if (!$tftpBind.launcher -or $request.Headers['Origin'] -cne $address) { $response.StatusCode = 403; continue }
+                        $action = 'start'
+                    }
                     $tool = $catalog.tools.Where({ $_.id -ceq $id }) | Select-Object -First 1
-                    if (!$tool) { $response.StatusCode = 404; continue }
+                    if (!$tool -or $id -eq 'tftpclient') { $response.StatusCode = 404; continue }
                     if ($request.Headers['X-Network-Tools'] -cne '1' -or $request.ContentType -notmatch '^application/json(;|$)') {
                         $response.StatusCode = 403; continue
                     }
@@ -19953,6 +21272,20 @@ function Start-NetworkToolsWebUI {
                             }
                         }
                         foreach ($key in $tool.required) { if (!$argsMap[$key]) { throw "Missing field: $key" } }
+                        if ($id -eq 'tftpserver') {
+                            $requestPort = 69
+                            if ($argsMap.Contains('Port') -and (![int]::TryParse([string]$argsMap.Port, [ref]$requestPort) -or
+                                $requestPort -lt 0 -or $requestPort -gt 65535)) { throw 'Enter a UDP port between 0 and 65535.' }
+                            $requiresElevation = !$tftpBind.available -and $requestPort -gt 0 -and $requestPort -lt $tftpBind.firstUnprivilegedPort
+                            if ($requiresElevation -and !$elevateTftp) {
+                                $response.StatusCode = 403
+                                $response.ContentType = 'text/plain; charset=utf-8'
+                                $bytes = [Text.Encoding]::UTF8.GetBytes((Get-TftpBindMessage $requestPort $tftpBind.firstUnprivilegedPort))
+                                $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                                continue
+                            }
+                            if ($elevateTftp -and !$requiresElevation) { $response.StatusCode = 400; continue }
+                        }
                         $runId = [guid]::NewGuid().ToString('N')
                         $dir = $null
                         $stopSource = $null
@@ -20006,12 +21339,19 @@ function Start-NetworkToolsWebUI {
                             $argsMap.AsObject = $true
                             $argsMap.IncludeBarFractions = $true
                         }
+                        if ($id -eq 'tftpserver') {
+                            $argsMap.Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($argsMap.Path)
+                            $stopSource = [Threading.CancellationTokenSource]::new()
+                            $argsMap.StopToken = $stopSource.Token
+                        }
                         if ($owner) {
                             if (!$run -and $runs.Values.Where({ $_.Owner }).Count -ge 16) { throw 'Sixteen DHCP tabs already have sessions.' }
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
-                        try { $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,$tool.command,$argsMap -ThrottleLimit $capacity }
+                        $workerArgs = @($manifest, $tool.command, $argsMap)
+                        if ($elevateTftp) { $workerArgs += $tftpBind.launcher }
+                        try { $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $workerArgs -ThrottleLimit $capacity }
                         catch { if ($stopSource) { $stopSource.Dispose() }; throw }
                         $runs[$slot] = @{
                             Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($dir) { Join-Path $dir 'plot.svg' }
@@ -20021,6 +21361,7 @@ function Start-NetworkToolsWebUI {
                             View = @{ id=$runId; tool=$id; slot=$slot; settings=$settings; status='Running'; started=[datetime]::UtcNow.ToString('o')
                                 rows=[Collections.Generic.Queue[object]]::new(); omitted=0; message=''; monitor=$null; plot=$null; files=@() }
                         }
+                        if ($elevateTftp) { $runs[$slot].View.elevatedBind = $true }
                         $version++
                     }
                     $response.StatusCode = 202
@@ -20039,11 +21380,23 @@ function Start-NetworkToolsWebUI {
     } finally {
         if ($listener) { $listener.Close() }
         if ($hostJob) { Remove-Job $hostJob -Force -ErrorAction SilentlyContinue }
+        $tftpShutdown.Cancel()
+        $pendingTftp = @(foreach ($transfer in $tftpTransfers.Values) {
+            if ($transfer.Response) { try { $transfer.Response.Abort() } catch {} }
+            if ($transfer.Task) { $transfer.Task }
+        })
+        if ($pendingTftp.Count) {
+            try { [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]$pendingTftp, 1500) } catch {}
+        }
+        foreach ($transfer in $tftpTransfers.Values) {
+            if ($transfer.Stop) { $transfer.Stop.Dispose() }
+        }
+        $tftpShutdown.Dispose()
         if ($elevation) { $elevation.Response.Abort(); $elevation.Process.Dispose() }
-        foreach ($r in $runs.Values) { if ($r.Owner -and $r.StopSource) { $r.StopSource.Cancel() } }
+        foreach ($r in $runs.Values) { if (($r.Owner -or $r.View.tool -eq 'tftpserver') -and $r.StopSource) { $r.StopSource.Cancel() } }
         foreach ($r in $runs.Values) {
             if ($r.Job) {
-                if ($r.Owner) { [void]$r.Job.Finished.WaitOne(1000) }
+                if ($r.Owner -or $r.View.tool -eq 'tftpserver') { [void]$r.Job.Finished.WaitOne(1000) }
                 Remove-Job $r.Job -Force -ErrorAction SilentlyContinue
             }
             if ($r.StopSource) { $r.StopSource.Dispose() }
@@ -20052,5 +21405,5 @@ function Start-NetworkToolsWebUI {
     }
 }
 
-Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Update-DnsTxtProviderList, Invoke-DhcpClient -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
+Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Update-DnsTxtProviderList, Invoke-DhcpClient, Start-TftpServer, Invoke-TftpClient -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
 Export-ModuleMember -Function Get-NetworkHostInfo

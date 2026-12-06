@@ -16,7 +16,8 @@ const labels = {
     SubnetMask:'Subnet mask', OperStatus:'Link', TotalInErrors:'In errors', TotalOutErrors:'Out errors',
     TotalInDiscards:'In discards', TotalOutDiscards:'Out discards', InBps:'Inbound', OutBps:'Outbound',
     InRate:'Inbound', OutRate:'Outbound', SpeedMbps:'Speed (Mbps)', InAvgBps:'Average in', OutAvgBps:'Average out',
-    InLossPct:'In loss (%)', OutLossPct:'Out loss (%)', RttMsAvg:'RTT (ms)', PayloadSize:'Payload (bytes)'
+    InLossPct:'In loss (%)', OutLossPct:'Out loss (%)', RttMsAvg:'RTT (ms)', PayloadSize:'Payload (bytes)',
+    RemoteFile:'File', Time:'Time'
 };
 const emptyMessages = {
     bandwidth:'Start a bandwidth test to see live readings.',
@@ -28,7 +29,9 @@ const emptyMessages = {
     tcp:'Run a port test to see reachability and connection times.',
     cidr:'Enter an IPv4 prefix to see its subnet mask.',
     vendor:'Enter MAC addresses to look up their vendors.',
-    stimulus:'Send packets to see the broadcast summary.'
+    stimulus:'Send packets to see the broadcast summary.',
+    tftpserver:'Start the server to see its listening address and transfers.',
+    tftpclient:'Enter a server and remote file path.'
 };
 Object.assign(labels, {
     InPeakBps:'Peak in', OutPeakBps:'Peak out', RttMsMin:'Min RTT (ms)', RttMsMax:'Max RTT (ms)',
@@ -46,6 +49,7 @@ function rate(value) {
 function printable(key, value) {
     if (value == null || value === '') return '—';
     if (rates.has(key)) return rate(value);
+    if (key === 'Time' && typeof value === 'string') return new Date(value).toLocaleTimeString();
     if (key === 'Reachable') return value ? 'Open' : 'Unreachable';
     if (key === 'OperStatus' && typeof value === 'number') return ['','Up','Down','Testing','Unknown','Dormant','Not present','Lower layer down'][value] || value;
     return typeof value === 'number' ? value.toLocaleString(undefined, {maximumFractionDigits:3}) : String(value);
@@ -61,14 +65,25 @@ const forms = new Map();
 const rowFilters = new Map();
 const navLinks = new Map();
 let monitorView;
+const tftpClient = {id:sessionStorage.getItem('network-tools.tftp'), transfers:[], submitting:false, awaiting:false, stopping:false, error:''};
+const activeTftpTransfer = () => tftpClient.transfers.find(transfer => transfer.id === tftpClient.id);
+const activeTftp = transfer => transfer && ['Uploading','Downloading','Stopping'].includes(transfer.status);
 const running = run => run && ['Running','Stopping'].includes(run.status);
 const dhcpLocked = () => tool.id === 'dhcp' && !catalog.dhcpAccess.available;
+function tftpNeedsElevation(form) {
+    const port = Number(form.elements.Port.value || 69);
+    return catalog.tftpBind && !catalog.tftpBind.available && port > 0 && port < catalog.tftpBind.firstUnprivilegedPort;
+}
 function buildNav() {
     const nav = byId('nav');
     for (const group of new Set(catalog.tools.map(t => t.group))) {
         nav.append(el('h2',group));
         for (const t of catalog.tools.filter(t => t.group === group)) {
-            const link = el('a',t.title);
+            const link = el('a');
+            if (t.navTitle) {
+                link.append(el('span',t.navTitle,'nav-short'),el('span',t.title,'nav-full'));
+                link.setAttribute('aria-label',t.title);
+            } else link.textContent = t.title;
             link.href = '#' + t.id;
             navLinks.set(t.id,link);
             nav.append(link);
@@ -80,6 +95,7 @@ function renderNav() {
         const link = navLinks.get(t.id);
         const isRunning = tabs[t.id] ? tabs[t.id].some(id => running(runs[id])) : Boolean(running(runs[t.id]));
         if (isRunning) link.setAttribute('aria-label',t.title + ', running');
+        else if (t.navTitle) link.setAttribute('aria-label',t.title);
         else link.removeAttribute('aria-label');
         link.toggleAttribute('data-running',isRunning);
         if (t === tool) link.setAttribute('aria-current','page');
@@ -87,6 +103,118 @@ function renderNav() {
     }
 }
 function fieldDef(t,key) { return t.overrides?.[key] || catalog.fields[key]; }
+function browseLocalPath(input,mode) {
+    const dialog = byId('path-chooser');
+    const items = byId('path-items');
+    const status = byId('path-status');
+    const current = byId('path-current');
+    const locationsButton = byId('path-locations');
+    const up = byId('path-up');
+    const more = byId('path-more');
+    const select = byId('path-select');
+    const includeFiles = mode !== 'folder';
+    let controller;
+    const choose = path => {
+        input.value = path;
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+        input.dispatchEvent(new Event('change',{bubbles:true}));
+        dialog.close();
+        input.focus();
+    };
+    async function list(path = '',locations = false,offset = 0,focusResults = false) {
+        controller?.abort();
+        const request = new AbortController();
+        controller = request;
+        if (!offset) {
+            items.replaceChildren();
+            byId('path-list').scrollTop = 0;
+            current.textContent = '';
+            up.disabled = select.disabled = true;
+        }
+        more.hidden = true;
+        if (focusResults) locationsButton.focus();
+        status.textContent = 'Loading…';
+        const query = new URLSearchParams({path,offset,locations:locations ? '1' : '0',files:includeFiles ? '1' : '0'});
+        try {
+            const response = await fetch('/tftp/paths?' + query,{headers:{'X-Network-Tools':'1'},signal:request.signal});
+            if (!response.ok) throw new Error('Could not open this folder.');
+            const listing = await response.json();
+            if (request.signal.aborted) return;
+            current.textContent = listing.path || 'Local locations';
+            up.disabled = !listing.parent;
+            up.onclick = () => list(listing.parent,false,0,true);
+            select.disabled = !listing.path;
+            select.onclick = () => choose(listing.path);
+            const entries = listing.entries.map(entry => {
+                const item = el('li');
+                const button = el('button');
+                button.type = 'button';
+                button.append(el('span',entry.name),el('small',entry.directory ? 'Folder' : 'File'));
+                button.onclick = () => entry.directory ? list(entry.path,false,0,true) : choose(entry.path);
+                item.append(button);
+                return item;
+            });
+            items.append(...entries);
+            if (focusResults && document.activeElement === locationsButton) {
+                (entries[0]?.firstElementChild || (!select.hidden && !select.disabled ? select : locationsButton)).focus();
+            }
+            more.hidden = listing.nextOffset == null;
+            more.onclick = () => list(listing.path,false,listing.nextOffset,true);
+            status.textContent = !entries.length && !offset ? 'No items to show.' : '';
+        } catch (error) {
+            if (!request.signal.aborted) {
+                status.textContent = 'Could not open this folder. Try another location.';
+                more.hidden = !offset;
+            }
+        }
+    }
+    byId('path-chooser-title').textContent = {folder:'Choose a folder',file:'Choose a file','file-or-folder':'Choose a file or folder'}[mode];
+    select.hidden = mode === 'file';
+    locationsButton.onclick = () => list('',true,0,true);
+    byId('path-cancel').onclick = () => dialog.close();
+    dialog.onclose = () => controller.abort();
+    list(input.value);
+    dialog.showModal();
+}
+function configureTftpOverwrite(form) {
+    const destination = form.elements.TftpFolder;
+    const remoteFile = form.elements.TftpRemoteFile;
+    const label = el('label',undefined,'check path-overwrite');
+    const checkbox = el('input');
+    checkbox.type = 'checkbox';
+    checkbox.name = 'TftpOverwrite';
+    label.hidden = true;
+    label.append(checkbox,el('span','Overwrite'));
+    destination.closest('.path-field').append(label);
+
+    let timer, pending;
+    const refresh = () => {
+        clearTimeout(timer);
+        pending?.abort();
+        label.hidden = true;
+        checkbox.checked = false;
+        checkbox.value = '';
+        if (!destination.value.trim() || !remoteFile.value.trim()) return;
+        const query = new URLSearchParams({path:destination.value,file:remoteFile.value});
+        const request = new AbortController();
+        pending = request;
+        timer = setTimeout(async () => {
+            try {
+                const response = await fetch('/tftp/destination?' + query,{headers:{'X-Network-Tools':'1'},signal:request.signal});
+                if (!response.ok) return;
+                const result = await response.json();
+                if (request.signal.aborted || !result.exists) return;
+                checkbox.value = result.path;
+                label.hidden = false;
+            } catch {
+                // The transfer request reports invalid paths and preserves existing files by default.
+            }
+        },250);
+    };
+    destination.addEventListener('input',refresh);
+    remoteFile.addEventListener('input',refresh);
+    form.refreshTftpOverwrite = refresh;
+}
 function renderToolHint(form) {
     const hint = byId('tool-hint');
     hint.textContent = form.dataset.hint;
@@ -115,7 +243,7 @@ function buildForm(t,slot) {
             for (const v of f.options) input.append(new Option(snmp && key === 'Version' ? 'v' + v : v,v));
             input.value = f.defaultValue ?? '';
         } else {
-            input.type = {switch:'checkbox',number:'number',password:'password'}[f.type] || 'text';
+            input.type = {switch:'checkbox',number:'number',password:'password',file:'file'}[f.type] || 'text';
             if (f.type === 'password') input.autocomplete = 'off';
             for (const attr of ['min','max','step','placeholder']) if (f[attr] !== undefined) input[attr] = f[attr];
         }
@@ -134,7 +262,17 @@ function buildForm(t,slot) {
         const always = snmp ? ['ComputerName','Version','Community','Port','SampleSeconds','IntervalSeconds'].includes(key) :
             index < (t.advanced ?? t.fields.length);
         const section = always ? form : advanced;
-        section.append(label);
+        if (f.browse) {
+            const field = el('div',undefined,'path-field');
+            const browse = el('button','Browse…');
+            browse.type = 'button';
+            browse.dataset.pathBrowse = '';
+            browse.setAttribute('aria-label','Browse for ' + f.label.toLowerCase());
+            browse.setAttribute('aria-haspopup','dialog');
+            browse.onclick = () => browseLocalPath(input,f.browse);
+            field.append(label,browse);
+            section.append(field);
+        } else section.append(label);
         if (f.disabledReason) {
             const hint = el('p',f.disabledReason,'field-note field-hint');
             hint.id = `${slot || t.id}-${key}-hint`;
@@ -143,6 +281,36 @@ function buildForm(t,slot) {
         }
     }
     if (advanced.children.length > 1) form.append(advanced);
+    if (t.id === 'tftpclient') {
+        if (fieldDef(t,'TftpFolder').confirmOverwrite) configureTftpOverwrite(form);
+        const actions = el('div',undefined,'actions tftp-actions');
+        for (const [value,label] of [['get','Download'],['put','Upload']]) {
+            const button = el('button',label,value === 'get' ? 'primary' : undefined);
+            button.type = 'submit';
+            button.value = value;
+            actions.append(button);
+        }
+        const stop = el('button','Stop');
+        stop.type = 'button';
+        stop.onclick = stopTftpTransfer;
+        actions.append(stop);
+        let suggestedName = '';
+        form.elements.TftpUpload.onchange = () => {
+            const remote = form.elements.TftpRemoteFile;
+            if (!remote.value || remote.value === suggestedName) {
+                const source = form.elements.TftpUpload;
+                suggestedName = source.files ? source.files[0]?.name || '' : source.value.split(/[/\\]/).at(-1);
+                remote.value = suggestedName;
+                remote.dispatchEvent(new Event('input'));
+            }
+        };
+        form.onsubmit = e => {
+            e.preventDefault();
+            sendTftpTransfer(form,e.submitter?.value || 'get');
+        };
+        form.append(actions);
+        return form;
+    }
     if (t.id === 'dhcp' && !fieldDef(t,'UseNpcap').disabled) {
         const {InterfaceName,UseNpcap} = form.elements;
         const access = catalog.dhcpAccess;
@@ -214,10 +382,24 @@ function buildForm(t,slot) {
     stop.type = 'button';
     stop.onclick = () => send(t,slot,'stop',{});
     buttons.append(start,stop);
+    if (t.id === 'tftpserver') {
+        const elevate = el('button','Start as administrator','primary');
+        elevate.type = 'submit';
+        elevate.name = 'TftpElevate';
+        elevate.hidden = true;
+        const access = el('p',undefined,'field-note');
+        access.dataset.tftpBindNotice = '';
+        access.hidden = true;
+        buttons.append(elevate);
+        form.append(access);
+        form.elements.Port.addEventListener('input',() => { if (form.isConnected) controls(); });
+    }
     form.append(buttons);
     form.onsubmit = e => {
         e.preventDefault();
         if (t.id === 'dhcp' && !catalog.dhcpAccess.available) return;
+        const elevate = e.submitter?.name === 'TftpElevate';
+        if (t.id === 'tftpserver' && Boolean(tftpNeedsElevation(form)) !== elevate) return;
         const args = {};
         for (const key of t.fields) {
             const input = form.elements.namedItem(key), type = fieldDef(t,key).type;
@@ -240,7 +422,7 @@ function buildForm(t,slot) {
                 return;
             }
         }
-        send(t,slot,'start',args);
+        send(t,slot,elevate ? 'elevate' : 'start',args);
     };
     return form;
 }
@@ -258,6 +440,66 @@ async function send(t,slot,action,args) {
         if (t === tool && (activeSlot() === slot || action === 'add')) byId('problem').textContent = e.message;
     } finally { pending = false; controls(); }
 }
+async function sendTftpTransfer(form,action) {
+    if (tftpClient.submitting || tftpClient.awaiting || activeTftp(activeTftpTransfer()) || !online) return;
+    const server = form.elements.TftpHost.value.trim();
+    const remoteFile = form.elements.TftpRemoteFile.value;
+    const destination = form.elements.TftpFolder.value;
+    const source = form.elements.TftpUpload;
+    const file = source.files?.[0];
+    const upload = action === 'put';
+    const streamUpload = upload && source.type === 'file';
+    let error = '';
+    if (!server) error = 'Enter a TFTP server.';
+    else if (!remoteFile.trim()) error = 'Enter a remote file path.';
+    else if (upload && !(streamUpload ? file : source.value.trim())) error = 'Choose a file to upload.';
+    else if ((!upload || streamUpload) && !destination.trim()) error = upload ? 'Enter a local folder.' : 'Enter a local download path.';
+    if (error) {
+        tftpClient.error = error;
+        render(); controls();
+        return;
+    }
+    const id = crypto.randomUUID().replaceAll('-','');
+    tftpClient.id = id;
+    sessionStorage.setItem('network-tools.tftp',id);
+    tftpClient.submitting = true;
+    tftpClient.error = '';
+    render(); controls();
+    try {
+        const query = new URLSearchParams({id,server,port:form.elements.Port.value || '69',file:remoteFile});
+        if (upload && !streamUpload) query.set('source',source.value);
+        else query.set('folder',destination);
+        const overwrite = form.elements.TftpOverwrite;
+        if (!upload && overwrite?.checked) query.set('overwrite',overwrite.value);
+        const headers = {'X-Network-Tools':'1'};
+        if (streamUpload) headers['Content-Type'] = 'application/octet-stream';
+        const response = await fetch('/tftp/client/' + action + '?' + query,{method:'POST',headers,body:streamUpload ? file : undefined});
+        if (!response.ok) throw Error(await response.text() || 'Transfer failed (' + response.status + ')');
+        tftpClient.awaiting = !activeTftpTransfer();
+    } catch (error) {
+        if (!activeTftpTransfer()) tftpClient.error = error.message;
+        if (!upload) form.refreshTftpOverwrite?.();
+    } finally {
+        tftpClient.submitting = false;
+        if (tool.id === 'tftpclient') { render(); controls(); }
+    }
+}
+async function stopTftpTransfer() {
+    const transfer = activeTftpTransfer();
+    if (!online || tftpClient.stopping || !activeTftp(transfer) || transfer.status === 'Stopping') return;
+    tftpClient.stopping = true;
+    tftpClient.error = '';
+    controls();
+    try {
+        const response = await fetch('/tftp/client/stop?id=' + transfer.id,{method:'POST',headers:{'X-Network-Tools':'1'}});
+        if (!response.ok) throw Error('Could not stop the transfer (' + response.status + ').');
+    } catch (error) {
+        tftpClient.error = error.message;
+    } finally {
+        tftpClient.stopping = false;
+        if (tool.id === 'tftpclient') { render(); controls(); }
+    }
+}
 function toolRequest(id,args) {
     const headers = {'Content-Type':'application/json','X-Network-Tools':'1'};
     if (id === 'dhcp') headers['X-Network-Tools-Owner'] = dhcpOwner;
@@ -265,13 +507,38 @@ function toolRequest(id,args) {
 }
 function controls() {
     if (!tool) return;
-    const [start,stop] = byId('settings').querySelectorAll('button');
+    const form = byId('settings');
+    const [start,stop,extra] = form.querySelectorAll('.actions > button');
+    form.querySelectorAll('[data-path-browse]').forEach(button => { button.disabled = !online; });
     const run = runs[activeSlot()];
     const locked = dhcpLocked();
-    start.disabled = locked || !online || (tabs[tool.id] && !tabs[tool.id].includes(activeSlot())) || pending || Boolean(running(run));
-    stop.hidden = !running(run);
-    stop.disabled = !online || pending || run?.status === 'Stopping';
-    byId('state').textContent = locked ? 'Locked' : (tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status) || 'Idle';
+    if (tool.id === 'tftpclient') {
+        const transfer = activeTftpTransfer();
+        const busy = activeTftp(transfer);
+        start.disabled = stop.disabled = !online || tftpClient.submitting || tftpClient.awaiting || Boolean(busy);
+        extra.hidden = !busy;
+        extra.disabled = !online || tftpClient.stopping || transfer?.status === 'Stopping';
+        byId('state').textContent = transfer?.status || (tftpClient.submitting || tftpClient.awaiting ? 'Starting' : tftpClient.error ? 'Failed' : 'Idle');
+    } else {
+        start.disabled = locked || !online || (tabs[tool.id] && !tabs[tool.id].includes(activeSlot())) || pending || Boolean(running(run));
+        stop.hidden = !running(run);
+        stop.disabled = !online || pending || run?.status === 'Stopping';
+        let state = tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status;
+        if (tool.id === 'tftpserver') {
+            const needsElevation = tftpNeedsElevation(form);
+            const notice = form.querySelector('[data-tftp-bind-notice]');
+            const showNotice = needsElevation && !running(run);
+            const limit = catalog.tftpBind?.firstUnprivilegedPort;
+            notice.hidden = !showNotice;
+            notice.textContent = showNotice ? 'This UDP port requires permission on Linux. Use port 0 or ' + limit + ' or higher for a regular start.' +
+                (catalog.tftpBind.canElevate ? '' : ' For this port, open PowerShell with sudo and restart the web UI.') : '';
+            extra.disabled = start.disabled || !showNotice;
+            extra.hidden = !showNotice || !catalog.tftpBind?.canElevate;
+            start.disabled ||= needsElevation;
+            if (run?.status === 'Running') state = run.rows.length ? 'Listening' : run.elevatedBind ? 'Waiting for approval' : state;
+        }
+        byId('state').textContent = locked ? 'Locked' : state || 'Idle';
+    }
     byId('tool-content').inert = locked;
     byId('dhcp-access').hidden = !locked;
     byId('dhcp-elevate').disabled = !online || elevating;
@@ -300,7 +567,7 @@ function openTool() {
     byId('title').textContent = tool.title;
     document.title = tool.title + ' · Network Tools';
     byId('command').textContent = tool.command;
-    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results'})[tool.id] || 'Results';
+    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tftpserver:'Server activity',tftpclient:'Transfer'})[tool.id] || 'Results';
     renderNav(); render(); controls();
 }
 function showForm() {
@@ -321,6 +588,7 @@ function showForm() {
     }
     const form = forms.get(key);
     byId('settings').replaceWith(form);
+    form.refreshTftpOverwrite?.();
     renderToolHint(form);
 }
 function selectTab(id,slot) {
@@ -932,6 +1200,21 @@ function render() {
     const oldImg = box.querySelector('img');
     const previousScroll = box.querySelector('.scroll')?.scrollTop || 0;
     const nodes = [];
+    if (tool.id === 'tftpclient') {
+        const transfer = activeTftpTransfer();
+        const status = transfer?.status;
+        byId('problem').textContent = tftpClient.error || (status === 'Failed' ? transfer.message : '');
+        let message = tftpClient.submitting || tftpClient.awaiting ? 'Starting transfer…' : emptyMessages.tftpclient;
+        if (activeTftp(transfer)) message = status + '…';
+        if (status === 'Stopped') message = transfer.message;
+        if (status === 'Completed') {
+            const size = transfer.bytes.toLocaleString() + ' bytes';
+            message = transfer.operation === 'put' ? size + ' uploaded to ' + transfer.remoteFile + '.' :
+                size + ' saved to ' + transfer.localFile + '.';
+        }
+        box.replaceChildren(el('div',message,'empty'));
+        return;
+    }
     if (run?.dns) {
         nodes.push(dnsReadings(run,box));
     } else if (tool.id === 'dhcp' && run?.rows?.length) {
@@ -1021,6 +1304,14 @@ async function init() {
     events.onmessage = e => {
         const change = JSON.parse(e.data);
         if (change.reset) runs = {};
+        const oldTftp = activeTftpTransfer();
+        tftpClient.transfers = change.tftp || [];
+        if (change.reset || activeTftpTransfer()) tftpClient.awaiting = false;
+        if (change.reset && !tftpClient.submitting && !activeTftpTransfer()) {
+            const recent = [...tftpClient.transfers].sort((a,b) => b.started.localeCompare(a.started));
+            tftpClient.id = (recent.find(activeTftp) || recent[0])?.id || null;
+            if (tftpClient.id) sessionStorage.setItem('network-tools.tftp',tftpClient.id);
+        }
         for (const run of change.runs) {
             if (run.tool !== 'dhcp' || tabs.dhcp.includes(run.slot)) runs[run.slot || run.tool] = run;
         }
@@ -1032,8 +1323,12 @@ async function init() {
             if (!next.includes(selected[id])) selectTab(id,next[0]);
             else if (change.reset && tool.id === id) showForm();
         }
+        const transfer = activeTftpTransfer();
+        if (tool.id === 'tftpclient' && transfer?.operation === 'get' && oldTftp?.status !== transfer.status &&
+            ['Completed','Failed','Stopped'].includes(transfer.status)) byId('settings').refreshTftpOverwrite?.();
         renderNav(); renderTabs();
-        if (change.reset || change.runs.some(r => r.slot === activeSlot())) render();
+        if (change.reset || change.runs.some(r => r.slot === activeSlot()) ||
+            tool.id === 'tftpclient' && oldTftp?.status !== activeTftpTransfer()?.status) render();
         controls();
     };
 }

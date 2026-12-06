@@ -4,7 +4,7 @@ Network Tools is a PowerShell 7 module for everyday network checks and lab tasks
 
 ## Commands
 
-The module exports twelve commands. Ten are network tools, one starts a browser UI for those ten, and one refreshes the DNS client's vendor list.
+The module provides network tools, local host information, and a browser UI.
 
 | Command | Alias | Group | What it does | Guide |
 |---|---|---|---|---|
@@ -18,7 +18,10 @@ The module exports twelve commands. Ten are network tools, one starts a browser 
 | `Resolve-MacVendor` | | Utilities | Normalizes MAC addresses and maps OUI prefixes to likely vendors. | [MAC lookup](tools/resolve-macvendor.md) |
 | `Convert-FromCidr` | | Utilities | Converts CIDR notation into a dotted subnet mask. | [CIDR calculator](tools/convert-fromcidr.md) |
 | `Send-Stimulus` | `Send-InterfaceStimulus` | Utilities | Sends UDP broadcast traffic from a chosen local interface and source port. | [UDP stimulus](tools/send-stimulus.md) |
-| `Start-NetworkToolsWebUI` | | | Browser alternative to the terminal for the ten tools above. | [Web UI](web-ui.md) |
+| `Start-TftpServer` | | Servers | Shares a file or folder over TFTP, with optional uploads to folders. | [TFTP](tools/tftp.md) |
+| `Invoke-TftpClient` | | Discover | Downloads and uploads files by remote path, with a one-shot command or an interactive prompt. | [TFTP](tools/tftp.md) |
+| `Get-NetworkHostInfo` | | | Reports local interfaces, addresses, routes, and system information. | [Host information](tools/get-networkhostinfo.md) |
+| `Start-NetworkToolsWebUI` | | | Opens the network tools in a browser. | [Web UI](web-ui.md) |
 | `Update-DnsTxtProviderList` | | | Refreshes the domain verification vendor list that `Invoke-DnsQuery` uses to label TXT records. | [Vendor list](tools/invoke-dnsquery.md#domain-verification-vendor-list) |
 
 The groups match the sections of the web UI's tool menu.

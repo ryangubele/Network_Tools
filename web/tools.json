@@ -1,5 +1,11 @@
 {
   "fields": {
+    "Path": {"label": "File or folder on this computer", "type": "text", "placeholder": "./firmware", "browse": "file-or-folder"},
+    "AllowWrite": {"label": "Allow uploads of new files", "type": "switch"},
+    "TftpHost": {"label": "Server hostname or IP address", "type": "text", "placeholder": "192.0.2.10"},
+    "TftpRemoteFile": {"label": "Remote file path", "type": "text", "placeholder": "images/router.bin"},
+    "TftpFolder": {"label": "Local download path", "type": "text", "placeholder": "./firmware/router.bin", "browse": "folder", "confirmOverwrite": true},
+    "TftpUpload": {"label": "Local file to upload", "type": "text", "placeholder": "./firmware/router.bin", "browse": "file"},
     "Name": {"label": "DNS name or PTR address", "type": "text", "placeholder": "example.org"},
     "Type": {
       "label": "Record type", "type": "select", "defaultLabel": "Common records",
@@ -413,6 +419,7 @@
     {
       "id": "dns",
       "title": "DNS client",
+      "navTitle": "DNS",
       "command": "Invoke-DnsQuery",
       "group": "Discover",
       "action": "Watch query",
@@ -424,6 +431,7 @@
     {
       "id": "dhcp",
       "title": "DHCP client",
+      "navTitle": "DHCP",
       "command": "Invoke-DhcpClient",
       "hint": "Requests a temporary lease without applying it to this computer.",
       "group": "Discover",
@@ -553,6 +561,38 @@
         "Count",
         "PayloadSize"
       ]
+    },
+    {
+      "id": "tftpserver",
+      "title": "TFTP server",
+      "navTitle": "TFTP",
+      "command": "Start-TftpServer",
+      "group": "Servers",
+      "action": "Start server",
+      "hint": "For a folder share, use paths relative to that folder. Select one LAN address to serve other devices.",
+      "fields": ["Path", "LocalAddress", "Port", "AllowWrite", "TimeoutMs", "Retries"],
+      "required": ["Path"],
+      "advanced": 4,
+      "overrides": {
+        "LocalAddress": {"label": "Bind address", "type": "text", "placeholder": "127.0.0.1"},
+        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "placeholder": "69"},
+        "TimeoutMs": {"label": "Block timeout (ms)", "type": "number", "min": 100, "max": 60000, "placeholder": "1000"},
+        "Retries": {"label": "Retries per block", "type": "number", "min": 0, "max": 20, "placeholder": "4"}
+      },
+      "columns": ["Time", "Operation", "RemoteFile", "Peer", "Bytes", "Status"]
+    },
+    {
+      "id": "tftpclient",
+      "title": "TFTP client",
+      "navTitle": "TFTP",
+      "command": "Invoke-TftpClient",
+      "group": "Discover",
+      "hint": "Downloads are saved in the local folder. Browser uploads are staged there for the transfer.",
+      "fields": ["TftpHost", "Port", "TftpRemoteFile", "TftpFolder", "TftpUpload"],
+      "required": ["TftpHost", "TftpRemoteFile"],
+      "overrides": {
+        "Port": {"label": "UDP port", "type": "number", "min": 1, "max": 65535, "placeholder": "69"}
+      }
     }
   ]
 }

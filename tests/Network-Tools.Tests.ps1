@@ -7948,6 +7948,162 @@ Describe 'Get-NetworkHostInfo' -Tag 'HostInfo' {
     }
 }
 
+Describe 'TFTP transfers' -Tag 'TFTP' {
+    BeforeAll {
+        function Start-TestTftpServer($path, $writable) {
+            Start-ThreadJob -ArgumentList $modulePath,$path,$writable -ScriptBlock {
+                param($module,$share,$allowWrite)
+                Import-Module $module -ErrorAction Stop
+                Start-TftpServer $share -Port 0 -AllowWrite:$allowWrite -TimeoutMs 200 -ErrorAction Stop
+            }
+        }
+        function Get-TestTftpPort($job) {
+            for ($i = 0; $i -lt 100; $i++) {
+                $ready = Receive-Job $job -ErrorAction Stop
+                if ($ready.Port) { return $ready.Port }
+                Start-Sleep -Milliseconds 50
+            }
+            throw 'The TFTP server did not start.'
+        }
+    }
+
+    It 'downloads only the named binary from a file share and preserves local files by default' {
+        $shareRoot = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'share-root')).FullName
+        $link = Join-Path $TestDrive 'share-link'
+        $linkType = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+        $null = New-Item -ItemType $linkType -Path $link -Target $shareRoot
+        $share = Join-Path $link 'router image.bin'
+        $local = Join-Path $TestDrive 'download.bin'
+        [IO.File]::WriteAllBytes($share, [byte[]](0..255))
+        $job = Start-TestTftpServer $share $false
+        try {
+            $port = Get-TestTftpPort $job
+            $argsMap = @{ Server='127.0.0.1'; Port=$port; TimeoutMs=200 }
+            (Invoke-TftpClient @argsMap get 'router image.bin' $local).Bytes | Should -Be 256
+            (Get-FileHash $local).Hash | Should -Be (Get-FileHash $share).Hash
+            { Invoke-TftpClient @argsMap get 'router image.bin' $local } | Should -Throw '*already exists*'
+            { Invoke-TftpClient @argsMap get 'other.bin' $local -Force } | Should -Throw '*File not found*'
+            (Get-FileHash $local).Hash | Should -Be (Get-FileHash $share).Hash
+            { Invoke-TftpClient @argsMap put $local 'write.bin' } | Should -Throw '*read-only*'
+        } finally { Remove-Job $job -Force }
+    }
+
+    It 'uploads and downloads files in a folder with exact block sizes and empty files' {
+        $share = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'share/nested')).Parent.FullName
+        $source = Join-Path $TestDrive 'exact.bin'
+        $local = Join-Path $TestDrive 'roundtrip.bin'
+        $empty = Join-Path $TestDrive 'empty.bin'
+        [IO.File]::WriteAllBytes($source, [byte[]]((0..255) * 4))
+        [IO.File]::WriteAllBytes($empty, [byte[]]::new(0))
+        $job = Start-TestTftpServer $share $true
+        try {
+            $port = Get-TestTftpPort $job
+            $argsMap = @{ Server='127.0.0.1'; Port=$port; TimeoutMs=200 }
+            (Invoke-TftpClient @argsMap put $source 'nested/exact.bin').Bytes | Should -Be 1024
+            (Invoke-TftpClient @argsMap get 'nested/exact.bin' $local).Bytes | Should -Be 1024
+            (Get-FileHash $local).Hash | Should -Be (Get-FileHash $source).Hash
+            { Invoke-TftpClient @argsMap put $empty 'nested/exact.bin' } | Should -Throw '*File already exists*'
+            (Invoke-TftpClient @argsMap put $empty).Bytes | Should -Be 0
+            if ($IsLinux -and $PSVersionTable.PSVersion -ge [version]'7.3') {
+                [IO.File]::SetUnixFileMode($local, 'UserRead, UserWrite')
+            }
+            (Invoke-TftpClient @argsMap get 'empty.bin' $local -Force).Bytes | Should -Be 0
+            if ($IsLinux -and $PSVersionTable.PSVersion -ge [version]'7.3') {
+                [IO.File]::GetUnixFileMode($local) | Should -Be ([IO.UnixFileMode]'UserRead, UserWrite')
+            }
+            (Get-Item -LiteralPath $local).Length | Should -Be 0
+            Get-ChildItem -LiteralPath $share -Recurse -Force -Filter '.network-tools-tftp-*' | Should -BeNullOrEmpty
+        } finally { Remove-Job $job -Force }
+    }
+
+    It 'keeps quoted paths intact at the interactive prompt' {
+        InModuleScope Network-Tools {
+            $words = @(Split-TftpCommand 'get "images/router image.bin" ''local image.bin''')
+            $words | Should -HaveCount 3
+            $words[1] | Should -Be 'images/router image.bin'
+            $words[2] | Should -Be 'local image.bin'
+            { Split-TftpCommand 'get "unfinished' } | Should -Throw '*matching quotes*'
+        }
+    }
+
+    It 'requires a specific TFTP server interface address' {
+        { Start-TftpServer $TestDrive -LocalAddress '0.0.0.0' -Port 0 -ErrorAction Stop } | Should -Throw '*one local interface address*'
+    }
+
+    It 'keeps the first completed upload when two clients choose the same name' {
+        $share = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'concurrent-share')).FullName
+        $source1 = Join-Path $TestDrive 'first.bin'
+        $source2 = Join-Path $TestDrive 'second.bin'
+        [IO.File]::WriteAllBytes($source1, [byte[]](1,2,3))
+        [IO.File]::WriteAllBytes($source2, [byte[]](4,5,6))
+        $job = Start-TestTftpServer $share $true
+        try {
+            $port = Get-TestTftpPort $job
+            $namespace = & (Get-Module Network-Tools) { Initialize-Tftp }
+            $client = "$namespace.Client" -as [type]
+            $token = [Threading.CancellationToken]::None
+            $first = $client::StartFileTransfer('127.0.0.1', $port, 'one.bin', $source1, $true, $false, 1000, 4, $token)
+            $second = $client::StartFileTransfer('127.0.0.1', $port, 'one.bin', $source2, $true, $false, 1000, 4, $token)
+            $finished = [Threading.Tasks.Task]::WhenAll([Threading.Tasks.Task[]]@($first, $second))
+            try { [void]$finished.Wait(5000) } catch [AggregateException] {}
+            $finished.IsCompleted | Should -BeTrue
+            @(@($first, $second).Where({ $_.IsCompletedSuccessfully })).Count | Should -Be 1
+            $winner = if ($first.IsCompletedSuccessfully) { $source1 } else { $source2 }
+            $loser = if ($first.IsCompletedSuccessfully) { $second } else { $first }
+            $loser.Exception.GetBaseException().Message | Should -Match 'File already exists'
+            (Get-FileHash (Join-Path $share 'one.bin')).Hash | Should -Be (Get-FileHash $winner).Hash
+        } finally { Remove-Job $job -Force }
+    }
+
+    It 'repeats the final ACK for a peer with a longer retry interval' {
+        $share = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'final-ack')).FullName
+        $job = Start-TestTftpServer $share $true
+        $peer = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,0))
+        try {
+            $peer.Client.ReceiveTimeout = 4000
+            $port = Get-TestTftpPort $job
+            $request = [byte[]]@(0,2) + [Text.Encoding]::ASCII.GetBytes("late.bin$([char]0)octet$([char]0)")
+            [void]$peer.Send($request, $request.Length, [Net.IPEndPoint]::new([Net.IPAddress]::Loopback,$port))
+            $transferPeer = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+            $peer.Receive([ref]$transferPeer) | Should -Be ([byte[]]@(0,4,0,0))
+            $data = [byte[]]@(0,3,0,1,42)
+            [void]$peer.Send($data, $data.Length, $transferPeer)
+            $peer.Receive([ref]$transferPeer) | Should -Be ([byte[]]@(0,4,0,1))
+            Start-Sleep -Milliseconds 1200
+            [void]$peer.Send($data, $data.Length, $transferPeer)
+            $peer.Receive([ref]$transferPeer) | Should -Be ([byte[]]@(0,4,0,1))
+            [IO.File]::ReadAllBytes((Join-Path $share 'late.bin')) | Should -Be ([byte[]]@(42))
+        } finally {
+            $peer.Dispose()
+            Remove-Job $job -Force
+        }
+    }
+
+    It 'cancels a waiting CLI download when the PowerShell pipeline stops' {
+        $peer = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,0))
+        $folder = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'cli-tftp-stop')).FullName
+        $pipeline = [powershell]::Create()
+        try {
+            $requested = $peer.ReceiveAsync()
+            [void]$pipeline.AddScript({
+                param($manifest, $port, $folder)
+                Import-Module $manifest -ErrorAction Stop
+                Invoke-TftpClient 127.0.0.1 get waiting.bin $folder -Port $port -TimeoutMs 10000 -Retries 0
+            }).AddArgument($modulePath).AddArgument($peer.Client.LocalEndPoint.Port).AddArgument($folder)
+            $running = $pipeline.BeginInvoke()
+            $requested.Wait(5000) | Should -BeTrue
+            $stopping = $pipeline.BeginStop($null, $null)
+            $stopping.AsyncWaitHandle.WaitOne(3000) | Should -BeTrue
+            $pipeline.EndStop($stopping)
+            $running.IsCompleted | Should -BeTrue
+            Get-ChildItem -LiteralPath $folder -Force | Should -BeNullOrEmpty
+        } finally {
+            $pipeline.Dispose()
+            $peer.Dispose()
+        }
+    }
+}
+
 Describe 'Network Tools web UI' -Tag 'WebUI' {
     BeforeAll {
         function Get-WebTestPort {
@@ -7968,6 +8124,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
                 $event = $line.Result.Substring(6) | ConvertFrom-Json
                 if ($event.reset) { $observed.Clear() }
                 foreach ($run in $event.runs) { $observed[$run.slot] = $run }
+                foreach ($transfer in $event.tftp) { $observed[$transfer.id] = $transfer }
             }
             throw "Timed out waiting for $id. Last update: $($observed[$id] | ConvertTo-Json -Depth 2 -Compress)"
         }
@@ -8050,6 +8207,8 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
 
     It 'serves the tool catalog and refuses cross-origin starts and unknown arguments' {
         $catalog.tools.command | Should -Contain 'Invoke-DhcpClient'
+        $catalog.tools.Where({ $_.navTitle -eq 'DNS' -and $_.group -eq 'Discover' }).id | Should -Be 'dns'
+        $catalog.tools.Where({ $_.navTitle -eq 'DHCP' -and $_.group -eq 'Discover' }).id | Should -Be 'dhcp'
         $webCommands = @(Get-Command -Module Network-Tools -CommandType Function).Name.Where({
             $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Get-NetworkHostInfo'
         })
@@ -8085,6 +8244,177 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $hostInfo.PSObject.Properties.Name | Should -Contain 'Dhcp'
         $hostInfo.PSObject.Properties.Name | Should -Contain 'Routes'
         (Invoke-RestMethod "$base/host-info" -Headers $headers -TimeoutSec 5).CapturedAt | Should -Be $hostInfo.CapturedAt
+    }
+
+    It 'lists host paths for the TFTP folder and share choosers' -Tag 'TFTP' {
+        $root = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'path chooser')).FullName
+        $folder = [IO.Directory]::CreateDirectory((Join-Path $root 'router & switch')).FullName
+        $file = Join-Path $root 'router #1.bin'
+        [IO.File]::WriteAllText($file, 'firmware')
+        $endpoint = "$base/tftp/paths"
+        $query = "path=$([uri]::EscapeDataString($root))"
+        $headers = @{ 'X-Network-Tools' = '1' }
+
+        (Invoke-WebRequest "$($endpoint)?$query" -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
+        $catalog.fields.Path.browse | Should -Be 'file-or-folder'
+        $catalog.fields.TftpFolder.browse | Should -Be 'folder'
+        $catalog.fields.TftpFolder.confirmOverwrite | Should -BeTrue
+        $catalog.fields.TftpUpload.browse | Should -Be 'file'
+        $folders = Invoke-RestMethod "$($endpoint)?$query" -Headers $headers -TimeoutSec 5
+        $folders.path | Should -Be $root
+        $folders.parent | Should -Be ([IO.Path]::GetDirectoryName($root))
+        $folders.entries.Count | Should -Be 1
+        $folders.entries[0].path | Should -Be $folder
+        $folders.entries[0].directory | Should -BeTrue
+
+        $shareItems = Invoke-RestMethod "$($endpoint)?path=$([uri]::EscapeDataString($file))&files=1" -Headers $headers -TimeoutSec 5
+        $shareItems.path | Should -Be $root
+        $shareItems.entries.Count | Should -Be 2
+        $shareItems.entries[1].path | Should -Be $file
+        $shareItems.entries[1].directory | Should -BeFalse
+        $locations = Invoke-RestMethod "$($endpoint)?locations=1" -Headers $headers -TimeoutSec 5
+        $locations.entries.Count | Should -BeGreaterThan 0
+        $locations.path | Should -BeNullOrEmpty
+        (Invoke-WebRequest "$($endpoint)?$query&offset=-1" -Headers $headers -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 400
+    }
+
+    It 'runs a TFTP share and transfers binary browser files through the local web UI' -Tag 'TFTP' {
+        $share = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'web-tftp')).FullName
+        $folder = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'web-tftp-local')).FullName
+        $payload = [byte[]](0..255)
+        $catalog.tools.Where({ $_.navTitle -eq 'TFTP' -and $_.group -eq 'Servers' }).id | Should -Be 'tftpserver'
+        $catalog.tools.Where({ $_.navTitle -eq 'TFTP' -and $_.group -eq 'Discover' }).id | Should -Be 'tftpclient'
+        Send-WebToolRequest 'tftpserver/start' @{ Path=$share; Port=0; AllowWrite=$true }
+        try {
+            $ready = Wait-WebTool tftpserver { param($r) $r.status -eq 'Running' -and $r.rows.Count -and $r.rows[0].Operation -eq 'Listen' }
+            $tftpPort = $ready.rows[0].Port
+            $query = "server=127.0.0.1&port=$tftpPort&folder=$([uri]::EscapeDataString($folder))"
+            $headers = @{ 'X-Network-Tools'='1' }
+            $uploadId = [guid]::NewGuid().ToString('N')
+            $upload = Invoke-WebRequest "$base/tftp/client/put?$query&id=$uploadId&file=browser%20upload.bin" -Method Post -Headers $headers -ContentType application/octet-stream -Body $payload -TimeoutSec 10
+            $upload.StatusCode | Should -Be 202
+            (Wait-WebTool $uploadId { param($r) $r.status -eq 'Completed' }).bytes | Should -Be $payload.Length
+            [IO.File]::ReadAllBytes((Join-Path $share 'browser upload.bin')) | Should -Be $payload
+            $downloadId = [guid]::NewGuid().ToString('N')
+            $download = Invoke-WebRequest "$base/tftp/client/get?$query&id=$downloadId&file=browser%20upload.bin" -Method Post -Headers $headers -TimeoutSec 10
+            $download.StatusCode | Should -Be 202
+            $download.Content | Should -BeNullOrEmpty
+            $saved = Wait-WebTool $downloadId { param($r) $r.status -eq 'Completed' }
+            $saved.localFile | Should -Be (Join-Path $folder 'browser upload.bin')
+            [IO.File]::ReadAllBytes($saved.localFile) | Should -Be $payload
+            $rejected = Invoke-WebRequest "$base/tftp/client/get?$query&id=$downloadId&file=browser%20upload.bin" -Method Post -SkipHttpErrorCheck -TimeoutSec 5
+            $rejected.StatusCode | Should -Be 403
+            $missingId = [guid]::NewGuid().ToString('N')
+            $missing = Invoke-WebRequest "$base/tftp/client/get?$query&id=$missingId&file=missing.bin" -Method Post -Headers $headers -TimeoutSec 5
+            $missing.StatusCode | Should -Be 202
+            (Wait-WebTool $missingId { param($r) $r.status -eq 'Failed' }).message | Should -Match 'File not found'
+        } finally {
+            Send-WebToolRequest 'tftpserver/stop' @{}
+            $stopped = Wait-WebTool tftpserver { param($r) $r.status -eq 'Stopped' }
+            $stopped.rows.Operation | Should -Contain 'Upload'
+            $stopped.rows.Operation | Should -Contain 'Download'
+        }
+    }
+
+    It 'uploads a host file and downloads it under a new local name' -Tag 'TFTP' {
+        $share = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'web-tftp-share-path')).FullName
+        $local = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'web-tftp-client-path')).FullName
+        $source = Join-Path $local 'upload #1.bin'
+        $destination = Join-Path $local 'renamed & saved.bin'
+        $payload = [byte[]](0..255)
+        [IO.File]::WriteAllBytes($source, $payload)
+        $headers = @{ 'X-Network-Tools' = '1' }
+        Send-WebToolRequest 'tftpserver/start' @{ Path=$share; Port=0; AllowWrite=$true }
+        try {
+            $ready = Wait-WebTool tftpserver { param($r) $r.status -eq 'Running' -and $r.rows.Count -and $r.rows[0].Operation -eq 'Listen' }
+            $query = "server=127.0.0.1&port=$($ready.rows[0].Port)&file=remote.bin"
+            $uploadId = [guid]::NewGuid().ToString('N')
+            $upload = Invoke-WebRequest "$base/tftp/client/put?$query&id=$uploadId&source=$([uri]::EscapeDataString($source))" -Method Post -Headers $headers -TimeoutSec 5
+            $upload.StatusCode | Should -Be 202
+            $sent = Wait-WebTool $uploadId { param($r) $r.status -eq 'Completed' }
+            $sent.localFile | Should -Be $source
+            [IO.File]::ReadAllBytes((Join-Path $share 'remote.bin')) | Should -Be $payload
+
+            $target = [uri]::EscapeDataString($destination)
+            $check = "$base/tftp/destination?path=$target&file=remote.bin"
+            (Invoke-WebRequest $check -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
+            (Invoke-RestMethod $check -Headers $headers -TimeoutSec 5).exists | Should -BeFalse
+            $downloadId = [guid]::NewGuid().ToString('N')
+            (Invoke-WebRequest "$base/tftp/client/get?$query&id=$downloadId&folder=$target" -Method Post -Headers $headers -TimeoutSec 5).StatusCode | Should -Be 202
+            (Wait-WebTool $downloadId { param($r) $r.status -eq 'Completed' }).localFile | Should -Be $destination
+            [IO.File]::ReadAllBytes($destination) | Should -Be $payload
+
+            $existing = [byte[]]@(255, 3, 17)
+            [IO.File]::WriteAllBytes($destination, $existing)
+            $collision = Invoke-RestMethod $check -Headers $headers -TimeoutSec 5
+            $collision.exists | Should -BeTrue
+            $collision.path | Should -Be $destination
+            $folderPath = [uri]::EscapeDataString($local)
+            $folderCollision = Invoke-RestMethod "$base/tftp/destination?path=$folderPath&file=renamed%20%26%20saved.bin" -Headers $headers -TimeoutSec 5
+            $folderCollision.exists | Should -BeTrue
+            $folderCollision.path | Should -Be $destination
+            $retryId = [guid]::NewGuid().ToString('N')
+            (Invoke-WebRequest "$base/tftp/client/get?$query&id=$retryId&folder=$target" -Method Post -Headers $headers -TimeoutSec 5).StatusCode | Should -Be 202
+            (Wait-WebTool $retryId { param($r) $r.status -eq 'Failed' }).message | Should -Match 'Destination already exists'
+            [IO.File]::ReadAllBytes($destination) | Should -Be $existing
+
+            $replaceId = [guid]::NewGuid().ToString('N')
+            $replaceRequest = "$base/tftp/client/get?$query&id=$replaceId&folder=$target"
+            $otherPath = [uri]::EscapeDataString($source)
+            (Invoke-WebRequest "$replaceRequest&overwrite=$otherPath" -Method Post -Headers $headers -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 400
+            [IO.File]::ReadAllBytes($destination) | Should -Be $existing
+            (Invoke-WebRequest "$replaceRequest&overwrite=$target" -Method Post -Headers $headers -TimeoutSec 5).StatusCode | Should -Be 202
+            (Wait-WebTool $replaceId { param($r) $r.status -eq 'Completed' }).localFile | Should -Be $destination
+            [IO.File]::ReadAllBytes($destination) | Should -Be $payload
+
+            $missing = [uri]::EscapeDataString((Join-Path $local 'missing') + [IO.Path]::DirectorySeparatorChar)
+            $missingId = [guid]::NewGuid().ToString('N')
+            (Invoke-WebRequest "$base/tftp/client/get?$query&id=$missingId&folder=$missing" -Method Post -Headers $headers -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 400
+        } finally {
+            Send-WebToolRequest 'tftpserver/stop' @{}
+            $null = Wait-WebTool tftpserver { param($r) $r.status -eq 'Stopped' }
+        }
+    }
+
+    It 'stops a browser download after the request has returned' -Tag 'TFTP' {
+        $peer = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,0))
+        $folder = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'web-tftp-stop')).FullName
+        try {
+            $id = [guid]::NewGuid().ToString('N')
+            $headers = @{ 'X-Network-Tools'='1' }
+            $query = "id=$id&server=127.0.0.1&port=$($peer.Client.LocalEndPoint.Port)&folder=$([uri]::EscapeDataString($folder))&file=cancel.bin"
+            (Invoke-WebRequest "$base/tftp/client/get?$query" -Method Post -Headers $headers -TimeoutSec 5).StatusCode | Should -Be 202
+            (Invoke-WebRequest "$base/tftp/client/stop?id=$id" -Method Post -Headers $headers -TimeoutSec 5).StatusCode | Should -Be 202
+            (Wait-WebTool $id { param($r) $r.status -eq 'Stopped' }).message | Should -Be 'Transfer stopped.'
+            Get-ChildItem -LiteralPath $folder -Force | Should -BeNullOrEmpty
+        } finally { $peer.Dispose() }
+    }
+
+    It 'explains an occupied TFTP port in the web UI and CLI' -Tag 'TFTP' {
+        $peer = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+        try {
+            $occupiedPort = $peer.Client.LocalEndPoint.Port
+            $expected = "TFTP could not start because UDP port $occupiedPort on 127.0.0.1 is already in use. Stop the other listener or choose a different port. Port 0 picks a free port automatically."
+            { Start-TftpServer $TestDrive -Port $occupiedPort -ErrorAction Stop } | Should -Throw $expected
+            Send-WebToolRequest 'tftpserver/start' @{ Path=$TestDrive; Port=$occupiedPort }
+            $failed = Wait-WebTool tftpserver { param($r) $r.status -eq 'Failed' }
+            $failed.message | Should -Be $expected
+        } finally { $peer.Dispose() }
+    }
+
+    It 'reports TFTP bind permissions and guards the elevation route' -Tag 'TFTP' {
+        $catalog.tftpBind.available | Should -BeOfType ([bool])
+        $catalog.tftpBind.canElevate | Should -BeOfType ([bool])
+        $settings = @{ Path = $TestDrive; Port = 1 } | ConvertTo-Json -Compress
+        $headers = @{ 'X-Network-Tools' = '1' }
+        $response = Invoke-WebRequest "$base/tools/tftpserver/elevate" -Method Post -ContentType application/json -Body $settings -Headers $headers -SkipHttpErrorCheck
+        $response.StatusCode | Should -Be 403
+        if (!$catalog.tftpBind.available -and $catalog.tftpBind.firstUnprivilegedPort -gt 1) {
+            $response = Invoke-WebRequest "$base/tools/tftpserver/start" -Method Post -ContentType application/json -Body $settings -Headers $headers -SkipHttpErrorCheck
+            $response.StatusCode | Should -Be 403
+            $response.Content | Should -Match 'UDP port 1 requires CAP_NET_BIND_SERVICE.*sudo'
+            { Start-TftpServer $TestDrive -Port 1 -ErrorAction Stop } | Should -Throw '*CAP_NET_BIND_SERVICE*'
+        }
     }
 
     It 'offers Automatic and active DHCP adapters and rejects unelevated starts before launching a job' {

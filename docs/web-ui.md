@@ -1,6 +1,6 @@
 # Web UI
 
-`Start-NetworkToolsWebUI` provides a browser alternative to the terminal for the ten network tools.
+`Start-NetworkToolsWebUI` provides a browser alternative to the terminal for the network tools.
 
 ```powershell
 Import-Module ./Network-Tools.psd1
@@ -19,7 +19,7 @@ Press Ctrl+C in the PowerShell session to stop the server and all of its tools.
 
 ## Using the tools
 
-The tool menu groups the tools as **Measure** (bandwidth test, bandwidth monitor, SNMP interfaces), **Discover** (network scan, DNS client, TCP ports), and **Utilities** (MAC lookup, CIDR calculator, UDP stimulus). Each tool's form fields and result columns are defined in `web/tools.json`.
+The tool menu groups the tools as **Measure**, **Discover**, **Utilities**, and **Servers**. The form fields and available result columns are defined in `web/tools.json`.
 
 Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is running and the SNMP monitor is polling. Switching tools or refreshing the browser keeps those runs alive. Closing the PowerShell server stops them all.
 
@@ -50,6 +50,18 @@ For iperf3, iperf2, and MikroTik btest peers, select a protocol and enter its ar
 ### DNS client
 
 See [DNS client](tools/invoke-dnsquery.md#watch-queries-in-the-web-ui) for using and refreshing query watches.
+
+### TFTP
+
+Open **TFTP** under **Servers** and enter a file or folder on the computer running PowerShell or select it with **Browse**. Start the server to see its listening address and recent transfer activity. Use **Stop** to close the UDP listener and cancel active transfers. To serve more than one interface, start a separate server on each address from PowerShell.
+
+On a Linux desktop with polkit, a protected UDP port offers **Start as administrator**. Approve the prompt to bind the port. The server then handles files with your original user permissions. You can also select an unprivileged port or choose port 0. On a headless Linux host, use one of those ports or start PowerShell with `sudo` and open the web UI again.
+
+Open **TFTP** under **Discover** and enter the server address, UDP port, and remote file path. For **Download**, enter an existing folder or choose one with **Browse** to keep the remote filename. To save under a different name, enter the full destination path including the new filename. If that file already exists, check **Overwrite** to replace it. For **Upload**, use **Browse** to pick the local file on the PowerShell host, then select **Upload**.
+
+Use **Stop** to cancel a running transfer. Transfers can continue after you close the tab. The web UI times out stalled DNS lookups and individual TFTP blocks. Transfers can keep running as long as data continues to move.
+
+See [TFTP](tools/tftp.md) for CLI examples and share settings.
 
 ## Security
 

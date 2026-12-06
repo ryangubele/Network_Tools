@@ -116,7 +116,7 @@ Invoke-DnsQuery example.org DS -Trace -Dnssec
 
 ## Watch queries in the web UI
 
-Open **DNS client** in `Start-NetworkToolsWebUI`. Enter a name, choose a type or the common bundle, and select **Watch query**. Use **+** for another independent query and **×** to close it. **Stop refresh** keeps the last result available in the tab.
+Open **DNS** under **Discover**. Enter a name, choose a type or the common bundle, and select **Watch query**. Use **+** for another independent query and **×** to close it. **Stop refresh** keeps the last result available in the tab.
 
 The common bundle starts with the result panels collapsed. The TXT panel combines the domain's TXT answers and the separate DMARC lookup, with labels for detected record formats in its summary. It groups records by formats such as SPF, DKIM, DMARC, BIMI, MTA-STS, and SMTP TLS reporting. Recognizable domain verification tokens show the provider when it can be identified, using the [vendor list](#domain-verification-vendor-list). That covers Microsoft (Microsoft 365, ms-domain-verification, Dynamics 365 Marketing), Google, Apple, Meta, Atlassian, Adobe, Anthropic, OpenAI, Zoom, Stripe, Docusign, HubSpot, Cisco Webex, Dropbox, Box, Docker, Figma, Notion, Postman, Twilio, Tailscale, MCP Registry and many more. Tokens whose name does not identify one provider stay unlabeled. Other verification-like tokens are marked as possible matches. Expand **Resolver replies** to see each owner's status, DNS flags, and policy checks. DKIM lookup by selector remains available in the record-type menu.
 
