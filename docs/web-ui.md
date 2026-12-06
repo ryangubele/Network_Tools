@@ -59,6 +59,8 @@ On a Linux desktop with polkit, a protected UDP port offers **Start as administr
 
 Open **TFTP** under **Discover** and enter the server address, UDP port, and remote file path. For **Download**, enter an existing folder or choose one with **Browse** to keep the remote filename. To save under a different name, enter the full destination path including the new filename. If that file already exists, check **Overwrite** to replace it. For **Upload**, use **Browse** to pick the local file on the PowerShell host, then select **Upload**.
 
+**Transfer mode** defaults to `octet` for byte-for-byte transfers. Select `netascii` to save text with the receiving computer's line endings.
+
 Use **Stop** to cancel a running transfer. Transfers can continue after you close the tab. The web UI times out stalled DNS lookups and individual TFTP blocks. Transfers can keep running as long as data continues to move.
 
 See [TFTP](tools/tftp.md) for CLI examples and share settings.

@@ -466,7 +466,7 @@ async function sendTftpTransfer(form,action) {
     tftpClient.error = '';
     render(); controls();
     try {
-        const query = new URLSearchParams({id,server,port:form.elements.Port.value || '69',file:remoteFile});
+        const query = new URLSearchParams({id,server,port:form.elements.Port.value || '69',file:remoteFile,mode:form.elements.TftpMode.value});
         if (upload && !streamUpload) query.set('source',source.value);
         else query.set('folder',destination);
         const overwrite = form.elements.TftpOverwrite;
@@ -1210,7 +1210,7 @@ function render() {
         if (status === 'Completed') {
             const size = transfer.bytes.toLocaleString() + ' bytes';
             message = transfer.operation === 'put' ? size + ' uploaded to ' + transfer.remoteFile + '.' :
-                size + ' saved to ' + transfer.localFile + '.';
+                'Downloaded to ' + transfer.localFile + ' (' + size + ' transferred).';
         }
         box.replaceChildren(el('div',message,'empty'));
         return;

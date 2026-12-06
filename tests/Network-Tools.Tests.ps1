@@ -7965,6 +7965,30 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
             }
             throw 'The TFTP server did not start.'
         }
+        function New-TestTftpPeer {
+            $peer = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,0))
+            $peer.Client.ReceiveTimeout = 5000
+            $peer
+        }
+        function Send-TestTftpPacket($peer, [byte[]]$packet, $endpoint) {
+            [void]$peer.Send($packet, $packet.Length, $endpoint)
+        }
+        function New-TestTftpRequest([byte]$opcode, $name, $mode) {
+            [byte[]]@(0,$opcode) + [Text.Encoding]::ASCII.GetBytes("$name$([char]0)$mode$([char]0)")
+        }
+        function Start-TestTftpClient($peer, $action, $source, $destination) {
+            Start-ThreadJob -ArgumentList $modulePath,$peer.Client.LocalEndPoint.Port,$action,$source,$destination -ScriptBlock {
+                param($module,$port,$action,$source,$destination)
+                Import-Module $module -ErrorAction Stop
+                Invoke-TftpClient 127.0.0.1 $action $source $destination -Port $port -Mode NetAscii -TimeoutMs 500
+            }
+        }
+        $ascii = [Text.Encoding]::ASCII
+        $textSource = ('a' * 511) + "`n" + ('b' * 510) + "`rZ`r`nQ`r"
+        $textExpected = ('a' * 511) + [Environment]::NewLine + ('b' * 510) + "`rZ" + [Environment]::NewLine + "Q`r"
+        $textData1 = [byte[]]@(0,3,0,1) + $ascii.GetBytes(('a' * 511) + "`r")
+        $textData2 = [byte[]]@(0,3,0,2) + $ascii.GetBytes("`n" + ('b' * 510) + "`r")
+        $textData3 = [byte[]]@(0,3,0,3,0,90,13,10,81,13,0)
     }
 
     It 'downloads only the named binary from a file share and preserves local files by default' {
@@ -8026,6 +8050,153 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
         }
     }
 
+    It 'switches the interactive mode for subsequent transfers and reports it in status' {
+        InModuleScope Network-Tools {
+            $commands = [Collections.Generic.Queue[string]]::new()
+            foreach ($command in 'status','mode NetAscii','get "remote file.txt" local.txt','mode octet','put local.txt','quit') {
+                $commands.Enqueue($command)
+            }
+            Mock Read-Host { $commands.Dequeue() }
+            Mock Write-Host {}
+            Mock Invoke-TftpTransfer { [pscustomobject]@{ Bytes = 1; RemoteFile = 'remote file.txt' } }
+
+            Invoke-TftpClient 127.0.0.1 -Mode OCTET
+
+            Should -Invoke Write-Host -ParameterFilter { $Object -eq 'Mode octet' } -Times 2 -Exactly
+            Should -Invoke Write-Host -ParameterFilter { $Object -eq 'Mode netascii' } -Times 1 -Exactly
+            Should -Invoke Invoke-TftpTransfer -ParameterFilter { $Action -eq 'get' -and $Mode -ceq 'netascii' -and $Source -eq 'remote file.txt' } -Times 1 -Exactly
+            Should -Invoke Invoke-TftpTransfer -ParameterFilter { $Action -eq 'put' -and $Mode -ceq 'octet' } -Times 1 -Exactly
+        }
+    }
+
+    It 'encodes server downloads at both CRLF and CR NUL packet boundaries and resends the same bytes' {
+        $source = Join-Path $TestDrive 'read.txt'
+        [IO.File]::WriteAllBytes($source, $ascii.GetBytes($textSource))
+        $job = Start-TestTftpServer $source $false
+        $peer = New-TestTftpPeer
+        try {
+            $listener = [Net.IPEndPoint]::new([Net.IPAddress]::Loopback,(Get-TestTftpPort $job))
+            $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+            Send-TestTftpPacket $peer (New-TestTftpRequest 1 read.txt NeTaScIi) $listener
+            $peer.Receive([ref]$remote) | Should -Be $textData1
+            $peer.Receive([ref]$remote) | Should -Be $textData1
+            Send-TestTftpPacket $peer @(0,4,0,1) $remote
+            $peer.Receive([ref]$remote) | Should -Be $textData2
+            Send-TestTftpPacket $peer @(0,4,0,2) $remote
+            $peer.Receive([ref]$remote) | Should -Be $textData3
+            Send-TestTftpPacket $peer @(0,4,0,3) $remote
+        } finally {
+            $peer.Dispose()
+            Remove-Job $job -Force
+        }
+    }
+
+    It 'decodes server uploads across packet boundaries and acknowledges duplicate data without writing it again' {
+        $share = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'text-share')).FullName
+        $target = Join-Path $share 'write.txt'
+        $job = Start-TestTftpServer $share $true
+        $peer = New-TestTftpPeer
+        try {
+            $listener = [Net.IPEndPoint]::new([Net.IPAddress]::Loopback,(Get-TestTftpPort $job))
+            $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+            Send-TestTftpPacket $peer (New-TestTftpRequest 2 write.txt netascii) $listener
+            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,4,0,0))
+            Send-TestTftpPacket $peer $textData1 $remote
+            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,4,0,1))
+            Send-TestTftpPacket $peer $textData1 $remote
+            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,4,0,1))
+            Send-TestTftpPacket $peer $textData2 $remote
+            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,4,0,2))
+            Send-TestTftpPacket $peer $textData3 $remote
+            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,4,0,3))
+            Send-TestTftpPacket $peer $textData3 $remote
+            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,4,0,3))
+            [IO.File]::ReadAllBytes($target) | Should -Be ($ascii.GetBytes($textExpected))
+            { Invoke-TftpClient 127.0.0.1 put $target write.txt -Port $listener.Port -Mode netascii } | Should -Throw '*File already exists*'
+        } finally {
+            $peer.Dispose()
+            Remove-Job $job -Force
+        }
+    }
+
+    It 'sends a zero-length final DATA packet for <scenario>' -ForEach @(
+        @{ scenario = 'exactly 512 encoded bytes'; fullBlock = $true }
+        @{ scenario = 'an empty text file'; fullBlock = $false }
+    ) {
+        $source = Join-Path $TestDrive 'exact.txt'
+        $text = if ($fullBlock) { ('a' * 510) + "`n" } else { '' }
+        [IO.File]::WriteAllBytes($source, $ascii.GetBytes($text))
+        $peer = New-TestTftpPeer
+        $job = Start-TestTftpClient $peer put $source exact.txt
+        try {
+            $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+            $peer.Receive([ref]$remote) | Should -Be (New-TestTftpRequest 2 exact.txt netascii)
+            Send-TestTftpPacket $peer @(0,4,0,0) $remote
+            $lastBlock = 1
+            $expectedBytes = 0
+            if ($fullBlock) {
+                $full = [byte[]]@(0,3,0,1) + $ascii.GetBytes(('a' * 510) + "`r`n")
+                $peer.Receive([ref]$remote) | Should -Be $full
+                $peer.Receive([ref]$remote) | Should -Be $full
+                Send-TestTftpPacket $peer @(0,4,0,1) $remote
+                $lastBlock = 2
+                $expectedBytes = 512
+            }
+            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,3,0,$lastBlock))
+            Send-TestTftpPacket $peer @(0,4,0,$lastBlock) $remote
+            (Receive-Job $job -Wait -ErrorAction Stop).Bytes | Should -Be $expectedBytes
+        } finally {
+            $peer.Dispose()
+            Remove-Job $job -Force
+        }
+    }
+
+    It 'requests and decodes a netascii CLI download from an independent peer' {
+        $target = Join-Path $TestDrive 'received.txt'
+        $peer = New-TestTftpPeer
+        $job = Start-TestTftpClient $peer get first.txt $target
+        try {
+            $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+            $peer.Receive([ref]$remote) | Should -Be (New-TestTftpRequest 1 first.txt netascii)
+            Send-TestTftpPacket $peer $textData1 $remote
+            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,4,0,1))
+            Send-TestTftpPacket $peer $textData1 $remote
+            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,4,0,1))
+            Send-TestTftpPacket $peer $textData2 $remote
+            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,4,0,2))
+            Send-TestTftpPacket $peer $textData3 $remote
+            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,4,0,3))
+            (Receive-Job $job -Wait -ErrorAction Stop).Bytes | Should -Be 1031
+            [IO.File]::ReadAllBytes($target) | Should -Be ($ascii.GetBytes($textExpected))
+        } finally {
+            $peer.Dispose()
+            Remove-Job $job -Force
+        }
+    }
+
+    It 'discards an upload when the final DATA packet contains <scenario>' -ForEach @(
+        @{ scenario = 'no CR suffix'; finalData = [byte[]]@(0,3,0,2) }
+        @{ scenario = 'an invalid CR suffix'; finalData = [byte[]]@(0,3,0,2,90) }
+    ) {
+        $share = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'incomplete-text')).FullName
+        $job = Start-TestTftpServer $share $true
+        $peer = New-TestTftpPeer
+        try {
+            $listener = [Net.IPEndPoint]::new([Net.IPAddress]::Loopback,(Get-TestTftpPort $job))
+            $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+            Send-TestTftpPacket $peer (New-TestTftpRequest 2 incomplete.txt netascii) $listener
+            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,4,0,0))
+            Send-TestTftpPacket $peer $textData1 $remote
+            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,4,0,1))
+            Send-TestTftpPacket $peer $finalData $remote
+            ($peer.Receive([ref]$remote))[0..3] | Should -Be ([byte[]]@(0,5,0,4))
+            Get-ChildItem -LiteralPath $share -Force | Should -BeNullOrEmpty
+        } finally {
+            $peer.Dispose()
+            Remove-Job $job -Force
+        }
+    }
+
     It 'requires a specific TFTP server interface address' {
         { Start-TftpServer $TestDrive -LocalAddress '0.0.0.0' -Port 0 -ErrorAction Stop } | Should -Throw '*one local interface address*'
     }
@@ -8042,8 +8213,8 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
             $namespace = & (Get-Module Network-Tools) { Initialize-Tftp }
             $client = "$namespace.Client" -as [type]
             $token = [Threading.CancellationToken]::None
-            $first = $client::StartFileTransfer('127.0.0.1', $port, 'one.bin', $source1, $true, $false, 1000, 4, $token)
-            $second = $client::StartFileTransfer('127.0.0.1', $port, 'one.bin', $source2, $true, $false, 1000, 4, $token)
+            $first = $client::StartFileTransfer('127.0.0.1', $port, 'one.bin', $source1, $false, $true, $false, 1000, 4, $token)
+            $second = $client::StartFileTransfer('127.0.0.1', $port, 'one.bin', $source2, $false, $true, $false, 1000, 4, $token)
             $finished = [Threading.Tasks.Task]::WhenAll([Threading.Tasks.Task[]]@($first, $second))
             try { [void]$finished.Wait(5000) } catch [AggregateException] {}
             $finished.IsCompleted | Should -BeTrue
@@ -8079,19 +8250,28 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
         }
     }
 
-    It 'cancels a waiting CLI download when the PowerShell pipeline stops' {
+    It 'cancels a CLI download in <mode> mode when the PowerShell pipeline stops' -ForEach @(
+        @{ mode = 'octet' }
+        @{ mode = 'netascii' }
+    ) {
         $peer = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,0))
-        $folder = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'cli-tftp-stop')).FullName
+        $folder = [IO.Directory]::CreateDirectory((Join-Path $TestDrive "cli-tftp-stop-$mode")).FullName
         $pipeline = [powershell]::Create()
         try {
             $requested = $peer.ReceiveAsync()
             [void]$pipeline.AddScript({
-                param($manifest, $port, $folder)
+                param($manifest, $port, $folder, $mode)
                 Import-Module $manifest -ErrorAction Stop
-                Invoke-TftpClient 127.0.0.1 get waiting.bin $folder -Port $port -TimeoutMs 10000 -Retries 0
-            }).AddArgument($modulePath).AddArgument($peer.Client.LocalEndPoint.Port).AddArgument($folder)
+                Invoke-TftpClient 127.0.0.1 get waiting.bin $folder -Port $port -Mode $mode -TimeoutMs 10000 -Retries 0
+            }).AddArgument($modulePath).AddArgument($peer.Client.LocalEndPoint.Port).AddArgument($folder).AddArgument($mode)
             $running = $pipeline.BeginInvoke()
             $requested.Wait(5000) | Should -BeTrue
+            if ($mode -eq 'netascii') {
+                $acked = $peer.ReceiveAsync()
+                Send-TestTftpPacket $peer $textData1 $requested.Result.RemoteEndPoint
+                $acked.Wait(5000) | Should -BeTrue
+                $acked.Result.Buffer | Should -Be ([byte[]]@(0,4,0,1))
+            }
             $stopping = $pipeline.BeginStop($null, $null)
             $stopping.AsyncWaitHandle.WaitOne(3000) | Should -BeTrue
             $pipeline.EndStop($stopping)
@@ -8370,6 +8550,48 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $missing = [uri]::EscapeDataString((Join-Path $local 'missing') + [IO.Path]::DirectorySeparatorChar)
             $missingId = [guid]::NewGuid().ToString('N')
             (Invoke-WebRequest "$base/tftp/client/get?$query&id=$missingId&folder=$missing" -Method Post -Headers $headers -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 400
+        } finally {
+            Send-WebToolRequest 'tftpserver/stop' @{}
+            $null = Wait-WebTool tftpserver { param($r) $r.status -eq 'Stopped' }
+        }
+    }
+
+    It 'uses the selected netascii mode for browser uploads, host uploads, and downloads' -Tag 'TFTP' {
+        $share = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'web-text-share')).FullName
+        $folder = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'web-text-local')).FullName
+        $ascii = [Text.Encoding]::ASCII
+        $payload = $ascii.GetBytes("first`r`nsecond`nlast`r")
+        $expected = $ascii.GetBytes(('first','second',"last`r" -join [Environment]::NewLine))
+        $source = Join-Path $folder 'source.txt'
+        [IO.File]::WriteAllBytes($source, $payload)
+        [IO.File]::WriteAllBytes((Join-Path $share 'download.txt'), $payload)
+        $headers = @{ 'X-Network-Tools' = '1' }
+        $catalog.tools.Where({ $_.id -eq 'tftpclient' }).fields | Should -Contain 'TftpMode'
+        $catalog.fields.TftpMode.defaultValue | Should -Be 'octet'
+        $catalog.fields.TftpMode.options | Should -Contain 'netascii'
+        Send-WebToolRequest 'tftpserver/start' @{ Path=$share; Port=0; AllowWrite=$true }
+        try {
+            $ready = Wait-WebTool tftpserver { param($r) $r.status -eq 'Running' -and $r.rows.Count -and $r.rows[0].Operation -eq 'Listen' }
+            $query = "server=127.0.0.1&port=$($ready.rows[0].Port)&folder=$([uri]::EscapeDataString($folder))"
+            $browserId = [guid]::NewGuid().ToString('N')
+            $browserUpload = "$base/tftp/client/put?$query&id=$browserId&file=browser.txt&mode=netascii"
+            (Invoke-WebRequest $browserUpload -Method Post -Headers $headers -ContentType application/octet-stream -Body $payload -TimeoutSec 5).StatusCode | Should -Be 202
+            (Wait-WebTool $browserId { param($r) $r.status -eq 'Completed' }).bytes | Should -Be 21
+            [IO.File]::ReadAllBytes((Join-Path $share 'browser.txt')) | Should -Be $expected
+
+            $hostId = [guid]::NewGuid().ToString('N')
+            $hostUpload = "$base/tftp/client/put?$query&id=$hostId&file=host.txt&mode=netascii&source=$([uri]::EscapeDataString($source))"
+            (Invoke-WebRequest $hostUpload -Method Post -Headers $headers -TimeoutSec 5).StatusCode | Should -Be 202
+            (Wait-WebTool $hostId { param($r) $r.status -eq 'Completed' }).bytes | Should -Be 21
+            [IO.File]::ReadAllBytes((Join-Path $share 'host.txt')) | Should -Be $expected
+
+            $downloadId = [guid]::NewGuid().ToString('N')
+            $download = "$base/tftp/client/get?$query&id=$downloadId&file=download.txt"
+            (Invoke-WebRequest "$download&mode=mail" -Method Post -Headers $headers -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 400
+            (Invoke-WebRequest "$download&mode=netascii" -Method Post -Headers $headers -TimeoutSec 5).StatusCode | Should -Be 202
+            $saved = Wait-WebTool $downloadId { param($r) $r.status -eq 'Completed' }
+            $saved.bytes | Should -Be 21
+            [IO.File]::ReadAllBytes($saved.localFile) | Should -Be $expected
         } finally {
             Send-WebToolRequest 'tftpserver/stop' @{}
             $null = Wait-WebTool tftpserver { param($r) $r.status -eq 'Stopped' }

@@ -19739,19 +19739,22 @@ namespace __TFTP_NAMESPACE__ {
     internal sealed class Transfer : IDisposable {
         internal const int Read = 1, Write = 2, Data = 3, Ack = 4, Error = 5, BlockSize = 512;
         internal static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+        private static readonly byte[] LocalNewline = Encoding.ASCII.GetBytes(Environment.NewLine);
         private static readonly SemaphoreSlim FinalAckSlots = new SemaphoreSlim(128);
         private readonly Socket socket;
         private readonly CancellationToken stop;
         private readonly int timeout, retries;
+        private readonly bool netascii;
         private readonly byte[] packet = new byte[65536];
         private IPEndPoint peer;
         private bool selectPort;
         private bool finalAckOwnsSocket;
 
-        internal Transfer(IPEndPoint local, IPEndPoint peer, bool selectPort, int timeout, int retries, CancellationToken stop) {
+        internal Transfer(IPEndPoint local, IPEndPoint peer, bool selectPort, bool netascii, int timeout, int retries, CancellationToken stop) {
             socket = OpenSocket(local);
             this.peer = peer;
             this.selectPort = selectPort;
+            this.netascii = netascii;
             this.timeout = timeout;
             this.retries = retries;
             this.stop = stop;
@@ -19803,9 +19806,9 @@ namespace __TFTP_NAMESPACE__ {
             return bytes;
         }
 
-        internal static byte[] Request(int operation, string name) {
+        internal static byte[] Request(int operation, string name, bool netascii) {
             if (String.IsNullOrEmpty(name) || name.IndexOf('\0') >= 0) throw new ArgumentException("Specify a remote filename.");
-            byte[] request = Utf8.GetBytes("\0" + (char)operation + name + "\0octet\0");
+            byte[] request = Utf8.GetBytes("\0" + (char)operation + name + "\0" + (netascii ? "netascii" : "octet") + "\0");
             if (request.Length > 512) throw new ArgumentException("Remote filename is too long for TFTP.");
             return request;
         }
@@ -19896,19 +19899,48 @@ namespace __TFTP_NAMESPACE__ {
             throw new TimeoutException("Timed out waiting for " + peer + " (TFTP block " + block + ").");
         }
 
+        private static int ReadOctetBlock(Stream input, byte[] data) {
+            int size = 0;
+            while (size < BlockSize) {
+                int read = input.Read(data, 4 + size, BlockSize - size);
+                if (read == 0) break;
+                size += read;
+            }
+            return size;
+        }
+
+        private static int ReadNetasciiBlock(Stream input, byte[] data, ref int lookahead, ref int suffix) {
+            int size = 0;
+            while (size < BlockSize) {
+                if (suffix >= 0) {
+                    data[4 + size++] = (byte)suffix;
+                    suffix = -1;
+                    continue;
+                }
+                int value = lookahead >= 0 ? lookahead : input.ReadByte();
+                if (value < 0) break;
+                lookahead = -1;
+                if (value == 13) {
+                    lookahead = input.ReadByte();
+                    suffix = lookahead == 10 ? 10 : 0;
+                    if (lookahead == 10) lookahead = -1;
+                } else if (value == 10) {
+                    value = 13;
+                    suffix = 10;
+                }
+                data[4 + size++] = (byte)value;
+            }
+            return size;
+        }
+
         internal long Upload(Stream input, byte[] start) {
             if (start != null) Exchange(start, start.Length, Ack, 0);
             byte[] data = Header(Data, 0, BlockSize + 4);
             long bytes = 0;
-            int block = 1;
+            int block = 1, lookahead = -1, suffix = -1;
             while (true) {
                 stop.ThrowIfCancellationRequested();
-                int size = 0;
-                while (size < BlockSize) {
-                    int read = input.Read(data, 4 + size, BlockSize - size);
-                    if (read == 0) break;
-                    size += read;
-                }
+                int size = netascii ? ReadNetasciiBlock(input, data, ref lookahead, ref suffix) : ReadOctetBlock(input, data);
                 Word(data, 2, block);
                 Exchange(data, size + 4, Ack, block);
                 bytes += size;
@@ -19932,15 +19964,43 @@ namespace __TFTP_NAMESPACE__ {
             } finally { File.Delete(temp); }
         }
 
+        private int DecodeNetasciiBlock(int size, byte[] decoded, ref bool pendingCr) {
+            int count = 0;
+            for (int i = 4; i < size + 4; i++) {
+                byte value = packet[i];
+                if (pendingCr) {
+                    pendingCr = false;
+                    if (value == 10) {
+                        Array.Copy(LocalNewline, 0, decoded, count, LocalNewline.Length);
+                        count += LocalNewline.Length;
+                    } else if (value == 0) {
+                        decoded[count++] = 13;
+                    } else {
+                        throw new TftpError(4, "Invalid netascii carriage return sequence.");
+                    }
+                } else if (value == 13) {
+                    pendingCr = true;
+                } else {
+                    decoded[count++] = value;
+                }
+            }
+            if (size < BlockSize && pendingCr) throw new TftpError(4, "Incomplete netascii carriage return sequence.");
+            return count;
+        }
+
         private long Download(Stream output, byte[] start, Action commit, CancellationToken finalAckStop) {
             long bytes = 0;
             int block = 1;
             byte[] ack = Header(Ack, 0, 4);
             byte[] outbound = start ?? ack;
+            // A newline split across packets may produce one more local byte than the current payload.
+            byte[] decoded = netascii ? new byte[BlockSize + LocalNewline.Length - 1] : null;
+            bool pendingCr = false;
             while (true) {
                 int length = Exchange(outbound, outbound.Length, Data, block, bytes != 0);
                 int size = length - 4;
-                output.Write(packet, 4, size);
+                if (netascii) output.Write(decoded, 0, DecodeNetasciiBlock(size, decoded, ref pendingCr));
+                else output.Write(packet, 4, size);
                 bytes += size;
                 Word(ack, 2, block);
                 if (size < BlockSize) break;
@@ -20007,7 +20067,7 @@ namespace __TFTP_NAMESPACE__ {
             throw new TimeoutException(message);
         }
 
-        private static Transfer Open(string server, int port, int timeout, int retries, CancellationToken stop) {
+        private static Transfer Open(string server, int port, bool netascii, int timeout, int retries, CancellationToken stop) {
             stop.ThrowIfCancellationRequested();
             IPAddress address;
             if (!IPAddress.TryParse(server, out address)) {
@@ -20023,14 +20083,14 @@ namespace __TFTP_NAMESPACE__ {
                 address.IsIPv6Multicast || (address.AddressFamily == AddressFamily.InterNetwork && first >= 224))
                 throw new ArgumentException("Specify a unicast TFTP server address.");
             return new Transfer(new IPEndPoint(Transfer.AnyAddress(address.AddressFamily), 0),
-                new IPEndPoint(address, port), true, timeout, retries, stop);
+                new IPEndPoint(address, port), true, netascii, timeout, retries, stop);
         }
 
-        private static long Get(string server, int port, string name, string path, bool overwrite, int timeout, int retries,
+        private static long Get(string server, int port, string name, string path, bool netascii, bool overwrite, int timeout, int retries,
             CancellationToken stop, CancellationToken finalAckStop) {
-            byte[] request = Transfer.Request(Transfer.Read, name);
+            byte[] request = Transfer.Request(Transfer.Read, name, netascii);
             if (!overwrite && File.Exists(path)) throw new IOException("Destination already exists: " + path);
-            using (var transfer = Open(server, port, timeout, retries, stop)) {
+            using (var transfer = Open(server, port, netascii, timeout, retries, stop)) {
                 try { return transfer.DownloadFile(path, request, overwrite, () => path, finalAckStop); }
                 catch (TftpError error) when (!error.FromPeer) {
                     transfer.Fail(error.Code, error.Message);
@@ -20039,20 +20099,20 @@ namespace __TFTP_NAMESPACE__ {
             }
         }
 
-        private static long Put(string server, int port, string name, Stream input, int timeout, int retries, CancellationToken stop) {
-            byte[] request = Transfer.Request(Transfer.Write, name);
-            using (var transfer = Open(server, port, timeout, retries, stop))
+        private static long Put(string server, int port, string name, Stream input, bool netascii, int timeout, int retries, CancellationToken stop) {
+            byte[] request = Transfer.Request(Transfer.Write, name, netascii);
+            using (var transfer = Open(server, port, netascii, timeout, retries, stop))
                 return transfer.Upload(input, request);
         }
 
-        public static Task<long> StartFileTransfer(string server, int port, string name, string path, bool upload, bool overwrite,
+        public static Task<long> StartFileTransfer(string server, int port, string name, string path, bool netascii, bool upload, bool overwrite,
             int timeout, int retries, CancellationToken stop) {
             return Task.Run(async () => {
                 if (upload) {
                     stop.ThrowIfCancellationRequested();
-                    using (var input = LocalFile.OpenRead(path, true)) return Put(server, port, name, input, timeout, retries, stop);
+                    using (var input = LocalFile.OpenRead(path, true)) return Put(server, port, name, input, netascii, timeout, retries, stop);
                 }
-                long bytes = Get(server, port, name, path, overwrite, timeout, retries, stop, stop);
+                long bytes = Get(server, port, name, path, netascii, overwrite, timeout, retries, stop, stop);
                 // Allow the first retry at the default timeout even when a one-shot shell exits immediately.
                 try { await Task.Delay(2000, stop).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -20075,10 +20135,10 @@ namespace __TFTP_NAMESPACE__ {
         }
 
         public static Task<long> StartWebTransfer(string server, int port, string name, string path, Stream upload, long length,
-            TaskCompletionSource<bool> staged, bool overwrite, CancellationToken stop, CancellationToken shutdown) {
-            Transfer.Request(upload == null ? Transfer.Read : Transfer.Write, name);
+            TaskCompletionSource<bool> staged, bool netascii, bool overwrite, CancellationToken stop, CancellationToken shutdown) {
+            Transfer.Request(upload == null ? Transfer.Read : Transfer.Write, name, netascii);
             return Task.Run(async () => {
-                if (upload == null) return Get(server, port, name, path, overwrite, 1000, 4, stop, shutdown);
+                if (upload == null) return Get(server, port, name, path, netascii, overwrite, 1000, 4, stop, shutdown);
                 string temp = TemporaryPath(path);
                 var stream = LocalFile.CreatePrivate(temp);
                 try {
@@ -20095,7 +20155,7 @@ namespace __TFTP_NAMESPACE__ {
                         }
                         stream.Position = 0;
                         staged.SetResult(true);
-                        return Put(server, port, name, stream, 1000, 4, stop);
+                        return Put(server, port, name, stream, netascii, 1000, 4, stop);
                     }
                 } finally { File.Delete(temp); }
             }, stop);
@@ -20230,12 +20290,13 @@ namespace __TFTP_NAMESPACE__ {
 
         private void Serve(IPAddress local, IPEndPoint peer, int operation, string name, string mode) {
             bool write = operation == Transfer.Write;
+            bool netascii = String.Equals(mode, "netascii", StringComparison.OrdinalIgnoreCase);
             var result = new Result { Operation = write ? "Upload" : "Download", RemoteFile = Transfer.DisplayText(name), Peer = peer.ToString() };
             try {
-                using (var transfer = new Transfer(new IPEndPoint(local, 0), peer, false, timeout, retries, stop)) {
+                using (var transfer = new Transfer(new IPEndPoint(local, 0), peer, false, netascii, timeout, retries, stop)) {
                     try {
-                        if (!String.Equals(mode, "octet", StringComparison.OrdinalIgnoreCase))
-                            throw new TftpError(4, "Use octet (binary) mode.");
+                        if (!netascii && !String.Equals(mode, "octet", StringComparison.OrdinalIgnoreCase))
+                            throw new TftpError(4, "Use octet (binary) or netascii (ASCII text) mode.");
                         if (write && !allowWrite) throw new TftpError(2, "The share is read-only.");
                         string path = Resolve(name, write);
                         if (write) {
@@ -20402,6 +20463,8 @@ function Start-TftpServer {
     .DESCRIPTION
     Runs until stopped and returns a listening record followed by transfer results.
     A folder serves files by relative path. A file share serves that file by its name.
+    The client selects octet (binary) or netascii (ASCII text) for each transfer.
+    The byte count reports how much file data was transferred.
     .PARAMETER LocalAddress
     One interface address to bind. Defaults to 127.0.0.1. Specify a LAN address to serve other devices.
     .PARAMETER Port
@@ -20478,7 +20541,7 @@ function Get-TftpFileName {
 
 function Invoke-TftpTransfer {
     param([string]$Server, [int]$Port, [string]$Action, [string]$Source, [string]$Destination,
-        [bool]$Force, [int]$TimeoutMs, [int]$Retries)
+        [string]$Mode, [bool]$Force, [int]$TimeoutMs, [int]$Retries)
 
     if (!$Server) { throw 'Specify a TFTP server first.' }
     if (!$Source) { throw "Specify a source filename for $Action." }
@@ -20498,7 +20561,7 @@ function Invoke-TftpTransfer {
     $stop = [Threading.CancellationTokenSource]::new()
     $transfer = $null
     try {
-        $transfer = $client::StartFileTransfer($Server, $Port, $remoteFile, $localFile, $upload, $Force, $TimeoutMs, $Retries, $stop.Token)
+        $transfer = $client::StartFileTransfer($Server, $Port, $remoteFile, $localFile, ($Mode -eq 'netascii'), $upload, $Force, $TimeoutMs, $Retries, $stop.Token)
         while (!$transfer.IsCompleted) { Start-Sleep -Milliseconds 50 }
         $size = $transfer.GetAwaiter().GetResult()
     } finally {
@@ -20537,15 +20600,18 @@ function Invoke-TftpClient {
     Downloads and uploads files over TFTP.
     .DESCRIPTION
     Use get or put for one transfer. Omit the action for an interactive prompt.
-    Transfers use octet mode. Downloads preserve existing files unless -Force is set.
+    Downloads preserve existing files unless -Force is set. The byte count reports how much file data was transferred.
     .PARAMETER Source
     Remote filename for get, local filename for put.
     .PARAMETER Destination
     Local filename or directory for get, remote filename for put. Defaults to the source basename.
+    .PARAMETER Mode
+    Defaults to octet for byte-for-byte transfers. Use netascii for ASCII text so line endings match the receiving computer.
+    At the interactive prompt, enter mode to show the current mode or mode netascii to switch to text mode.
     .EXAMPLE
     Invoke-TftpClient router.example get images/router.bin ./router.bin
     .EXAMPLE
-    Invoke-TftpClient 192.0.2.10 put ./backup.cfg backups/router.cfg -Port 6969
+    Invoke-TftpClient 192.0.2.10 put ./backup.cfg backups/router.cfg -Port 6969 -Mode netascii
     .EXAMPLE
     Invoke-TftpClient router.example
     #>
@@ -20558,20 +20624,23 @@ function Invoke-TftpClient {
         [ValidateRange(1,65535)][int]$Port = 69,
         [ValidateRange(100,60000)][int]$TimeoutMs = 1000,
         [ValidateRange(0,20)][int]$Retries = 4,
-        [switch]$Force
+        [switch]$Force,
+        [ValidateSet('octet','netascii')][string]$Mode = 'octet'
     )
 
     $ErrorActionPreference = 'Stop'
     if ($Action) {
-        Invoke-TftpTransfer $Server $Port $Action $Source $Destination $Force.IsPresent $TimeoutMs $Retries
+        Invoke-TftpTransfer $Server $Port $Action $Source $Destination $Mode $Force.IsPresent $TimeoutMs $Retries
         return
     }
     if ($Source -or $Destination) { throw 'Specify get or put with a source filename.' }
 
+    $Mode = $Mode.ToLowerInvariant()
     $help = @(
         'connect HOST [PORT]'
         'get REMOTE [LOCAL]'
         'put LOCAL [REMOTE]'
+        'mode [octet|netascii]'
         'status'
         'help'
         'quit'
@@ -20590,6 +20659,15 @@ function Invoke-TftpClient {
                 'status' {
                     if ($Server) { Write-Host "Server $Server, UDP port $Port" }
                     else { Write-Host 'No server selected.' }
+                    Write-Host "Mode $Mode"
+                    break
+                }
+                'mode' {
+                    if ($words.Count -gt 2 -or ($words.Count -eq 2 -and $words[1] -notin 'octet','netascii')) {
+                        throw 'Usage: mode [octet|netascii]'
+                    }
+                    if ($words.Count -eq 2) { $Mode = $words[1].ToLowerInvariant() }
+                    Write-Host "Mode $Mode"
                     break
                 }
                 'connect' {
@@ -20606,7 +20684,7 @@ function Invoke-TftpClient {
                     if ($words.Count -notin 2,3) { throw "Usage: $($words[0]) SOURCE [DESTINATION]" }
                     $localOrRemote = if ($words.Count -eq 3) { $words[2] }
                     $overwrite = $words[0] -eq 'get' -and $Force.IsPresent
-                    $result = Invoke-TftpTransfer $Server $Port $words[0] $words[1] $localOrRemote $overwrite $TimeoutMs $Retries
+                    $result = Invoke-TftpTransfer $Server $Port $words[0] $words[1] $localOrRemote $Mode $overwrite $TimeoutMs $Retries
                     Write-Host "$($result.Bytes) bytes transferred ($($result.RemoteFile))."
                     break
                 }
@@ -21103,6 +21181,9 @@ function Start-NetworkToolsWebUI {
                         (![int]::TryParse($request.QueryString['port'], [ref]$tftpPort) -or $tftpPort -lt 1 -or $tftpPort -gt 65535)) {
                         throw 'Port must be between 1 and 65535.'
                     }
+                    $mode = $request.QueryString['mode']
+                    if ($null -ne $mode -and $mode -notin 'octet','netascii') { throw 'Choose octet or netascii mode.' }
+                    $netascii = $mode -eq 'netascii'
                     if ([string]::IsNullOrWhiteSpace($hostName) -or $hostName.Length -gt 253 -or $hostName -match '\s') {
                         throw 'Enter a TFTP server hostname or IP address.'
                     }
@@ -21141,11 +21222,11 @@ function Start-NetworkToolsWebUI {
                     $transferStop = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($tftpShutdown.Token)
                     try {
                         if ($hostUpload) {
-                            $task = $tftpClient::StartFileTransfer($hostName, $tftpPort, $remoteFile, $localFile, $true, $false, 1000, 4, $transferStop.Token)
+                            $task = $tftpClient::StartFileTransfer($hostName, $tftpPort, $remoteFile, $localFile, $netascii, $true, $false, 1000, 4, $transferStop.Token)
                         } else {
                             $transferPath = if ($streamUpload) { $localPath } else { $localFile }
                             $task = $tftpClient::StartWebTransfer($hostName, $tftpPort, $remoteFile, $transferPath,
-                                $bodyStream, $request.ContentLength64, $staged, $overwrite, $transferStop.Token, $tftpShutdown.Token)
+                                $bodyStream, $request.ContentLength64, $staged, $netascii, $overwrite, $transferStop.Token, $tftpShutdown.Token)
                         }
                     } catch { $transferStop.Dispose(); throw }
                     if ($tftpTransfers.Count -ge 32) {

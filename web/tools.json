@@ -3,6 +3,7 @@
     "Path": {"label": "File or folder on this computer", "type": "text", "placeholder": "./firmware", "browse": "file-or-folder"},
     "AllowWrite": {"label": "Allow uploads of new files", "type": "switch"},
     "TftpHost": {"label": "Server hostname or IP address", "type": "text", "placeholder": "192.0.2.10"},
+    "TftpMode": {"label": "Transfer mode", "type": "select", "options": ["octet", "netascii"], "defaultValue": "octet"},
     "TftpRemoteFile": {"label": "Remote file path", "type": "text", "placeholder": "images/router.bin"},
     "TftpFolder": {"label": "Local download path", "type": "text", "placeholder": "./firmware/router.bin", "browse": "folder", "confirmOverwrite": true},
     "TftpUpload": {"label": "Local file to upload", "type": "text", "placeholder": "./firmware/router.bin", "browse": "file"},
@@ -588,7 +589,7 @@
       "command": "Invoke-TftpClient",
       "group": "Discover",
       "hint": "Downloads are saved in the local folder. Browser uploads are staged there for the transfer.",
-      "fields": ["TftpHost", "Port", "TftpRemoteFile", "TftpFolder", "TftpUpload"],
+      "fields": ["TftpHost", "Port", "TftpRemoteFile", "TftpMode", "TftpFolder", "TftpUpload"],
       "required": ["TftpHost", "TftpRemoteFile"],
       "overrides": {
         "Port": {"label": "UDP port", "type": "number", "min": 1, "max": 65535, "placeholder": "69"}
