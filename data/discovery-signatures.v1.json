@@ -1,0 +1,100 @@
+{
+  "$schema": "./discovery-signatures.schema.v1.json",
+  "schemaVersion": 1,
+  "updated": "2026-12-06",
+  "services": [
+    {"type": "_airplay._tcp.local.", "label": "AirPlay"},
+    {"type": "_raop._tcp.local.", "label": "AirPlay audio"},
+    {"type": "_googlecast._tcp.local.", "label": "Google Cast"},
+    {"type": "_nearbypresence._tcp.local.", "label": "Nearby Presence"},
+    {"type": "_fc9f5ed42c8a._tcp.local.", "label": "Quick Share"},
+    {"type": "_trel._udp.local.", "label": "Thread networking (TREL)"},
+    {"type": "_meshcop._udp.local.", "label": "Thread Border Agent"},
+    {"type": "_matter._tcp.local.", "label": "Matter operational node"},
+    {"type": "_matterc._udp.local.", "label": "Matter device discovery"},
+    {"type": "_matterd._udp.local.", "label": "Matter commissioner"},
+    {"type": "_eero._tcp.local.", "label": "eero service"},
+    {"type": "_ipp._tcp.local.", "label": "IPP printing"},
+    {"type": "_ipps._tcp.local.", "label": "Secure IPP printing"},
+    {"type": "_display._tcp.local.", "label": "Network display"},
+    {"type": "_spotify-connect._tcp.local.", "label": "Spotify Connect"},
+    {"type": "_home-assistant._tcp.local.", "label": "Home Assistant"},
+    {"type": "_http._tcp.local.", "label": "HTTP"},
+    {"type": "_https._tcp.local.", "label": "HTTPS"},
+    {"type": "_ssh._tcp.local.", "label": "SSH"},
+    {"type": "_smb._tcp.local.", "label": "SMB file sharing"},
+    {"type": "_workstation._tcp.local.", "label": "Workstation"},
+    {"type": "_xbmc-events._udp.local.", "label": "Kodi events"},
+    {"type": "_xbmc-jsonrpc-h._tcp.local.", "label": "Kodi JSON-RPC over HTTP"},
+    {"type": "_xbmc-jsonrpc._tcp.local.", "label": "Kodi JSON-RPC"}
+  ],
+  "rules": [
+    {
+      "label": "Roku Streambar",
+      "kind": "Streaming soundbar",
+      "all": [
+        {"field": "airplayManufacturer", "match": "exact", "value": "Roku"},
+        {"field": "airplayModel", "match": "exact", "value": "9102R"}
+      ]
+    },
+    {
+      "label": "eero",
+      "kind": "Mesh Wi-Fi",
+      "all": [
+        {"field": "hostname", "match": "prefix", "value": "eero-"},
+        {"field": "mdnsService", "match": "exact", "value": "_trel._udp.local."}
+      ]
+    },
+    {
+      "label": "uHoo",
+      "kind": "Air quality monitor",
+      "all": [
+        {"field": "hostnameMacPrefix", "match": "exact", "value": "uhoo"},
+        {"field": "mdnsService", "match": "exact", "value": "_http._tcp.local."}
+      ]
+    },
+    {
+      "label": "LibreELEC",
+      "kind": "Kodi media center",
+      "all": [
+        {"field": "hostname", "match": "exact", "value": "libreelec"},
+        {"field": "mdnsService", "match": "exact", "value": "_xbmc-jsonrpc._tcp.local."}
+      ]
+    },
+    {
+      "label": "Kodi",
+      "kind": "Media center",
+      "all": [
+        {"field": "mdnsService", "match": "exact", "value": "_xbmc-jsonrpc._tcp.local."}
+      ]
+    },
+    {
+      "label": "Chromecast",
+      "kind": "Streaming receiver",
+      "all": [
+        {"field": "castModel", "match": "exact", "value": "Chromecast"}
+      ]
+    },
+    {
+      "label": "Roku",
+      "kind": "Streaming device",
+      "all": [
+        {"field": "airplayManufacturer", "match": "exact", "value": "Roku"}
+      ]
+    },
+    {
+      "label": "Roku",
+      "kind": "Streaming device",
+      "all": [
+        {"field": "ssdpType", "match": "exact", "value": "roku:ecp"}
+      ]
+    },
+    {
+      "label": "MikroTik",
+      "kind": "RouterOS device",
+      "all": [
+        {"field": "mndpPlatform", "match": "exact", "value": "MikroTik"}
+      ]
+    }
+  ]
+}

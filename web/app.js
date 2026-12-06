@@ -28,6 +28,7 @@ const emptyMessages = {
     dhcp:'Start a client to see DHCP packets and options.',
     dhcpserver:'Start a server to see assigned leases and DHCP packets.',
     scan:'Discovered hosts appear here as they reply.',
+    discovery:'Start listening to see local discovery traffic.',
     interfaces:'Read a device to see its interfaces and counters.',
     sockets:'Refresh sockets to read the local socket table.',
     tcp:'Run a port test to see reachability and connection times.',
@@ -56,6 +57,8 @@ function printable(key, value) {
     if (key === 'Time' && typeof value === 'string') return new Date(value).toLocaleTimeString();
     if (['LocalPort','RemotePort','ProcessId'].includes(key)) return String(value);
     if (key === 'Reachable') return value ? 'Open' : 'Unreachable';
+    if (key === 'Details') return Object.entries(value).map(([name,detail]) =>
+        name + ': ' + (Array.isArray(detail) ? detail.join(' · ') : detail)).join(' · ');
     if (key === 'OperStatus' && typeof value === 'number') return ['','Up','Down','Testing','Unknown','Dormant','Not present','Lower layer down'][value] || value;
     return typeof value === 'number' ? value.toLocaleString(undefined, {maximumFractionDigits:3}) : String(value);
 }
@@ -73,7 +76,7 @@ const activeSlot = () => Object.hasOwn(tabs,tool.id) ? selected[tool.id] : tool.
 const forms = new Map();
 const rowFilters = new Map();
 const navLinks = new Map();
-let monitorView;
+let monitorView, discoveryView;
 const tftpClient = {id:sessionStorage.getItem('network-tools.tftp'), transfers:[], submitting:false, awaiting:false, stopping:false, error:''};
 const activeTftpTransfer = () => tftpClient.transfers.find(transfer => transfer.id === tftpClient.id);
 const activeTftp = transfer => transfer && ['Uploading','Downloading','Stopping'].includes(transfer.status);
@@ -231,6 +234,115 @@ function renderToolHint(form) {
         'Close a DHCP tab with a session to start another.' : form.dataset.hint;
     hint.hidden = !hint.textContent;
 }
+function createProtocolPicker(config) {
+    const field = el('fieldset',undefined,'field protocol-field');
+    const menu = el('details',undefined,'protocol-picker');
+    const summary = el('summary');
+    const addChoice = (label, value) => {
+        const input = el('input');
+        input.type = 'checkbox';
+        input.value = value;
+        input.checked = true;
+        const choice = el('label',undefined,'check');
+        choice.append(input,el('span',label));
+        menu.append(choice);
+        return input;
+    };
+    menu.append(summary);
+    const automatic = addChoice('Automatic','');
+    const protocols = config.options.map(({label,value}) => addChoice(label,value));
+    const selected = () => protocols.filter(input => !input.disabled && input.checked).map(input => input.value);
+    const refresh = () => {
+        const caption = automatic.checked ? 'Automatic' : selected().join(', ') || 'Select protocols';
+        setText(summary,caption);
+        summary.setAttribute('aria-label',config.label + ': ' + caption);
+    };
+    menu.onchange = event => {
+        if (event.target === automatic) {
+            if (automatic.checked) for (const input of protocols) input.checked = !input.disabled;
+        } else automatic.checked = false;
+        refresh();
+    };
+    refresh();
+    field.append(el('legend',config.label),menu);
+    return {
+        field,
+        read:() => automatic.checked ? null : selected(),
+        setAvailability(reasons) {
+            for (const input of protocols) {
+                const reason = reasons[input.value] || '';
+                if (reason || input.disabled) input.checked = !reason && automatic.checked;
+                input.disabled = Boolean(reason);
+                const label = input.closest('label');
+                label.title = reason;
+                label.classList.toggle('unavailable',input.disabled);
+            }
+            refresh();
+        }
+    };
+}
+
+function configureDiscoveryAccess(form, picker) {
+    const access = catalog.discoveryAccess;
+    const {InterfaceName,UseNpcap} = form.elements;
+    const label = UseNpcap.closest('label');
+    const note = el('p',undefined,'field-note field-hint');
+    note.id = 'discovery-access-hint';
+    UseNpcap.setAttribute('aria-describedby',note.id);
+    picker.field.querySelector('summary').setAttribute('aria-describedby',note.id);
+    label.after(note);
+    let download, elevation, status;
+    if (access.npcap.install) {
+        download = el('a','Get Npcap');
+        download.href = 'https://npcap.com/#download';
+        download.target = '_blank';
+        download.rel = 'noopener noreferrer';
+    }
+    if (access.canElevate) {
+        elevation = el('a','Open as administrator');
+        elevation.href = '#discovery';
+        elevation.dataset.discoveryElevate = '';
+        status = el('span',undefined,'field-note');
+        status.setAttribute('role','status');
+        elevation.onclick = event => {
+            event.preventDefault();
+            if (online && !elevating) elevateWebTool('discovery',status);
+        };
+    }
+    const refresh = () => {
+        const adapter = InterfaceName.value || access.automaticAdapter;
+        const npcapReason = access.npcap.reason || (!adapter ? 'Select a local adapter to use Npcap.' : '');
+        UseNpcap.disabled = Boolean(npcapReason);
+        if (UseNpcap.disabled) UseNpcap.checked = false;
+        label.hidden = !access.windows;
+        label.classList.toggle('unavailable',UseNpcap.disabled);
+        const builtInCapture = access.pktmon;
+        const pktmonNeedsAdmin = access.windows && builtInCapture && !access.raw && !UseNpcap.checked;
+        let ethernetReason = '';
+        if (access.windows && !UseNpcap.checked && !(builtInCapture && access.raw)) {
+            ethernetReason = builtInCapture ? 'Open as administrator for Packet Monitor capture.' : 'CDP and LLDP require Npcap.';
+        } else if (!access.windows && !access.raw) {
+            ethernetReason = 'CDP and LLDP require CAP_NET_RAW.';
+        }
+        const ospfReason = !access.raw && !UseNpcap.checked
+            ? 'OSPF requires ' + (access.windows ? 'administrator access or Npcap.' : 'CAP_NET_RAW.') : '';
+        picker.setAvailability({LLDP:ethernetReason,CDP:ethernetReason,OSPF:ospfReason});
+        note.replaceChildren();
+        if (access.windows && npcapReason) note.append(npcapReason,' ');
+        if (elevation && pktmonNeedsAdmin) note.append(elevation,' for Packet Monitor capture. ');
+        else if (ethernetReason) note.append(ethernetReason,' ');
+        if (ospfReason) note.append(ospfReason,' ');
+        if (elevation && !pktmonNeedsAdmin && ospfReason) note.append(elevation,'. ');
+        if (download) note.append(download,'. ');
+        if (elevation && (pktmonNeedsAdmin || ospfReason)) note.append(status);
+        note.hidden = !note.hasChildNodes();
+        if (form.isConnected) controls();
+    };
+    form.discoveryProtocols = picker;
+    form.addEventListener('change',refresh);
+    refresh();
+}
+
 function buildForm(t,slot) {
     const form = el('form');
     form.id = 'settings';
@@ -242,8 +354,18 @@ function buildForm(t,slot) {
     const advanced = el('details');
     advanced.append(el('summary','More options'));
     const snmp = ['interfaces','monitor'].includes(t.id);
+    const protocolPickers = new Map();
     for (const [index,key] of t.fields.entries()) {
         const f = fieldDef(t,key);
+        const always = snmp ? ['ComputerName','Version','Community','Port','SampleSeconds','IntervalSeconds'].includes(key) :
+            index < (t.advanced ?? t.fields.length);
+        const section = always ? form : advanced;
+        if (f.type === 'list' && f.options) {
+            const picker = createProtocolPicker(f);
+            protocolPickers.set(key,picker);
+            section.append(picker.field);
+            continue;
+        }
         const label = el('label',undefined,f.type === 'switch' ? 'check' : 'field');
         const input = el(['select','textarea'].includes(f.type) ? f.type : 'input');
         input.name = key;
@@ -256,6 +378,7 @@ function buildForm(t,slot) {
         } else {
             if (f.type === 'textarea') input.rows = 4;
             else input.type = {switch:'checkbox',number:'number',password:'password',file:'file'}[f.type] || 'text';
+            if (f.type === 'switch') input.checked = f.defaultValue === true;
             if (f.type === 'password') input.autocomplete = 'off';
             for (const attr of ['min','max','step','placeholder']) if (f[attr] !== undefined) input[attr] = f[attr];
             if (f.defaultValue !== undefined) input.value = f.defaultValue;
@@ -272,9 +395,6 @@ function buildForm(t,slot) {
             const defaults = {Count:100,LocalPort:0,DelayMs:50,Port:t.id === 'bandwidth' ? 5301 : 161,IntervalSeconds:0.5,AverageSeconds:3,SampleSeconds:0};
             if (Object.hasOwn(defaults,key)) input.placeholder = String(defaults[key]);
         }
-        const always = snmp ? ['ComputerName','Version','Community','Port','SampleSeconds','IntervalSeconds'].includes(key) :
-            index < (t.advanced ?? t.fields.length);
-        const section = always ? form : advanced;
         if (f.browse) {
             const field = el('div',undefined,'path-field');
             const browse = el('button','Browse…');
@@ -301,6 +421,9 @@ function buildForm(t,slot) {
         }
     }
     if (advanced.children.length > 1) form.append(advanced);
+    if (catalog.discoveryAccess && t.id === 'discovery') {
+        configureDiscoveryAccess(form,protocolPickers.get('Protocol'));
+    }
     if (t.id === 'tftpclient') {
         if (fieldDef(t,'TftpFolder').confirmOverwrite) configureTftpOverwrite(form);
         const actions = el('div',undefined,'actions tftp-actions');
@@ -484,6 +607,12 @@ function buildForm(t,slot) {
         buttons.append(elevate);
         form.append(access);
         form.elements.Port.addEventListener('input',() => { if (form.isConnected) controls(); });
+    } else if (t.id === 'discovery') {
+        const reset = el('button','Reset inventory','discovery-reset');
+        reset.type = 'button';
+        reset.onclick = () => send(t,slot,'reset',{});
+        buttons.classList.add('discovery-actions');
+        buttons.append(reset);
     }
     form.append(buttons);
     form.onsubmit = async e => {
@@ -493,9 +622,20 @@ function buildForm(t,slot) {
         if (t.id === 'tftpserver' && Boolean(tftpNeedsElevation(form)) !== elevate) return;
         const args = {};
         for (const key of t.fields) {
-            const input = form.elements.namedItem(key), type = fieldDef(t,key).type;
+            const picker = protocolPickers.get(key);
+            if (picker) {
+                const protocols = picker.read();
+                if (protocols && !protocols.length) {
+                    byId('problem').textContent = 'Select a protocol or choose Automatic.';
+                    picker.field.querySelector('summary').focus();
+                    return;
+                }
+                if (protocols) args[key] = protocols;
+                continue;
+            }
+            const input = form.elements.namedItem(key), field = fieldDef(t,key), type = field.type;
             if (input.disabled || input.closest('label')?.hidden) continue;
-            if (type === 'switch') { if (input.checked) args[key] = true; }
+            if (type === 'switch') { if (input.checked || field.defaultValue === true) args[key] = input.checked; }
             else if (key === 'InteropPassword' && form.elements.namedItem('InteropUsername').value.trim()) args[key] = input.value;
             else if (type === 'textarea') args[key] = input.value;
             else if (input.value.trim()) {
@@ -633,8 +773,10 @@ function controls() {
             form.elements.ListenAddress.disabled = form.elements.Port.disabled = Boolean(running(run));
             start.textContent = running(run) ? 'Apply changes' : tool.action;
         }
+        if (form.discoveryProtocols) start.disabled ||= form.discoveryProtocols.read()?.length === 0;
         stop.hidden = !running(run);
         stop.disabled = !online || pending || run?.status === 'Stopping';
+        if (tool.id === 'discovery') extra.disabled = !online || pending || !(run?.packetCount || run?.discovery?.length || run?.rows?.length);
         let state = tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status;
         if (tool.id === 'tftpserver') {
             const needsElevation = tftpNeedsElevation(form);
@@ -665,15 +807,16 @@ function controls() {
     }
     byId('dhcp-elevate').disabled = !online || elevating;
     renderToolHint(form);
+    const discoveryElevate = form.querySelector('[data-discovery-elevate]');
+    if (discoveryElevate) discoveryElevate.setAttribute('aria-disabled',String(!online || elevating));
     renderTabs();
 }
-async function elevateDhcp() {
+async function elevateWebTool(id,status) {
     elevating = true;
     controls();
-    const status = byId('dhcp-elevation-status');
     status.textContent = 'Waiting for Windows approval…';
     try {
-        const response = await fetch('/tools/dhcp/elevate',toolRequest('dhcp',{}));
+        const response = await fetch('/tools/' + id + '/elevate',toolRequest(id,{}));
         if (!response.ok) throw Error(response.statusText || 'Could not open the web UI as administrator.');
         status.textContent = 'Windows started a separate web UI.';
     } catch (error) {
@@ -695,7 +838,7 @@ function openTool() {
     byId('title').textContent = tool.title;
     document.title = tool.title + ' · Network Tools';
     byId('command').textContent = tool.command;
-    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tftpserver:'Server activity',tftpclient:'Transfer'})[tool.id] || 'Results';
+    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices'})[tool.id] || 'Results';
     renderNav(); render(); controls();
 }
 function showForm() {
@@ -857,7 +1000,7 @@ function dhcpReadings(run,box) {
 function downloadTable(columns,rows,file) {
     const cell = value => {
         if (value == null) return '';
-        let text = String(value);
+        let text = typeof value === 'object' ? JSON.stringify(value) : String(value);
         if (typeof value === 'string' && /^[\s]*[=+@-]|^[\t\r\n]/.test(text)) text = "'" + text;
         return '"' + text.replaceAll('"','""') + '"';
     };
@@ -1520,6 +1663,12 @@ function render() {
         }
         return;
     }
+    if (tool.id === 'discovery' && typeof createDiscoveryView === 'function') {
+        if (!discoveryView) discoveryView = createDiscoveryView();
+        if (box.firstChild !== discoveryView.panel) box.replaceChildren(discoveryView.panel);
+        updateDiscoveryView(discoveryView,run);
+        return;
+    }
     byId('updated').textContent = '';
     const oldImg = box.querySelector('img');
     const previousScroll = box.querySelector('.scroll')?.scrollTop || 0;
@@ -1605,7 +1754,7 @@ async function init() {
     if (!response.ok) throw Error('Could not load tool definitions.');
     catalog = await response.json();
     catalog.dhcpAccess ??= {available:false};
-    byId('dhcp-elevate').onclick = elevateDhcp;
+    byId('dhcp-elevate').onclick = () => elevateWebTool('dhcp',byId('dhcp-elevation-status'));
     buildNav();
     openTool();
     window.addEventListener('hashchange',openTool);
@@ -1621,6 +1770,7 @@ async function init() {
         renderNav(); render(); controls();
     });
     setInterval(updateDnsClock, 500);
+    setInterval(() => { if (discoveryView?.panel.isConnected) updateDiscoveryClock(discoveryView); },1000);
     byId('shutdown').onclick = async () => {
         if (!confirm('Shut down Network Tools? Running tools will stop.')) return;
         byId('shutdown').disabled = true;

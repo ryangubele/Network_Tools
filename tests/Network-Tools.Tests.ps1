@@ -8990,6 +8990,442 @@ namespace NetworkTools.Dhcp.ServerTests {
     }
 }
 
+Describe 'Discovery listener' -Tag 'Discovery' {
+    BeforeAll {
+        $discoveryModule = Get-Module Network-Tools
+        $namespace = & $discoveryModule { Initialize-DhcpClient }
+        $wire = "$namespace.DiscoveryWire" -as [type]
+        $udpType = "$namespace.DiscoveryDatagramSocket" -as [type]
+        $dns = & $discoveryModule { Initialize-DnsClient }
+        function Read-DiscoveryTestBytes([string]$Hex) {
+            [byte[]]($Hex -split '\s+' | Where-Object { $_ } | ForEach-Object { [Convert]::ToByte($_,16) })
+        }
+        [byte[]]$lldpFrame = Read-DiscoveryTestBytes @'
+01 80 c2 00 00 0e 02 01 02 03 04 05 88 cc 02 07 04 02 01 02 03 04 05
+04 12 07 4e 65 74 77 6f 72 6b 54 6f 6f 6c 73 3a 65 74 68 30 06 02 00 2d
+0a 09 74 65 73 74 2d 68 6f 73 74 0e 04 00 80 00 80 00 00
+'@
+        $cdpFrames = @{
+            even = [byte[]](Read-DiscoveryTestBytes @'
+01 00 0c cc cc cc 02 01 02 03 04 05 00 53 aa aa 03 00 00 0c 20 00 02 2d fa ce
+00 01 00 08 65 76 65 6e 00 03 00 15 4e 65 74 77 6f 72 6b 54 6f 6f 6c 73 3a 65 74 68 30
+00 04 00 08 00 00 00 10 00 05 00 11 4e 65 74 77 6f 72 6b 20 54 6f 6f 6c 73
+00 06 00 11 4e 65 74 77 6f 72 6b 20 54 6f 6f 6c 73
+'@)
+            odd = [byte[]](Read-DiscoveryTestBytes @'
+01 00 0c cc cc cc 02 01 02 03 04 05 00 52 aa aa 03 00 00 0c 20 00 02 2d 86 bb
+00 01 00 07 6f 64 64 00 03 00 15 4e 65 74 77 6f 72 6b 54 6f 6f 6c 73 3a 65 74 68 30
+00 04 00 08 00 00 00 10 00 05 00 11 4e 65 74 77 6f 72 6b 20 54 6f 6f 6c 73
+00 06 00 11 4e 65 74 77 6f 72 6b 20 54 6f 6f 6c 73
+'@)
+        }
+    }
+
+    It 'decodes a tagged LLDP advertisement and its shutdown with the same identity' {
+        $frame = $lldpFrame
+        $tagged = [byte[]]($frame[0..11] + @(0x88,0xa8,0,25,0x81,0,0,42) + $frame[12..($frame.Length - 1)])
+        $entry = $wire::ReadEthernet($tagged)
+        $entry.Protocol | Should -Be 'LLDP'
+        $entry.Name | Should -Be 'test-host'
+        $entry.SourceMac | Should -Be '02:01:02:03:04:05'
+        $entry.PortId | Should -Be 'NetworkTools:eth0'
+        $entry.TtlSeconds | Should -Be 45
+        $entry.Details['VlanTags'] | Should -Be '25, 42'
+        $portVlan = [byte[]]($frame[0..($frame.Length - 3)] + @(0xfe,6,0,0x80,0xc2,1,0,37,0,0))
+        $wire::ReadEthernet($portVlan).Details['PortVlanId'] | Should -Be '37'
+        $shutdownFrame = [byte[]]($frame[0..45] + @(0,0,0))
+        $shutdown = $wire::ReadEthernet($shutdownFrame)
+        $shutdown.Summary | Should -Be 'Shutdown'
+        $shutdown.PortId | Should -Be $entry.PortId
+        $shutdown.Details['ChassisId'] | Should -Be $entry.Details['ChassisId']
+        $tagged[23] = 0xff
+        $wire::ReadEthernet($tagged) | Should -BeNullOrEmpty
+    }
+
+    It 'decodes CDP SNAP frames with a valid checksum for both payload parities' {
+        foreach ($hostname in 'even','odd') {
+            $frame = $cdpFrames[$hostname].Clone()
+            $frame[0..5] | Should -Be @(1,0,12,204,204,204)
+            $frame[14..21] | Should -Be @(170,170,3,0,0,12,32,0)
+            $end = 14 + $frame[12] * 256 + $frame[13]
+            $sum = 0
+            for ($i = 22; $i -lt $end - 1; $i += 2) { $sum += $frame[$i] * 256 + $frame[$i + 1] }
+            if (($end - 22) % 2) { $sum += $frame[$end - 1] }
+            $sum % 65535 | Should -Be 0
+            $entry = $wire::ReadEthernet($frame)
+            $entry.Name | Should -Be $hostname
+            $entry.PortId | Should -Be 'NetworkTools:eth0'
+            $entry.TtlSeconds | Should -Be 45
+            $frame[27] = 3
+            $wire::ReadEthernet($frame) | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'marks discovery from the selected local adapter and preserves the Ethernet source when present' {
+        & $discoveryModule {
+            $local = @{ Mac = '02:01:02:03:04:05'; Addresses = [Collections.Generic.HashSet[string]]::new() }
+            [void]$local.Addresses.Add('192.0.2.10')
+            $message = [pscustomobject]@{ Protocol = 'MDNS'; Summary = 'Query'; Details = @{} }
+            $datagram = @{ Source = [Net.IPEndPoint]::new([ipaddress]'192.0.2.10',5353); Destination = [ipaddress]'224.0.0.251' }
+            $own = ConvertTo-DiscoveryObservation $message 'test' $datagram -LocalAdapter $local
+            $own.IsLocal | Should -BeTrue
+            $own.SourceMac | Should -Be $local.Mac
+            $own.SourceMacOrigin | Should -Be 'LocalAdapter'
+            $forwarded = ConvertTo-DiscoveryObservation $message 'test' $datagram -FrameMac '02:01:02:03:04:06' -LocalAdapter $local
+            $forwarded.IsLocal | Should -BeFalse
+            $forwarded.SourceMacOrigin | Should -Be 'Frame'
+            $message = [pscustomobject]@{ Protocol = 'LLDP'; PortId = 'NetworkTools:test'; SourceMac = $local.Mac; Details = @{} }
+            (ConvertTo-DiscoveryObservation $message 'test' -LocalAdapter $local).IsLocal | Should -BeTrue
+        }
+    }
+
+    It 'decodes DNS-SD compression and the mDNS cache-flush bit' {
+        $bytes = Read-DiscoveryTestBytes @'
+00 00 84 00 00 00 00 01 00 00 00 01
+04 5f 69 70 70 04 5f 74 63 70 05 6c 6f 63 61 6c 00
+00 0c 00 01 00 00 00 78 00 0a 07 50 72 69 6e 74 65 72 c0 0c
+07 70 72 69 6e 74 65 72 05 6c 6f 63 61 6c 00
+00 01 80 01 00 00 00 78 00 04 c0 00 02 0a
+'@
+        $entry = & $discoveryModule { param($data,$w,$d) Read-DiscoveryDatagram 'MDNS' @{ Bytes = $data } $w $d } $bytes $wire $dns
+        $entry.Details.Records | Should -Be @(
+            '_ipp._tcp.local. PTR printer._ipp._tcp.local. (TTL 120s)',
+            'printer.local. A 192.0.2.10 (TTL 120s)'
+        )
+        & $discoveryModule { param($data,$w,$d) Read-DiscoveryDatagram 'MDNS' @{ Bytes = $data } $w $d } $bytes[0..20] $wire $dns |
+            Should -BeNullOrEmpty
+    }
+
+    It 'separates SSDP and WS-Discovery messages and discards invalid input' {
+        $ssdp = [Text.Encoding]::UTF8.GetBytes("NOTIFY * HTTP/1.1`r`nNT: upnp:rootdevice`r`nNTS: ssdp:alive`r`nLOCATION: http://192.0.2.1/device.xml`r`n`r`n")
+        $entry = $wire::ReadSsdp($ssdp)
+        $entry.Name | Should -Be 'upnp:rootdevice'
+        $entry.Summary | Should -Be 'NOTIFY ssdp:alive'
+        $entry.Details['LOCATION'] | Should -Be 'http://192.0.2.1/device.xml'
+        $xml = '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><d:Hello xmlns:d="http://docs.oasis-open.org/ws-dd/ns/discovery/2009/01"><d:Types>Printer</d:Types><d:Scopes>lab</d:Scopes><d:XAddrs>http://192.0.2.1/</d:XAddrs></d:Hello></s:Body></s:Envelope>'
+        $entry = $wire::ReadWsd([Text.Encoding]::UTF8.GetBytes($xml))
+        $entry.Summary | Should -Be 'Hello'
+        $entry.Details['Types'] | Should -Be 'Printer'
+        $entry.Details['Scopes'] | Should -Be 'lab'
+        $wire::ReadWsd([Text.Encoding]::UTF8.GetBytes('<!DOCTYPE x [<!ENTITY y "example">]><x>&y;</x>')) | Should -BeNullOrEmpty
+        $mfd = '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><d:Hello xmlns:d="http://docs.oasis-open.org/ws-dd/ns/discovery/2009/01" xmlns:p="http://schemas.microsoft.com/windows/2006/08/wdp/print" xmlns:c="http://schemas.microsoft.com/windows/2006/08/wdp/scan"><d:Types>p:PrintDeviceType c:ScanDeviceType</d:Types></d:Hello></s:Body></s:Envelope>'
+        $entry = $wire::ReadWsd([Text.Encoding]::UTF8.GetBytes($mfd))
+        $entry.Details['PrintDevice'] | Should -Be 'true'
+        $entry.Details['ScanDevice'] | Should -Be 'true'
+    }
+
+    It 'reads a UPnP NAS identity and restricts description URLs to the announcing host on the selected subnet' {
+        & $discoveryModule {
+            $source = [ipaddress]'192.0.2.10'
+            $local = @{ Address = [ipaddress]'192.0.2.1'; IPv4Mask = [ipaddress]'255.255.255.0'; PrefixLength = 24 }
+            (Get-DiscoverySsdpLocation 'http://192.0.2.10/root.xml' $source @($local)).AbsolutePath | Should -Be '/root.xml'
+            Get-DiscoverySsdpLocation 'http://192.0.2.11/root.xml' $source @($local) | Should -BeNullOrEmpty
+            Get-DiscoverySsdpLocation 'http://198.51.100.10/root.xml' ([ipaddress]'198.51.100.10') @($local) | Should -BeNullOrEmpty
+            $xml = '<root xmlns="urn:schemas-upnp-org:device-1-0"><device><deviceType>urn:schemas-upnp-org:device:NAS:1</deviceType><manufacturer>Example Storage</manufacturer><modelName>NAS-100</modelName></device></root>'
+            $result = ConvertFrom-DiscoverySsdpDescription $xml
+            $result.DeviceType | Should -Be 'urn:schemas-upnp-org:device:NAS:1'
+            $result.Manufacturer | Should -Be 'Example Storage'
+            $result.ModelName | Should -Be 'NAS-100'
+            { ConvertFrom-DiscoverySsdpDescription '<!DOCTYPE root><root/>' } | Should -Throw
+        }
+    }
+
+    It 'decodes MikroTik advertisements and Ubiquiti queries and announcements' {
+        $mndp = Read-DiscoveryTestBytes @'
+00 00 00 0a 00 01 00 06 02 01 02 03 04 05 00 05 00 09 74 65 73 74 2d 68 6f 73 74
+00 08 00 0d 4e 65 74 77 6f 72 6b 20 54 6f 6f 6c 73 00 10 00 04 65 74 68 30
+00 11 00 04 c0 00 02 01
+'@
+        $entry = $wire::ReadVendorUdp('MNDP',$mndp)
+        $entry.Name | Should -Be 'test-host'
+        $entry.PortId | Should -Be 'eth0'
+        $entry.Details['IPv4Address'] | Should -Be '192.0.2.1'
+        $packet = Read-DiscoveryTestBytes '02 06 00 0e 01 00 06 02 01 02 03 04 05 0b 00 02 61 70'
+        $entry = $wire::ReadVendorUdp('UBNT',$packet)
+        $entry.Name | Should -Be 'ap'
+        $entry.SourceMac | Should -Be '02:01:02:03:04:05'
+        $wire::ReadVendorUdp('UBNT',[byte[]](2,8,0,0)).Summary | Should -Be 'Query'
+        $packet[6] = 7
+        $wire::ReadVendorUdp('UBNT',$packet) | Should -BeNullOrEmpty
+        foreach ($version in 1,2) {
+            [byte[]]$reply = Read-DiscoveryTestBytes @'
+02 09 00 32 01 00 06 02 01 02 03 04 05 02 00 0a 02 01 02 03 04 05 c0 00 02 0a
+0b 00 09 74 65 73 74 2d 68 6f 73 74 0c 00 0d 4e 65 74 77 6f 72 6b 20 54 6f 6f 6c 73
+'@
+            if ($version -eq 1) { $reply[0] = 1; $reply[1] = 0 }
+            $advertisement = $wire::ReadVendorUdp('UBNT',$reply)
+            $advertisement.Summary | Should -Be 'Advertisement'
+            $advertisement.Name | Should -Be 'test-host'
+            $advertisement.SourceMac | Should -Be '02:01:02:03:04:05'
+            $advertisement.Details['IPv4Addresses'] | Should -Be '192.0.2.10'
+            $advertisement.Details['Platform'] | Should -Be 'Network Tools'
+            $advertisement.Details['Command'] | Should -Be $(if ($version -eq 1) { '0' } else { '9' })
+        }
+    }
+
+    It 'decodes OSPFv2 and OSPFv3 Hellos with matching lengths and skips other packet types' {
+        $v2 = Read-DiscoveryTestBytes @'
+02 01 00 30 c0 00 02 01 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00
+ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
+'@
+        $v3 = Read-DiscoveryTestBytes @'
+03 01 00 28 c0 00 02 01 00 00 00 01 00 00 42 00
+00 00 00 07 01 00 00 13 00 0a 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
+'@
+        foreach ($hello in @($wire::ReadOspfHello($v2,$false), $wire::ReadOspfHello($v3,$true))) {
+            $hello.Protocol | Should -Be 'OSPF'
+            $hello.Summary | Should -Be 'Hello'
+            $hello.Name | Should -Be '192.0.2.1'
+            $hello.TtlSeconds | Should -Be 40
+            $hello.Details['AreaId'] | Should -Be '0.0.0.1'
+            $hello.Details['HelloIntervalSeconds'] | Should -Be '10'
+            $hello.Details['NeighborRouterIds'] | Should -Be '192.0.2.2'
+        }
+        $wire::ReadOspfHello($v2,$false).Details['NetworkMask'] | Should -Be '255.255.255.0'
+        $wire::ReadOspfHello($v3,$true).Details['InstanceId'] | Should -Be '66'
+        $wire::ReadOspfHello($v3,$true).Details['InterfaceId'] | Should -Be '7'
+        $headers = Read-DiscoveryTestBytes '01 00 5e 00 00 05 02 01 02 03 04 05 81 00 00 25 08 00 45 00 00 44 00 00 00 00 01 59 00 00 c0 00 02 01 e0 00 00 05'
+        $frame = $wire::ReadEthernet([byte[]]($headers + $v2))
+        $frame.SourceAddress.ToString() | Should -Be '192.0.2.1'
+        $frame.DestinationAddress.ToString() | Should -Be '224.0.0.5'
+        $frame.Details['VlanTags'] | Should -Be '37'
+        $frame.Details['AreaId'] | Should -Be '0.0.0.1'
+        $wire::ReadOspfHello($v2,$true) | Should -BeNullOrEmpty
+        $wire::ReadOspfHello($v3[0..38],$true) | Should -BeNullOrEmpty
+        $v3[1] = 2
+        $wire::ReadOspfHello($v3,$true) | Should -BeNullOrEmpty
+    }
+
+    It 'accepts MikroTik advertisements with nonzero header bytes and valid TLVs' {
+        $packet = Read-DiscoveryTestBytes 'bf 6e 00 00 00 01 00 06 02 01 02 03 04 05 00 05 00 04 74 65 73 74'
+        $entry = $wire::ReadVendorUdp('MNDP',$packet)
+        $entry.Name | Should -Be 'test'
+        $entry.SourceMac | Should -Be '02:01:02:03:04:05'
+        $wire::ReadVendorUdp('MNDP',$packet[0..19]) | Should -BeNullOrEmpty
+        $wire::ReadVendorUdp('MNDP',[byte[]](0,0,0,0)) | Should -BeNullOrEmpty
+    }
+
+    It 'retains separate discovery evidence for address advertisements and queries' {
+        $evidence = & $discoveryModule {
+            $entries = [Collections.Specialized.OrderedDictionary]::new()
+            $record = @{
+                Time = 1; InterfaceName = 'test'; Protocol = 'MDNS'; Source = '192.0.2.1'
+                Summary = 'Response'; Details = @{ Records = @('host.local. A 192.0.2.1 (TTL 120s)') }
+            }
+            Add-DiscoveryEvidence $entries $record
+            $query = $record.Clone()
+            $query.Time = 2
+            $query.Summary = 'Query: Question A host.local.'
+            Add-DiscoveryEvidence $entries $query
+            $updated = $record.Clone()
+            $updated.Time = 3
+            Add-DiscoveryEvidence $entries $updated
+            @($entries.Values)
+        }
+        $evidence.Time | Should -Be @(3,2)
+    }
+
+    It 'constructs discovery requests for the active protocols' {
+        & $discoveryModule {
+            $ipv4 = [Net.IPEndPoint]::new([ipaddress]'239.255.255.250',1900)
+            $mndp = @(New-DiscoveryProbePayload MNDP $ipv4)
+            $mndp.Count | Should -Be 1
+            $mndp[0] | Should -Be @(0,0,0,0)
+            $ubnt = @(New-DiscoveryProbePayload UBNT $ipv4)
+            $ubnt.Count | Should -Be 2
+            $ubnt[1] | Should -Be @(2,8,0,0)
+            $ssdp = @(New-DiscoveryProbePayload SSDP $ipv4)
+            [Text.Encoding]::ASCII.GetString($ssdp[0]) | Should -Match 'HOST: 239\.255\.255\.250:1900\r\n'
+            [Text.Encoding]::ASCII.GetString($ssdp[1]) | Should -Match 'ST: roku:ecp\r\n\r\n$'
+            $service = '_airplay._tcp.local.'
+            $dnsType = Initialize-DnsClient
+            $mdns = @(New-DiscoveryProbePayload MDNS $ipv4 $dnsType $service)
+            $dnsType::DecodeDiscoveryDns($mdns[0]) | Should -Be "Question PTR $service"
+            foreach ($packet in @(New-DiscoveryProbePayload WSD $ipv4)) {
+                $xml = [xml][Text.Encoding]::UTF8.GetString($packet)
+                $xml.SelectSingleNode("//*[local-name()='Probe']").LocalName | Should -Be 'Probe'
+            }
+            $probe = @(New-DiscoveryProbePayload WSD $ipv4)[1]
+            $wireType = "$(Initialize-DhcpClient).DiscoveryWire" -as [type]
+            $wireType::ReadWsd($probe).Details['NetworkRole'] | Should -Be 'Computer'
+        }
+    }
+
+    It 'receives unicast discovery replies on the interface-bound probe socket' {
+        $responder = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback,0))
+        $responder.Client.ReceiveTimeout = 2000
+        $probe = $null
+        try {
+            $index = [Net.NetworkInformation.NetworkInterface]::LoopbackInterfaceIndex
+            $probe = $udpType::new('InterNetwork',0,$null,$index,[ipaddress]::Loopback)
+            $probe.SendProbe([byte[]](1,0,0,0),$responder.Client.LocalEndPoint)
+            $sender = [Net.IPEndPoint]::new([ipaddress]::Any,0)
+            $responder.Receive([ref]$sender) | Should -Be @(1,0,0,0)
+            $sender.Port | Should -Be $probe.LocalPort
+            [void]$responder.Send([byte[]](2,9,0,0),4,$sender)
+            $deadline = [datetime]::UtcNow.AddSeconds(2)
+            do {
+                $reply = $probe.Receive()
+                if (!$reply) { Start-Sleep -Milliseconds 15 }
+            } while (!$reply -and [datetime]::UtcNow -lt $deadline)
+            $reply.Bytes | Should -Be @(2,9,0,0)
+        } finally {
+            $responder.Dispose()
+            if ($probe) { $probe.Dispose() }
+        }
+    }
+
+    It 'rejects unknown signature schemas and match fields and reads the bundled catalog offline' {
+        & $discoveryModule {
+            $catalog = Get-DiscoverySignatureCatalog
+            $catalog.schemaVersion | Should -Be 1
+            $catalog.rules.label | Should -Contain 'Roku Streambar'
+            $catalog.rules.label | Should -Contain 'uHoo'
+            $catalog.services.type | Should -Contain '_airplay._tcp.local.'
+            $catalog.schemaVersion = 2
+            ConvertFrom-DiscoverySignatureCatalog (ConvertTo-Json $catalog -Depth 8) | Should -BeNullOrEmpty
+            $catalog.schemaVersion = 1
+            $catalog.rules[0].all[0].field = 'arbitraryField'
+            ConvertFrom-DiscoverySignatureCatalog (ConvertTo-Json $catalog -Depth 8) | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'keeps the last compatible discovery catalog after an incompatible refresh' {
+        $savedPath = $env:NETWORK_TOOLS_CACHE_DIR
+        $savedUpdate = $env:NETWORK_TOOLS_NO_AUTO_UPDATE
+        $savedTtl = $env:NETWORK_TOOLS_UPDATE_TTL_DAYS
+        $env:NETWORK_TOOLS_CACHE_DIR = Join-Path $TestDrive 'discovery-catalog'
+        $env:NETWORK_TOOLS_NO_AUTO_UPDATE = '0'
+        $env:NETWORK_TOOLS_UPDATE_TTL_DAYS = '0'
+        try {
+            Mock Invoke-DnsTxtProviderFetch -ModuleName Network-Tools {
+                '{"schemaVersion":1,"updated":"2027-01-01","rules":[],"services":[{"type":"_test._tcp.local.","label":"Test service"}]}'
+            }
+            $first = & $discoveryModule { Get-DiscoverySignatureCatalog }
+            $first.services.label | Should -Be 'Test service'
+            $cachePath = Join-Path $env:NETWORK_TOOLS_CACHE_DIR 'discovery-signatures.v1.json'
+            Test-Path -LiteralPath $cachePath | Should -BeTrue
+            [IO.File]::SetLastWriteTimeUtc("$cachePath.attempt", [datetime]::UtcNow.AddHours(-2))
+            Mock Invoke-DnsTxtProviderFetch -ModuleName Network-Tools {
+                '{"schemaVersion":2,"updated":"2027-01-02","rules":[],"services":[]}'
+            }
+            $second = & $discoveryModule { Get-DiscoverySignatureCatalog }
+            $second.services.label | Should -Be 'Test service'
+            (Get-Content -LiteralPath $cachePath -Raw | ConvertFrom-Json).schemaVersion | Should -Be 1
+        } finally {
+            $env:NETWORK_TOOLS_CACHE_DIR = $savedPath
+            $env:NETWORK_TOOLS_NO_AUTO_UPDATE = $savedUpdate
+            $env:NETWORK_TOOLS_UPDATE_TTL_DAYS = $savedTtl
+        }
+    }
+
+    It 'receives an IPv4 UDP datagram on the selected interface and releases the port' {
+        $sender = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback,0))
+        $probe = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback,0))
+        $port = $probe.Client.LocalEndPoint.Port
+        $probe.Dispose()
+        try {
+            $index = [Net.NetworkInformation.NetworkInterface]::LoopbackInterfaceIndex
+            $receiver = $udpType::new('InterNetwork',$port,$null,$index)
+            $target = [Net.IPEndPoint]::new([ipaddress]::Loopback,$port)
+            [void]$sender.Send([byte[]](1,2,3),3,$target)
+            $deadline = [datetime]::UtcNow.AddSeconds(2)
+            do {
+                $entry = $receiver.Receive()
+                if (!$entry) { Start-Sleep -Milliseconds 15 }
+            } while (!$entry -and [datetime]::UtcNow -lt $deadline)
+            $entry.Source.Port | Should -Be $sender.Client.LocalEndPoint.Port
+            $entry.Destination | Should -Be ([ipaddress]::Loopback)
+            $entry.Bytes | Should -Be @(1,2,3)
+        } finally {
+            $sender.Dispose()
+            if ($receiver) { $receiver.Dispose() }
+        }
+        $probe = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback,$port))
+        $probe.Dispose()
+    }
+
+    It 'correlates IPv4 and scoped IPv6 UDP datagrams with their Ethernet frames' {
+        $namespace = & $discoveryModule { Initialize-DhcpClient }
+        $datagramType = "$namespace.DiscoveryDatagram" -as [type]
+        foreach ($fixture in @(
+            @{
+                Source = '192.0.2.10'
+                Frame = '01 00 5e 00 00 fb 00 50 56 11 22 33 81 00 00 18 08 00 45 00 00 20 00 00 00 00 01 11 00 00 c0 00 02 0a e0 00 00 fb 14 e9 14 e9 00 0c 00 00 01 02 03 04'
+            }
+            @{
+                Source = 'fe80::1234%17'
+                Frame = '33 33 00 00 00 fb 00 50 56 11 22 33 86 dd 60 00 00 00 00 0c 11 ff fe 80 00 00 00 00 00 00 00 00 00 00 00 00 12 34 ff 02 00 00 00 00 00 00 00 00 00 00 00 00 00 fb 14 e9 14 e9 00 0c 00 00 01 02 03 04'
+            }
+        )) {
+            $frame = Read-DiscoveryTestBytes $fixture.Frame
+            $packet = $datagramType::new()
+            $packet.Source = [Net.IPEndPoint]::new([ipaddress]$fixture.Source,5353)
+            $packet.DestinationPort = 5353
+            $packet.Bytes = [byte[]](1,2,3,4)
+            $metadata = $wire::ReadUdpFrameSource($frame)
+            $metadata.Mac | Should -Be '00:50:56:11:22:33'
+            $metadata.Key | Should -Be ($wire::DatagramKey($packet))
+            $packet.DestinationPort = 5355
+            $metadata.Key | Should -Not -Be ($wire::DatagramKey($packet))
+            $wire::ReadUdpFrameSource($frame[0..($frame.Length-2)]) | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'labels hardware addresses from the bundled OUI table and skips local addresses' {
+        & $discoveryModule {
+            $memo = @{}
+            Get-DiscoveryMacVendor '00:50:56:11:22:33' $memo | Should -Match 'VMware'
+            Get-DiscoveryMacVendor '02:50:56:11:22:33' $memo | Should -BeNullOrEmpty
+            $memo.Count | Should -Be 1
+        }
+    }
+
+    It 'decodes CDP and LLDP from Packet Monitor Wi-Fi data frames' {
+        $pktmon = "$namespace.PktmonDiscoveryLink" -as [type]
+        $read = $pktmon.GetMethod('ReadWifiFrame', [Reflection.BindingFlags]'NonPublic, Static')
+        foreach ($protocol in 'LLDP','CDP') {
+            $ethernet = if ($protocol -eq 'LLDP') { $lldpFrame } else { $cdpFrames.even }
+            $header = [byte[]]::new(24)
+            $header[0] = 8
+            $header[1] = 1
+            [Array]::Copy($ethernet,0,$header,16,6)
+            [Array]::Copy($ethernet,6,$header,10,6)
+            $body = $ethernet[14..($ethernet.Length-1)]
+            if ($protocol -eq 'LLDP') { $body = @(0xaa,0xaa,3,0,0,0,0x88,0xcc) + $body }
+            [byte[]]$wifi = $header + $body
+            $memory = [Runtime.InteropServices.Marshal]::AllocHGlobal($wifi.Length)
+            try {
+                [Runtime.InteropServices.Marshal]::Copy($wifi,0,$memory,$wifi.Length)
+                $decoded = $wire::ReadEthernet($read.Invoke($null,@($memory,$wifi.Length,$false)))
+                $decoded.Protocol | Should -Be $protocol
+                $decoded.SourceMac | Should -Be '02:01:02:03:04:05'
+                $decoded.Name | Should -Be $(if ($protocol -eq 'LLDP') { 'test-host' } else { 'even' })
+                $read.Invoke($null,@($memory,31,$false)) | Should -BeNullOrEmpty
+            } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($memory) }
+        }
+    }
+
+    It 'pages a device history past the old live buffer and skips unrelated packets' {
+        & $discoveryModule {
+            $archive = [Collections.Generic.Queue[object]]::new()
+            foreach ($number in 1..2250) {
+                $archive.Enqueue(@{ PacketNumber = $number; HistorySource = if ($number % 2) { 'device' } else { 'other' } })
+            }
+            $before = [long]::MaxValue
+            $packets = [Collections.Generic.List[int]]::new()
+            do {
+                $page = Get-DiscoverySightingsPage $archive @('device') $before
+                $page.rows.Count | Should -BeLessOrEqual 100
+                foreach ($row in $page.rows) { $packets.Add($row.PacketNumber) }
+                $before = $page.next
+            } while ($before)
+            $packets.Count | Should -Be 1125
+            $packets.ToArray() | Should -Be @(2249..1 | Where-Object { $_ % 2 })
+        }
+    }
+}
+
 Describe 'Network Tools web UI' -Tag 'WebUI' {
     BeforeAll {
         function Get-WebTestPort {
@@ -9157,6 +9593,18 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $r.StatusCode | Should -Be 403
         $r = Invoke-WebRequest "$base/tools/cidr/start" -Method Post -ContentType application/json -Body '{"Cidr":"10.0.0.1/8","OutputPath":"invalid"}' -Headers @{'X-Network-Tools'='1'} -SkipHttpErrorCheck
         $r.StatusCode | Should -Be 400
+    }
+
+    It 'lists the discovery listener and serves its web assets' -Tag 'Discovery' {
+        $listener = $catalog.tools.Where({ $_.id -eq 'discovery' })[0]
+        $listener.group | Should -Be 'Discover'
+        $listener.overrides.Probe.defaultValue | Should -BeTrue
+        $catalog.tools.id | Should -Not -Contain 'discovery-sender'
+        (Invoke-WebRequest "$base/discovery.js" -TimeoutSec 5).StatusCode | Should -Be 200
+        (Invoke-RestMethod "$base/discovery-signatures.json" -TimeoutSec 5).schemaVersion | Should -Be 1
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/start" -Method Post -ContentType application/json `
+            -Headers @{'X-Network-Tools'='1'} -Body '{"Protocol":["invalid"]}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 404
     }
 
     It 'serves read-only host information for the header through the local origin' -Tag 'HostInfo' {

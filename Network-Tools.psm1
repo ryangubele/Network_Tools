@@ -1,6 +1,6 @@
 function Get-ArpTable {
     [CmdletBinding()]
-    param ()
+    param ([string]$InterfaceName, [switch]$IncludeIPv6)
 
     $arpTable = @{}
 
@@ -8,10 +8,13 @@ function Get-ArpTable {
         $getNetNeighbor = Get-Command -Name Get-NetNeighbor -ErrorAction SilentlyContinue
         if ($null -ne $getNetNeighbor) {
             try {
-                Get-NetNeighbor -AddressFamily IPv4 -ErrorAction Stop |
-                    Where-Object State -ne 'Unreachable' |
+                $interfaceFilter = if ($InterfaceName) { @{ InterfaceAlias = $InterfaceName } } else { @{} }
+                if (!$IncludeIPv6) { $interfaceFilter.AddressFamily = 'IPv4' }
+                Get-NetNeighbor @interfaceFilter -ErrorAction Stop |
+                    Where-Object State -notin 'Unreachable','Incomplete' |
                     ForEach-Object {
-                        $arpTable[$_.IPAddress] = $_.LinkLayerAddress -replace '-', ':'
+                        $key = $_.IPAddress -replace '%\d+$',''
+                        $arpTable[$key] = $_.LinkLayerAddress -replace '-', ':'
                     }
             }
             catch {
@@ -21,9 +24,11 @@ function Get-ArpTable {
         $ipCommand = Get-Command -Name ip -ErrorAction SilentlyContinue
         if ($null -ne $ipCommand) {
             try {
-                (ip neigh show) | ForEach-Object {
-                    if ($_ -match '(\d+\.\d+\.\d+\.\d+)\s+dev\s+\S+\s+lladdr\s+([a-fA-F0-9:]+)') {
-                        $arpTable[$matches[1]] = $matches[2]
+                $interfaceArgs = if ($InterfaceName) { 'dev', $InterfaceName }
+                (ip neigh show @interfaceArgs) | ForEach-Object {
+                    if ($_ -match '^(\S+)\s+dev\s+\S+\s+lladdr\s+([a-fA-F0-9:]+)' -and
+                        ($IncludeIPv6 -or $Matches[1] -notlike '*:*')) {
+                        $arpTable[$Matches[1]] = $Matches[2]
                     }
                 }
             }
@@ -16693,7 +16698,8 @@ namespace NetworkTools.DnsClient
             }
         }
 
-        private static Record[] ReadRecords(Reader reader, int count, DateTime receivedAt, long age, bool additional, ref int extended, bool wire)
+        private static Record[] ReadRecords(Reader reader, int count, DateTime receivedAt, long age, bool additional,
+            ref int extended, bool wire, bool multicast = false)
         {
             var records = new List<Record>();
             for (int i = 0; i < count; i++)
@@ -16712,6 +16718,7 @@ namespace NetworkTools.DnsClient
                 }
                 int end = reader.End;
                 reader.End = reader.Position + length;
+                if (multicast) @class &= 0x7fff;
                 var record = new Record { Name = name, Code = type, Type = TypeName(type),
                     Class = @class == 1 ? "IN" : "CLASS" + @class, Ttl = Math.Max(0, (ttl & 0x80000000u) == 0 ? ttl - age : 0) };
                 record.ExpiresAt = receivedAt.AddSeconds(record.Ttl);
@@ -16727,6 +16734,86 @@ namespace NetworkTools.DnsClient
                 records.Add(record);
             }
             return records.ToArray();
+        }
+
+        public static string[] DecodeDiscoveryDns(byte[] bytes)
+        {
+            var reader = new Reader(bytes);
+            reader.U16();
+            ushort flags = reader.U16();
+            if ((flags & 0x7800) != 0) throw new InvalidDataException("Invalid discovery DNS opcode.");
+            int questions = reader.U16(), answers = reader.U16(), authority = reader.U16(), additional = reader.U16();
+            if (questions > 256 || answers + authority + additional > 256 ||
+                questions * 5 + (answers + authority + additional) * 11 > bytes.Length - reader.Position)
+                throw new InvalidDataException("Invalid discovery DNS record counts.");
+            var lines = new List<string>();
+            for (int i = 0; i < questions; i++)
+            {
+                string name = reader.Name(), type = TypeName(reader.U16());
+                reader.U16();
+                lines.Add("Question " + type + " " + name);
+            }
+            int extended = -1;
+            DateTime now = DateTime.UtcNow;
+            var records = ReadRecords(reader, answers, now, 0, false, ref extended, wire: false, multicast: true)
+                .Concat(ReadRecords(reader, authority, now, 0, false, ref extended, wire: false, multicast: true))
+                .Concat(ReadRecords(reader, additional, now, 0, true, ref extended, wire: false, multicast: true));
+            if (reader.Position != bytes.Length) throw new InvalidDataException("Trailing bytes in discovery DNS packet.");
+            lines.AddRange(records.Select(r => r.Name + " " + r.Type + " " + r.Data + " (TTL " + r.Ttl + "s)"));
+            return lines.ToArray();
+        }
+
+        public static byte[] BuildDiscoveryDnsQuery(string name)
+        {
+            // An ephemeral source port requests a unicast reply under RFC 6762.
+            ushort id = (ushort)RandomNumberGenerator.GetInt32(1, 65536);
+            return Question(Normalize(name), 12, id, false, false, false);
+        }
+
+        private static string DecodeNetBiosName(string name)
+        {
+            if (name.Length < 33 || name[32] != '.') return name;
+            var decoded = new byte[16];
+            for (int i = 0; i < decoded.Length; i++)
+            {
+                int high = name[i * 2] - 'a', low = name[i * 2 + 1] - 'a';
+                if (high < 0 || high > 15 || low < 0 || low > 15) return name;
+                decoded[i] = (byte)((high << 4) | low);
+            }
+            return Escape(new ArraySegment<byte>(decoded, 0, 15), false).TrimEnd() +
+                "<" + decoded[15].ToString("X2") + ">" + name.Substring(32).TrimEnd('.');
+        }
+
+        public static string[] DecodeDiscoveryNbns(byte[] bytes)
+        {
+            var reader = new Reader(bytes);
+            reader.U16();
+            reader.U16();
+            int questions = reader.U16(), records = reader.U16() + reader.U16() + reader.U16();
+            if (questions > 64 || records > 64 || questions * 5 + records * 11 > bytes.Length - reader.Position)
+                throw new InvalidDataException("Invalid NetBIOS record counts.");
+            var lines = new List<string>();
+            for (int i = 0; i < questions; i++)
+            {
+                string name = DecodeNetBiosName(reader.Name());
+                ushort type = reader.U16(), recordClass = reader.U16();
+                if (recordClass == 1 && (type == 32 || type == 33)) lines.Add("Question " + name);
+            }
+            for (int i = 0; i < records; i++)
+            {
+                string name = DecodeNetBiosName(reader.Name());
+                ushort type = reader.U16(), recordClass = reader.U16();
+                uint ttl = reader.U32();
+                int length = reader.U16();
+                byte[] data = reader.Take(length);
+                if (recordClass == 1 && type == 32 && length >= 6 && length % 6 == 0)
+                {
+                    for (int offset = 0; offset < length; offset += 6)
+                        lines.Add(name + " " + new IPAddress(new ArraySegment<byte>(data, offset + 2, 4).ToArray()) + " (TTL " + ttl + "s)");
+                }
+            }
+            if (reader.Position != bytes.Length) throw new InvalidDataException("Trailing bytes in NetBIOS packet.");
+            return lines.ToArray();
         }
 
         internal static Reader CheckQuestion(byte[] bytes, string name, ushort type, ushort id, out ushort flags)
@@ -18395,7 +18482,9 @@ $script:DnsTxtProviderMemo = $null
 $script:DnsTxtProviderAttemptedAt = [datetime]::MinValue
 $script:DnsTxtProviderUpgradeWarned = $false
 
-function Get-DnsTxtProviderCachePath {
+function Get-NetworkToolsCachePath {
+    param ([string]$FileName)
+
     $directory = $env:NETWORK_TOOLS_CACHE_DIR
     if (!$directory) {
         $base = if ($IsWindows -and $env:LOCALAPPDATA) { $env:LOCALAPPDATA }
@@ -18404,7 +18493,11 @@ function Get-DnsTxtProviderCachePath {
         else { [IO.Path]::GetTempPath() }
         $directory = Join-Path $base 'Network-Tools'
     }
-    Join-Path $directory "txt-verification-providers.v$($script:DnsTxtProviderSchemaVersion).json"
+    Join-Path $directory $FileName
+}
+
+function Get-DnsTxtProviderCachePath {
+    Get-NetworkToolsCachePath "txt-verification-providers.v$($script:DnsTxtProviderSchemaVersion).json"
 }
 
 function Test-DnsTxtProviderAutoUpdateDisabled {
@@ -19304,6 +19397,7 @@ function Get-LocalSocket {
 
 $script:DhcpClientSource = @'
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -19398,7 +19492,10 @@ namespace __NAMESPACE__ {
             public IntPtr Instructions;
         }
 
-        public PcapLink(string device, string adapter, byte[] ethernetMac) {
+        public PcapLink(string device, string adapter, byte[] ethernetMac) :
+            this(device, adapter, ethernetMac, "arp or (ip and udp src port 67 and dst port 68)") { }
+
+        public PcapLink(string device, string adapter, byte[] ethernetMac, string captureFilter) {
             this.adapter = adapter;
             EthernetMac = ethernetMac;
             if (!IsAvailable)
@@ -19418,10 +19515,10 @@ namespace __NAMESPACE__ {
                 if (pcap_setnonblock(handle, 1, error) != 0)
                     throw Error("set up capture", error.ToString());
                 var filter = new Filter();
-                if (pcap_compile(handle, ref filter, "arp or (ip and udp src port 67 and dst port 68)", 1, uint.MaxValue) != 0)
-                    throw Error("set up the DHCP capture filter");
+                if (pcap_compile(handle, ref filter, captureFilter, 1, uint.MaxValue) != 0)
+                    throw Error("compile the capture filter");
                 try {
-                    if (pcap_setfilter(handle, ref filter) != 0) throw Error("apply the DHCP capture filter");
+                    if (pcap_setfilter(handle, ref filter) != 0) throw Error("apply the capture filter");
                 } finally { pcap_freecode(ref filter); }
             } catch {
                 Dispose();
@@ -19440,7 +19537,7 @@ namespace __NAMESPACE__ {
         public override byte[] Receive() {
             int result = pcap_next_ex(handle, out var header, out var data);
             if (result == 0) return null;
-            if (result != 1) throw Error("receive DHCP frames");
+            if (result != 1) throw Error("receive Ethernet frames");
             int length = Marshal.ReadInt32(header, 8);
             if (length < 0 || length > 65535) throw Error("read the captured DHCP frame length", "The capture length was invalid.");
             var bytes = new byte[length];
@@ -19451,7 +19548,7 @@ namespace __NAMESPACE__ {
         public override void Send(byte[] frame) {
             if (pcap_sendpacket(handle, frame, frame.Length) == 0) return;
             string detail = Marshal.PtrToStringAnsi(pcap_geterr(handle));
-            string message = "Npcap could not send a DHCP frame on '" + adapter +
+            string message = "Npcap could not send an Ethernet frame on '" + adapter +
                 "'. Check that the adapter is connected or select another adapter. " + Fallback;
             if (!string.IsNullOrWhiteSpace(detail)) message += " Driver reported \"" + detail.Trim() + "\".";
             throw new DhcpTransportException(message, new IOException(detail));
@@ -19618,6 +19715,242 @@ namespace __NAMESPACE__ {
         }
     }
 
+    public enum EthernetCapture { Dhcp, Discovery, DiscoveryUdp }
+
+    public sealed class PktmonDiscoveryLink : IDisposable {
+        private const string Library = "Pktmonapi.dll";
+        private const uint ApiVersion = 0x00010000, NetworkInterface = 1;
+        private const int SourceTextSize = 384, SourceFlagsOffset = 400, SourceDetailOffset = 408, SourceSize = 424;
+        private const ushort CaptureSize = 4096, Ethernet = 1, Wifi = 2;
+        private readonly ConcurrentQueue<byte[]> frames = new ConcurrentQueue<byte[]>();
+        private readonly DataCallback callback;
+        private readonly bool captureOspf;
+        private IntPtr handle, session, stream;
+        private int queued;
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void DataCallback(IntPtr context, ref StreamData data);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StreamData {
+            public IntPtr Data;
+            public uint DataSize, MetadataOffset, PacketOffset, PacketLength, MissedWrites, MissedReads;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StreamConfiguration {
+            public IntPtr Context, EventCallback, DataCallback;
+            public ushort BufferMultiplier, TruncationSize;
+        }
+
+        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int PacketMonitorInitialize(uint version, IntPtr reserved, out IntPtr handle);
+        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern void PacketMonitorUninitialize(IntPtr handle);
+        [DllImport(Library, ExactSpelling = true, CharSet = CharSet.Unicode), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int PacketMonitorCreateLiveSession(IntPtr handle, string name, out IntPtr session);
+        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern void PacketMonitorCloseSessionHandle(IntPtr session);
+        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int PacketMonitorEnumDataSources(IntPtr handle, uint kind, byte showHidden,
+            UIntPtr capacity, out UIntPtr needed, IntPtr sources);
+        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int PacketMonitorAddSingleDataSourceToSession(IntPtr session, IntPtr source);
+        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int PacketMonitorCreateRealtimeStream(IntPtr handle, ref StreamConfiguration config, out IntPtr stream);
+        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern void PacketMonitorCloseRealtimeStream(IntPtr stream);
+        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int PacketMonitorAttachOutputToSession(IntPtr session, IntPtr stream);
+        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int PacketMonitorSetSessionActive(IntPtr session, byte active);
+
+        public static bool IsAvailable {
+            get {
+                if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ||
+                    !NativeLibrary.TryLoad(Library, typeof(PktmonDiscoveryLink).Assembly, DllImportSearchPath.System32, out var library))
+                    return false;
+                try { return NativeLibrary.TryGetExport(library, "PacketMonitorCreateRealtimeStream", out _); }
+                finally { NativeLibrary.Free(library); }
+            }
+        }
+
+        public PktmonDiscoveryLink(string adapterId, string description, byte[] mac, bool captureOspf) {
+            callback = Capture;
+            this.captureOspf = captureOspf;
+            try {
+                Check(PacketMonitorInitialize(ApiVersion, IntPtr.Zero, out handle), "open Packet Monitor");
+                Check(PacketMonitorCreateLiveSession(handle, "Network Tools discovery " + Guid.NewGuid(), out session), "create a capture session");
+                SelectAdapter(adapterId, description, mac);
+                var config = new StreamConfiguration {
+                    DataCallback = Marshal.GetFunctionPointerForDelegate(callback),
+                    BufferMultiplier = 2,
+                    TruncationSize = CaptureSize
+                };
+                Check(PacketMonitorCreateRealtimeStream(handle, ref config, out stream), "open the packet stream");
+                Check(PacketMonitorAttachOutputToSession(session, stream), "attach the packet stream");
+                Check(PacketMonitorSetSessionActive(session, 1), "start the capture session");
+            } catch { Dispose(); throw; }
+        }
+
+        private static void Check(int result, string operation) {
+            if (result < 0)
+                throw new IOException("Windows Packet Monitor could not " + operation + " (0x" + result.ToString("X8") + ").");
+        }
+
+        private void SelectAdapter(string adapterId, string description, byte[] mac) {
+            Check(PacketMonitorEnumDataSources(handle, NetworkInterface, 0, UIntPtr.Zero, out var required, IntPtr.Zero),
+                "size the interface list");
+            ulong capacity = required.ToUInt64();
+            if (capacity < (uint)IntPtr.Size || capacity > 1048576) throw new IOException("Invalid Packet Monitor interface list size.");
+            var buffer = Marshal.AllocHGlobal((int)capacity);
+            try {
+                Check(PacketMonitorEnumDataSources(handle, NetworkInterface, 0, required, out required, buffer),
+                    "read the interface list");
+                int size = (int)Math.Min(capacity, required.ToUInt64());
+                if (size < IntPtr.Size) throw new IOException("Invalid Packet Monitor interface list.");
+                int count = Marshal.ReadInt32(buffer);
+                if (count < 0 || count > size / IntPtr.Size - 1) throw new IOException("Invalid Packet Monitor interface count.");
+                bool hasId = Guid.TryParse(adapterId, out var id);
+                IntPtr match = IntPtr.Zero;
+                int best = 0;
+                for (int i = 0; i < count; i++) {
+                    IntPtr source = Marshal.ReadIntPtr(buffer, IntPtr.Size * (i + 1));
+                    long offset = source.ToInt64() - buffer.ToInt64();
+                    if (offset < 0 || offset > size - SourceSize || Marshal.ReadInt32(source) != NetworkInterface) continue;
+                    int flags = Marshal.ReadInt32(source, SourceFlagsOffset);
+                    IntPtr detail = IntPtr.Add(source, SourceDetailOffset);
+                    int rank = 0;
+                    if ((flags & 1) != 0 && hasId && Marshal.PtrToStructure<Guid>(detail) == id) rank = 3;
+                    if (rank == 0 && (flags & 8) != 0 && mac.Length == 6) {
+                        var hardware = new byte[6];
+                        Marshal.Copy(detail, hardware, 0, hardware.Length);
+                        if (hardware.SequenceEqual(mac)) rank = 2;
+                    }
+                    if (rank == 0 && !string.IsNullOrWhiteSpace(description)) {
+                        string names = Marshal.PtrToStringUni(IntPtr.Add(source, 4), SourceTextSize / 2);
+                        if (names.Split('\0').Contains(description, StringComparer.OrdinalIgnoreCase)) rank = 1;
+                    }
+                    if (rank > best) { best = rank; match = source; }
+                    else if (rank == best) match = IntPtr.Zero;
+                }
+                if (match == IntPtr.Zero) throw new IOException("Packet Monitor could not identify the selected adapter.");
+                Check(PacketMonitorAddSingleDataSourceToSession(session, match), "select the adapter");
+            } finally { Marshal.FreeHGlobal(buffer); }
+        }
+
+        private void Capture(IntPtr context, ref StreamData data) {
+            if (data.Data == IntPtr.Zero || data.PacketOffset > data.DataSize || data.PacketLength < 14 ||
+                data.PacketLength > CaptureSize || data.PacketLength > data.DataSize - data.PacketOffset ||
+                data.MetadataOffset > data.DataSize || data.DataSize - data.MetadataOffset < 16) return;
+            int packetType = Marshal.ReadInt16(data.Data, (int)data.MetadataOffset + 14);
+            var packet = IntPtr.Add(data.Data, (int)data.PacketOffset);
+            int size = (int)data.PacketLength;
+            if (packetType == Wifi) {
+                Enqueue(ReadWifiFrame(packet, size, captureOspf));
+                return;
+            }
+            if (packetType != Ethernet || (!IsNeighborDestination(packet) && (!captureOspf || !IsOspfFrame(packet, size))))
+                return;
+            var bytes = new byte[size];
+            Marshal.Copy(packet, bytes, 0, bytes.Length);
+            Enqueue(bytes);
+        }
+
+        private void Enqueue(byte[] bytes) {
+            if (bytes == null) return;
+            if (Interlocked.Increment(ref queued) > 512) { Interlocked.Decrement(ref queued); return; }
+            frames.Enqueue(bytes);
+        }
+
+        private static bool IsNeighborDestination(IntPtr address) {
+            if (Marshal.ReadByte(address) != 1) return false;
+            int second = Marshal.ReadByte(address, 1);
+            int third = Marshal.ReadByte(address, 2);
+            int fourth = Marshal.ReadByte(address, 3);
+            int fifth = Marshal.ReadByte(address, 4);
+            int sixth = Marshal.ReadByte(address, 5);
+            return (second == 0 && third == 0x0c && fourth == 0xcc && fifth == 0xcc && sixth == 0xcc) ||
+                (second == 0x80 && third == 0xc2 && fourth == 0 && fifth == 0 && (sixth == 0 || sixth == 3 || sixth == 14));
+        }
+
+        private static byte[] ReadWifiFrame(IntPtr packet, int size, bool captureOspf) {
+            if (size < 32) return null;
+            int control = Marshal.ReadByte(packet) | (Marshal.ReadByte(packet, 1) << 8);
+            if ((control & 0x400f) != 8) return null;
+            bool toDs = (control & 0x0100) != 0, fromDs = (control & 0x0200) != 0;
+            int header = toDs && fromDs ? 30 : 24;
+            int dst = toDs ? 16 : 4;
+            int src = fromDs ? toDs ? 24 : 16 : 10;
+            if ((control & 0x0080) != 0) {
+                if (header + 2 > size || (Marshal.ReadByte(packet, header) & 0x80) != 0) return null;
+                header += (control & 0x8000) == 0 ? 2 : 6;
+            }
+            if (header + 8 > size || Marshal.ReadByte(packet, header) != 0xaa ||
+                Marshal.ReadByte(packet, header + 1) != 0xaa || Marshal.ReadByte(packet, header + 2) != 3) return null;
+            int vendor = (Marshal.ReadByte(packet, header + 3) << 16) |
+                (Marshal.ReadByte(packet, header + 4) << 8) | Marshal.ReadByte(packet, header + 5);
+            bool lengthEncoded = vendor == 0x00000c;
+            int type = (Marshal.ReadByte(packet, header + 6) << 8) | Marshal.ReadByte(packet, header + 7);
+            int network = header + 8, innerType = type;
+            while ((innerType == 0x8100 || innerType == 0x88a8) && network + 4 <= size) {
+                innerType = (Marshal.ReadByte(packet, network + 2) << 8) | Marshal.ReadByte(packet, network + 3);
+                network += 4;
+            }
+            bool possibleOspf = captureOspf && IsOspfPayload(packet, network, size, innerType);
+            if ((vendor != 0 && !lengthEncoded) ||
+                (!possibleOspf && !IsNeighborDestination(IntPtr.Add(packet, dst)))) return null;
+            int offset = lengthEncoded ? header : header + 8;
+            int payload = size - offset;
+            if (lengthEncoded && payload > 1500) return null;
+            var bytes = new byte[14 + payload];
+            Marshal.Copy(IntPtr.Add(packet, dst), bytes, 0, 6);
+            Marshal.Copy(IntPtr.Add(packet, src), bytes, 6, 6);
+            int field = lengthEncoded ? payload : type;
+            bytes[12] = (byte)(field >> 8);
+            bytes[13] = (byte)field;
+            Marshal.Copy(IntPtr.Add(packet, offset), bytes, 14, payload);
+            return bytes;
+        }
+
+        private static bool IsOspfFrame(IntPtr packet, int size) {
+            int offset = 12;
+            int type = (Marshal.ReadByte(packet, offset) << 8) | Marshal.ReadByte(packet, offset + 1);
+            while ((type == 0x8100 || type == 0x88a8) && offset + 6 <= size) {
+                offset += 4;
+                type = (Marshal.ReadByte(packet, offset) << 8) | Marshal.ReadByte(packet, offset + 1);
+            }
+            offset += 2;
+            return IsOspfPayload(packet, offset, size, type);
+        }
+
+        private static bool IsOspfPayload(IntPtr packet, int offset, int size, int type) {
+            if (type == 0x0800 && offset + 20 <= size) return Marshal.ReadByte(packet, offset + 9) == 89;
+            if (type != 0x86dd || offset + 40 > size) return false;
+            int next = Marshal.ReadByte(packet, offset + 6);
+            offset += 40;
+            while ((next == 0 || next == 43 || next == 60) && offset + 2 <= size) {
+                next = Marshal.ReadByte(packet, offset);
+                offset += (Marshal.ReadByte(packet, offset + 1) + 1) * 8;
+            }
+            return next == 89 && offset < size;
+        }
+
+        public byte[] Receive() {
+            if (!frames.TryDequeue(out var frame)) return null;
+            Interlocked.Decrement(ref queued);
+            return frame;
+        }
+
+        public void Dispose() {
+            if (session != IntPtr.Zero) { PacketMonitorSetSessionActive(session, 0); }
+            if (stream != IntPtr.Zero) { PacketMonitorCloseRealtimeStream(stream); stream = IntPtr.Zero; }
+            if (session != IntPtr.Zero) { PacketMonitorCloseSessionHandle(session); session = IntPtr.Zero; }
+            if (handle != IntPtr.Zero) { PacketMonitorUninitialize(handle); handle = IntPtr.Zero; }
+            GC.KeepAlive(callback);
+        }
+    }
+
     public sealed class LinuxPacketLink : DhcpLink {
         private const int PacketFamily = 17, RawSocket = 3, CloseOnExec = 0x80000, DontWait = 0x40;
         private const ushort AllProtocols = 3;
@@ -19676,7 +20009,10 @@ namespace __NAMESPACE__ {
 
         public LinuxPacketLink(string name) : this(name, false) { }
 
-        public LinuxPacketLink(string name, bool server) {
+        public LinuxPacketLink(string name, bool server) : this(name, EthernetCapture.Dhcp, null, server) { }
+        public LinuxPacketLink(string name, EthernetCapture capture) : this(name, capture, null) { }
+
+        public LinuxPacketLink(string name, EthernetCapture capture, int[] ports, bool server = false) {
             index = (int)if_nametoindex(name);
             if (index == 0) throw Error("Linux could not find adapter '" + name + "'. Reconnect it or select an active adapter.");
             fd = socket(PacketFamily, RawSocket | CloseOnExec, 0);
@@ -19685,18 +20021,20 @@ namespace __NAMESPACE__ {
                 string action = error == PermissionDenied || error == AccessDenied
                     ? "Run PowerShell with CAP_NET_RAW and check that the environment allows raw packet sockets."
                     : "Check that the Linux environment supports packet sockets, then retry.";
-                throw new DhcpTransportException("Linux could not open the DHCP packet socket. " + action, new Win32Exception(error));
+                throw new DhcpTransportException("Linux could not open the Ethernet packet socket. " + action, new Win32Exception(error));
             }
             try {
-                InstallFilter(server);
+                InstallFilter(capture == EthernetCapture.Dhcp ? DhcpFilter(server) :
+                    capture == EthernetCapture.DiscoveryUdp ? DiscoveryUdpFilter(ports) : DiscoveryFilter());
                 var address = LinkAddress(AllProtocols);
                 if (bind(fd, ref address, (uint)Marshal.SizeOf<PacketAddress>()) != 0)
-                    throw Error("Linux could not bind the DHCP packet socket to '" + name + "'. Check the adapter connection or select another adapter.");
-                if (server) return;
-                var membership = new Membership { Interface = index, Type = PromiscuousMembership };
-                if (setsockopt(fd, PacketLevel, AddMembership, ref membership, (uint)Marshal.SizeOf<Membership>()) != 0)
-                    throw Error("Linux could not enable capture for the temporary DHCP client on '" + name +
-                        "'. Check that the adapter supports promiscuous mode or select another adapter.");
+                    throw Error("Linux could not bind the packet socket to '" + name + "'. Check the adapter connection or select another adapter.");
+                if (!server && capture != EthernetCapture.DiscoveryUdp) {
+                    var membership = new Membership { Interface = index, Type = PromiscuousMembership };
+                    if (setsockopt(fd, PacketLevel, AddMembership, ref membership, (uint)Marshal.SizeOf<Membership>()) != 0)
+                        throw Error("Linux could not enable promiscuous capture on '" + name +
+                            "'. Check that the adapter supports promiscuous mode or select another adapter.");
+                }
             } catch {
                 Dispose();
                 throw;
@@ -19707,9 +20045,9 @@ namespace __NAMESPACE__ {
             return new PacketAddress { Family = PacketFamily, Protocol = (ushort)IPAddress.HostToNetworkOrder((short)protocol), Interface = index };
         }
 
-        private void InstallFilter(bool server) {
+        private PacketInstruction[] DhcpFilter(bool server) {
             // The test client also needs ARP for its temporary IPv4 address.
-            var instructions = new[] {
+            return new[] {
                 new PacketInstruction(0x28, 12),
                 new PacketInstruction(0x15, 0x806, server ? (byte)11 : (byte)10),
                 new PacketInstruction(0x15, 0x800, 0, 10),
@@ -19725,11 +20063,78 @@ namespace __NAMESPACE__ {
                 new PacketInstruction(0x06, (uint)buffer.Length),
                 new PacketInstruction(0x06, 0)
             };
+        }
+
+        private PacketInstruction[] DiscoveryFilter() {
+            // Match the destination MAC before the EtherType or VLAN tags.
+            return new[] {
+                new PacketInstruction(0x20, 0),
+                new PacketInstruction(0x15, 0x01000ccc, 0, 2),
+                new PacketInstruction(0x28, 4),
+                new PacketInstruction(0x15, 0xcccc, 6, 5),
+                new PacketInstruction(0x15, 0x0180c200, 0, 4),
+                new PacketInstruction(0x28, 4),
+                new PacketInstruction(0x15, 0x000e, 3),
+                new PacketInstruction(0x15, 0x0003, 2),
+                new PacketInstruction(0x15, 0x0000, 1, 0),
+                new PacketInstruction(0x06, 0),
+                new PacketInstruction(0x06, (uint)buffer.Length)
+            };
+        }
+
+        private PacketInstruction[] DiscoveryUdpFilter(int[] ports) {
+            if (ports == null || ports.Length == 0 || ports.Length > 64)
+                throw new ArgumentException("Supply up to 64 UDP ports for discovery capture.", nameof(ports));
+            var ipv4 = DiscoveryUdpPortFilter(ports, false);
+            var ipv6 = DiscoveryUdpPortFilter(ports, true);
+            var filter = new List<PacketInstruction> {
+                new PacketInstruction(0x28, 12),
+                new PacketInstruction(0x15, 0x0800, 0, (byte)ipv4.Length)
+            };
+            filter.AddRange(ipv4);
+            filter.Add(new PacketInstruction(0x15, 0x86dd, 0, (byte)ipv6.Length));
+            filter.AddRange(ipv6);
+            filter.Add(new PacketInstruction(0x06, 0));
+            return filter.ToArray();
+        }
+
+        private PacketInstruction[] DiscoveryUdpPortFilter(int[] ports, bool ipv6) {
+            // For IPv4, the BPF index register holds the actual IP header length.
+            var filter = new List<PacketInstruction> {
+                new PacketInstruction(0x30, ipv6 ? 20u : 23u),
+                new PacketInstruction(0x15, 17)
+            };
+            if (!ipv6) {
+                filter.Add(new PacketInstruction(0x28, 20));
+                filter.Add(new PacketInstruction(0x45, 0x3fff));
+                filter.Add(new PacketInstruction(0xb1, 14));
+            }
+            ushort loadPort = ipv6 ? (ushort)0x28 : (ushort)0x48;
+            uint offset = ipv6 ? 54u : 14u;
+            var matches = new List<int>();
+            for (int i = 0; i < 2; i++) {
+                filter.Add(new PacketInstruction(loadPort, offset + (uint)(2 * i)));
+                foreach (int port in ports) {
+                    matches.Add(filter.Count);
+                    filter.Add(new PacketInstruction(0x15, (uint)port));
+                }
+            }
+            int reject = filter.Count;
+            filter[1] = new PacketInstruction(0x15, 17, 0, (byte)(reject - 2));
+            if (!ipv6) filter[3] = new PacketInstruction(0x45, 0x3fff, (byte)(reject - 4));
+            foreach (int match in matches)
+                filter[match] = new PacketInstruction(0x15, filter[match].Value, (byte)(reject - match));
+            filter.Add(new PacketInstruction(0x06, 0));
+            filter.Add(new PacketInstruction(0x06, (uint)buffer.Length));
+            return filter.ToArray();
+        }
+
+        private void InstallFilter(PacketInstruction[] instructions) {
             var pinned = GCHandle.Alloc(instructions, GCHandleType.Pinned);
             try {
                 var program = new PacketProgram { Length = (ushort)instructions.Length, Instructions = pinned.AddrOfPinnedObject() };
                 if (setsockopt(fd, SocketLevel, AttachFilter, ref program, (uint)Marshal.SizeOf<PacketProgram>()) != 0)
-                    throw Error("Linux could not attach the DHCP packet filter. Check that the environment allows classic BPF socket filters, then retry.");
+                    throw Error("Linux could not attach the packet filter. Check that the environment allows classic BPF socket filters, then retry.");
             } finally { pinned.Free(); }
         }
 
@@ -19742,14 +20147,15 @@ namespace __NAMESPACE__ {
             if (count >= 0) return Wire.Slice(buffer, 0, (int)count);
             int error = Marshal.GetLastWin32Error();
             if (error == WouldBlock || error == Interrupted) return null;
-            throw new DhcpTransportException("Linux could not receive a DHCP frame. Check the adapter connection, then retry.", new Win32Exception(error));
+            throw new DhcpTransportException("Linux could not receive an Ethernet frame. Check the adapter connection, then retry.", new Win32Exception(error));
         }
 
         public override void Send(byte[] frame) {
-            var address = LinkAddress(Wire.U16(frame, 12));
+            ushort type = Wire.U16(frame, 12);
+            var address = LinkAddress(type < 0x600 ? (ushort)4 : type);
             long count = sendto(fd, frame, (UIntPtr)(uint)frame.Length, DontWait, ref address, (uint)Marshal.SizeOf<PacketAddress>()).ToInt64();
-            if (count < 0) throw Error("Linux could not send a DHCP frame. Check the adapter connection, then retry.");
-            if (count != frame.Length) throw new DhcpTransportException("Linux sent only part of the DHCP frame. Check the adapter connection, then retry.");
+            if (count < 0) throw Error("Linux could not send an Ethernet frame. Check the adapter connection, then retry.");
+            if (count != frame.Length) throw new DhcpTransportException("Linux sent only part of the Ethernet frame. Check the adapter connection, then retry.");
         }
 
         public override void Dispose() {
@@ -19757,6 +20163,556 @@ namespace __NAMESPACE__ {
             close(fd);
             fd = -1;
         }
+    }
+
+    public sealed class DiscoveryMessage {
+        public string Protocol { get; set; }
+        public string Name { get; set; }
+        public string PortId { get; set; }
+        public string SourceMac { get; set; }
+        public IPAddress SourceAddress { get; set; }
+        public IPAddress DestinationAddress { get; set; }
+        public int? TtlSeconds { get; set; }
+        public string Summary { get; set; }
+        public Dictionary<string, string> Details { get; } = new Dictionary<string, string>();
+    }
+
+    public sealed class DiscoveryDatagram {
+        public IPEndPoint Source { get; set; }
+        public IPAddress Destination { get; set; }
+        public byte[] Bytes { get; set; }
+        public int DestinationPort { get; set; }
+    }
+
+    public sealed class DiscoveryDatagramSocket : IDisposable {
+        private readonly Socket socket;
+        private readonly int index;
+        private readonly IPEndPoint endpoint;
+        private readonly int localPort;
+        private readonly bool ospf;
+        private readonly bool ipv4Header;
+        private readonly byte[] buffer = new byte[65535];
+
+        public DiscoveryDatagramSocket(AddressFamily family, int port, IPAddress group, int index) :
+            this(family, port, group, index, null) { }
+
+        public DiscoveryDatagramSocket(AddressFamily family, int port, IPAddress group, int index, IPAddress local) :
+            this(family, port, group, index, local, false) { }
+
+        public static DiscoveryDatagramSocket ListenOspf(AddressFamily family, int index) {
+            return new DiscoveryDatagramSocket(family, 0, null, index, null, true);
+        }
+
+        private DiscoveryDatagramSocket(AddressFamily family, int port, IPAddress group, int index, IPAddress local, bool ospf) {
+            this.index = index;
+            this.ospf = ospf;
+            bool v6 = family == AddressFamily.InterNetworkV6;
+            ipv4Header = ospf && !v6;
+            endpoint = new IPEndPoint(v6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
+            SocketOptionLevel level = v6 ? SocketOptionLevel.IPv6 : SocketOptionLevel.IP;
+            socket = ospf ? new Socket(family, SocketType.Raw, (ProtocolType)89)
+                          : new Socket(family, SocketType.Dgram, ProtocolType.Udp);
+            try {
+                if (v6) socket.DualMode = false;
+                if (!ospf) {
+                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) socket.ExclusiveAddressUse = false;
+                    socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                }
+                socket.SetSocketOption(level, SocketOptionName.PacketInformation, true);
+                socket.Bind(new IPEndPoint(local ?? endpoint.Address, port));
+                localPort = ospf ? 0 : ((IPEndPoint)socket.LocalEndPoint).Port;
+                if (ospf) {
+                    Join(IPAddress.Parse(v6 ? "ff02::5" : "224.0.0.5"), v6, level);
+                    Join(IPAddress.Parse(v6 ? "ff02::6" : "224.0.0.6"), v6, level);
+                } else if (group != null) {
+                    Join(group, v6, level);
+                }
+                if (local != null) {
+                    if (v6) socket.SetSocketOption(level, SocketOptionName.MulticastInterface, index);
+                    else {
+                        socket.EnableBroadcast = true;
+                        socket.SetSocketOption(level, SocketOptionName.MulticastInterface, local.GetAddressBytes());
+                        socket.SetSocketOption(level, SocketOptionName.MulticastTimeToLive, 1);
+                    }
+                }
+                socket.Blocking = false;
+            } catch {
+                socket.Dispose();
+                throw;
+            }
+        }
+
+        private void Join(IPAddress group, bool v6, SocketOptionLevel level) {
+            if (v6) socket.SetSocketOption(level, SocketOptionName.AddMembership, new IPv6MulticastOption(group, index));
+            else socket.SetSocketOption(level, SocketOptionName.AddMembership, new MulticastOption(group, index));
+        }
+
+        public void SendProbe(byte[] bytes, IPEndPoint destination) {
+            if (ospf) throw new InvalidOperationException("OSPF sockets only receive discovery traffic.");
+            socket.SendTo(bytes, destination);
+        }
+
+        public int LocalPort { get { return localPort; } }
+
+        public DiscoveryDatagram Receive() {
+            for (int i = 0; i < 16; i++) {
+                EndPoint source = endpoint;
+                var flags = SocketFlags.None;
+                int count;
+                IPPacketInformation info;
+                try {
+                    count = socket.ReceiveMessageFrom(buffer, 0, buffer.Length, ref flags, ref source, out info);
+                } catch (SocketException ex) when (ex.SocketErrorCode == SocketError.WouldBlock ||
+                    ex.SocketErrorCode == SocketError.MessageSize || ex.SocketErrorCode == SocketError.ConnectionReset) {
+                    return null;
+                }
+                if (info.Interface != index || (flags & SocketFlags.Truncated) != 0) continue;
+                int offset = 0;
+                if (ipv4Header) {
+                    if (count < 20 || (buffer[0] >> 4) != 4 || buffer[9] != 89) continue;
+                    offset = (buffer[0] & 15) * 4;
+                    int length = Wire.U16(buffer, 2);
+                    if (offset < 20 || length < offset || length > count) continue;
+                    count = length;
+                }
+                return new DiscoveryDatagram {
+                    Source = (IPEndPoint)source, Destination = info.Address, Bytes = Wire.Slice(buffer, offset, count - offset),
+                    DestinationPort = localPort
+                };
+            }
+            return null;
+        }
+
+        public void Dispose() { socket.Dispose(); }
+    }
+
+    public sealed class DiscoveryFrameSource {
+        public string Key { get; set; }
+        public string Mac { get; set; }
+    }
+
+    public static class DiscoveryWire {
+        private static readonly byte[] CdpMulticast = { 1, 0, 12, 204, 204, 204 };
+        private static readonly byte[] CdpSnap = { 170, 170, 3, 0, 0, 12, 32, 0 };
+
+        private static string Mac(byte[] bytes, int offset) {
+            return BitConverter.ToString(bytes, offset, 6).Replace('-', ':');
+        }
+
+        public static string Clean(string text) {
+            if (text == null) return null;
+            var clean = new StringBuilder(text.Length);
+            foreach (char c in text) {
+                if (char.IsControl(c) || char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format)
+                    clean.Append(' ');
+                else clean.Append(c);
+            }
+            return clean.ToString().Trim();
+        }
+
+        private static string Text(byte[] bytes, int offset, int length) {
+            return Clean(Encoding.UTF8.GetString(bytes, offset, length));
+        }
+
+        public static DiscoveryMessage ReadOspfHello(byte[] bytes, bool ipv6) {
+            int header = ipv6 ? 16 : 24;
+            int version = ipv6 ? 3 : 2;
+            if (bytes.Length < header + 20 || bytes[0] != version || bytes[1] != 1) return null;
+            int length = Wire.U16(bytes, 2);
+            if (length < header + 20 || length > bytes.Length || (length - header - 20) % 4 != 0) return null;
+            string routerId = new IPAddress(Wire.Slice(bytes, 4, 4)).ToString();
+            uint dead = ipv6 ? Wire.U16(bytes, header + 10) : Wire.U32(bytes, header + 8);
+            var entry = new DiscoveryMessage { Protocol = "OSPF", Name = routerId, Summary = "Hello" };
+            if (dead <= int.MaxValue) entry.TtlSeconds = (int)dead;
+            entry.Details["Version"] = version.ToString();
+            entry.Details["RouterId"] = routerId;
+            entry.Details["AreaId"] = new IPAddress(Wire.Slice(bytes, 8, 4)).ToString();
+            entry.Details["HelloIntervalSeconds"] = Wire.U16(bytes, header + (ipv6 ? 8 : 4)).ToString();
+            entry.Details["DeadIntervalSeconds"] = dead.ToString();
+            entry.Details["RouterPriority"] = bytes[header + (ipv6 ? 4 : 7)].ToString();
+            entry.Details["DesignatedRouter"] = new IPAddress(Wire.Slice(bytes, header + 12, 4)).ToString();
+            entry.Details["BackupDesignatedRouter"] = new IPAddress(Wire.Slice(bytes, header + 16, 4)).ToString();
+            if (ipv6) {
+                entry.Details["InstanceId"] = bytes[14].ToString();
+                entry.Details["InterfaceId"] = Wire.U32(bytes, header).ToString();
+            } else entry.Details["NetworkMask"] = new IPAddress(Wire.Slice(bytes, header, 4)).ToString();
+            int neighbors = (length - header - 20) / 4;
+            entry.Details["NeighborCount"] = neighbors.ToString();
+            if (neighbors > 0 && neighbors <= 256) {
+                var ids = new List<string>(neighbors);
+                for (int offset = header + 20; offset < length; offset += 4)
+                    ids.Add(new IPAddress(Wire.Slice(bytes, offset, 4)).ToString());
+                entry.Details["NeighborRouterIds"] = string.Join(", ", ids);
+            }
+            return entry;
+        }
+
+        private static bool Match(byte[] bytes, int offset, byte[] prefix) {
+            if (offset > bytes.Length - prefix.Length) return false;
+            for (int i = 0; i < prefix.Length; i++) {
+                if (bytes[offset + i] != prefix[i]) return false;
+            }
+            return true;
+        }
+
+        private static string DatagramKey(byte[] source, int sourcePort, int destinationPort, byte[] bytes, int offset, int length) {
+            using (var sha = SHA256.Create()) {
+                return BitConverter.ToString(source) + "/" + sourcePort + "/" + destinationPort + "/" +
+                    Convert.ToBase64String(sha.ComputeHash(bytes, offset, length));
+            }
+        }
+
+        public static string DatagramKey(DiscoveryDatagram datagram) {
+            return DatagramKey(datagram.Source.Address.GetAddressBytes(), datagram.Source.Port, datagram.DestinationPort,
+                datagram.Bytes, 0, datagram.Bytes.Length);
+        }
+
+        public static DiscoveryFrameSource ReadUdpFrameSource(byte[] frame) {
+            if (frame.Length < 14) return null;
+            int offset = 14, type = Wire.U16(frame, 12);
+            for (int tags = 0; type == 0x8100 || type == 0x88a8 || type == 0x9100; tags++) {
+                if (tags == 4 || frame.Length - offset < 4) return null;
+                type = Wire.U16(frame, offset + 2);
+                offset += 4;
+            }
+            int udp, end, source, addressLength;
+            if (type == 0x0800 && frame.Length - offset >= 20 && frame[offset + 9] == 17 &&
+                (frame[offset] >> 4) == 4 && (Wire.U16(frame, offset + 6) & 0x3fff) == 0) {
+                int header = (frame[offset] & 15) * 4;
+                if (header < 20) return null;
+                udp = offset + header;
+                end = offset + Wire.U16(frame, offset + 2);
+                source = offset + 12;
+                addressLength = 4;
+            } else if (type == 0x86dd && frame.Length - offset >= 40 && frame[offset + 6] == 17 &&
+                       (frame[offset] >> 4) == 6) {
+                udp = offset + 40;
+                end = udp + Wire.U16(frame, offset + 4);
+                source = offset + 8;
+                addressLength = 16;
+            } else return null;
+            if (end > frame.Length || end - udp < 8) return null;
+            int length = Wire.U16(frame, udp + 4);
+            if (length < 8 || length > end - udp) return null;
+            return new DiscoveryFrameSource {
+                Mac = Mac(frame, 6),
+                Key = DatagramKey(Wire.Slice(frame, source, addressLength), Wire.U16(frame, udp), Wire.U16(frame, udp + 2),
+                    frame, udp + 8, length - 8)
+            };
+        }
+
+        public static DiscoveryMessage ReadEthernet(byte[] frame) {
+            if (frame.Length < 14) return null;
+            int offset = 14, type = Wire.U16(frame, 12);
+            var vlans = new List<int>();
+            while (type == 0x8100 || type == 0x88a8 || type == 0x9100) {
+                if (vlans.Count == 4 || frame.Length - offset < 4) return null;
+                vlans.Add(Wire.U16(frame, offset) & 0xfff);
+                type = Wire.U16(frame, offset + 2);
+                offset += 4;
+            }
+            DiscoveryMessage entry;
+            if (type == 0x88cc) {
+                entry = ReadLldp(frame, offset);
+            } else if (type >= 12 && type <= 1500 && type <= frame.Length - offset &&
+                       Match(frame, 0, CdpMulticast) && Match(frame, offset, CdpSnap)) {
+                entry = ReadCdp(frame, offset + 8, offset + type);
+            } else if (type == 0x0800 || type == 0x86dd) {
+                entry = ReadOspfFrame(frame, offset, type == 0x86dd);
+            } else return null;
+            if (entry == null) return null;
+            entry.SourceMac = Mac(frame, 6);
+            entry.Details["DestinationMac"] = Mac(frame, 0);
+            if (vlans.Count > 0) entry.Details["VlanTags"] = string.Join(", ", vlans);
+            if (string.IsNullOrEmpty(entry.Name)) entry.Name = entry.Details.ContainsKey("ChassisId") ?
+                entry.Details["ChassisId"] : entry.SourceMac;
+            return entry;
+        }
+
+        private static DiscoveryMessage ReadOspfFrame(byte[] frame, int offset, bool ipv6) {
+            int header = ipv6 ? 40 : 20;
+            if (frame.Length - offset < header || (frame[offset] >> 4) != (ipv6 ? 6 : 4) ||
+                frame[offset + (ipv6 ? 6 : 9)] != 89) return null;
+            int length;
+            if (ipv6) length = header + Wire.U16(frame, offset + 4);
+            else {
+                if ((Wire.U16(frame, offset + 6) & 0x3fff) != 0) return null;
+                header = (frame[offset] & 15) * 4;
+                if (header < 20) return null;
+                length = Wire.U16(frame, offset + 2);
+            }
+            if (length < header || length > frame.Length - offset) return null;
+            var entry = ReadOspfHello(Wire.Slice(frame, offset + header, length - header), ipv6);
+            if (entry == null) return null;
+            int source = offset + (ipv6 ? 8 : 12);
+            int width = ipv6 ? 16 : 4;
+            entry.SourceAddress = new IPAddress(Wire.Slice(frame, source, width));
+            entry.DestinationAddress = new IPAddress(Wire.Slice(frame, source + width, width));
+            return entry;
+        }
+
+        private static string LldpId(byte[] bytes, int offset, int length, bool chassis) {
+            int subtype = bytes[offset++];
+            length--;
+            if (subtype == (chassis ? 4 : 3) && length == 6) return Mac(bytes, offset);
+            if (subtype == (chassis ? 5 : 4) && length > 1) {
+                int family = bytes[offset++];
+                if (family == 1 && length == 5 || family == 2 && length == 17)
+                    return new IPAddress(Wire.Slice(bytes, offset, length - 1)).ToString();
+                return BitConverter.ToString(bytes, offset, length - 1);
+            }
+            return Text(bytes, offset, length);
+        }
+
+        private static DiscoveryMessage ReadLldp(byte[] bytes, int offset) {
+            var entry = new DiscoveryMessage { Protocol = "LLDP", Summary = "Advertisement" };
+            int required = 1;
+            while (bytes.Length - offset >= 2) {
+                int header = Wire.U16(bytes, offset), type = header >> 9, length = header & 511;
+                offset += 2;
+                if (length > bytes.Length - offset) return null;
+                if (required <= 3 && type != required) return null;
+                switch (type) {
+                    case 0:
+                        if (length != 0) return null;
+                        if (entry.TtlSeconds == 0) entry.Summary = "Shutdown";
+                        return entry;
+                    case 1:
+                    case 2:
+                        if (required != type || length < 2 || length > 256 ||
+                            bytes[offset] < 1 || bytes[offset] > 7) return null;
+                        string id = LldpId(bytes, offset, length, type == 1);
+                        if (type == 1) entry.Details["ChassisId"] = id;
+                        else entry.PortId = id;
+                        required++;
+                        break;
+                    case 3:
+                        if (required != 3 || length != 2) return null;
+                        entry.TtlSeconds = Wire.U16(bytes, offset);
+                        required++;
+                        break;
+                    case 4: entry.Details["PortDescription"] = Text(bytes, offset, length); break;
+                    case 5: entry.Name = Text(bytes, offset, length); break;
+                    case 6: entry.Details["SystemDescription"] = Text(bytes, offset, length); break;
+                    case 7:
+                        if (length == 4) entry.Details["EnabledCapabilities"] = "0x" + Wire.U16(bytes, offset + 2).ToString("X4");
+                        break;
+                    case 8:
+                        if (length >= 7 && bytes[offset] <= length - 7) {
+                            int family = bytes[offset + 1], size = bytes[offset] - 1;
+                            if (family == 1 && size == 4 || family == 2 && size == 16) {
+                                string address = new IPAddress(Wire.Slice(bytes, offset + 2, size)).ToString();
+                                string previous;
+                                entry.Details["ManagementAddresses"] =
+                                    entry.Details.TryGetValue("ManagementAddresses", out previous) ? previous + ", " + address : address;
+                            }
+                        }
+                        break;
+                    case 127:
+                        if (length == 6 && bytes[offset] == 0 && bytes[offset + 1] == 0x80 &&
+                            bytes[offset + 2] == 0xC2 && bytes[offset + 3] == 1)
+                            entry.Details["PortVlanId"] = Wire.U16(bytes, offset + 4).ToString();
+                        break;
+                }
+                offset += length;
+            }
+            return null;
+        }
+
+        private static void ReadCdpAddresses(DiscoveryMessage entry, byte[] bytes, int offset, int length, string key) {
+            if (length < 4) return;
+            uint count = Wire.U32(bytes, offset);
+            int end = offset + length;
+            offset += 4;
+            var addresses = new List<string>();
+            for (uint i = 0; i < count; i++) {
+                if (end - offset < 4) return;
+                int protocol = bytes[offset++], size = bytes[offset++];
+                if (size > end - offset - 2) return;
+                bool v4 = protocol == 1 && size == 1 && bytes[offset] == 0xcc;
+                bool v6 = protocol == 2 && size == 8 && bytes[offset + 6] == 0x86 && bytes[offset + 7] == 0xdd;
+                offset += size;
+                int addressSize = Wire.U16(bytes, offset);
+                offset += 2;
+                if (addressSize > end - offset) return;
+                if (v4 && addressSize == 4 || v6 && addressSize == 16)
+                    addresses.Add(new IPAddress(Wire.Slice(bytes, offset, addressSize)).ToString());
+                offset += addressSize;
+            }
+            if (offset == end && addresses.Count != 0) entry.Details[key] = string.Join(", ", addresses);
+        }
+
+        private static DiscoveryMessage ReadCdp(byte[] bytes, int offset, int end) {
+            int version = bytes[offset];
+            if (version != 1 && version != 2) return null;
+            var entry = new DiscoveryMessage { Protocol = "CDP", TtlSeconds = bytes[offset + 1], Summary = "Advertisement" };
+            entry.Details["Version"] = version.ToString();
+            offset += 4;
+            while (offset < end) {
+                if (end - offset < 4) return null;
+                int type = Wire.U16(bytes, offset), length = Wire.U16(bytes, offset + 2) - 4;
+                offset += 4;
+                if (length < 0 || length > end - offset) return null;
+                switch (type) {
+                    case 1: entry.Name = Text(bytes, offset, length); break;
+                    case 2: ReadCdpAddresses(entry, bytes, offset, length, "Addresses"); break;
+                    case 3: entry.PortId = Text(bytes, offset, length); break;
+                    case 4:
+                        if (length == 4) entry.Details["Capabilities"] = "0x" + Wire.U32(bytes, offset).ToString("X8");
+                        break;
+                    case 5: entry.Details["SoftwareVersion"] = Text(bytes, offset, length); break;
+                    case 6: entry.Details["Platform"] = Text(bytes, offset, length); break;
+                    case 10:
+                        if (length == 2) entry.Details["NativeVlan"] = Wire.U16(bytes, offset).ToString();
+                        break;
+                    case 22: ReadCdpAddresses(entry, bytes, offset, length, "ManagementAddresses"); break;
+                }
+                offset += length;
+            }
+            return string.IsNullOrEmpty(entry.Name) ? null : entry;
+        }
+
+        public static DiscoveryMessage ReadVendorUdp(string protocol, byte[] bytes) {
+            if (bytes.Length < 4) return null;
+            bool mndp = protocol == "MNDP";
+            var entry = new DiscoveryMessage { Protocol = protocol, Summary = "Advertisement" };
+            if (!mndp) {
+                if ((bytes[0] != 1 && bytes[0] != 2) || Wire.U16(bytes, 2) != bytes.Length - 4) return null;
+                entry.Details["Version"] = bytes[0].ToString();
+                entry.Details["Command"] = bytes[1].ToString();
+                if (bytes.Length == 4) {
+                    if (bytes[0] == 1 && bytes[1] == 0 || bytes[0] == 2 && bytes[1] == 8) {
+                        entry.Summary = "Query";
+                        return entry;
+                    }
+                    return null;
+                }
+            }
+            int offset = 4;
+            while (offset < bytes.Length) {
+                int header = mndp ? 4 : 3;
+                if (bytes.Length - offset < header) return null;
+                int type = mndp ? Wire.U16(bytes, offset) : bytes[offset];
+                int length = Wire.U16(bytes, offset + header - 2);
+                offset += header;
+                if (length > bytes.Length - offset) return null;
+                if (mndp) {
+                    switch (type) {
+                        case 1: if (length == 6) entry.SourceMac = Mac(bytes, offset); break;
+                        case 5: entry.Name = Text(bytes, offset, length); break;
+                        case 7: entry.Details["SoftwareVersion"] = Text(bytes, offset, length); break;
+                        case 8: entry.Details["Platform"] = Text(bytes, offset, length); break;
+                        case 12: entry.Details["Board"] = Text(bytes, offset, length); break;
+                        case 15:
+                        case 17:
+                            if (length == (type == 15 ? 16 : 4))
+                                entry.Details[type == 15 ? "IPv6Address" : "IPv4Address"] = new IPAddress(Wire.Slice(bytes, offset, length)).ToString();
+                            break;
+                        case 16: entry.PortId = Text(bytes, offset, length); break;
+                    }
+                } else {
+                    switch (type) {
+                        case 1: if (length == 6) entry.SourceMac = Mac(bytes, offset); break;
+                        case 2:
+                            if (length == 10) {
+                                if (entry.SourceMac == null) entry.SourceMac = Mac(bytes, offset);
+                                string address = new IPAddress(Wire.Slice(bytes, offset + 6, 4)).ToString();
+                                string previous;
+                                entry.Details["IPv4Addresses"] = entry.Details.TryGetValue("IPv4Addresses", out previous) ?
+                                    previous + ", " + address : address;
+                            }
+                            break;
+                        case 3: entry.Details["Firmware"] = Text(bytes, offset, length); break;
+                        case 11: entry.Name = Text(bytes, offset, length); break;
+                        case 12: entry.Details["Platform"] = Text(bytes, offset, length); break;
+                        case 21: entry.Details["Model"] = Text(bytes, offset, length); break;
+                    }
+                }
+                offset += length;
+            }
+            return string.IsNullOrEmpty(entry.Name) && entry.SourceMac == null ? null : entry;
+        }
+
+        public static DiscoveryMessage ReadSsdp(byte[] bytes) {
+            if (bytes.Length == 0 || bytes.Length > 16384) return null;
+            string[] lines = Encoding.UTF8.GetString(bytes).Split('\n');
+            string first = Clean(lines[0]);
+            var entry = new DiscoveryMessage { Protocol = "SSDP" };
+            if (first.Equals("NOTIFY * HTTP/1.1", StringComparison.OrdinalIgnoreCase)) entry.Summary = "NOTIFY";
+            else if (first.Equals("M-SEARCH * HTTP/1.1", StringComparison.OrdinalIgnoreCase)) entry.Summary = "M-SEARCH";
+            else if (first.StartsWith("HTTP/1.1 200 ", StringComparison.OrdinalIgnoreCase)) entry.Summary = "Response";
+            else return null;
+            var fields = new HashSet<string>(new[] { "NT", "NTS", "ST", "USN", "LOCATION", "SERVER", "CACHE-CONTROL" });
+            for (int i = 1; i < lines.Length; i++) {
+                int colon = lines[i].IndexOf(':');
+                if (string.IsNullOrWhiteSpace(lines[i])) break;
+                if (colon < 1) continue;
+                string key = lines[i].Substring(0, colon).Trim().ToUpperInvariant();
+                if (fields.Contains(key)) entry.Details[key] = Clean(lines[i].Substring(colon + 1));
+            }
+            string value;
+            if (entry.Details.TryGetValue("NT", out value) || entry.Details.TryGetValue("ST", out value))
+                entry.Name = value;
+            if (entry.Details.TryGetValue("NTS", out value)) entry.Summary += " " + value;
+            return entry;
+        }
+
+        public static DiscoveryMessage ReadWsd(byte[] bytes) {
+            if (bytes.Length == 0 || bytes.Length > 16384) return null;
+            var settings = new System.Xml.XmlReaderSettings {
+                DtdProcessing = System.Xml.DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 16384
+            };
+            var entry = new DiscoveryMessage { Protocol = "WSD" };
+            try {
+                using (var stream = new MemoryStream(bytes, false))
+                using (var reader = System.Xml.XmlReader.Create(stream, settings)) {
+                    while (reader.Read()) {
+                        if (reader.NodeType != System.Xml.XmlNodeType.Element) continue;
+                        string name = reader.LocalName, ns = reader.NamespaceURI;
+                        bool discovery = ns == "http://schemas.xmlsoap.org/ws/2005/04/discovery" ||
+                            ns == "http://docs.oasis-open.org/ws-dd/ns/discovery/2009/01";
+                        if (discovery && (name == "Hello" || name == "Bye" || name == "Probe" ||
+                            name == "ProbeMatches" || name == "Resolve" || name == "ResolveMatches"))
+                            entry.Summary = name;
+                        bool address = name == "Address" && (ns == "http://www.w3.org/2005/08/addressing" ||
+                            ns == "http://schemas.xmlsoap.org/ws/2004/08/addressing");
+                        if (address || discovery && (name == "Types" || name == "Scopes" || name == "XAddrs")) {
+                            var resolver = reader as System.Xml.IXmlNamespaceResolver;
+                            var namespaces = discovery && name == "Types" ?
+                                resolver?.GetNamespacesInScope(System.Xml.XmlNamespaceScope.All) : null;
+                            using (var field = reader.ReadSubtree()) {
+                                field.Read();
+                                string value = Clean(field.ReadElementContentAsString());
+                                if (value.Length == 0) continue;
+                                string previous;
+                                entry.Details[name] = entry.Details.TryGetValue(name, out previous) ? previous + " " + value : value;
+                                if (address && entry.Name == null) entry.Name = value;
+                                if (namespaces != null) {
+                                    foreach (string type in value.Split(' ', StringSplitOptions.RemoveEmptyEntries)) {
+                                        int colon = type.IndexOf(':');
+                                        string typeNamespace;
+                                        if (colon > 0 && type.Substring(colon + 1) == "Computer" &&
+                                            namespaces.TryGetValue(type.Substring(0, colon), out typeNamespace) &&
+                                            typeNamespace == "http://schemas.microsoft.com/windows/pub/2005/07")
+                                            entry.Details["NetworkRole"] = "Computer";
+                                        if (colon > 0 && namespaces.TryGetValue(type.Substring(0, colon), out typeNamespace)) {
+                                            if (type.Substring(colon + 1) == "PrintDeviceType" &&
+                                                typeNamespace == "http://schemas.microsoft.com/windows/2006/08/wdp/print")
+                                                entry.Details["PrintDevice"] = "true";
+                                            if (type.Substring(colon + 1) == "ScanDeviceType" &&
+                                                typeNamespace == "http://schemas.microsoft.com/windows/2006/08/wdp/scan")
+                                                entry.Details["ScanDevice"] = "true";
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (System.Xml.XmlException) { return null; }
+            return entry.Summary == null ? null : entry;
+        }
+
     }
 
     internal static class Wire {
@@ -20968,13 +21924,13 @@ function Test-DhcpPacketPrivileges {
     return $false
 }
 
-function Start-DhcpElevation {
-    param ([string]$Manifest, [string]$OutputPath)
+function Start-NetworkToolsWebElevation {
+    param ([string]$Manifest, [string]$OutputPath, [ValidateSet('dhcp','discovery')][string]$Tool)
 
     $executable = Join-Path $PSHOME 'pwsh.exe'
     $escapedManifest = $Manifest.Replace("'", "''")
     $escapedOutput = $OutputPath.Replace("'", "''")
-    $webUiCommand = "Import-Module -Name '$escapedManifest' -ErrorAction Stop; Start-NetworkToolsWebUI -OutputPath '$escapedOutput' -InitialTool dhcp"
+    $webUiCommand = "Import-Module -Name '$escapedManifest' -ErrorAction Stop; Start-NetworkToolsWebUI -OutputPath '$escapedOutput' -InitialTool '$Tool'"
     $webUiArgs = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($webUiCommand))
     $request = @"
 try {
@@ -21395,6 +22351,726 @@ function Invoke-DhcpServer {
 }
 
 #endregion DHCPv4
+
+#region Discovery
+
+$script:DiscoveryUdpProtocols = [ordered]@{
+    MDNS  = @{ Port = 5353; IPv4 = '224.0.0.251'; IPv6 = 'ff02::fb' }
+    SSDP  = @{ Port = 1900; IPv4 = '239.255.255.250'; IPv6 = 'ff02::c' }
+    WSD   = @{ Port = 3702; IPv4 = '239.255.255.250'; IPv6 = 'ff02::c' }
+    MNDP  = @{ Port = 5678; IPv4 = $true; IPv6 = 'ff02::1' }
+    UBNT  = @{ Port = 10001; IPv4 = '233.89.188.1' }
+    LLMNR = @{ Port = 5355; IPv4 = '224.0.0.252'; IPv6 = 'ff02::1:3' }
+    NBNS  = @{ Port = 137; IPv4 = $true }
+}
+
+$script:DiscoverySignatureSchema = 1
+$script:DiscoverySignatureName = "discovery-signatures.v$($script:DiscoverySignatureSchema).json"
+$script:DiscoverySignatureUri = "https://raw.githubusercontent.com/stevenservo-hub/Network_Tools/main/data/$($script:DiscoverySignatureName)"
+
+function ConvertFrom-DiscoverySignatureCatalog {
+    param ([string]$Json)
+
+    if ([string]::IsNullOrWhiteSpace($Json) -or $Json.Length -gt 131072) { return }
+    try { $data = ConvertFrom-Json -InputObject $Json -AsHashtable -Depth 8 -ErrorAction Stop } catch { return }
+    if ($data -isnot [Collections.IDictionary] -or
+        ($data.schemaVersion -isnot [int] -and $data.schemaVersion -isnot [long]) -or
+        $data.schemaVersion -ne $script:DiscoverySignatureSchema) { return }
+    $date = [datetime]::MinValue
+    if ($data.updated -isnot [string] -or ![datetime]::TryParseExact($data.updated, 'yyyy-MM-dd',
+            [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$date)) { return }
+    if ($data.services -isnot [array] -or $data.services.Count -gt 256 -or
+        $data.rules -isnot [array] -or $data.rules.Count -gt 256) { return }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($service in $data.services) {
+        if ($service -isnot [Collections.IDictionary] -or $service.type -isnot [string] -or
+            $service.type -cnotmatch '^_[a-z0-9-]{1,63}\._(?:tcp|udp)\.local\.$' -or
+            $service.label -isnot [string] -or $service.label -notmatch '^[^\p{C}]{1,80}$' -or
+            !$seen.Add($service.type)) { return }
+    }
+    foreach ($rule in $data.rules) {
+        if ($rule -isnot [Collections.IDictionary] -or $rule.label -isnot [string] -or
+            $rule.label -notmatch '^[^\p{C}]{1,80}$' -or $rule.kind -isnot [string] -or
+            $rule.kind -notmatch '^[^\p{C}]{1,80}$' -or $rule.all -isnot [array] -or $rule.all.Count -lt 1 -or
+            $rule.all.Count -gt 6) { return }
+        foreach ($condition in $rule.all) {
+            if ($condition -isnot [Collections.IDictionary] -or
+                $condition.field -cnotin 'hostname','hostnameMacPrefix','mdnsService','ssdpType','mndpPlatform','airplayManufacturer','airplayModel','castModel' -or
+                $condition.value -isnot [string] -or $condition.value -notmatch '^[^\p{C}]{1,120}$' -or
+                $condition.match -cnotin 'exact','prefix' -or
+                ($condition.match -ceq 'prefix' -and ($condition.field -cne 'hostname' -or $condition.value -cnotmatch '^[a-z0-9]{3,20}-?$'))) { return }
+        }
+    }
+    $data
+}
+
+function Read-DiscoverySignatureCatalog {
+    param ([string]$Path)
+
+    try { ConvertFrom-DiscoverySignatureCatalog ([IO.File]::ReadAllText($Path)) } catch { }
+}
+
+function Get-DiscoverySignatureCatalog {
+    $path = Get-NetworkToolsCachePath $script:DiscoverySignatureName
+    $bundled = Read-DiscoverySignatureCatalog (Join-Path $PSScriptRoot "data/$($script:DiscoverySignatureName)")
+    $cached = Read-DiscoverySignatureCatalog $path
+    $catalog = if ($cached -and (!$bundled -or $cached.updated -cge $bundled.updated)) { $cached } else { $bundled }
+    if (!(Test-DnsTxtProviderAutoUpdateDisabled)) {
+        $now = [datetime]::UtcNow
+        $freshness = if ($cached) { [IO.File]::GetLastWriteTimeUtc($path) }
+            elseif ($bundled) { [datetime]$bundled.updated } else { [datetime]::MinValue }
+        if ($now - $freshness -ge (Get-DnsTxtProviderTtl) -and
+            $now - [IO.File]::GetLastWriteTimeUtc("$path.attempt") -ge [timespan]::FromHours(1)) {
+            $temporary = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+            try {
+                [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+                [IO.File]::WriteAllText("$path.attempt", $now.ToString('o'))
+                $json = Invoke-DnsTxtProviderFetch -Uri $script:DiscoverySignatureUri
+                $download = ConvertFrom-DiscoverySignatureCatalog $json
+                if ($download -and (!$catalog -or $download.updated -cge $catalog.updated)) {
+                    [IO.File]::WriteAllText($temporary, $json)
+                    [IO.File]::Move($temporary, $path, $true)
+                    $catalog = $download
+                }
+            } catch { Write-Verbose "Discovery signature refresh skipped. $($_.Exception.Message)" }
+            finally { if ([IO.File]::Exists($temporary)) { Remove-Item -LiteralPath $temporary -ErrorAction Ignore } }
+        }
+    }
+    if ($catalog) { return $catalog }
+    @{ schemaVersion = $script:DiscoverySignatureSchema; services = @(); rules = @() }
+}
+
+function Get-DiscoveryNpcapAccess {
+    param ([string]$Namespace, [bool]$Elevated)
+
+    if (!$IsWindows) { return @{ available = $false; reason = 'Npcap is only used on Windows.' } }
+    $linkType = "$Namespace.PcapLink" -as [type]
+    if (!$linkType::IsAvailable) {
+        return @{ available = $false; install = $true; reason = 'Npcap is missing. Install it and reload this page.' }
+    }
+    $driver = Get-Service -Name npcap -ErrorAction SilentlyContinue
+    if (!$driver) {
+        return @{ available = $false; install = $true; reason = 'The Npcap driver is missing. Repair the installation and reload this page.' }
+    }
+    if ($driver.Status -ne 'Running') {
+        return @{ available = $false; reason = 'The Npcap driver is stopped. Start the npcap service and reload this page.' }
+    }
+    if (!$Elevated) {
+        $key = 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\npcap'
+        try {
+            $adminOnly = [Microsoft.Win32.Registry]::GetValue("$key\Parameters", 'AdminOnly', $null) ??
+                [Microsoft.Win32.Registry]::GetValue($key, 'AdminOnly', 0)
+        } catch [UnauthorizedAccessException], [Security.SecurityException] { $adminOnly = $true }
+        if ($adminOnly) {
+            return @{ available = $false
+                reason = 'This Npcap installation requires an administrator PowerShell session.' }
+        }
+    }
+    @{ available = $true }
+}
+
+function New-DiscoveryEthernetLink {
+    param ($Adapter, [string]$Namespace, [string[]]$OspfFamilies)
+
+    if ($IsWindows) {
+        $linkType = "$Namespace.PcapLink" -as [type]
+        if (!$linkType::IsAvailable) { throw 'Ethernet discovery on Windows requires the optional Npcap driver.' }
+        $neighbors = 'ether dst 01:00:0c:cc:cc:cc or ether dst 01:80:c2:00:00:00 or ether dst 01:80:c2:00:00:03 or ether dst 01:80:c2:00:00:0e'
+        $ospf = @(if ('IPv4' -in $OspfFamilies) { 'ip proto 89' }; if ('IPv6' -in $OspfFamilies) { 'ip6 proto 89' }) -join ' or '
+        $filter = if ($ospf) { "$neighbors or ($ospf) or (vlan and ($ospf))" } else { $neighbors }
+        return $linkType::new(('\Device\NPF_' + $Adapter.Id), $Adapter.Name, $null, $filter)
+    }
+    if (!(Test-DhcpPacketPrivileges)) { throw 'CDP and LLDP on Linux require CAP_NET_RAW.' }
+    $modeType = "$Namespace.EthernetCapture" -as [type]
+    $linkType = "$Namespace.LinuxPacketLink" -as [type]
+    $linkType::new($Adapter.Name, $modeType::Discovery)
+}
+
+function New-DiscoveryMacCapture {
+    param ($Adapter, [string]$Namespace, [int[]]$Ports)
+
+    if (!$Ports.Count) { return }
+    if ($IsWindows) {
+        $linkType = "$Namespace.PcapLink" -as [type]
+        if ($linkType::IsAvailable) {
+            $filter = ($Ports | ForEach-Object { "udp port $_" }) -join ' or '
+            return $linkType::new(('\Device\NPF_' + $Adapter.Id), $Adapter.Name, $null, $filter)
+        }
+    } elseif ($IsLinux -and (Test-DhcpPacketPrivileges)) {
+        $linkType = "$Namespace.LinuxPacketLink" -as [type]
+        $modeType = "$Namespace.EthernetCapture" -as [type]
+        $linkType::new($Adapter.Name, $modeType::DiscoveryUdp, $Ports)
+    }
+}
+
+function Get-DiscoveryMacVendor {
+    param ([string]$Mac, [hashtable]$Memo)
+
+    if ($Mac -notmatch '^(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}$' -or
+        ([Convert]::ToInt32($Mac.Substring(0,2),16) -band 3) -or $Mac -eq '00:00:00:00:00:00') { return }
+    if (!$Memo.ContainsKey($Mac) -and $Memo.Count -lt 2048) {
+        try {
+            $resolved = Resolve-MacVendor -MacAddress $Mac -ErrorAction Stop
+            $Memo[$Mac] = if ($resolved.Source -eq 'FileMap') { $resolved.Vendor }
+        } catch {
+            $Memo[$Mac] = $null
+        }
+    }
+    $Memo[$Mac]
+}
+
+function ConvertTo-DiscoveryObservation {
+    param ($Message, [string]$InterfaceName, $Datagram, [string]$CachedMac, [string]$FrameMac, [hashtable]$VendorMemo, $LocalAdapter)
+
+    $source = if ($Datagram) { $Datagram.Source.Address.ToString() }
+        elseif ($Message.SourceAddress) { $Message.SourceAddress.ToString() } else { $Message.SourceMac }
+    $isLocal = if ($LocalAdapter -and $Datagram) {
+        $LocalAdapter.Addresses.Contains(($source -replace '%\d+$','')) -and (!$FrameMac -or $FrameMac -eq $LocalAdapter.Mac)
+    } elseif ($LocalAdapter.Mac -and $Message.SourceMac) {
+        $Message.SourceMac -eq $LocalAdapter.Mac
+    } else { $false }
+    $sourceMac = if ($Message.SourceMac) { $Message.SourceMac } elseif ($FrameMac) { $FrameMac }
+        elseif ($isLocal -and $LocalAdapter.Mac) { $LocalAdapter.Mac } elseif ($CachedMac) { $CachedMac }
+    $origin = if ($Message.SourceMac) { if ($Datagram) { 'Advertisement' } else { 'Frame' } }
+        elseif ($FrameMac) { 'Frame' } elseif ($isLocal -and $LocalAdapter.Mac) { 'LocalAdapter' }
+        elseif ($CachedMac) { 'NeighborCache' }
+    [pscustomobject]@{
+        PSTypeName = 'NetworkTools.DiscoveryObservation'
+        Time = [datetime]::UtcNow
+        InterfaceName = $InterfaceName
+        Protocol = $Message.Protocol
+        Source = $source
+        SourcePort = if ($Datagram -and $Message.Protocol -ne 'OSPF') { $Datagram.Source.Port }
+        Destination = if ($Datagram) { $Datagram.Destination.ToString() }
+            elseif ($Message.DestinationAddress) { $Message.DestinationAddress.ToString() } else { $Message.Details['DestinationMac'] }
+        SourceMac = $sourceMac
+        SourceMacOrigin = $origin
+        FrameSourceMac = if ($FrameMac -and $FrameMac -ne $sourceMac) { $FrameMac }
+        IsLocal = $isLocal
+        MacVendor = if ($null -ne $VendorMemo -and $sourceMac) { Get-DiscoveryMacVendor $sourceMac $VendorMemo }
+        Name = $Message.Name
+        PortId = $Message.PortId
+        TtlSeconds = $Message.TtlSeconds
+        Summary = $Message.Summary
+        Details = $Message.Details
+    }
+}
+
+function Read-DiscoveryDatagram {
+    param ([string]$Protocol, $Datagram, [type]$Wire, [type]$Dns)
+
+    switch ($Protocol) {
+        OSPF { return $Wire::ReadOspfHello($Datagram.Bytes, $Datagram.Source.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6) }
+        SSDP { return $Wire::ReadSsdp($Datagram.Bytes) }
+        WSD { return $Wire::ReadWsd($Datagram.Bytes) }
+        MNDP { return $Wire::ReadVendorUdp('MNDP', $Datagram.Bytes) }
+        UBNT { return $Wire::ReadVendorUdp('UBNT', $Datagram.Bytes) }
+    }
+    try {
+        $records = if ($Protocol -eq 'NBNS') { $Dns::DecodeDiscoveryNbns($Datagram.Bytes) }
+            else { $Dns::DecodeDiscoveryDns($Datagram.Bytes) }
+    } catch [System.IO.InvalidDataException] { return }
+    if (!$records) { return }
+    $message = if ($Datagram.Bytes[2] -band 0x80) { 'Response' } else { 'Query' }
+    [pscustomobject]@{
+        Protocol = $Protocol
+        Name = $null
+        SourceMac = $null
+        PortId = $null
+        TtlSeconds = $null
+        Summary = $message + ': ' + @($records)[0]
+        Details = @{ Records = @($records) }
+    }
+}
+
+function Get-DiscoverySsdpLocation {
+    param ([string]$Location, [ipaddress]$Source, $LocalAddresses)
+
+    $uri = $null
+    if ($Source.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or [ipaddress]::IsLoopback($Source) -or
+        ![uri]::TryCreate($Location, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'http' -or
+        $uri.UserInfo -or $uri.Host -cne $Source.ToString()) { return }
+    foreach ($local in $LocalAddresses) {
+        if (Test-DiscoveryOnLinkIpv4 $Source $local) { return $uri }
+    }
+}
+
+function Test-DiscoveryOnLinkIpv4 {
+    param ([ipaddress]$Source, $Local)
+
+    $bytes = $Source.GetAddressBytes()
+    if ($bytes.Length -ne 4 -or !$bytes[0] -or $bytes[0] -ge 224) { return $false }
+    $remote = [BitConverter]::ToUInt32($bytes)
+    $mask = [BitConverter]::ToUInt32($Local.IPv4Mask.GetAddressBytes())
+    $network = [BitConverter]::ToUInt32($Local.Address.GetAddressBytes()) -band $mask
+    ($remote -band $mask) -eq $network -and
+        ($Local.PrefixLength -ge 31 -or ($remote -ne $network -and $Source -ne (Get-DiscoveryBroadcast $Local)))
+}
+
+function ConvertFrom-DiscoverySsdpDescription {
+    param ([string]$Text)
+
+    $settings = [Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $settings.MaxCharactersInDocument = 65536
+    $textReader = [IO.StringReader]::new($Text)
+    $reader = [Xml.XmlReader]::Create($textReader, $settings)
+    try {
+        $document = [Xml.XmlDocument]::new()
+        $document.XmlResolver = $null
+        $document.Load($reader)
+        $namespaces = [Xml.XmlNamespaceManager]::new($document.NameTable)
+        $namespaces.AddNamespace('upnp', 'urn:schemas-upnp-org:device-1-0')
+        $device = $document.SelectSingleNode('/upnp:root/upnp:device', $namespaces)
+        if (!$device) { return }
+        $fields = @{}
+        foreach ($name in 'DeviceType','Manufacturer','ModelName') {
+            $element = $device.SelectSingleNode("upnp:$($name.Substring(0,1).ToLowerInvariant())$($name.Substring(1))", $namespaces)
+            $value = if ($element) { $element.InnerText.Trim() }
+            if ($value -and $value.Length -le 160 -and $value -notmatch '\p{Cc}') { $fields[$name] = $value }
+        }
+        if ($fields.DeviceType) { $fields }
+    } finally { $reader.Dispose(); $textReader.Dispose() }
+}
+
+function Get-DiscoveryBroadcast {
+    param ($Local)
+
+    if ($Local.PrefixLength -ge 31) { return [ipaddress]::Broadcast }
+    $octets = $Local.Address.GetAddressBytes()
+    $mask = $Local.IPv4Mask.GetAddressBytes()
+    for ($i = 0; $i -lt 4; $i++) { $octets[$i] = $octets[$i] -bor (255 -bxor $mask[$i]) }
+    [ipaddress]::new($octets)
+}
+
+function New-DiscoveryProbeTransport {
+    param ([string]$Protocol, $Definition, $Family, $Properties, [type]$SocketType)
+
+    $v6 = $Family.Family -eq [Net.Sockets.AddressFamily]::InterNetworkV6
+    $local = $Properties.UnicastAddresses | Where-Object {
+        $_.Address.AddressFamily -eq $Family.Family -and (!$v6 -or $_.Address.IsIPv6LinkLocal)
+    } | Select-Object -First 1
+    if (!$local) { return }
+    $source = $local.Address
+    $destinations = @(
+        $group = $Definition[$Family.Key]
+        if ($group -is [string]) {
+            $target = [ipaddress]$group
+            if ($v6) { $target.ScopeId = $Family.Index }
+            [Net.IPEndPoint]::new($target, $Definition.Port)
+        }
+        if (!$v6 -and $local.PrefixLength -lt 31 -and $Protocol -in 'MNDP','UBNT') {
+            [Net.IPEndPoint]::new((Get-DiscoveryBroadcast $local), $Definition.Port)
+        }
+    )
+    if (!$destinations.Count) { return }
+    if ($v6 -and !$source.ScopeId) { $source = [ipaddress]::new($source.GetAddressBytes(), $Family.Index) }
+    $sourcePort = if ($Protocol -eq 'MNDP') { $Definition.Port } else { 0 }
+    $socket = $SocketType::new($Family.Family, $sourcePort, $null, $Family.Index, $source)
+    @{ Socket = $socket; Protocol = $Protocol; Targets = $destinations; Source = $source }
+}
+
+function New-DiscoveryProbePayload {
+    param ([string]$Protocol, [Net.IPEndPoint]$Destination, [type]$Dns, [string]$BrowseName = '_services._dns-sd._udp.local.')
+
+    switch ($Protocol) {
+        MNDP { return ,([byte[]]::new(4)) }
+        UBNT {
+            ,([byte[]](1,0,0,0))
+            ,([byte[]](2,8,0,0))
+        }
+        MDNS { return ,($Dns::BuildDiscoveryDnsQuery($BrowseName)) }
+        SSDP {
+            $hostHeader = if ($Destination.AddressFamily -eq 'InterNetworkV6') {
+                $bytes = $Destination.Address.GetAddressBytes()
+                "[$([ipaddress]::new($bytes))]:$($Destination.Port)"
+            } else { $Destination.ToString() }
+            foreach ($type in 'ssdp:all','roku:ecp') {
+                $search = @('M-SEARCH * HTTP/1.1', "HOST: $hostHeader", 'MAN: "ssdp:discover"', 'MX: 2', "ST: $type", '', '')
+                ,([Text.Encoding]::ASCII.GetBytes($search -join "`r`n"))
+            }
+        }
+        WSD {
+            foreach ($revision in @(
+                @{ Addressing = 'http://schemas.xmlsoap.org/ws/2004/08/addressing'
+                   Discovery = 'http://schemas.xmlsoap.org/ws/2005/04/discovery'
+                   Destination = 'urn:schemas-xmlsoap-org:ws:2005:04:discovery' }
+                @{ Addressing = 'http://schemas.xmlsoap.org/ws/2004/08/addressing'
+                   Discovery = 'http://schemas.xmlsoap.org/ws/2005/04/discovery'
+                   Destination = 'urn:schemas-xmlsoap-org:ws:2005:04:discovery'
+                   Type = '<d:Types xmlns:pub="http://schemas.microsoft.com/windows/pub/2005/07">pub:Computer</d:Types>' }
+                @{ Addressing = 'http://www.w3.org/2005/08/addressing'
+                   Discovery = 'http://docs.oasis-open.org/ws-dd/ns/discovery/2009/01'
+                   Destination = 'urn:docs-oasis-open-org:ws-dd:ns:discovery:2009:01' }
+            )) {
+                $id = [guid]::NewGuid()
+                $xml = @"
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="$($revision.Addressing)" xmlns:d="$($revision.Discovery)">
+  <s:Header><a:Action>$($revision.Discovery)/Probe</a:Action><a:MessageID>urn:uuid:$id</a:MessageID><a:To>$($revision.Destination)</a:To></s:Header>
+  <s:Body><d:Probe>$($revision.Type)</d:Probe></s:Body>
+</s:Envelope>
+"@
+                ,([Text.Encoding]::UTF8.GetBytes($xml))
+            }
+        }
+    }
+}
+
+function Send-DiscoveryProbeRound {
+    param ($Transports, [type]$Dns, [string]$BrowseName = '_services._dns-sd._udp.local.')
+
+    foreach ($probeTransport in $Transports) {
+        foreach ($target in $probeTransport.Targets) {
+            foreach ($packet in @(New-DiscoveryProbePayload $probeTransport.Protocol $target $Dns $BrowseName)) {
+                try { $probeTransport.Socket.SendProbe($packet, $target) }
+                catch {
+                    if (!$probeTransport.SendWarning) {
+                        Write-Warning "$($probeTransport.Protocol) probe to $target failed. $($_.Exception.GetBaseException().Message)"
+                        $probeTransport.SendWarning = $true
+                    }
+                }
+            }
+        }
+    }
+}
+
+function Invoke-DiscoveryListener {
+    <#
+    .SYNOPSIS
+    Watches device and service discovery on a local adapter.
+    .DESCRIPTION
+    Streams CDP, LLDP, mDNS/DNS-SD, SSDP, WS-Discovery, MNDP, Ubiquiti discovery,
+    LLMNR, NetBIOS Name Service, and OSPF Hello observations until stopped. UDP uses built-in sockets.
+    Sends local discovery probes for MNDP, Ubiquiti, mDNS/DNS-SD, SSDP, and WS-Discovery by default.
+    Passive OSPF uses native raw IP sockets on the selected adapter.
+    Ethernet capture uses CAP_NET_RAW on Linux. On Windows, use -UseNpcap to add Ethernet capture.
+    .PARAMETER InterfaceName
+    Local adapter name or ID. Automatically selects a single active adapter or one with an IPv4 gateway.
+    .PARAMETER Protocol
+    One or more of CDP, LLDP, MDNS, SSDP, WSD, MNDP, UBNT, LLMNR, NBNS, and OSPF. Defaults to all.
+    .PARAMETER DurationSeconds
+    Optional run time limit in seconds. Zero runs until Ctrl+C or Stop in the web UI.
+    .PARAMETER Probe
+    Send discovery probes at startup and during the run. Use -Probe:$false for passive listening.
+    .PARAMETER ProbeIntervalSeconds
+    Time between probe rounds. Defaults to 60 seconds.
+    .PARAMETER UseNpcap
+    On Windows, enable optional CDP and LLDP capture, source MAC capture, and Ethernet OSPF capture when native raw IP is unavailable.
+    .EXAMPLE
+    Invoke-DiscoveryListener -InterfaceName Ethernet -Protocol CDP,LLDP,MDNS
+    #>
+    [CmdletBinding()]
+    param (
+        [string]$InterfaceName,
+        [ValidateNotNullOrEmpty()][ValidateSet('CDP','LLDP','MDNS','SSDP','WSD','MNDP','UBNT','LLMNR','NBNS','OSPF')]
+        [string[]]$Protocol = @('CDP','LLDP','MDNS','SSDP','WSD','MNDP','UBNT','LLMNR','NBNS','OSPF'),
+        [ValidateRange(0,86400)][int]$DurationSeconds = 0,
+        [bool]$Probe = $true,
+        [ValidateRange(10,3600)][int]$ProbeIntervalSeconds = 60,
+        [switch]$UseNpcap,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken
+    )
+
+    $adapter = Get-DhcpAdapter $InterfaceName
+    $namespace = Initialize-DhcpClient
+    $wire = "$namespace.DiscoveryWire" -as [type]
+    $udpType = "$namespace.DiscoveryDatagramSocket" -as [type]
+    $automatic = !$PSBoundParameters.ContainsKey('Protocol')
+    $raw = Test-DhcpPacketPrivileges
+    $pktmonType = "$namespace.PktmonDiscoveryLink" -as [type]
+    $pktmon = $IsWindows -and $raw -and $pktmonType::IsAvailable
+    $npcap = if ($UseNpcap) { Get-DiscoveryNpcapAccess $namespace $raw }
+    if ($UseNpcap -and !$npcap.available) { Write-Warning $npcap.reason }
+    if ($IsWindows -and !$pktmon -and !$npcap.available) {
+        if (!$automatic -and ('CDP' -in $Protocol -or 'LLDP' -in $Protocol) -and !$UseNpcap) {
+            Write-Warning 'CDP and LLDP capture on Windows needs administrator access with Packet Monitor or -UseNpcap.'
+        }
+        $Protocol = @($Protocol | Where-Object { $_ -notin 'CDP','LLDP' })
+    }
+    if ($IsLinux -and $automatic -and !$raw) { $Protocol = @($Protocol | Where-Object { $_ -notin 'CDP','LLDP' }) }
+    if ($automatic -and !$raw -and !$npcap.available) { $Protocol = @($Protocol -ne 'OSPF') }
+    $dns = if ('MDNS' -in $Protocol -or 'LLMNR' -in $Protocol -or 'NBNS' -in $Protocol) { Initialize-DnsClient }
+    $properties = $adapter.GetIPProperties()
+    $localAdapter = @{
+        Mac = ($adapter.GetPhysicalAddress().GetAddressBytes() | ForEach-Object { $_.ToString('x2') }) -join ':'
+        Addresses = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    }
+    foreach ($localAddress in $properties.UnicastAddresses) {
+        [void]$localAdapter.Addresses.Add(($localAddress.Address.ToString() -replace '%\d+$',''))
+    }
+    $families = @(
+        if ($adapter.Supports([Net.NetworkInformation.NetworkInterfaceComponent]::IPv4)) {
+            @{ Key = 'IPv4'; Family = [Net.Sockets.AddressFamily]::InterNetwork; Index = $properties.GetIPv4Properties().Index }
+        }
+        if ($adapter.Supports([Net.NetworkInformation.NetworkInterfaceComponent]::IPv6)) {
+            @{ Key = 'IPv6'; Family = [Net.Sockets.AddressFamily]::InterNetworkV6; Index = $properties.GetIPv6Properties().Index }
+        }
+    )
+    $udp = [Collections.Generic.List[object]]::new()
+    $probes = [Collections.Generic.List[object]]::new()
+    $ethernet = $null
+    $macCapture = $null
+    $ouiMemo = @{}
+    $frameSources = @{}
+    $ssdpHttp = $null
+    $ssdpPending = @{}
+    $ssdpDescriptions = @{}
+    $failures = [Collections.Generic.List[string]]::new()
+    $ospfRawErrors = @{}
+    try {
+        if ('OSPF' -in $Protocol) {
+            foreach ($family in $families.Where({ $_.Index })) {
+                if (!($properties.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq $family.Family } | Select-Object -First 1)) { continue }
+                try {
+                    $udp.Add(@{ Protocol = 'OSPF'; Socket = $udpType::ListenOspf($family.Family, $family.Index) })
+                } catch {
+                    $ospfRawErrors[$family.Key] = $_.Exception.GetBaseException().Message
+                }
+            }
+            if (!$udp.Count -and !$ospfRawErrors.Count) {
+                $failures.Add("OSPF requires an IP address on '$($adapter.Name)'.")
+            }
+        }
+        $ospfFallback = if ($pktmon -or $npcap.available) { @($ospfRawErrors.Keys) }
+        if ('CDP' -in $Protocol -or 'LLDP' -in $Protocol -or $ospfFallback) {
+            if ($pktmon) {
+                try { $ethernet = $pktmonType::new($adapter.Id, $adapter.Description, $adapter.GetPhysicalAddress().GetAddressBytes(), [bool]$ospfFallback) }
+                catch { $failures.Add($_.Exception.GetBaseException().Message) }
+            }
+            if (!$ethernet -and (!$IsWindows -or $npcap.available)) {
+                try { $ethernet = New-DiscoveryEthernetLink $adapter $namespace -OspfFamilies $ospfFallback }
+                catch { $failures.Add("Ethernet capture is unavailable. $($_.Exception.GetBaseException().Message)") }
+            }
+        }
+        foreach ($familyKey in $ospfRawErrors.Keys) {
+            if (!$ethernet -or $familyKey -notin $ospfFallback) {
+                $failures.Add("OSPF $familyKey raw capture is unavailable on '$($adapter.Name)'. $($ospfRawErrors[$familyKey])")
+            }
+        }
+        foreach ($name in ($Protocol | Select-Object -Unique)) {
+            $definition = $script:DiscoveryUdpProtocols[$name]
+            if (!$definition) { continue }
+            $opened = $false
+            foreach ($family in $families) {
+                $group = $definition[$family.Key]
+                if (!$group -or !$family.Index) { continue }
+                $address = if ($group -is [string]) { [ipaddress]$group }
+                try {
+                    $socket = $udpType::new($family.Family, $definition.Port, $address, $family.Index)
+                    $udp.Add(@{ Protocol = $name.ToUpperInvariant(); Socket = $socket })
+                    $opened = $true
+                } catch {
+                    $failures.Add("$name $($family.Key) UDP $($definition.Port) is unavailable. $($_.Exception.GetBaseException().Message)")
+                }
+                if ($Probe -and $name -in 'MDNS','SSDP','WSD','MNDP','UBNT') {
+                    try {
+                        $transport = New-DiscoveryProbeTransport $name.ToUpperInvariant() $definition $family $properties $udpType
+                        if ($transport) { $probes.Add($transport); $udp.Add($transport) }
+                    } catch {
+                        $failures.Add("$name $($family.Key) probes are unavailable. $($_.Exception.GetBaseException().Message)")
+                    }
+                }
+            }
+            if (!$opened -and !$families.Where({ $_.Index -and $definition[$_.Key] }).Count) {
+                $failures.Add("$name requires an IP interface on '$($adapter.Name)'.")
+            }
+        }
+        foreach ($failure in $failures) { Write-Warning $failure }
+        if (!$ethernet -and !$udp.Count) { return }
+        if ($probes.Where({ $_.Protocol -eq 'SSDP' }).Count) {
+            $ssdpLocal = @($properties.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork })
+            $ssdpHandler = [Net.Http.HttpClientHandler]::new()
+            $ssdpHandler.AllowAutoRedirect = $false
+            $ssdpHandler.UseProxy = $false
+            $ssdpHandler.UseCookies = $false
+            $ssdpHttp = [Net.Http.HttpClient]::new($ssdpHandler)
+            $ssdpHttp.Timeout = [timespan]::FromSeconds(2)
+            $ssdpHttp.MaxResponseContentBufferSize = 65536
+        }
+        if ($udp.Count -and (!$IsWindows -or $npcap.available)) {
+            try {
+                $ports = @($udp | Where-Object Protocol -ne OSPF | ForEach-Object { $_.Socket.LocalPort } | Sort-Object -Unique)
+                $macCapture = New-DiscoveryMacCapture $adapter $namespace $ports
+            } catch { Write-Verbose "Frame source addresses are unavailable. $($_.Exception.GetBaseException().Message)" }
+        }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $mdnsProbes = @($probes.Where({ $_.Protocol -eq 'MDNS' }))
+        $localProbes = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($transport in $probes) { [void]$localProbes.Add("$($transport.Source)/$($transport.Socket.LocalPort)") }
+        $types = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($service in '_airplay._tcp','_raop._tcp','_googlecast._tcp','_ipp._tcp','_ipps._tcp','_trel._udp','_roku-ecp._tcp','_home-assistant._tcp','_smb._tcp','_workstation._tcp','_matter._tcp','_matterc._udp','_matterd._udp','_meshcop._udp') {
+            [void]$types.Add("$service.local.")
+        }
+        $browse = [Collections.Generic.Queue[string]]::new()
+        $nextProbe = $nextBrowse = $nextArpRead = 0.0
+        $nextFramePrune = 0.0
+        $arp = @{}
+        while (($ethernet -or $udp.Count) -and !$StopToken.IsCancellationRequested -and (!$DurationSeconds -or $clock.Elapsed.TotalSeconds -lt $DurationSeconds)) {
+            $elapsed = $clock.Elapsed.TotalSeconds
+            foreach ($location in @($ssdpPending.Keys)) {
+                $lookup = $ssdpPending[$location]
+                if (!$lookup.Task.IsCompleted) { continue }
+                $ssdpPending.Remove($location)
+                try {
+                    $description = ConvertFrom-DiscoverySsdpDescription ($lookup.Task.GetAwaiter().GetResult())
+                    if (!$description) { continue }
+                    $ssdpDescriptions[$location] = $description
+                    $lookup.Result.Summary = 'Device description'
+                    foreach ($field in $description.Keys) { $lookup.Result.Details[$field] = $description[$field] }
+                    $lookup.Result
+                } catch { Write-Verbose "SSDP description skipped. $($_.Exception.GetBaseException().Message)" }
+            }
+            if ($probes.Count -and $elapsed -ge $nextProbe) {
+                Send-DiscoveryProbeRound $probes $dns
+                $nextProbe = $elapsed + $ProbeIntervalSeconds
+                $browse.Clear()
+                if ($mdnsProbes.Count) { foreach ($service in $types) { $browse.Enqueue($service) } }
+                $nextBrowse = $elapsed + 0.2
+            }
+            if ($browse.Count -and $elapsed -ge $nextBrowse) {
+                Send-DiscoveryProbeRound $mdnsProbes $dns ($browse.Dequeue())
+                $nextBrowse = $elapsed + 0.15
+            }
+            $received = $false
+            if ($macCapture) {
+                try {
+                    if ($elapsed -ge $nextFramePrune) {
+                        foreach ($key in @($frameSources.Keys)) {
+                            if ($elapsed - $frameSources[$key].At -gt 2) { $frameSources.Remove($key) }
+                        }
+                        $nextFramePrune = $elapsed + 1
+                    }
+                    for ($i = 0; $i -lt 32; $i++) {
+                        $frame = $macCapture.Receive()
+                        if ($null -eq $frame) { break }
+                        $frameSource = $wire::ReadUdpFrameSource($frame)
+                        if (!$frameSource -or ($frameSources.Count -ge 2048 -and !$frameSources.ContainsKey($frameSource.Key))) { continue }
+                        $prior = $frameSources[$frameSource.Key]
+                        $frameSources[$frameSource.Key] = @{
+                            At = $elapsed
+                            Mac = if (!$prior -or $elapsed - $prior.At -gt 2 -or $prior.Mac -eq $frameSource.Mac) { $frameSource.Mac }
+                        }
+                    }
+                } catch {
+                    Write-Verbose "Frame source capture stopped. $($_.Exception.GetBaseException().Message)"
+                    $macCapture.Dispose()
+                    $macCapture = $null
+                    $frameSources.Clear()
+                }
+            }
+            if ($ethernet) {
+                $frame = $null
+                try { $frame = $ethernet.Receive() }
+                catch {
+                    Write-Warning "Ethernet capture stopped. $($_.Exception.GetBaseException().Message)"
+                    $ethernet.Dispose()
+                    $ethernet = $null
+                }
+                if ($null -ne $frame) {
+                    $received = $true
+                    $message = $wire::ReadEthernet($frame)
+                    if ($message.Protocol -eq 'OSPF') {
+                        $familyKey = if ($message.SourceAddress.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) { 'IPv4' } else { 'IPv6' }
+                        if ($familyKey -notin $ospfFallback) { $message = $null }
+                    }
+                    if ($message -and $message.Protocol -in $Protocol) {
+                        ConvertTo-DiscoveryObservation $message $adapter.Name -VendorMemo $ouiMemo -LocalAdapter $localAdapter
+                    }
+                }
+            }
+            foreach ($inputSocket in $udp) {
+                $datagram = $inputSocket.Socket.Receive()
+                if (!$datagram) { continue }
+                $received = $true
+                $message = Read-DiscoveryDatagram $inputSocket.Protocol $datagram $wire $dns
+                if (!$message) { continue }
+                $sourceAddress = $datagram.Source.Address
+                if ($message.Summary -match '^(Query\b|M-SEARCH\b|Probe$)' -and
+                    $localProbes.Contains("$sourceAddress/$($datagram.Source.Port)")) { continue }
+                if ($mdnsProbes.Count -and $message.Protocol -eq 'MDNS') {
+                    foreach ($record in $message.Details.Records) {
+                        if ($types.Count -ge 24) { break }
+                        if ($record -match '^_services\._dns-sd\._udp\.local\. PTR (_[a-z0-9-]{1,15}\._(?:tcp|udp)\.local\.) \(TTL [0-9]+s\)$' -and
+                            $types.Add($Matches[1])) { $browse.Enqueue($Matches[1]) }
+                    }
+                }
+                $frameMac = if ($frameSources.Count -and $message.Protocol -ne 'OSPF') {
+                    $matched = $frameSources[$wire::DatagramKey($datagram)]
+                    if ($matched -and $elapsed - $matched.At -le 2) { $matched.Mac }
+                }
+                $cachedMac = if (!$message.SourceMac -and !$frameMac) {
+                    if ($elapsed -ge $nextArpRead) {
+                        $arp = Get-ArpTable -InterfaceName $adapter.Name -IncludeIPv6
+                        $nextArpRead = $elapsed + 30
+                    }
+                    $arp[($sourceAddress.ToString() -replace '%\d+$','')]
+                }
+                $observation = ConvertTo-DiscoveryObservation $message $adapter.Name $datagram $cachedMac $frameMac $ouiMemo $localAdapter
+                if ($ssdpHttp -and $message.Protocol -eq 'SSDP' -and $message.Summary -match '^(Response|NOTIFY ssdp:alive)$' -and
+                    $message.Details.ContainsKey('LOCATION')) {
+                    $uri = Get-DiscoverySsdpLocation $message.Details['LOCATION'] $sourceAddress $ssdpLocal
+                    if ($uri) {
+                        $location = $uri.AbsoluteUri
+                        if ($ssdpDescriptions[$location]) {
+                            foreach ($field in $ssdpDescriptions[$location].Keys) { $observation.Details[$field] = $ssdpDescriptions[$location][$field] }
+                        } elseif (!$ssdpDescriptions.ContainsKey($location) -and $ssdpDescriptions.Count -lt 128 -and $ssdpPending.Count -lt 4) {
+                            $ssdpDescriptions[$location] = $null
+                            $copy = $observation.PSObject.Copy()
+                            $copy.Details = @{}
+                            foreach ($field in $observation.Details.Keys) { $copy.Details[$field] = $observation.Details[$field] }
+                            $ssdpPending[$location] = @{ Task = $ssdpHttp.GetStringAsync($uri); Result = $copy }
+                        }
+                    }
+                }
+                $observation
+            }
+            if (!$received) { Start-Sleep -Milliseconds 25 }
+        }
+    } finally {
+        if ($ssdpHttp) { $ssdpHttp.Dispose() }
+        if ($ethernet) { $ethernet.Dispose() }
+        if ($macCapture) { $macCapture.Dispose() }
+        foreach ($inputSocket in $udp) { $inputSocket.Socket.Dispose() }
+    }
+}
+
+function Add-DiscoveryEvidence {
+    param ([Collections.Specialized.OrderedDictionary]$Evidence, $Observation)
+
+    $kind = if ($Observation.Summary -match '^(Query\b|M-SEARCH\b|Probe$|Resolve$)') { 'query' }
+        elseif ($Observation.Protocol -eq 'SSDP' -and $Observation.Summary -eq 'Device description') { 'description' }
+        elseif ($Observation.Protocol -eq 'MDNS' -and $Observation.Details.Records -match '^\S+ (A|AAAA) ') { 'addresses' }
+        else { 'announcement' }
+    $hints = if ($Observation.Protocol -eq 'MDNS') {
+        foreach ($line in $Observation.Details.Records) {
+            if ($line -match '^(\S+) (?:A|AAAA) (\S+) \(TTL [0-9]+s\)$') { "$($Matches[1])=$($Matches[2])" }
+            elseif ($line -match '^(\S+) (TXT|SRV) ') { "$($Matches[2]):$($Matches[1])" }
+            elseif ($line -match '(_[a-z0-9-]+\._(?:tcp|udp)\.local\.)') { $Matches[1].ToLowerInvariant() }
+        }
+    }
+    $signature = @($hints | Sort-Object -Unique | Select-Object -First 24) -join ','
+    $key = @($Observation.InterfaceName, $Observation.Protocol, $Observation.Source, $Observation.SourceMac, $kind, $signature) -join [char]0
+    if ($Evidence.Contains($key) -or $Evidence.Count -lt 2048) { $Evidence[$key] = $Observation }
+}
+
+function Get-DiscoverySightingsPage {
+    param ([Collections.Generic.Queue[object]]$Archive, [string[]]$Sources, [long]$Before)
+
+    $wanted = [Collections.Generic.HashSet[string]]::new($Sources, [StringComparer]::Ordinal)
+    $packets = $Archive.ToArray()
+    $page = [Collections.Generic.List[object]]::new()
+    $next = $null
+    for ($i = $packets.Length - 1; $i -ge 0; $i--) {
+        $packet = $packets[$i]
+        if ($packet.PacketNumber -ge $Before -or !$wanted.Contains($packet.HistorySource)) { continue }
+        if ($page.Count -eq 100) { $next = $page[-1].PacketNumber; break }
+        $page.Add($packet)
+    }
+    @{ rows = $page; next = $next }
+}
+
+#endregion Discovery
 
 #region Local host information
 
@@ -23089,7 +24765,7 @@ function Start-NetworkToolsWebUI {
     #>
     [CmdletBinding()]
     param ([ValidateRange(1, 65535)][int]$Port = 8080, [string]$OutputPath = '.', [switch]$NoBrowser,
-        [Parameter(DontShow)][ValidateSet('dhcp')][string]$InitialTool)
+        [Parameter(DontShow)][ValidateSet('dhcp','discovery')][string]$InitialTool)
 
     $ErrorActionPreference = 'Stop'
     $explicitPort = $PSBoundParameters.ContainsKey('Port')
@@ -23108,11 +24784,14 @@ function Start-NetworkToolsWebUI {
     $catalog.tftpBind = @{ available = $tftpBind.available; firstUnprivilegedPort = $tftpBind.firstUnprivilegedPort
         canElevate = [bool]$tftpBind.launcher }
     $npcapAvailable = $false
+    $pktmonAvailable = $false
     if ($IsWindows) {
         $dhcpServerTool.hint += ' Allow inbound UDP 67 for PowerShell on the selected adapter.'
         $namespace = Initialize-DhcpClient
         $pcapType = "$namespace.PcapLink" -as [type]
         $npcapAvailable = $pcapType::IsAvailable
+        $pktmonType = "$namespace.PktmonDiscoveryLink" -as [type]
+        $pktmonAvailable = $pktmonType::IsAvailable
     }
     $catalog.fields.UseNpcap.disabled = !$npcapAvailable
     if (!$npcapAvailable) {
@@ -23126,6 +24805,8 @@ function Start-NetworkToolsWebUI {
     $catalog.dhcpServerAccess = @{ available = $dhcpServerAvailable; reason = $dhcpServerUnavailableReason }
     $dhcpTabLimit = 16
     $catalog.dhcpTabLimit = $dhcpTabLimit
+    $catalog.discoveryAccess = @{ windows = $IsWindows; raw = $dhcpAvailable; pktmon = $pktmonAvailable
+        canElevate = $canElevateDhcp; npcap = Get-DiscoveryNpcapAccess $namespace $dhcpAvailable }
     $listener = $null
     $elevation = $null
     $hostJob = $null
@@ -23139,9 +24820,35 @@ function Start-NetworkToolsWebUI {
     $version = 0L
     $folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
     $downloads = [Collections.Generic.List[object]]::new()
+    $packetDownloads = [Collections.Generic.List[object]]::new()
+    $discoveryPacketLimit = 100000
     $capacity = $catalog.tools.Count - $tabLists.Count + (9 * $tabLists.Count) + $dhcpTabLimit + 1
     $tftpTransfers = @{}
     $tftpShutdown = [Threading.CancellationTokenSource]::new()
+    $packetWriter = {
+        param ($response, $packets)
+        $ErrorActionPreference = 'Stop'
+        $columns = 'Time','InterfaceName','Protocol','Source','SourceMac','SourceMacOrigin','FrameSourceMac','IsLocal','MacVendor',
+            'Destination','Name','PortId','TtlSeconds','Summary','Details'
+        $writer = [IO.StreamWriter]::new($response.OutputStream, [Text.UTF8Encoding]::new($true), 65536, $true)
+        try {
+            $writer.WriteLine($columns -join ',')
+            $writer.Flush()
+            foreach ($packet in $packets) {
+                $cells = foreach ($column in $columns) {
+                    $value = $packet.$column
+                    [string]$cell = if ($column -eq 'Details') { ConvertTo-Json -InputObject $value -Depth 8 -Compress }
+                        elseif ($value -is [datetime]) { $value.ToString('o') }
+                        else { [string]$value }
+                    if ($cell -match '^\s*[=+@-]|^[\t\r\n]') { $cell = "'" + $cell }
+                    '"' + $cell.Replace('"','""') + '"'
+                }
+                $writer.WriteLine($cells -join ',')
+            }
+        } finally {
+            try { $writer.Dispose() } finally { $response.Close() }
+        }
+    }
     $worker = {
         param ($module, $command, $arguments, $tftpLauncher)
         $ErrorActionPreference = 'Stop'
@@ -23260,6 +24967,12 @@ function Start-NetworkToolsWebUI {
                     $version++
                 }
             }
+            foreach ($download in $packetDownloads.ToArray()) {
+                if ($download.Job.State -in 'Completed','Failed','Stopped') {
+                    Remove-Job $download.Job -Force
+                    [void]$packetDownloads.Remove($download)
+                }
+            }
             foreach ($run in @($runs.Values)) {
                 $before = $version
                 if ($run.DnsListener -and $run.DnsListener.Error) {
@@ -23289,6 +25002,7 @@ function Start-NetworkToolsWebUI {
                     if ($msg) { $run.View.message = [string]$msg; $version++ }
                 }
                 foreach ($record in $records) {
+                    if ($null -ne $run.DiscoveryEvidence -and $record.Time -lt $run.DiscoveryResetAfter) { continue }
                     if ($run.View.tool -eq 'monitor') {
                         $run.View.monitor = $record
                     } elseif ($run.View.tool -eq 'dns') {
@@ -23306,11 +25020,24 @@ function Start-NetworkToolsWebUI {
                             $run.Stamp++
                             $run.View.plot = "/recordings/$($run.View.id)/plot.svg?v=$($run.Stamp)"
                         }
+                    } elseif ($null -ne $run.DiscoveryEvidence) {
+                        if ($run.DiscoveryPackets.Count -ge $discoveryPacketLimit) { [void]$run.DiscoveryPackets.Dequeue() }
+                        $record | Add-Member -NotePropertyMembers @{
+                            PacketNumber = ++$run.View.packetNumber
+                            HistorySource = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(
+                                (@($record.InterfaceName, $record.Source, $record.SourceMac) -join [char]0)))
+                        }
+                        $run.DiscoveryPackets.Enqueue($record)
+                        $run.View.packetCount = $run.DiscoveryPackets.Count
+                        Add-DiscoveryEvidence $run.DiscoveryEvidence $record
                     } else {
                         if ($run.View.rows.Count -eq $run.RowLimit) { [void]$run.View.rows.Dequeue(); $run.View.omitted++ }
                         $run.View.rows.Enqueue($record)
                     }
                     $version++
+                }
+                if ($records.Count -and $null -ne $run.DiscoveryEvidence) {
+                    $run.View.discovery = @($run.DiscoveryEvidence.Values)
                 }
                 if ($run.Plot) {
                     $file = [IO.FileInfo]::new($run.Plot)
@@ -23452,8 +25179,18 @@ function Start-NetworkToolsWebUI {
                                 }
                             }
                         )
+                        $catalog.discoveryAccess.automaticAdapter = $automatic.Name
+                        $catalog.discoveryAccess.npcap = Get-DiscoveryNpcapAccess $namespace $dhcpAvailable
                         $response.ContentType = 'application/json; charset=utf-8'
                         $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $catalog -Depth 10 -Compress))
+                        $response.OutputStream.Write($bytes,0,$bytes.Length)
+                        continue
+                    }
+                    if ($path -eq '/discovery-signatures.json') {
+                        $response.ContentType = 'application/json; charset=utf-8'
+                        $response.Headers['Cache-Control'] = 'no-cache'
+                        $signatureData = Get-DiscoverySignatureCatalog
+                        $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $signatureData -Depth 8 -Compress))
                         $response.OutputStream.Write($bytes,0,$bytes.Length)
                         continue
                     }
@@ -23467,7 +25204,40 @@ function Start-NetworkToolsWebUI {
                         $isStream = $true
                         continue
                     }
-                    $static = @{ '/'='index.html'; '/app.js'='app.js'; '/app.css'='app.css'; '/host-info.js'='host-info.js'; '/host-info.css'='host-info.css' }
+                    if ($path -ceq '/tools/discovery/packets.csv') {
+                        $archive = $runs.discovery.DiscoveryPackets
+                        if (!$archive -or !$archive.Count) { $response.StatusCode = 404; continue }
+                        if ($packetDownloads.Count -ge 2) { $response.StatusCode = 503; continue }
+                        $response.ContentType = 'text/csv; charset=utf-8'
+                        $response.Headers['Content-Disposition'] = 'attachment; filename="discovery-packets.csv"'
+                        $response.SendChunked = $true
+                        $job = Start-ThreadJob -ScriptBlock $packetWriter -ThrottleLimit ($capacity + 2) -ArgumentList $response,($archive.ToArray())
+                        $packetDownloads.Add(@{ Job = $job; Response = $response })
+                        $isStream = $true
+                        continue
+                    }
+                    if ($path -ceq '/tools/discovery/sightings') {
+                        $board = $runs.discovery
+                        if (!$board -or $request.QueryString['board'] -cne $board.View.boardId) { $response.StatusCode = 404; continue }
+                        $sources = $request.QueryString.GetValues('source')
+                        if (!$sources -or $sources.Count -gt 48 -or @($sources.Where({ $_.Length -gt 256 })).Count) {
+                            $response.StatusCode = 400
+                            continue
+                        }
+                        $before = [long]::MaxValue
+                        $cursor = $request.QueryString['before']
+                        if ($cursor -and (![long]::TryParse($cursor, [ref]$before) -or $before -lt 1)) {
+                            $response.StatusCode = 400
+                            continue
+                        }
+                        $page = Get-DiscoverySightingsPage $board.DiscoveryPackets $sources $before
+                        $response.ContentType = 'application/json; charset=utf-8'
+                        $response.Headers['Cache-Control'] = 'no-store'
+                        $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $page -Depth 10 -Compress))
+                        $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                        continue
+                    }
+                    $static = @{ '/'='index.html'; '/app.js'='app.js'; '/app.css'='app.css'; '/discovery.js'='discovery.js'; '/host-info.js'='host-info.js'; '/host-info.css'='host-info.css' }
                     if ($downloads.Count -ge 32) { $response.StatusCode = 503; continue }
                     $filePath = $null
                     $recording = $null
@@ -23598,15 +25368,17 @@ function Start-NetworkToolsWebUI {
                     }
                     $response.StatusCode = 202
                     $shutdownRequested = $true
-                } elseif ($request.HttpMethod -eq 'POST' -and $path -ceq '/tools/dhcp/elevate') {
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(dhcp|discovery)/elevate$') {
+                    $initial = $Matches[1]
                     if (!$canElevateDhcp -or $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1') {
                         $response.StatusCode = 403
                         continue
                     }
                     if ($elevation) { $response.StatusCode = 409; continue }
-                    $elevation = @{ Process = Start-DhcpElevation -Manifest $manifest -OutputPath $folder; Response = $response }
+                    $elevation = @{ Process = Start-NetworkToolsWebElevation -Manifest $manifest -OutputPath $folder -Tool $initial
+                        Response = $response }
                     $isStream = $true
-                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/([a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply)$') {
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/([a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply|reset)$') {
                     $id = $Matches[1]
                     $slot = if ($Matches[2]) { $Matches[2] } else { $id }
                     # Tab ids are only unique within a tool, so runs are keyed by tool/tab.
@@ -23669,6 +25441,22 @@ function Start-NetworkToolsWebUI {
                         continue
                     }
                     $run = $runs[$runKey]
+                    if ($action -eq 'reset') {
+                        if ($id -ne 'discovery' -or !$run) { $response.StatusCode = 404; continue }
+                        $run.DiscoveryResetAfter = [datetime]::UtcNow
+                        $run.DiscoveryEvidence.Clear()
+                        $run.DiscoveryPackets.Clear()
+                        $run.View.rows.Clear()
+                        $run.View.omitted = 0
+                        $run.View.packetCount = 0
+                        $run.View.packetNumber = 0
+                        $run.View.discovery = @()
+                        $run.View.boardId = [guid]::NewGuid().ToString('N')
+                        $version++
+                        $run.Version = $version
+                        $response.StatusCode = 204
+                        continue
+                    }
                     if ($action -eq 'close') {
                         if ($run.DnsListener) { $run.DnsListener.Dispose() }
                         if ($run.Job) {
@@ -23838,7 +25626,7 @@ function Start-NetworkToolsWebUI {
                             [void]$argsMap.Remove('SaveRecordings')
                         }
                         $settings = @{}
-                        if ($null -ne $tabs -or $owner) {
+                        if ($null -ne $tabs -or $owner -or $id -eq 'discovery') {
                             foreach ($key in $argsMap.Keys) {
                                 if ($catalog.fields[$key].type -ne 'password') { $settings[$key] = $argsMap[$key] }
                             }
@@ -23856,9 +25644,13 @@ function Start-NetworkToolsWebUI {
                             if (!$run -and $runs.Values.Where({ $_.Owner }).Count -ge $dhcpTabLimit) {
                                 throw 'The DHCP session limit is full. Close a DHCP tab with a session to start another.'
                             }
+                        }
+                        if ($owner -or $id -eq 'discovery') {
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
+                        $reuseBoard = $id -eq 'discovery' -and $null -ne $run.DiscoveryEvidence
+                        $resultRows = if ($reuseBoard) { ,$run.View.rows } else { ,[Collections.Generic.Queue[object]]::new() }
                         $workerArgs = @($manifest, $tool.command, $argsMap)
                         if ($elevateTftp) { $workerArgs += $tftpBind.launcher }
                         try { $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $workerArgs -ThrottleLimit $capacity }
@@ -23866,10 +25658,20 @@ function Start-NetworkToolsWebUI {
                         $runs[$runKey] = @{
                             Key = $runKey; Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($dir) { Join-Path $dir 'plot.svg' }
                             StopSource = $stopSource; Recording = @{}; MemoryCsv = $memoryCsv
+                            DiscoveryEvidence = if ($reuseBoard) { $run.DiscoveryEvidence }
+                                elseif ($id -eq 'discovery') { [Collections.Specialized.OrderedDictionary]::new() }
+                            DiscoveryPackets = if ($reuseBoard) { ,$run.DiscoveryPackets }
+                                elseif ($id -eq 'discovery') { ,[Collections.Generic.Queue[object]]::new() }
+                            DiscoveryResetAfter = if ($reuseBoard) { $run.DiscoveryResetAfter } else { [datetime]::MinValue }
                             Owner = $owner; OwnerUntil = [datetime]::UtcNow.AddSeconds(20)
                             RowLimit = if ($owner) { 200 } else { 2000 }
                             View = @{ id=$runId; tool=$id; slot=$slot; settings=$settings; status='Running'; started=[datetime]::UtcNow.ToString('o')
-                                rows=[Collections.Generic.Queue[object]]::new(); omitted=0; message=''; monitor=$null; plot=$null; files=@() }
+                                rows=$resultRows; omitted=if ($reuseBoard) { $run.View.omitted } else { 0 }; message=''; monitor=$null; plot=$null; files=@()
+                                boardId = if ($reuseBoard) { $run.View.boardId } elseif ($id -eq 'discovery') { [guid]::NewGuid().ToString('N') }
+                                discovery = if ($reuseBoard) { ,@($run.DiscoveryEvidence.Values) } elseif ($id -eq 'discovery') { ,@() }
+                                packetCount = if ($reuseBoard) { $run.View.packetCount } elseif ($id -eq 'discovery') { 0 }
+                                packetNumber = if ($reuseBoard) { $run.View.packetNumber } elseif ($id -eq 'discovery') { 0 }
+                            }
                         }
                         if ($elevateTftp) { $runs[$runKey].View.elevatedBind = $true }
                         $version++
@@ -23908,18 +25710,23 @@ function Start-NetworkToolsWebUI {
         }
         $tftpShutdown.Dispose()
         if ($elevation) { $elevation.Response.Abort(); $elevation.Process.Dispose() }
-        foreach ($r in $runs.Values) { if (($r.Owner -or $r.View.tool -eq 'tftpserver') -and $r.StopSource) { $r.StopSource.Cancel() } }
+        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','discovery') }))
+        foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }
             if ($r.Job) {
-                if ($r.Owner -or $r.View.tool -eq 'tftpserver') { [void]$r.Job.Finished.WaitOne(1000) }
+                if ($r -in $cancelOnClose) { [void]$r.Job.Finished.WaitOne(1000) }
                 Remove-Job $r.Job -Force -ErrorAction SilentlyContinue
             }
             if ($r.StopSource) { $r.StopSource.Dispose() }
         }
         foreach ($download in $downloads) { $download.Response.Abort(); $download.File.Dispose() }
+        foreach ($download in $packetDownloads) {
+            $download.Response.Abort()
+            Remove-Job $download.Job -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
 Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Invoke-DnsServer, Update-DnsTxtProviderList, Invoke-DhcpClient, Start-TftpServer, Invoke-TftpClient, Get-LocalSocket, Invoke-DhcpServer -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
-Export-ModuleMember -Function Get-NetworkHostInfo
+Export-ModuleMember -Function Get-NetworkHostInfo, Invoke-DiscoveryListener

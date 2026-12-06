@@ -12,6 +12,7 @@ The module provides network tools, local host information, and a browser UI.
 | `Get-SnmpInterface` | | Measure | Reads interface inventory plus traffic, error, and discard counters over SNMP v1/v2c/v3, optionally sampling rates. | [SNMP interfaces](tools/get-snmpinterface.md) |
 | `Get-LocalSocket` | | Measure | Lists local TCP connections and listeners and bound UDP sockets, with process details when available. | [Local sockets](tools/get-localsocket.md) |
 | `Invoke-NetworkScan` | | Discover | Parallel ping sweep that returns each host's IP address, MAC address, latency, and optional hostname and MAC vendor as soon as it is discovered. | [Network scan](tools/invoke-networkscan.md) |
+| `Invoke-DiscoveryListener` | | Discover | Streams link-layer neighbors, OSPF Hellos, and local service discovery from one adapter. | [Discovery listener](tools/discovery.md#listen-for-discovery) |
 | `Invoke-DnsQuery` | | Discover | Compares answers across DNS resolvers and traces delegations from the root servers. | [DNS client](tools/invoke-dnsquery.md) |
 | `Invoke-DhcpClient` | | Discover | Runs a DHCPv4 exchange with a temporary client identity and shows each packet and its options. | [DHCP client](tools/invoke-dhcpclient.md) |
 | `Invoke-DhcpServer` | | Servers | Assigns DHCPv4 leases and advertises network and boot settings on a selected adapter. | [DHCP server](tools/invoke-dhcpserver.md) |

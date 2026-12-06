@@ -81,6 +81,10 @@ Open **Servers → DHCP server**. Each tab has its own local interface, address 
 
 DHCP client and server tabs share a limit of 16 sessions across the web UI. Closing a tab frees its session slot after the session stops.
 
+### Discovery
+
+Open **Discovery listener** under **Discover** to watch an adapter. The inventory retains sightings across runs until you select **Reset inventory**. See the [discovery guide](tools/discovery.md) for protocol support and capture requirements.
+
 ## Security
 
 The HTTP dashboard binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the web UI's origin can control the same runs. Each DNS server tab opens separate UDP and TCP sockets on the address and port in its form. Clients that can reach those sockets can query the DNS listener.

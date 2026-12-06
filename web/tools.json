@@ -86,6 +86,13 @@
       "type": "number",
       "min": 1
     },
+    "DurationSeconds": {
+      "label": "Stop after (seconds)",
+      "type": "number",
+      "min": 0,
+      "max": 86400,
+      "placeholder": "Until stopped"
+    },
     "ResolveDns": {
       "label": "Resolve hostnames",
       "type": "switch"
@@ -558,6 +565,30 @@
           "type": "list",
           "placeholder": "80, 443"
         }
+      }
+    },
+    {
+      "id": "discovery",
+      "title": "Discovery listener",
+      "command": "Invoke-DiscoveryListener",
+      "hint": "Discover devices and services on the selected adapter.",
+      "group": "Discover",
+      "action": "Start discovery",
+      "fields": ["InterfaceName", "Protocol", "Probe", "UseNpcap", "ProbeIntervalSeconds", "DurationSeconds"],
+      "advanced": 4,
+      "required": [],
+      "columns": ["Time", "Protocol", "Source", "Name", "PortId", "TtlSeconds", "Summary", "Details"],
+      "overrides": {
+        "Protocol": {"label": "Protocols", "type": "list", "options": [
+          {"label": "LLDP", "value": "LLDP"}, {"label": "CDP", "value": "CDP"},
+          {"label": "mDNS / DNS-SD", "value": "MDNS"}, {"label": "SSDP", "value": "SSDP"},
+          {"label": "WS-Discovery", "value": "WSD"}, {"label": "MikroTik (MNDP)", "value": "MNDP"},
+          {"label": "Ubiquiti", "value": "UBNT"}, {"label": "LLMNR", "value": "LLMNR"},
+          {"label": "NetBIOS Name Service", "value": "NBNS"}, {"label": "OSPF Hellos", "value": "OSPF"}
+        ]},
+        "UseNpcap": {"label": "Use Npcap for Ethernet capture", "type": "switch"},
+        "Probe": {"label": "Send discovery probes", "type": "switch", "defaultValue": true},
+        "ProbeIntervalSeconds": {"label": "Probe interval (seconds)", "type": "number", "min": 10, "max": 3600, "placeholder": "60"}
       }
     },
     {

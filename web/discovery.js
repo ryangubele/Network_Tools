@@ -1,0 +1,1047 @@
+'use strict';
+
+function discoveryIp(value) {
+    const address = String(value ?? '').trim().toLowerCase().split('%')[0];
+    if (address.includes(':')) {
+        try {
+            const normalized = new URL('http://[' + address + ']/').hostname.slice(1,-1);
+            return normalized === '::' || normalized.startsWith('ff') ? '' : normalized;
+        } catch { return ''; }
+    }
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address)) return '';
+    const octets = address.split('.').map(Number);
+    return octets[0] === 0 || octets[0] >= 224 || octets.some(value => value > 255) ? '' : octets.join('.');
+}
+
+function discoveryMac(value) {
+    const text = String(value ?? '').trim().toLowerCase();
+    if (!/^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$/.test(text)) return '';
+    const mac = text.replace(/[:-]/g,'');
+    return mac !== '000000000000' && !(parseInt(mac.slice(0,2),16) & 1)
+        ? mac.match(/../g).join(':') : '';
+}
+
+function discoveryIpv6Words(address) {
+    const [left,right] = address.split('::');
+    const words = left ? left.split(':') : [];
+    if (right !== undefined) {
+        const tail = right ? right.split(':') : [];
+        words.push(...Array(8 - words.length - tail.length).fill('0'),...tail);
+    }
+    return words.map(word => word.padStart(4,'0'));
+}
+
+function discoveryEui64(address) {
+    if (!address.includes(':')) return '';
+    const id = discoveryIpv6Words(address).slice(4).join('');
+    return id.slice(6,10) === 'fffe' ? id : '';
+}
+
+function discoveryIpOrder(address) {
+    if (!address) return '2';
+    if (address.includes(':')) return '1' + discoveryIpv6Words(address).join('');
+    return '0' + address.split('.').map(octet => octet.padStart(3,'0')).join('');
+}
+
+const discoveryNameOrder = new Intl.Collator(undefined,{sensitivity:'base',numeric:true});
+const discoverySorts = {
+    name:(a,b) => Number(b.identified) - Number(a.identified) || discoveryNameOrder.compare(a.title,b.title),
+    ip:(a,b) => a.ipOrder.localeCompare(b.ipOrder),
+    heard:(a,b) => Date.parse(b.last) - Date.parse(a.last)
+};
+
+const discoveryDnsCache = new WeakMap();
+const discoveryServiceType = /(?:^|\.)(_[a-z0-9-]+\._(?:tcp|udp)\.local\.)$/i;
+const discoveryIppType = /^_ipps?\._tcp\.local\.$/;
+const discoveryNasType = /^urn:schemas-upnp-org:device:nas:\d+$/i;
+const discoveryPresenceType = '_nearbypresence._tcp.local.';
+const discoveryQuickShareType = '_fc9f5ed42c8a._tcp.local.';
+
+function dnsDiscoveryText(value) {
+    return value.replace(/(?:\\[0-9]{3})+|\\(.)/g,(escaped,literal) => {
+        if (literal !== undefined) return literal;
+        const bytes = Uint8Array.from(escaped.slice(1).split('\\'),Number);
+        return typeof TextDecoder === 'function' ? new TextDecoder().decode(bytes) : String.fromCharCode(...bytes);
+    }).replace(/[\u0000-\u001f\u007f]/g,' ');
+}
+
+function meshcopHex(value, size) {
+    const characters = value.match(/\\[0-9]{3}|\\.|./g) ?? [];
+    if (characters.length !== size) return '';
+    const bytes = characters.map(character => character.length === 4 ? Number(character.slice(1)) : character.at(-1).charCodeAt(0));
+    if (bytes.some(byte => byte > 255)) return '';
+    return bytes.map(byte => byte.toString(16).padStart(2,'0')).join('');
+}
+
+function discoveryDnsFacts(row) {
+    if (discoveryDnsCache.has(row)) return discoveryDnsCache.get(row);
+    const facts = {services:new Map(),queries:new Set(),addresses:[],lifetimes:new Map()};
+    for (const line of row.Details?.Records ?? []) {
+        const question = /^Question \S+ (\S+)$/.exec(line);
+        if (question) {
+            const type = discoveryServiceType.exec(question[1])?.[1].toLowerCase();
+            if (type && type !== '_dns-sd._udp.local.') facts.queries.add(type);
+            continue;
+        }
+        const record = /^(\S+) (\S+) (.*) \(TTL (\d+)s\)$/.exec(line);
+        if (!record) continue;
+        const [,owner,kind,data,ttl] = record;
+        if (kind !== 'NSEC' && owner.toLowerCase() !== '_services._dns-sd._udp.local.') {
+            facts.lifetimes.set(JSON.stringify([owner.toLowerCase(),kind,data]),Number(ttl));
+        }
+        if (kind === 'A' || kind === 'AAAA') {
+            const address = discoveryIp(data);
+            if (address) facts.addresses.push({owner,address});
+            continue;
+        }
+        if (!['PTR','SRV','TXT'].includes(kind)) continue;
+        const instanceOwner = kind === 'PTR' ? data : owner;
+        const type = discoveryServiceType.exec(instanceOwner)?.[1].toLowerCase();
+        if (!type || type === '_dns-sd._udp.local.' || instanceOwner.toLowerCase() === type) continue;
+        const key = instanceOwner.toLowerCase();
+        const instanceLabel = instanceOwner.slice(0,-type.length-1);
+        if (!instanceLabel || instanceLabel.includes('.')) continue;
+        const instance = dnsDiscoveryText(instanceLabel);
+        if (!facts.services.has(key)) facts.services.set(key,{type,instance,fields:new Map()});
+        const service = facts.services.get(key);
+        if (kind === 'SRV') {
+            const target = /^\d+ \d+ (\d+) (\S+)$/.exec(data);
+            if (target) {
+                service.port = target[1];
+                service.host = target[2].replace(/\.$/,'');
+            }
+        } else if (kind === 'TXT') {
+            for (const chunk of data.matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
+                const equals = chunk[1].indexOf('=');
+                if (equals <= 0) continue;
+                const field = chunk[1].slice(0,equals).toLowerCase();
+                const raw = chunk[1].slice(equals+1);
+                const binaryWidth = service.type === '_meshcop._udp.local.' ? ({xp:8,sb:4})[field] : 0;
+                service.fields.set(field,binaryWidth ? meshcopHex(raw,binaryWidth) : dnsDiscoveryText(raw));
+            }
+        }
+    }
+    discoveryDnsCache.set(row,facts);
+    return facts;
+}
+
+function discoveryIdentity(row, confirmedEndpoints = null) {
+    const details = row.Details ?? {};
+    const source = discoveryIp(row.Source);
+    const mac = discoveryMac(row.SourceMac || row.Source);
+    const frameMac = row.SourceMacOrigin === 'Frame' ? mac : '';
+    const hardMac = discoveryMac(row.Source) || (row.IsLocal || row.SourceMacOrigin === 'Advertisement' ||
+        (!row.SourceMacOrigin && ['CDP','LLDP','MNDP','UBNT'].includes(row.Protocol)) ? mac : '');
+    const query = /^(Query\b|M-SEARCH\b|Probe$|Resolve$)/i.test(row.Summary ?? '');
+    const dns = row.Protocol === 'MDNS' ? discoveryDnsFacts(row) : null;
+    const scope = row.InterfaceName ?? '';
+    const key = (type,value) => scope + '\0' + type + ':' + value;
+    const addresses = new Set(source ? [source] : []);
+    const frameEndpoints = new Map();
+    let name = ({CDP:row.Name,LLDP:row.Name,MNDP:row.Name,UBNT:row.Name})[row.Protocol] || '';
+    if (discoveryMac(name) || discoveryIp(name)) name = '';
+    if (row.Protocol === 'OSPF' && details.RouterId) name = 'OSPF router ' + details.RouterId;
+
+    if (!query) {
+        for (const key of ['ManagementAddresses','Addresses','IPv4Address','IPv6Address','IPv4Addresses']) {
+            for (const value of String(details[key] ?? '').split(',')) {
+                const address = discoveryIp(value);
+                if (address) addresses.add(address);
+            }
+        }
+        if (dns) {
+            if (frameMac) {
+                for (const [instance,service] of dns.services) {
+                    if (!service.host || !Number(service.port)) continue;
+                    const owner = service.host.toLowerCase() + '.';
+                    frameEndpoints.set(key('frame-service',[frameMac,owner,instance,service.port].join('\0')), owner);
+                }
+            }
+            const owners = new Set(dns.addresses.filter(record => source && record.address === source).map(record => record.owner.toLowerCase()));
+            if (!owners.size && source.startsWith('fe80:')) {
+                const id = discoveryEui64(source);
+                const embeddedMac = id && (parseInt(id.slice(0,2),16) ^ 2).toString(16).padStart(2,'0')
+                    + id.slice(2,6) + id.slice(10);
+                if (id && (!frameMac || frameMac.replaceAll(':','') === embeddedMac)) {
+                    for (const record of dns.addresses) {
+                        if (discoveryEui64(record.address) === id) owners.add(record.owner.toLowerCase());
+                    }
+                }
+            }
+            if (!owners.size && confirmedEndpoints) {
+                for (const [endpoint,owner] of frameEndpoints) {
+                    if (confirmedEndpoints.has(endpoint)) owners.add(owner);
+                }
+            }
+            if (owners.size === 1) {
+                const owner = owners.values().next().value;
+                const displayOwner = dns.addresses.find(record => record.owner.toLowerCase() === owner)?.owner ?? owner;
+                name = dnsDiscoveryText(displayOwner.replace(/\.$/,''));
+                for (const record of dns.addresses) {
+                    if (record.owner.toLowerCase() === owner) addresses.add(record.address);
+                }
+            }
+        }
+    }
+    const uuid = !query && /^(?:urn:)?uuid:([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})(?=::|$)/i
+        .exec(String(details.USN ?? (row.Protocol === 'WSD' ? row.Name : '') ?? ''))?.[1].toLowerCase();
+    const macKey = hardMac ? key('mac',hardMac) : '';
+    const deviceIds = new Set();
+    const endpoints = new Set();
+    if (!query && dns && name) {
+        for (const [instance,service] of dns.services) {
+            if (service.host?.toLowerCase() !== name.toLowerCase()) continue;
+            endpoints.add(key('service',service.host.toLowerCase() + '/' + instance));
+            if (service.type === '_airplay._tcp.local.') {
+                const deviceId = discoveryMac(service.fields.get('deviceid'));
+                if (deviceId) deviceIds.add(key('airplay',deviceId));
+            }
+            if (service.type === '_googlecast._tcp.local.') {
+                const deviceId = service.fields.get('id')?.toLowerCase() ?? '';
+                if (/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.test(deviceId)) {
+                    deviceIds.add(key('cast',deviceId.replaceAll('-','')));
+                }
+            }
+        }
+    }
+    const keys = [...(macKey ? [macKey] : []), ...(uuid ? [key('uuid',uuid)] : []), ...deviceIds,...endpoints,
+        ...Array.from(addresses,value => key('ip',value))];
+    return {row,keys,mac,hardMac,macKey,deviceIds,addresses,name,query,dns,source,key,frameEndpoints};
+}
+
+function discoveryHoldTime(observation, fallback) {
+    const {row} = observation;
+    if (/^(?:NOTIFY\s+ssdp:byebye|Bye|Shutdown)$/i.test(row.Summary ?? '')) return 0;
+    if (row.TtlSeconds != null) return Number(row.TtlSeconds);
+    const cache = /(?:^|,)\s*max-age\s*=\s*(\d+)/i.exec(row.Details?.['CACHE-CONTROL'] ?? '');
+    if (cache) return Number(cache[1]);
+    return fallback;
+}
+
+function classifyDiscoveryDevice(group, rules) {
+    const equals = (value,test) => {
+        const fact = String(value ?? '').trim().toLowerCase();
+        const expected = test.value.toLowerCase();
+        return test.match === 'prefix' ? fact.startsWith(expected) : fact === expected;
+    };
+    for (const rule of rules) {
+        const serviceConditions = rule.all.filter(test => /^(?:airplay|cast)/.test(test.field));
+        const generalConditions = rule.all.filter(test => !serviceConditions.includes(test));
+        if (!generalConditions.every(test => [...(group.facts.get(test.field) ?? [])].some(value => equals(value,test)))) continue;
+        if (!serviceConditions.length || [...group.services.values()].some(service => serviceConditions.every(test => {
+            const fields = {
+                airplayManufacturer:service.type === '_airplay._tcp.local.' && service.fields.get('manufacturer'),
+                airplayModel:service.type === '_airplay._tcp.local.' && service.fields.get('model'),
+                castModel:service.type === '_googlecast._tcp.local.' && service.fields.get('md')
+            };
+            return equals(fields[test.field],test);
+        }))) return rule;
+    }
+    return null;
+}
+
+function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60) {
+    const byRow = new Map();
+    const confirmedEndpoints = new Set();
+    for (const row of new Set([...evidence,...rows])) {
+        const observation = discoveryIdentity(row);
+        byRow.set(row,observation);
+        for (const [endpoint,owner] of observation.frameEndpoints) {
+            if (dnsDiscoveryText(owner.slice(0,-1)).toLowerCase() === observation.name.toLowerCase()) confirmedEndpoints.add(endpoint);
+        }
+    }
+    for (const [row,observation] of byRow) {
+        if (!observation.name && observation.frameEndpoints.size) byRow.set(row,discoveryIdentity(row,confirmedEndpoints));
+    }
+    const observations = evidence.map(row => byRow.get(row));
+    const anchors = new Map();
+    const groups = [];
+    const unknownSources = new Map();
+
+    function root(group) {
+        while (group.parent !== group) {
+            group.parent = group.parent.parent;
+            group = group.parent;
+        }
+        return group;
+    }
+
+    // Link stable identifiers before addresses, and keep conflicting identities apart.
+    for (const observation of observations) {
+        if (observation.query || !observation.keys.length) continue;
+        const group = {mac:observation.hardMac,deviceIds:new Set(observation.deviceIds)};
+        group.parent = group;
+        observation.group = group;
+        for (const key of observation.keys) {
+            if (!anchors.has(key)) anchors.set(key,[]);
+            anchors.get(key).push(group);
+        }
+    }
+
+    for (const type of ['mac','uuid','airplay','cast','service','ip']) {
+        for (const [key,entries] of anchors) {
+            if (!key.slice(key.indexOf('\0') + 1).startsWith(type + ':') || entries.length < 2) continue;
+            const joined = [...new Set(entries.map(root))];
+            const macs = new Set(joined.map(entry => entry.mac).filter(Boolean));
+            const deviceIds = new Set(joined.flatMap(entry => [...entry.deviceIds]));
+            const conflictingIds = ['airplay','cast'].some(kind =>
+                [...deviceIds].filter(id => id.includes('\0' + kind + ':')).length > 1);
+            if (macs.size > 1 || (['service','ip'].includes(type) && conflictingIds)) {
+                if (type === 'ip' || type === 'service') anchors.delete(key);
+                continue;
+            }
+            const first = joined[0];
+            first.mac ||= joined.find(entry => entry.mac)?.mac ?? '';
+            first.deviceIds = deviceIds;
+            for (const group of joined.slice(1)) group.parent = first;
+        }
+    }
+
+    function attach(observation) {
+        if (observation.group) return root(observation.group);
+        if (observation.macKey) {
+            const entries = anchors.get(observation.macKey);
+            if (entries?.length) return root(entries[0]);
+        }
+        const identityMatches = observation.keys.filter(key => !key.includes('\0ip:'))
+            .flatMap(key => (anchors.get(key) ?? []).map(root));
+        const found = new Set(identityMatches.length ? identityMatches :
+            observation.keys.flatMap(key => (anchors.get(key) ?? []).map(root)));
+        const matched = found.size === 1 ? found.values().next().value : null;
+        if (matched && (!observation.hardMac || !matched.mac || observation.hardMac === matched.mac)) return matched;
+        const key = observation.macKey || observation.key('source',observation.source || observation.mac || 'unknown');
+        if (!unknownSources.has(key)) unknownSources.set(key,{mac:observation.hardMac,fallbackId:key,ambiguous:found.size > 1});
+        return unknownSources.get(key);
+    }
+
+    const fallback = Math.max(180, 3 * probeInterval);
+    function add(group,observation) {
+        if (!group.keys) {
+            Object.assign(group,{keys:new Set(),addresses:new Set(),protocols:new Set(),
+                latest:new Map(),heard:new Map(),mdnsLifetimes:new Map(),history:[],names:new Map(),services:new Map(),queries:new Set(),
+                historySources:new Set(),facts:new Map(),macs:new Map(),first:'',last:''});
+            groups.push(group);
+        }
+        const {row,keys,addresses,name,query,dns} = observation;
+        if (row.HistorySource) group.historySources.add(row.HistorySource);
+        if (observation.mac) {
+            const origin = row.SourceMacOrigin || (observation.hardMac ? 'Advertisement' : 'NeighborCache');
+            const current = group.macs.get(observation.mac);
+            const rank = ({Frame:4,LocalAdapter:3,Advertisement:2,NeighborCache:1})[origin] ?? 0;
+            if (!current || rank > current.rank || (rank === current.rank && row.Time >= current.time)) {
+                group.macs.set(observation.mac,{origin,rank,time:row.Time,vendor:row.MacVendor ?? current?.vendor});
+            }
+        }
+        for (const key of keys) group.keys.add(key);
+        if (row.IsLocal) group.isLocal = true;
+        for (const address of addresses) group.addresses.add(address);
+        group.protocols.add(row.Protocol);
+        if (!group.first || row.Time < group.first) group.first = row.Time;
+        if (!group.last || row.Time > group.last) group.last = row.Time;
+        if (!query && dns?.lifetimes.size) {
+            const time = Date.parse(row.Time);
+            for (const [record,ttl] of dns.lifetimes) {
+                const previous = group.mdnsLifetimes.get(record);
+                if (!previous || time >= previous.time) {
+                    group.mdnsLifetimes.set(record,{time,expires:time + (ttl ? Math.max(ttl,fallback) : 1) * 1000});
+                }
+            }
+        } else {
+            const hearing = group.heard.get(row.Protocol);
+            if (!hearing || row.Time >= hearing.row.Time) group.heard.set(row.Protocol,observation);
+        }
+        if (dns) for (const type of dns.queries) group.queries.add(type);
+        if (!query) {
+            const known = group.latest.get(row.Protocol);
+            if (!known || row.Time >= known.Time) group.latest.set(row.Protocol,row);
+            if (name && (!group.names.has(row.Protocol) || row.Time >= group.names.get(row.Protocol).time)) {
+                group.names.set(row.Protocol,{name,time:row.Time});
+            }
+            const addFact = (field,value) => {
+                if (!value) return;
+                if (!group.facts.has(field)) group.facts.set(field,new Set());
+                group.facts.get(field).add(value);
+            };
+            const hostname = name.split('.')[0];
+            addFact('hostname',hostname);
+            if (hostname.length > 12 && discoveryMac(hostname.slice(-12))) {
+                addFact('hostnameMacPrefix',hostname.slice(0,-12));
+            }
+            addFact('mndpPlatform',row.Protocol === 'MNDP' && row.Details?.Platform);
+            if (row.Protocol === 'WSD' && row.Details?.NetworkRole === 'Computer') group.computerDiscovery = true;
+            if (row.Protocol === 'WSD') {
+                group.printDevice ||= row.Details?.PrintDevice === 'true';
+                group.scanDevice ||= row.Details?.ScanDevice === 'true';
+            }
+            if (row.Protocol === 'SSDP') {
+                addFact('ssdpType',row.Details?.NT);
+                addFact('ssdpType',row.Details?.ST);
+                if (discoveryNasType.test(row.Details?.DeviceType ?? row.Details?.NT ?? row.Details?.ST ?? '')) {
+                    group.nas = true;
+                    if (row.Details?.Manufacturer || row.Details?.ModelName) {
+                        group.nasName = [row.Details.Manufacturer,row.Details.ModelName].filter(Boolean).join(' ');
+                    }
+                }
+            }
+            if (dns) for (const [id,advertised] of dns.services) {
+                addFact('mdnsService',advertised.type);
+                const previous = group.services.get(id);
+                const newer = !previous || row.Time >= previous.time;
+                const fields = new Map(newer ? [...(previous?.fields ?? []),...advertised.fields]
+                    : [...advertised.fields,...previous.fields]);
+                group.services.set(id,{
+                    ...advertised, fields,
+                    host:newer ? advertised.host ?? previous?.host : previous.host ?? advertised.host,
+                    port:newer ? advertised.port ?? previous?.port : previous.port ?? advertised.port,
+                    time:newer ? row.Time : previous.time
+                });
+            }
+        }
+    }
+
+    for (const observation of observations) {
+        const group = attach(observation);
+        if (group) add(group,observation);
+    }
+
+    for (const row of rows) {
+        const observation = byRow.get(row);
+        const group = attach(observation);
+        add(group,observation);
+        group.history.push(row);
+    }
+
+    for (const group of groups) {
+        const keys = [...group.keys].sort((a,b) => {
+            const rank = key => {
+                const type = key.slice(key.indexOf('\0') + 1).split(':')[0];
+                return ({mac:0,uuid:1,airplay:2,cast:2,service:3,ip:4})[type] ?? 5;
+            };
+            return rank(a) - rank(b) || a.localeCompare(b);
+        });
+        group.id = group.ambiguous || !keys.length ? group.fallbackId : keys[0];
+        group.mac ||= [...group.macs].sort((a,b) => b[1].rank-a[1].rank || b[1].time.localeCompare(a[1].time))[0]?.[0] ?? '';
+        group.macVendor = group.macs.get(group.mac)?.vendor;
+        group.addresses = [...group.addresses].sort((a,b) => discoveryIpOrder(a).localeCompare(discoveryIpOrder(b)));
+        group.ipOrder = discoveryIpOrder(group.addresses[0]);
+        group.title = ['MNDP','LLDP','CDP','UBNT','MDNS','OSPF'].map(protocol => group.names.get(protocol)?.name).find(Boolean)
+            || '';
+        const printServices = [...group.services.values()].filter(service => discoveryIppType.test(service.type));
+        group.printDevice ||= printServices.length > 0;
+        group.scanDevice ||= printServices.some(service => discoveryIppFeature(service,'scan'));
+        group.faxDevice = printServices.some(service => discoveryIppFeature(service,'fax'));
+        const printModels = new Set(printServices.map(service => service.fields.get('ty')).filter(Boolean));
+        const friendlyName = [...group.services.values()].map(service => {
+            if (service.type === '_airplay._tcp.local.') return service.instance;
+            if (service.type === '_googlecast._tcp.local.') return service.fields.get('fn');
+            return '';
+        }).find(Boolean) || (printModels.size === 1 ? printModels.values().next().value : '');
+        group.signature = classifyDiscoveryDevice(group,catalog.rules ?? []);
+        group.role = group.nas ? 'NAS' : group.printDevice
+            ? (group.scanDevice || group.faxDevice ? 'Multifunction printer' : 'Printer')
+            : group.scanDevice ? 'Scanner' : '';
+        group.identified = Boolean(group.title || friendlyName || group.signature || group.role);
+        group.host = group.title;
+        const specificName = friendlyName || group.host || group.nasName || group.role;
+        group.title = specificName && specificName.toLowerCase() !== group.signature?.label.toLowerCase()
+            ? specificName : group.signature?.label || group.addresses[0] || group.mac || 'Unknown source';
+        group.expires = Math.max(0,...[...group.heard.values()]
+            .map(observation => Date.parse(observation.row.Time) + discoveryHoldTime(observation,fallback) * 1000));
+        for (const {expires} of group.mdnsLifetimes.values()) group.expires = Math.max(group.expires,expires);
+    }
+    groups.sort((a,b) => a.first.localeCompare(b.first) || a.id.localeCompare(b.id));
+    return {groups};
+}
+
+function discoveryMatches(terms,values) {
+    if (!terms.length) return true;
+    const haystack = values.filter(value => value != null).join(' ').toLowerCase();
+    return terms.every(term => haystack.includes(term));
+}
+
+function discoveryEventSearch(row) {
+    return [row.Protocol,row.Name,row.Source,row.SourceMac,row.FrameSourceMac,row.MacVendor,row.PortId,row.Summary,JSON.stringify(row.Details ?? {})];
+}
+
+function discoveryCopyButton(label, value = '') {
+    const button = el('button',undefined,'host-copy discovery-copy');
+    button.type = 'button';
+    setDiscoveryCopy(button,label,value);
+    button.onclick = async event => {
+        event.preventDefault();
+        event.stopPropagation();
+        const status = button.closest('.discovery-results')?.querySelector('.discovery-copy-status');
+        try {
+            await navigator.clipboard.writeText(button.copyValue);
+            button.setAttribute('data-copy-feedback','');
+            if (status) setText(status,'Copied ' + button.copyLabel + '.');
+            clearTimeout(button.copyTimer);
+            button.copyTimer = setTimeout(() => button.removeAttribute('data-copy-feedback'),1300);
+        } catch {
+            if (status) setText(status,'Could not copy ' + button.copyLabel + '.');
+        }
+    };
+    return button;
+}
+
+function setDiscoveryCopy(button,label,value) {
+    button.copyValue = value;
+    button.copyLabel = label;
+    button.hidden = !value;
+    if (button.title !== 'Copy ' + label) {
+        button.title = 'Copy ' + label;
+        button.setAttribute('aria-label',button.title);
+    }
+}
+
+function discoveryCopyValue(label,value,display = value) {
+    const item = el('span',undefined,'discovery-copy-value');
+    item.append(el('span',display),discoveryCopyButton(label,String(value)));
+    return item;
+}
+
+function setDiscoveryCopyList(container,values) {
+    const signature = JSON.stringify(values);
+    if (container.valueSignature === signature) return;
+    container.replaceChildren(...values.map(([label,value]) =>
+        label ? discoveryCopyValue(label,value) : el('span',value)));
+    container.valueSignature = signature;
+}
+
+function discoveryTime(node, value) {
+    if (!value) return;
+    const date = new Date(value);
+    node.dateTime = value;
+    node.title = date.toLocaleString();
+    setText(node,date.toLocaleTimeString());
+}
+
+function discoveryFields(row) {
+    const fields = el('dl',undefined,'discovery-fields');
+    const origin = ({Frame:'Ethernet frame',LocalAdapter:'Local adapter',Advertisement:'Advertisement',NeighborCache:'Neighbor cache'})[row.SourceMacOrigin];
+    const items = {'Port':row.PortId,'Hold time':row.TtlSeconds == null ? null : row.TtlSeconds + ' s',
+        'Source MAC':row.SourceMac,'MAC source':origin,'Frame source MAC':row.FrameSourceMac,'MAC registration':row.MacVendor,...row.Details};
+    for (const [label,value] of Object.entries(items)) {
+        if (value == null || value === '') continue;
+        const term = el('dt',label.replace(/([a-z])([A-Z])/g,'$1 $2'));
+        const data = el('dd');
+        if (Array.isArray(value)) {
+            if (value.length) term.append(discoveryCopyButton(label.toLowerCase(),value.join('\n')));
+            const list = el('ul');
+            for (const line of value) list.append(el('li',line));
+            data.append(list);
+        } else if (['Port','Source MAC','Frame source MAC','DestinationMac','ManagementAddresses','LOCATION','XAddrs'].includes(label)) {
+            data.append(discoveryCopyValue(label.toLowerCase(),value));
+        } else data.textContent = value;
+        fields.append(term,data);
+    }
+    return fields;
+}
+
+function syncDiscoveryNodes(parent, cache, entries, update) {
+    const used = new Set();
+    let cursor = parent.firstChild;
+    for (const [key,value] of entries) {
+        if (used.has(key)) continue;
+        used.add(key);
+        const node = update(cache.get(key),value);
+        cache.set(key,node);
+        if (node !== cursor) parent.insertBefore(node,cursor);
+        cursor = node.nextSibling;
+    }
+    while (cursor) {
+        const next = cursor.nextSibling;
+        cursor.remove();
+        cursor = next;
+    }
+    for (const key of cache.keys()) if (!used.has(key)) cache.delete(key);
+}
+
+function discoveryEvents(container, cache, rows) {
+    const top = container.getBoundingClientRect().top;
+    const anchor = container.scrollTop > 0 && Array.from(container.children).find(node => node.getBoundingClientRect().bottom > top);
+    const offset = anchor ? anchor.getBoundingClientRect().top - top : 0;
+    const entries = rows.map(row => [
+        row.PacketNumber ?? [row.Time,row.Protocol,row.Source,row.Summary].join('\0'),row
+    ]);
+    syncDiscoveryNodes(container,cache,entries,(node,row) => {
+        if (node) return node;
+        const event = el('details',undefined,'discovery-event');
+        const summary = el('summary');
+        const time = el('time');
+        discoveryTime(time,row.Time);
+        const source = el('span',undefined,'discovery-source');
+        if (row.Source) source.append(discoveryCopyValue('packet source',row.Source));
+        summary.append(time,el('strong',row.Protocol),source,
+            el('span',row.Summary || row.Name || '', 'discovery-event-summary'));
+        event.append(summary);
+        event.addEventListener('toggle',() => {
+            if (event.open && !event.querySelector('dl')) event.append(discoveryFields(row));
+        });
+        return event;
+    });
+    if (anchor?.parentNode === container) container.scrollTop += anchor.getBoundingClientRect().top - top - offset;
+}
+
+async function loadDiscoverySightings(view, before = null) {
+    if (view.loading || !view.board || !view.group.historySources.size) return;
+    const query = new URLSearchParams({board:view.board});
+    if (before) query.set('before',before);
+    for (const source of [...view.group.historySources].slice(-48)) query.append('source',source);
+    view.loading = true;
+    view.older.disabled = view.newest.disabled = true;
+    setText(view.historyStatus,'Loading sightings…');
+    try {
+        const response = await fetch('/tools/discovery/sightings?' + query, {cache:'no-store'});
+        if (!response.ok) throw Error('Could not load sightings.');
+        const page = await response.json();
+        const rows = page.rows;
+        view.next = page.next;
+        view.hasHistory = true;
+        view.events.scrollTop = 0;
+        discoveryEvents(view.events,view.historyNodes,rows);
+        setText(view.historyStatus,rows.length ? '' : 'No retained sightings for this device.');
+    } catch {
+        setText(view.historyStatus,'Could not load sightings. Select Newest to try again.');
+    } finally {
+        view.loading = view.newest.disabled = false;
+        view.older.disabled = !view.next;
+    }
+}
+
+function createDiscoveryDevice() {
+    const card = el('details',undefined,'discovery-device');
+    const summary = el('summary');
+    const identity = el('span',undefined,'discovery-identity');
+    const title = el('strong');
+    const name = el('span',undefined,'discovery-copy-value');
+    const nameCopy = discoveryCopyButton('device name');
+    name.append(title,nameCopy);
+    const description = el('span',undefined,'discovery-description');
+    const addresses = el('span',undefined,'discovery-addresses discovery-copy-list');
+    identity.append(name,description,addresses);
+    const protocols = el('span',undefined,'discovery-protocols');
+    const linkPorts = el('span',undefined,'discovery-link-ports discovery-copy-list');
+    const network = el('span',undefined,'discovery-summary-network');
+    network.append(protocols,linkPorts);
+    const last = el('time');
+    const heard = el('span',undefined,'discovery-last');
+    const state = el('small','Last heard');
+    heard.append(state,last);
+    summary.append(identity,network,heard);
+
+    const body = el('div',undefined,'discovery-device-body');
+    const services = el('div',undefined,'discovery-services');
+    const neighbors = el('div',undefined,'discovery-services');
+    const requests = el('p',undefined,'discovery-requests');
+    const computer = el('p','Responds to Windows Network discovery','discovery-requests');
+    const fullAddresses = el('div',undefined,'discovery-addresses discovery-copy-list');
+    const vendor = el('p',undefined,'discovery-requests');
+    const raw = el('details',undefined,'discovery-raw');
+    const facts = el('div');
+    raw.append(el('summary','Raw protocol details'),facts);
+    const history = el('details',undefined,'discovery-history');
+    const historyLabel = el('summary','Sightings');
+    const events = el('div',undefined,'discovery-events');
+    const historyStatus = el('p',undefined,'field-note');
+    historyStatus.setAttribute('role','status');
+    const historyActions = el('div',undefined,'discovery-history-actions');
+    const newest = el('button','Newest');
+    const older = el('button','Older');
+    newest.type = older.type = 'button';
+    older.disabled = true;
+    historyActions.append(newest,older);
+    history.append(historyLabel,events,historyStatus,historyActions);
+    body.append(fullAddresses,vendor,neighbors,services,computer,requests,history,raw);
+    card.append(summary,body);
+
+    const view = {title,nameCopy,description,addresses,fullAddresses,vendor,protocols,linkPorts,last,state,neighbors,services,computer,requests,raw,facts,history,historyLabel,events,
+        details:new Map(),historyNodes:new Map(),historyActions,historyStatus,newest,older};
+    card.discovery = view;
+    card.addEventListener('toggle',() => { if (card.open) updateDiscoveryDeviceDetails(view); });
+    history.addEventListener('toggle',() => {
+        if (history.open && view.board && !view.hasHistory) loadDiscoverySightings(view);
+        else if (history.open && !view.board) updateDiscoveryDeviceDetails(view);
+    });
+    newest.onclick = () => loadDiscoverySightings(view);
+    older.onclick = () => { if (view.next) loadDiscoverySightings(view,view.next); };
+    return card;
+}
+
+function discoveryServiceLabel(type, catalog) {
+    return catalog.services?.find(service => service.type === type)?.label ?? type.replace(/\.local\.$/,'');
+}
+
+function discoveryIppFeature(service, field) {
+    return /^(?:t|true)$/i.test(service.fields.get(field) ?? '');
+}
+
+function discoveryNearbyBytes(value) {
+    if (!value || value.length > 253 || !/^[\w-]+={0,2}$/.test(value)) return null;
+    try { return Uint8Array.from(atob(value.replaceAll('-','+').replaceAll('_','/')),byte => byte.charCodeAt(0)); }
+    catch { return null; }
+}
+
+function discoveryPresenceAttributes(value) {
+    const bytes = discoveryNearbyBytes(value);
+    if (!bytes?.length) return [];
+    const attributes = [['Advertisement size',bytes.length + ' bytes',bytes.length]];
+    if (bytes[0] !== 0x20) return attributes;
+    attributes.unshift(['Advertisement version','1']);
+    const sections = {public:0,encrypted:0};
+    let offset = 1;
+    while (offset < bytes.length) {
+        const format = bytes[offset];
+        const headerSize = [1,19,33][format];
+        if (!headerSize || offset + headerSize >= bytes.length) return attributes;
+        const length = bytes[offset + headerSize];
+        offset += headerSize + 1 + length;
+        if (offset > bytes.length || (format !== 0 && length < 16)) return attributes;
+        sections[format === 0 ? 'public' : 'encrypted']++;
+    }
+    if (sections.public) attributes.push(['Public sections',String(sections.public)]);
+    if (sections.encrypted) attributes.push(['Encrypted sections',String(sections.encrypted)]);
+    return attributes;
+}
+
+function discoveryQuickShareAttributes(value) {
+    const bytes = discoveryNearbyBytes(value);
+    if (!bytes || bytes.length < 17) return [];
+    const version = bytes[0] >>> 5;
+    if (version > 1) return [];
+    const hasName = !(bytes[0] & 0x10);
+    let name;
+    if (hasName) {
+        const length = bytes[17];
+        if (!length || 18 + length > bytes.length) return [];
+        try { name = new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(18,18 + length)); }
+        catch { return []; }
+        if (/[\u0000-\u001f\u007f]/.test(name)) return [];
+    }
+    const type = ['Unknown','Phone','Tablet','Laptop','Car','Foldable','XR device'][(bytes[0] >>> 1) & 7];
+    return [['Device type',type],['Device name',name],['Visibility',hasName ? 'Name advertised' : 'Name hidden']];
+}
+
+function discoveryServiceAttributes(service) {
+    const get = field => service.fields.get(field);
+    const port = service.port && (/^_matter[cd]?\./.test(service.type) ? service.port :
+        service.type.split('.')[1].slice(1).toUpperCase() + ' ' + service.port);
+    if (service.type === discoveryPresenceType) {
+        return [...discoveryPresenceAttributes(get('bp')),['Port',port,service.port]];
+    }
+    if (service.type === discoveryQuickShareType) {
+        const address = discoveryIp(get('ipv4'));
+        return [...discoveryQuickShareAttributes(get('n')),['Advertised IPv4',address.includes(':') ? '' : address],['Port',port,service.port]];
+    }
+    if (discoveryIppType.test(service.type)) {
+        const model = get('usb_mdl') ?? get('ty');
+        const functions = ['Print',...(discoveryIppFeature(service,'scan') ? ['Scan'] : []),
+            ...(discoveryIppFeature(service,'fax') ? ['Fax'] : [])];
+        return [['Manufacturer',get('usb_mfg')],['Model',model],['Functions',functions.join(', ')],
+            ['Queue',get('rp')],['Port',port,service.port]];
+    }
+    if (service.type === '_meshcop._udp.local.') {
+        const bitmap = get('sb') ? parseInt(get('sb'),16) : null;
+        return [
+            ['Network',get('nn')],['Thread version',get('tv')],['Extended PAN ID',get('xp')],
+            ['Interface state',bitmap === null ? null : ['Uninitialized','Initialized','Active'][(bitmap >>> 3) & 3]],
+            ['Thread role',bitmap === null ? null : ['Detached or disabled','Child','Router','Leader'][(bitmap >>> 9) & 3]],
+            ['Manufacturer',get('vn')],['Model',get('mn')],['Port',port,service.port]
+        ];
+    }
+    if (/^_matter[cd]?\./.test(service.type)) {
+        const operational = /^([a-f0-9]{16})-([a-f0-9]{16})$/i.exec(service.instance);
+        const vendorProduct = /^(\d{1,5})(?:\+(\d{1,5}))?$/.exec(get('vp') ?? '');
+        return [
+            ['Fabric ID',operational?.[1]],['Node ID',operational?.[2]],
+            ['Vendor ID',vendorProduct?.[1]],['Product ID',vendorProduct?.[2]],['Device type ID',get('dt')],
+            ['Discriminator',get('d')],['Commissioning mode',({'0':'Closed','1':'Basic','2':'Enhanced'})[get('cm')] ?? get('cm')],
+            ['Advertised port',port,service.port]
+        ];
+    }
+    return [
+        ['Manufacturer',get('manufacturer')],['Model',get('model') ?? get('md')],
+        ['Serial number',get('serialnumber')],['Device ID',get('deviceid')],
+        ['Firmware',get('fv')],['Port',port,service.port]
+    ];
+}
+
+function discoveryServiceDetails(service, catalog) {
+    const item = el('div',undefined,'discovery-service');
+    const title = el('strong',discoveryServiceLabel(service.type,catalog));
+    const heading = el('div',undefined,'discovery-copy-value');
+    heading.append(title,discoveryCopyButton('service type',service.type));
+    item.append(heading);
+    const name = service.fields.get('fn') ?? service.fields.get('dn') ?? service.instance;
+    if (name && service.type !== discoveryPresenceType && service.type !== discoveryQuickShareType &&
+        !/^(?:[a-f0-9]{12,}|[a-f0-9]{16}-[a-f0-9]{16}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(name)) {
+        item.append(discoveryCopyValue('service name',name));
+    }
+    const fields = discoveryDetailList(discoveryServiceAttributes(service));
+    if (fields.firstChild) item.append(fields);
+    return item;
+}
+
+function discoveryDetailList(attributes) {
+    const fields = el('dl',undefined,'discovery-fields');
+    for (const [label,value,clipboardValue] of attributes) {
+        if (value == null || value === '') continue;
+        const data = el('dd');
+        data.append(discoveryCopyValue(label.toLowerCase(),clipboardValue ?? value,value));
+        fields.append(el('dt',label),data);
+    }
+    return fields;
+}
+
+function discoveryNeighborDetails(row) {
+    const details = row.Details ?? {};
+    const item = el('div',undefined,'discovery-service');
+    if (row.Protocol === 'OSPF') {
+        item.append(el('strong','OSPFv' + details.Version + ' Hello'),discoveryDetailList([
+            ['Router ID',details.RouterId],['Area ID',details.AreaId],['Instance ID',details.InstanceId],
+            ['Interface ID',details.InterfaceId],['Network mask',details.NetworkMask],
+            ['Hello interval (s)',details.HelloIntervalSeconds],['Dead interval (s)',details.DeadIntervalSeconds],
+            ['Designated router',details.DesignatedRouter],['Backup router',details.BackupDesignatedRouter],
+            ['Neighbors',details.NeighborRouterIds ?? details.NeighborCount]
+        ]));
+        return item;
+    }
+    const fields = discoveryDetailList([
+        ['Port ID',row.PortId],['Port description',details.PortDescription],
+        ['Native VLAN',details.NativeVlan],['Port VLAN',details.PortVlanId],['Frame VLAN tags',details.VlanTags],
+        ['Platform',details.Platform],['System description',details.SystemDescription],
+        ['Software version',details.SoftwareVersion],['Chassis ID',details.ChassisId],
+        ['Management addresses',details.ManagementAddresses ?? details.Addresses],
+        ['Hold time',row.TtlSeconds == null ? null : row.TtlSeconds + ' s',row.TtlSeconds]
+    ]);
+    item.append(el('strong',row.Protocol + (row.IsLocal ? ' local advertisement' : ' neighbor')),fields);
+    return item;
+}
+
+function updateDiscoveryDeviceDetails(view) {
+    const group = view.group;
+    if (!group) return;
+    const catalog = view.catalog ?? {};
+    const advertised = [...group.services.values()];
+    const hasPresenceDetails = advertised.some(service => service.type === discoveryPresenceType && (service.port || service.fields.has('bp')));
+    const services = advertised.filter(service => service.type !== discoveryPresenceType ||
+        !hasPresenceDetails || service.port || service.fields.has('bp'))
+        .sort((a,b) => a.type.localeCompare(b.type) || a.instance.localeCompare(b.instance));
+    const serviceState = JSON.stringify(services.map(service => [service.type,service.instance,service.host,service.port,[...service.fields]]));
+    if (view.servicesSignature !== serviceState || view.renderedCatalog !== catalog) {
+        view.services.replaceChildren(...services.map(service => discoveryServiceDetails(service,catalog)));
+        view.servicesSignature = serviceState;
+        view.renderedCatalog = catalog;
+    }
+    const neighbors = ['CDP','LLDP','OSPF'].map(protocol => group.latest.get(protocol)).filter(Boolean);
+    const neighborState = JSON.stringify(neighbors.map(row => [row.Protocol,row.PortId,row.TtlSeconds,row.Details]));
+    if (view.neighborState !== neighborState) {
+        view.neighbors.replaceChildren(...neighbors.map(discoveryNeighborDetails));
+        view.neighborState = neighborState;
+    }
+    view.requests.hidden = !group.queries.size;
+    view.computer.hidden = !group.computerDiscovery;
+    setText(view.requests,group.queries.size ? 'Looked for ' +
+        [...group.queries].sort().map(type => discoveryServiceLabel(type,catalog)).join(', ') : '');
+    view.fullAddresses.hidden = !group.addresses.length && !group.macs.size && !group.host;
+    setDiscoveryCopyList(view.fullAddresses,[
+        ...(group.host ? [['hostname',group.host]] : []),
+        ...group.addresses.map(address => ['IP address',address]),
+        ...Array.from(group.macs.keys(),mac => ['MAC address',mac])
+    ]);
+    view.vendor.hidden = !group.macVendor;
+    setText(view.vendor,group.macVendor ? 'MAC registration · ' + group.macVendor : '');
+    const entries = [...group.latest].sort(([a],[b]) => a.localeCompare(b));
+    syncDiscoveryNodes(view.facts,view.details,entries,(node,row) => {
+        if (!node) {
+            node = el('details',undefined,'discovery-fact');
+            node.append(el('summary',row.Protocol));
+        }
+        const fields = () => {
+            const current = node.detailsRow;
+            const signature = JSON.stringify([current.PortId,current.TtlSeconds,current.Details]);
+            if (signature === node.fieldsSignature) return;
+            const values = discoveryFields(current);
+            if (node.lastElementChild.tagName === 'DL') node.lastElementChild.replaceWith(values);
+            else node.append(values);
+            node.fieldsSignature = signature;
+        };
+        node.detailsRow = row;
+        node.ontoggle = () => { if (node.open) fields(); };
+        if (node.open) fields();
+        return node;
+    });
+    const count = group.history.length;
+    view.historyActions.hidden = !view.board;
+    view.history.hidden = view.board ? !group.historySources.size : !count;
+    setText(view.historyLabel,view.board ? 'Sightings' : 'Recent sightings (' + count.toLocaleString() + ')');
+    if (!view.board && view.history.open) discoveryEvents(view.events,view.historyNodes,group.history.slice(-100).reverse());
+}
+
+function createDiscoveryView() {
+    const panel = el('section',undefined,'discovery-results');
+    const toolbar = el('div',undefined,'filterbar discovery-toolbar');
+    const label = el('label','Filter devices and traffic','discovery-filter');
+    const search = el('input');
+    search.type = 'search';
+    search.placeholder = 'Name, IP, MAC, or protocol';
+    label.append(search);
+    const sort = el('select');
+    for (const [caption,key] of [['First seen','first'],['Name (A–Z)','name'],['IP address','ip'],['Last heard (newest)','heard']]) {
+        sort.append(new Option(caption,key));
+    }
+    const sortLabel = el('label','Sort by');
+    sortLabel.append(sort);
+    const exportGroup = el('div',undefined,'discovery-export');
+    const exportButton = el('button','Download CSV');
+    exportButton.type = 'button';
+    const exportKind = el('select');
+    exportKind.setAttribute('aria-label','CSV contents');
+    exportKind.append(new Option('Inventory','inventory'),new Option('Packets','packets'));
+    exportGroup.append(exportButton,exportKind);
+    toolbar.append(label,sortLabel,exportGroup);
+    const devices = el('div',undefined,'discovery-devices');
+    const empty = el('div',undefined,'empty');
+    const copyStatus = el('span',undefined,'discovery-copy-status');
+    copyStatus.setAttribute('role','status');
+    panel.append(toolbar,devices,empty,copyStatus);
+    const view = {panel,search,sort,exportButton,exportKind,devices,empty,
+        cards:new Map(),order:new Map(),nextOrder:0,model:null,run:null,catalog:{},nextCatalog:0};
+    search.oninput = () => renderDiscoveryView(view);
+    sort.onchange = () => renderDiscoveryView(view);
+    exportKind.onchange = () => renderDiscoveryView(view);
+    exportButton.onclick = () => {
+        if (exportKind.value === 'packets') {
+            const link = el('a');
+            link.href = '/tools/discovery/packets.csv';
+            link.download = 'discovery-packets.csv';
+            link.click();
+        } else {
+            const now = Date.now();
+            const rows = view.visible.map(group => ({
+                Name:group.title, Hostname:group.host, Addresses:group.addresses.join(', '),
+                MacAddresses:[...group.macs.keys()].join(', '), MacVendor:group.macVendor,
+                Identification:group.signature?.label ?? group.nasName, Role:group.role || group.signature?.kind,
+                LocalHost:group.isLocal ? 'Yes' : '',
+                Protocols:[...group.protocols].sort().join(', '),
+                Services:[...new Set([...group.services.values()].map(service => discoveryServiceLabel(service.type,view.catalog)))].join(', '),
+                FirstHeard:group.first, LastHeard:group.last, Status:group.expires <= now ? 'Quiet' : 'Recent'
+            }));
+            downloadTable(['Name','Hostname','Addresses','MacAddresses','MacVendor','Identification','Role','LocalHost','Protocols','Services',
+                'FirstHeard','LastHeard','Status'],rows,'discovery-inventory');
+        }
+    };
+    return view;
+}
+
+function updateDiscoveryView(view, run) {
+    if (typeof fetch === 'function' && Date.now() >= view.nextCatalog) {
+        view.nextCatalog = Date.now() + 300000;
+        fetch('/discovery-signatures.json').then(response => {
+            if (!response.ok) throw Error('Discovery signatures could not be loaded.');
+            return response.json();
+        }).then(catalog => {
+            if (catalog.schemaVersion !== 1) return;
+            view.catalog = catalog;
+            view.model = null;
+            if (view.panel.isConnected) updateDiscoveryView(view,view.run);
+        }).catch(() => {});
+    }
+    const board = run?.boardId ?? run?.id;
+    if (view.board !== board) {
+        view.devices.replaceChildren();
+        view.cards.clear();
+        view.order.clear();
+        view.nextOrder = 0;
+        view.board = board;
+    }
+    if (view.run !== run || !view.model) {
+        view.run = run;
+        const rows = run?.rows ?? [];
+        view.model = discoveryInventory(run?.discovery ?? rows,rows,view.catalog,run?.settings?.ProbeIntervalSeconds ?? 60);
+    }
+    renderDiscoveryView(view);
+}
+
+function renderDiscoveryView(view) {
+    const {groups} = view.model;
+    const terms = view.search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const visible = groups.filter(group => discoveryMatches(terms,[group.title,group.host,group.mac,group.macVendor,group.role,group.nasName,
+        group.signature?.label,group.signature?.kind,group.isLocal ? 'Local host' : '',
+        ...group.addresses,...group.protocols,...Array.from(group.names.values(),item => item.name),
+        ...Array.from(group.queries,type => discoveryServiceLabel(type,view.catalog)),
+        ...Array.from(group.services.values()).flatMap(service => [discoveryServiceLabel(service.type,view.catalog),
+            service.instance,...service.fields.values()]),
+        ...Array.from(group.latest.values()).flatMap(discoveryEventSearch)]));
+    const used = new Set();
+    const priorCards = new Set([...view.cards.values()].filter(card => card.discovery));
+    const currentIds = new Set(groups.map(group => group.id));
+    for (const group of groups) {
+        if (view.cards.has(group.id)) continue;
+        const prior = [...priorCards].find(card => !used.has(card) && !currentIds.has(card.discovery.group?.id)
+            && group.keys.has(card.discovery.group?.id));
+        if (prior) {
+            const id = prior.discovery.group.id;
+            view.order.set(group.id,view.order.get(id));
+            view.cards.delete(id);
+            view.cards.set(group.id,prior);
+            used.add(prior);
+        }
+    }
+    // Keep filtered cards mounted so their disclosure, focus, and scroll positions survive live updates.
+    const visibleSet = new Set(visible);
+    for (const group of groups) if (!view.order.has(group.id)) view.order.set(group.id,view.nextOrder++);
+    for (const id of view.order.keys()) if (!currentIds.has(id)) view.order.delete(id);
+    const compare = discoverySorts[view.sort.value];
+    const ordered = [...groups].sort((a,b) => compare?.(a,b) || view.order.get(a.id) - view.order.get(b.id));
+    view.visible = ordered.filter(group => visibleSet.has(group));
+    syncDiscoveryNodes(view.devices,view.cards,ordered.map(group => [group.id,group]),(card,group) => {
+        card ??= createDiscoveryDevice();
+        const device = card.discovery;
+        device.group = group;
+        device.board = view.run?.packetCount == null ? null : view.board;
+        device.catalog = view.catalog;
+        card.hidden = !visibleSet.has(group);
+        setText(device.title,group.title);
+        setDiscoveryCopy(device.nameCopy,'device name',group.host || group.title);
+        const serviceRequests = !group.identified && group.queries.size ? 'Looked for ' +
+            [...group.queries].slice(0,3).map(type => discoveryServiceLabel(type,view.catalog)).join(', ') : '';
+        const description = [group.isLocal ? 'Local host' : '',
+            group.signature?.label,group.signature?.kind,group.nasName,group.role,group.host,
+            group.computerDiscovery ? 'Windows Network discovery' : '',serviceRequests]
+            .filter(value => value && value !== group.title);
+        device.description.hidden = !description.length;
+        setText(device.description,description.join(' · '));
+        const addresses = group.addresses.slice(0,2).filter(value => value !== group.title).map(value => ['IP address',value]);
+        if (group.mac && group.mac !== group.title) addresses.push(['MAC address',group.mac]);
+        if (group.addresses.length > 2) addresses.push(['','+' + (group.addresses.length - 2) + ' addresses']);
+        setDiscoveryCopyList(device.addresses,addresses);
+        const capabilities = [...new Set([...group.services.values()].map(service =>
+            discoveryServiceLabel(service.type,view.catalog)))];
+        const protocols = [...group.protocols].sort().map(protocol =>
+            ({MDNS:'mDNS',MNDP:'MNDP',WSD:'WS-Discovery',UBNT:'Ubiquiti'})[protocol] ?? protocol);
+        setText(device.protocols,[...capabilities.slice(0,2),...protocols].join(' · '));
+        const linkPorts = [...new Set(['CDP','LLDP'].map(protocol => group.latest.get(protocol)?.PortId).filter(Boolean))];
+        device.linkPorts.hidden = !linkPorts.length;
+        setDiscoveryCopyList(device.linkPorts,linkPorts.length ? [['','Port'],...linkPorts.map(port => ['port ID',port])] : []);
+        discoveryTime(device.last,group.last);
+        if (card.open && !card.hidden) updateDiscoveryDeviceDetails(device);
+        return card;
+    });
+    setText(byId('updated'),(terms.length ? visible.length + ' of ' : '') +
+        groups.length.toLocaleString() + (groups.length === 1 ? ' device' : ' devices'));
+    view.exportButton.disabled = view.exportKind.value === 'packets' ? !(view.run?.packetCount ?? view.run?.rows?.length) : !view.visible.length;
+    view.empty.hidden = visible.length > 0;
+    setText(view.empty,terms.length ? 'No devices match the filter.' :
+        running(view.run) ? 'Listening for discovery traffic…' : view.run ? 'No discovery traffic received.' : emptyMessages.discovery);
+    updateDiscoveryClock(view);
+}
+
+function updateDiscoveryClock(view, now = Date.now()) {
+    for (const card of view.cards.values()) {
+        if (!card.discovery) continue;
+        const quiet = card.discovery.group.expires <= now;
+        card.toggleAttribute('data-quiet',quiet);
+        setText(card.discovery.state,quiet ? 'Quiet · last heard' : 'Last heard');
+    }
+}

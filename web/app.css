@@ -21,6 +21,65 @@
 .dhcp-packet td:last-child{white-space:normal;overflow-wrap:anywhere}
 .table-result{display:flow-root;min-width:0}
 .table-result>button{display:block;margin:10px 14px 10px auto}
+.discovery-results,.discovery-devices,.discovery-event,.discovery-device{min-width:0}
+.discovery-results [hidden]{display:none}
+.actions.discovery-actions{display:grid;grid-template-columns:auto 1fr}
+.discovery-reset{grid-column:1/-1;justify-self:start}
+.discovery-toolbar{border-bottom:1px solid var(--line)}
+.discovery-toolbar .discovery-filter{flex:1;min-width:min(100%,15rem)}
+.discovery-export{display:flex;align-items:center;gap:6px}
+.discovery-device>summary{margin:0;padding:10px 14px;border-bottom:1px solid var(--line);list-style:none;
+    display:grid;grid-template-columns:auto minmax(0,2fr) minmax(0,1fr) auto;gap:10px;align-items:center;color:var(--ink)}
+.discovery-device>summary::-webkit-details-marker{display:none}
+.discovery-device>summary::before{content:'›';color:var(--accent);font-size:19px}
+.discovery-device[open]>summary::before{transform:rotate(90deg)}
+.discovery-device>summary:hover{background:#202a35}
+.discovery-identity{display:grid;gap:2px;overflow-wrap:anywhere}
+.discovery-description{color:var(--sub);font-size:12px}
+.discovery-device[data-quiet]>summary{color:var(--sub);opacity:.67}
+.discovery-addresses,.discovery-protocols,.discovery-link-ports,.discovery-source,.discovery-last{color:var(--sub);font:12px var(--mono);overflow-wrap:anywhere}
+.discovery-summary-network{display:grid;gap:4px;min-width:0}
+.discovery-link-ports{color:var(--ink)}
+.discovery-last{display:grid;gap:2px;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.discovery-last small{font:11px Inter,"Segoe UI",sans-serif}
+.discovery-device-body{padding:8px 16px 14px;border-bottom:1px solid var(--line);background:#151d26}
+.discovery-services{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));align-items:start;gap:8px;padding:4px 0}
+.discovery-services:empty{display:none}
+.discovery-service{min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:5px;overflow-wrap:anywhere;font-size:13px}
+.discovery-service>span{display:block;color:var(--sub);font-size:12px}
+.discovery-service .discovery-fields{grid-template-columns:minmax(0,2fr) minmax(0,3fr);column-gap:8px;margin-bottom:0}
+.discovery-service .discovery-fields dd>.discovery-copy-value{display:flex}
+.discovery-requests{color:var(--sub);font-size:12px;margin:6px 0;overflow-wrap:anywhere}
+.discovery-raw>summary{margin:5px 0;padding:5px 0}
+.discovery-raw>div{margin-inline-start:8px;padding-inline-start:12px;border-inline-start:1px solid var(--line)}
+.discovery-raw .discovery-fact>.discovery-fields{margin-inline-start:10px}
+.discovery-copy-list{display:flex;flex-wrap:wrap;align-items:center;gap:3px 10px}
+.discovery-copy-value{display:inline;min-width:0;overflow-wrap:anywhere}
+.discovery-copy-value>.discovery-copy,.discovery-fields dt>.discovery-copy{vertical-align:middle;margin:0 0 0 3px}
+.discovery-copy-status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.discovery-fact>summary,.discovery-history>summary,.discovery-unassigned>summary{margin:5px 0;padding:5px 0}
+.discovery-unassigned{padding:8px 16px}
+.discovery-fields{display:grid;grid-template-columns:minmax(0,8rem) minmax(0,1fr);gap:4px 12px;margin:6px 0 12px;
+    font:12px/1.45 var(--mono);overflow-wrap:anywhere}
+.discovery-fields dt{color:var(--sub)}
+.discovery-fields dd,.discovery-fields ul{margin:0;padding:0}
+.discovery-fields ul{list-style:none}
+.discovery-fields li+li{margin-top:4px}
+.discovery-events{max-height:18rem;overflow:auto;overflow-anchor:none}
+.discovery-event>summary{display:grid;grid-template-columns:6.5rem 4.5rem minmax(0,1fr);
+    gap:2px 10px;margin:0;padding:6px 8px;border-bottom:1px solid var(--line);color:var(--ink)}
+.discovery-event>summary time{color:var(--sub);font:12px var(--mono)}
+.discovery-event-summary{grid-column:1/-1;color:var(--sub);font-size:12px;overflow-wrap:anywhere}
+.discovery-event[open]>summary{background:#202b35}
+.discovery-event>.discovery-fields{padding:0 8px}
+@media(max-width:420px){
+    .discovery-device>summary{grid-template-columns:auto minmax(0,1fr) auto}
+    .discovery-summary-network{grid-area:2/2}
+    .discovery-last{grid-area:1/3}
+    .discovery-event>summary{grid-template-columns:5.5rem minmax(0,1fr)}
+    .discovery-source{grid-column:1/-1}
+    .discovery-fields{grid-template-columns:minmax(0,5rem) minmax(0,1fr)}
+}
 .monitor-rate{display:grid;gap:3px;min-width:7.5rem;font-family:var(--mono)}
 .monitor-rate-out{text-align:right}
 .monitor-rate-track{display:flex;height:5px;overflow:hidden;border-radius:2px;background:var(--line)}
@@ -91,7 +150,16 @@ button,.downloads a{cursor:pointer;border-radius:5px;padding:8px 14px;border:1px
 .zone-editor textarea{width:100%;min-width:0;min-height:clamp(17rem,42vh,30rem);resize:vertical;overflow:auto;white-space:pre;font:13px/1.6 var(--mono);color:var(--ink);background:#111820;border:1px solid #475565;border-radius:4px;padding:10px 12px}
 .dns-server-workspace .actions{margin-top:0;flex-wrap:wrap}
 @media(max-width:560px){.dns-listener-fields .field{flex-basis:12rem}.dns-listener-fields .field:nth-child(2){flex-basis:6rem}}
+.protocol-field{min-width:0;border:0;padding:0;margin-inline:0}
+.protocol-field legend{font-size:13px;font-weight:550;padding:0;margin-bottom:4px}
+.protocol-picker{min-width:0;background:#111820;border:1px solid #475565;border-radius:4px}
+.protocol-picker summary{margin:0;padding:8px 10px;color:var(--ink);overflow-wrap:anywhere}
+.protocol-picker .check{margin:8px 10px}
+.discovery-history-actions{display:flex;gap:8px;margin-top:8px}
+.discovery-history-actions[hidden]{display:none}
 .field-hint{margin-inline-start:21px;color:#ffd392}
+.field-hint a{color:var(--accent);text-underline-offset:2px}
+.field-hint a[aria-disabled=true]{opacity:.55;cursor:default}
 #tool-hint{margin-inline-start:6px;color:var(--sub);font-size:13px;line-height:1.4}
 @media(max-width:680px){.heading{flex-wrap:wrap;row-gap:6px}#tool-hint{flex:0 0 100%;margin-inline-start:0}}
 .dns-results{padding:0 clamp(10px,2vw,18px) 15px;min-width:0}
