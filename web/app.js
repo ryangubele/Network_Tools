@@ -256,6 +256,8 @@ function buildForm(t,slot) {
         } else {
             if (f.type === 'textarea') input.rows = 4;
             else input.type = {switch:'checkbox',number:'number',password:'password',file:'file'}[f.type] || 'text';
+            if (f.type === 'switch') input.checked = f.defaultValue === true;
+            else if (f.type === 'number') input.value = f.defaultValue ?? '';
             if (f.type === 'password') input.autocomplete = 'off';
             for (const attr of ['min','max','step','placeholder']) if (f[attr] !== undefined) input[attr] = f[attr];
             if (f.defaultValue !== undefined) input.value = f.defaultValue;
@@ -330,6 +332,15 @@ function buildForm(t,slot) {
         };
         form.append(actions);
         return form;
+    }
+    if (t.id === 'scan') {
+        const target = form.elements.Target;
+        const limits = el('span',undefined,'scan-limits');
+        limits.id = 'scan-limits';
+        limits.setAttribute('role','status');
+        target.setAttribute('aria-describedby',limits.id);
+        target.closest('label').append(limits);
+        target.addEventListener('input',() => renderScanLimits(form));
     }
     if (t.id === 'dhcp' && !fieldDef(t,'UseNpcap').disabled) {
         const {InterfaceName,UseNpcap} = form.elements;
@@ -612,11 +623,19 @@ function toolRequest(id,args) {
     if (ownsDhcpTabs(id)) headers['X-Network-Tools-Owner'] = dhcpOwner;
     return {method:'POST',headers,body:JSON.stringify(args)};
 }
+function renderScanLimits(form) {
+    const limits = form.elements.Target.value.trim() ? null : runs.scan?.scanLimits;
+    const warnings = [];
+    if (limits?.prefixCapped) warnings.push('Auto selection capped at /22');
+    if (limits?.totalCapped) warnings.push('Auto scan list capped at 4096');
+    setText(form.querySelector('#scan-limits'),warnings.join('\n'));
+}
 function controls() {
     if (!tool) return;
     const form = byId('settings');
     const [start,stop,extra] = form.querySelectorAll('.actions > button');
     form.querySelectorAll('[data-path-browse]').forEach(button => { button.disabled = !online; });
+    if (tool.id === 'scan') renderScanLimits(form);
     const run = runs[activeSlot()];
     const locked = dhcpLocked(tool.id);
     if (tool.id === 'tftpclient') {
@@ -910,6 +929,91 @@ function link(text,url,download) {
     if (download) a.download = download;
     else { a.target = '_blank'; a.rel = 'noopener'; }
     return a;
+}
+const scanCopyColumns = new Set(['IPAddress','Hostname','MACAddress','MACVendor']);
+const scanTextOrder = new Intl.Collator(undefined,{sensitivity:'accent'});
+const scanSort = {column:null,direction:1};
+let scanView;
+function sortedScanRows(rows) {
+    const {column,direction} = scanSort;
+    if (!column) return rows;
+    const byAddress = column === 'IPAddress' || column === 'Hostname';
+    const addresses = byAddress ? new Map(rows.map(({IPAddress}) => [
+        IPAddress,IPAddress.split('.').reduce((value,octet) => value * 256 + Number(octet),0)
+    ])) : null;
+    const compare = (a,b) => {
+        if (column === 'LatencyMs') return a.LatencyMs - b.LatencyMs;
+        if (column !== 'IPAddress') {
+            const text = scanTextOrder.compare(a[column] ?? '',b[column] ?? '');
+            if (column !== 'Hostname' || text) return text;
+        }
+        return addresses.get(a.IPAddress) - addresses.get(b.IPAddress);
+    };
+    const missingValue = value => !value || (column === 'MACVendor' && value === 'Unknown');
+    return [...rows].sort((a,b) => {
+        if (column === 'Hostname' || column === 'MACVendor') {
+            const missing = Number(missingValue(a[column])) - Number(missingValue(b[column]));
+            if (missing) return missing;
+        }
+        return direction * compare(a,b);
+    });
+}
+function renderScan(box,run) {
+    const {columns,id} = tool;
+    if (!scanView || scanView.section.parentNode !== box) {
+        const {section,body,button:download} = createTable(columns);
+        const notice = el('span',undefined,'host-copy-notice');
+        notice.setAttribute('role','status');
+        section.append(notice);
+        section.classList.add('scan-results');
+        const header = section.querySelector('thead').rows[0];
+        for (const [index,key] of columns.entries()) {
+            const button = el('button',key === 'Hostname' ? 'Hostname' : labels[key] || key,'scan-sort');
+            button.type = 'button';
+            const indicator = el('span',undefined,'scan-sort-indicator');
+            indicator.setAttribute('aria-hidden','true');
+            button.append(indicator);
+            button.onclick = () => {
+                scanSort.direction = scanSort.column === key ? -scanSort.direction : 1;
+                scanSort.column = key;
+                notice.removeAttribute('data-copy-feedback');
+                render();
+            };
+            header.cells[index].replaceChildren(button);
+        }
+        const omitted = el('p',undefined,'details');
+        scanView = {section,header,body,download,omitted,notice};
+        box.replaceChildren(section,omitted);
+    }
+
+    const {header,body,download,omitted,notice} = scanView;
+    const canCopy = run.status === 'Completed' || run.status === 'Stopped';
+    if (!canCopy) notice.removeAttribute('data-copy-feedback');
+    const rows = sortedScanRows(run.rows);
+    for (const [index,key] of columns.entries()) {
+        const cell = header.cells[index];
+        if (key === scanSort.column) cell.setAttribute('aria-sort',scanSort.direction === 1 ? 'ascending' : 'descending');
+        else cell.removeAttribute('aria-sort');
+    }
+    for (const [index,item] of rows.entries()) {
+        const row = body.rows[index] ?? body.insertRow();
+        for (const [column,key] of columns.entries()) {
+            const cell = row.cells[column] ?? row.insertCell();
+            const value = item[key], text = printable(key,value);
+            if (canCopy && scanCopyColumns.has(key) && value && value !== 'Unknown') {
+                if (!cell.firstElementChild || cell.textContent !== text) {
+                    cell.replaceChildren(createCopyValue(String(value),labels[key].toLowerCase(),text,notice));
+                }
+            } else if (cell.firstElementChild || cell.textContent !== text) {
+                cell.textContent = text;
+            }
+        }
+    }
+    while (body.rows.length > rows.length) body.deleteRow(-1);
+    download.onclick = () => downloadTable(columns,rows,id);
+    byId('updated').textContent = (rows.length + run.omitted).toLocaleString() + ' results';
+    omitted.hidden = !run.omitted;
+    omitted.textContent = run.omitted ? 'Showing the latest ' + rows.length + ' rows.' : '';
 }
 function bandwidthReadings(snap,active) {
     const section = el('section',undefined,'live-bandwidth');
@@ -1508,7 +1612,7 @@ function renderSockets(box,run) {
 function render() {
     const box = byId('results'), run = runs[activeSlot()];
     const scanProgress = byId('scan-progress');
-    const progress = tool.id === 'scan' && running(run) ? 'Scanning…' : '';
+    const progress = tool.id !== 'scan' || !running(run) ? '' : run.status === 'Stopping' ? 'Stopping…' : 'Scanning…';
     if (scanProgress.textContent !== progress) scanProgress.textContent = progress;
     setText(byId('problem'),run?.monitor?.Error || run?.live?.Error || run?.message);
     if (run?.monitor) {
@@ -1524,6 +1628,11 @@ function render() {
         return;
     }
     byId('updated').textContent = '';
+    if (tool.id === 'scan' && run?.rows?.length) {
+        renderScan(box,run);
+        return;
+    }
+    scanView = null;
     const oldImg = box.querySelector('img');
     const previousScroll = box.querySelector('.scroll')?.scrollTop || 0;
     const nodes = [];

@@ -19,7 +19,7 @@ Requires PowerShell 7.
 
 Omit `-Target` or leave the subnet field blank in the web form to scan from the computer running Network Tools. The scan reads unicast IPv4 addresses and prefix lengths from interfaces that are up, including virtual interfaces and IPv4 link-local addresses. Discovery skips loopback, interface addresses in `0.0.0.0/8` or `224.0.0.0/3`, and `/0` prefixes.
 
-For any attached subnet larger than a `/22`, the scan shows a warning in the CLI and web UI and uses the `/22` that contains the interface address. This cutoff applies per local address. If the combined set exceeds 4,096 unique addresses, the scan warns and uses the first 4,096 in numeric IPv4 order. Supply an explicit target such as `192.168.0.0/16` to scan a larger subnet.
+For any attached subnet larger than a `/22`, the scan uses the `/22` that contains the interface address. This cutoff applies per local address. If the combined set exceeds 4,096 unique addresses, the scan uses the first 4,096 in numeric IPv4 order. The CLI emits a warning for an applied limit. The web UI shows each applied limit under the subnet field. Supply an explicit target such as `192.168.0.0/16` to scan a larger subnet.
 
 On Ethernet and Wi-Fi, the scan skips the attached subnet's network and broadcast addresses. A `/22` window inside a larger subnet can include its first and last addresses when they are host addresses on that subnet. Tunnels, point-to-point links, and attached `/31` subnets contribute both endpoints. An attached `/32` on a non-broadcast interface contributes its single address. Overlapping attached ranges are deduplicated. Explicit targets use the network and broadcast exclusion, so an explicit `/31` or `/32` yields no rows.
 
@@ -34,6 +34,10 @@ A single worker reuses its asynchronous ping pool across batches of up to 10,240
 In PowerShell, one completed object per responding host with `Hostname`, `IPAddress`, `MACAddress`, `MACVendor`, and `LatencyMs`.
 
 The web UI shows each IP address and latency as soon as the host replies. The vendor table loads in the background as the sweep starts. Reverse DNS and neighbor-cache reads run independently of each other and the ping sweep. As each lookup finishes, the web UI fills in that row. The Scanning indicator stays visible until the scan and lookups finish. Hosts waiting for a MAC share up to three refreshes after their initial snapshot.
+
+The web form prefills **Timeout (ms)** under **More options** with 5,000. The PowerShell default is 300 ms.
+
+After the scan finishes or you stop it, use the copy buttons to copy an available IP address, hostname, MAC address, or vendor from the results table.
 
 ## Examples
 

@@ -27,6 +27,13 @@
 .monitor-rate-fill{min-width:1px;background:#59cb88}
 .monitor-rate-out .monitor-rate-track{justify-content:flex-end}
 .monitor-rate-out .monitor-rate-fill{background:#ef6e79}
+.scan-results th{padding:0}
+.scan-sort{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:9px 13px;border:0;border-radius:0;color:inherit;font:inherit;text-align:left;white-space:nowrap}
+.scan-sort:hover,.scan-results th[aria-sort] .scan-sort{color:var(--accent)}
+.scan-sort:focus-visible{outline-offset:-3px}
+.scan-sort-indicator::after{content:"\2195"}
+.scan-results th[aria-sort=ascending] .scan-sort-indicator::after{content:"\2191"}
+.scan-results th[aria-sort=descending] .scan-sort-indicator::after{content:"\2193"}
 .live-bandwidth{padding:14px clamp(12px,2vw,22px)}
 .reading-meta,.flow-heading,.flow-rates{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
 .reading-meta,.flow-heading span,.flow-event{font-size:12px;color:var(--sub)}
@@ -97,7 +104,10 @@ button,.downloads a{cursor:pointer;border-radius:5px;padding:8px 14px;border:1px
 .dns-server-workspace .actions{margin-top:0;flex-wrap:wrap}
 @media(max-width:560px){.dns-listener-fields .field{flex-basis:12rem}.dns-listener-fields .field:nth-child(2){flex-basis:6rem}}
 .field-hint{margin-inline-start:21px;color:#ffd392}
-#tool-hint{margin-inline-start:6px;color:var(--sub);font-size:13px;line-height:1.4}
+.heading>div,#state{flex-shrink:0}
+#tool-hint{min-width:0;margin-inline-start:6px;color:var(--sub);font-size:13px;line-height:1.4;overflow-wrap:anywhere}
+.scan-limits{color:#ffd392;font-size:12px;line-height:1.4;white-space:pre-line}
+.scan-limits:empty{display:none}
 @media(max-width:680px){.heading{flex-wrap:wrap;row-gap:6px}#tool-hint{flex:0 0 100%;margin-inline-start:0}}
 .dns-results{padding:0 clamp(10px,2vw,18px) 15px;min-width:0}
 .dns-overview{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 14px;padding:16px 0}

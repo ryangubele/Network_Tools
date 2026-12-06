@@ -15,6 +15,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Install web test dependencies
+        run: npm ci --prefix tests/web --ignore-scripts
+
       - name: Install Pester
         shell: pwsh
         run: Install-Module Pester -RequiredVersion 5.9.1 -Scope CurrentUser -Force -SkipPublisherCheck
@@ -23,7 +30,7 @@ jobs:
         shell: pwsh
         run: |
           Import-Module Pester -RequiredVersion 5.9.1
-          Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1 -CI
+          Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/web/WebScan.Tests.ps1 -CI
 
       - name: Run HostInfo tests on PowerShell 7.0
         if: runner.os == 'Windows'

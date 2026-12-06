@@ -47,6 +47,14 @@ See [Bandwidth test](tools/invoke-bandwidthtest.md) for how the test works and h
 
 For iperf3, iperf2, and MikroTik btest peers, select a protocol and enter its arguments as described in the [interoperability guide](bandwidth-test-interoperability.md).
 
+### Network scan
+
+Use **Network scan** under **Discover** to find hosts that respond to a ping on an IPv4 subnet. Enter a subnet such as `192.168.1.0/24` and select **Scan network**.
+
+Results appear as hosts reply, with their IP addresses and round-trip times. The scan shows MAC addresses from the local neighbor cache when available and looks up hostnames and MAC vendors by default.
+
+Select a column header to sort by that field. Use **Download table CSV** to save the host list in the displayed order. See the [Network scan reference](tools/invoke-networkscan.md) for scan targets and lookup options.
+
 ### DNS client
 
 See [DNS client](tools/invoke-dnsquery.md#watch-queries-in-the-web-ui) for using and refreshing query watches.

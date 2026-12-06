@@ -472,7 +472,6 @@
       "id": "scan",
       "title": "Network scan",
       "command": "Invoke-NetworkScan",
-      "hint": "Leave blank to scan attached IPv4 subnets. Larger subnets are limited to /22 per local address. The combined scan is capped at 4,096 targets.",
       "group": "Discover",
       "action": "Scan network",
       "fields": [
@@ -491,7 +490,12 @@
         "MACAddress",
         "MACVendor"
       ],
-      "advanced": 3
+      "advanced": 3,
+      "overrides": {
+        "ResolveDns": {"label": "Resolve hostnames", "type": "switch", "defaultValue": true},
+        "ResolveMacVendor": {"label": "Identify MAC vendors", "type": "switch", "defaultValue": true},
+        "TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 1, "defaultValue": 5000}
+      }
     },
     {
       "id": "dhcpserver",

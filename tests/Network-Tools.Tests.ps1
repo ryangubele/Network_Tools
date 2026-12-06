@@ -349,7 +349,12 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
             $Addresses.Count -eq 1024 -and $Addresses[0] -eq '169.254.8.0' -and $Addresses[-1] -eq '169.254.11.255'
         }
 
-
+        $web = @(Invoke-NetworkScan -StreamLookups -WarningAction SilentlyContinue -WarningVariable webWarnings)
+        $web.Count | Should -Be 1
+        $web[0].PSObject.TypeNames[0] | Should -BeExactly 'NetworkTools.ScanLimits'
+        $web[0].PrefixCapped | Should -BeTrue
+        $web[0].TotalCapped | Should -BeFalse
+        $webWarnings | Should -BeNullOrEmpty
     }
 
     It 'caps automatic discovery across <SubnetCount> subnets after deduplication' -TestCases @(
@@ -379,7 +384,16 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
                 @($Addresses | Sort-Object -Unique).Count -eq $ExpectedCount
         }
 
-
+        $web = @(Invoke-NetworkScan -StreamLookups -WarningAction SilentlyContinue -WarningVariable webWarnings)
+        if ($Limited) {
+            $web.Count | Should -Be 1
+            $web[0].PSObject.TypeNames[0] | Should -BeExactly 'NetworkTools.ScanLimits'
+            $web[0].TotalCapped | Should -BeTrue
+            $web[0].PrefixCapped | Should -BeFalse
+        } else {
+            $web | Should -BeNullOrEmpty
+        }
+        $webWarnings | Should -BeNullOrEmpty
     }
 
     It 'rejects an invalid IPv4 CIDR prefix <Prefix> before probing' -TestCases @(
@@ -424,7 +438,7 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
         $tool = $catalog.tools | Where-Object id -eq 'scan'
         $tool.fields | Should -Contain 'Target'
         $tool.required | Should -BeNullOrEmpty
-        $tool.hint | Should -Match 'blank to scan attached IPv4 subnets'
+        $tool.hint | Should -BeNullOrEmpty
     }
 
     It 'runs without platform-specific command failures on a /32 target' {

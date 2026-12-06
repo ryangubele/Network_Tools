@@ -468,6 +468,7 @@ function Get-NetworkScanInterface {
 }
 
 function Get-NetworkScanAttachedRange {
+    param ([hashtable]$Limits)
     $limited = $false
     $attached = @(
         foreach ($adapter in Get-NetworkScanInterface) {
@@ -517,6 +518,11 @@ function Get-NetworkScanAttachedRange {
         }
     }
 
+    if ($null -ne $Limits) {
+        $Limits.PrefixCapped = $limited
+        $Limits.TotalCapped = $combinedLimited
+        return
+    }
     $warnings = @(
         if ($limited) { 'Automatic scan limited larger attached IPv4 subnets to /22.' }
         if ($combinedLimited) { 'Automatic scan limited the combined target list to 4,096 unique IPv4 addresses.' }
@@ -1022,7 +1028,15 @@ function Invoke-NetworkScan {
 
     if ($StopToken.IsCancellationRequested) { return }
     if ([string]::IsNullOrWhiteSpace($Target)) {
-        $ranges = @(Get-NetworkScanAttachedRange)
+        $limits = if ($StreamLookups) { @{} }
+        $ranges = @(Get-NetworkScanAttachedRange -Limits $limits)
+        if ($limits.PrefixCapped -or $limits.TotalCapped) {
+            [pscustomobject]@{
+                PSTypeName = 'NetworkTools.ScanLimits'
+                PrefixCapped = $limits.PrefixCapped
+                TotalCapped = $limits.TotalCapped
+            }
+        }
         if (!$ranges.Count) {
             Write-Warning 'No eligible attached IPv4 subnet was found. Specify -Target to scan a network.'
             return
@@ -23818,6 +23832,8 @@ function Start-NetworkToolsWebUI {
                             $run.Stamp++
                             $run.View.plot = "/recordings/$($run.View.id)/plot.svg?v=$($run.Stamp)"
                         }
+                    } elseif ($record.PSObject.TypeNames -contains 'NetworkTools.ScanLimits' -and $run.View.tool -eq 'scan') {
+                        $run.View.scanLimits = @{ prefixCapped = $record.PrefixCapped; totalCapped = $record.TotalCapped }
                     } elseif ($record.PSObject.TypeNames -contains 'NetworkTools.ScanUpdate' -and $run.View.tool -eq 'scan') {
                         $row = $run.ScanRows[$record.IPAddress]
                         if (!$row) { continue }
