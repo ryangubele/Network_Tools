@@ -351,8 +351,26 @@ function configureDiscoveryAccess(form, picker) {
 
 function configureDiscoverySender(form,picker) {
     const {InterfaceName,UseNpcap} = form.elements;
-    const npcapOption = UseNpcap.closest('label');
-    npcapOption.classList.add('discovery-npcap-option');
+    const npcapLabel = UseNpcap.closest('label');
+    const npcapOption = el('div',undefined,'discovery-npcap-option');
+    const licenseHelp = el('details',undefined,'npcap-license-help');
+    const licenseSummary = el('summary','?');
+    licenseSummary.setAttribute('aria-label','Npcap licensing help');
+    const licenseNote = el('div',undefined,'npcap-license-note');
+    const licenseLink = el('a','Npcap licensing terms');
+    licenseLink.href = 'https://npcap.com/guide/#npcap-license';
+    licenseLink.target = '_blank';
+    licenseLink.rel = 'noopener noreferrer';
+    licenseNote.append(el('p','Npcap may require a paid license. You’re responsible for checking which terms apply to your use.'),licenseLink);
+    licenseHelp.append(licenseSummary,licenseNote);
+    licenseHelp.addEventListener('keydown',event => {
+        if (event.key !== 'Escape' || !licenseHelp.open) return;
+        event.preventDefault();
+        licenseHelp.open = false;
+        licenseSummary.focus();
+    });
+    npcapLabel.replaceWith(npcapOption);
+    npcapOption.append(npcapLabel,licenseHelp);
     npcapOption.hidden = UseNpcap.disabled = true;
     const note = el('p','Checking discovery capabilities…','field-note field-hint');
     note.id = 'discovery-sender-access';
@@ -378,6 +396,7 @@ function configureDiscoverySender(form,picker) {
         const busy = !online || pending || installing || checking || elevating || Boolean(running(runs['discovery-sender']));
         install.disabled = grant.disabled = busy;
         UseNpcap.disabled = busy || npcapOption.hidden;
+        if (npcapOption.hidden) licenseHelp.open = false;
         check.setAttribute('aria-disabled',String(busy));
         elevate.setAttribute('aria-disabled',String(busy));
         restart.setAttribute('aria-disabled',String(busy));
