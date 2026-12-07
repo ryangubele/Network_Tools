@@ -9464,7 +9464,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $tool.hint | Should -Match 'Allow inbound UDP 67'
         }
         $catalog.dhcpTabLimit | Should -Be 16
-        $slot = 'v-' + [guid]::NewGuid().ToString('N')
+        $slot = [guid]::NewGuid().ToString('N')
         $headers = @{'X-Network-Tools' = '1'}
         $response = Invoke-WebRequest "$base/tools/dhcpserver/$slot/start" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
         $response.StatusCode | Should -Be 403
@@ -9473,6 +9473,8 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $response.StatusCode | Should -Be $(if ($catalog.dhcpServerAccess.available) { 400 } else { 403 })
         $response = Invoke-WebRequest "$base/tools/dhcpserver/$slot/close" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
         $response.StatusCode | Should -Be 204
+        $response = Invoke-WebRequest "$base/tools/dhcpserver/v-$slot/start" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
+        $response.StatusCode | Should -Be 404
         $owner = $headers['X-Network-Tools-Owner']
         $ownerEvents = [IO.StreamReader]::new($http.GetStreamAsync("$base/events?owner=$owner").GetAwaiter().GetResult())
         try {
