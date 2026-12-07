@@ -346,16 +346,22 @@ function configureDhcpTransport(form, slot) {
 }
 
 function npcapLicenseHelp() {
-    const help = el('details',undefined,'npcap-license');
+    const help = el('details',undefined,'npcap-license-help');
     const summary = el('summary','?');
-    summary.setAttribute('aria-label','Npcap licensing');
-    const note = el('p','Npcap may require a license. You are responsible for complying with the terms for your use. ','npcap-license-note');
-    const terms = el('a','Npcap licensing requirements');
-    terms.href = 'https://npcap.com/oem/';
+    summary.setAttribute('aria-label','Npcap licensing help');
+    const note = el('div',undefined,'npcap-license-note');
+    const terms = el('a','Npcap licensing terms');
+    terms.href = 'https://npcap.com/guide/#npcap-license';
     terms.target = '_blank';
     terms.rel = 'noopener noreferrer';
-    note.append(terms);
+    note.append(el('p','Npcap may require a paid license. You’re responsible for checking which terms apply to your use.'),terms);
     help.append(summary,note);
+    help.addEventListener('keydown',event => {
+        if (event.key !== 'Escape' || !help.open) return;
+        event.preventDefault();
+        help.open = false;
+        summary.focus();
+    });
     return help;
 }
 
@@ -557,6 +563,8 @@ function buildForm(t,slot) {
             'MaxStreams','MaxPerPeer','PacketRate','PacketSize','ProbeRate','Multicast','MulticastTtl'];
         const protocol = form.elements.namedItem('Interop');
         const npcap = form.elements.namedItem('UseNpcap');
+        const npcapOption = npcap.closest('.npcap-option');
+        const npcapHelp = npcapOption.querySelector('.npcap-license-help');
         const npcapHint = npcap.getAttribute('aria-describedby');
         const updateMode = () => {
             const interop = protocol.value;
@@ -568,7 +576,8 @@ function buildForm(t,slot) {
                 input.closest('label').style.display = input.disabled ? 'none' : '';
             }
             npcap.disabled = Boolean(interop) || Boolean(fieldDef(t,'UseNpcap').disabled);
-            npcap.closest('.npcap-option').hidden = Boolean(interop) || !catalog.dhcpAccess?.windows;
+            npcapOption.hidden = Boolean(interop) || !catalog.dhcpAccess?.windows;
+            if (npcapOption.hidden) npcapHelp.open = false;
             if (npcapHint) form.querySelector(`#${npcapHint}`).hidden = Boolean(interop);
             form.elements.namedItem('InteropArgs').placeholder = interop === 'btest'
                 ? '-c 192.0.2.20 -r -d 10' : '-c 192.0.2.20 -R -t 10';
