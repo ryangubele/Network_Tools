@@ -363,21 +363,24 @@ function configureDiscoverySender(form,picker) {
     const actions = el('div',undefined,'discovery-access-actions field-note field-hint');
     const install = el('button','Install XDP','inline-link');
     install.type = 'button';
-    const grant = el('button','Enable for current user','inline-link');
+    const grant = el('button','enable for current user','inline-link');
     grant.type = 'button';
     const check = el('a','Check availability');
-    const elevate = el('a','Open as administrator');
-    check.href = elevate.href = '#discovery-sender';
+    const elevate = el('a','open as administrator');
+    const restart = el('a','Restart the driver');
+    check.href = elevate.href = restart.href = '#discovery-sender';
     const actionStatus = el('span',undefined,'field-note');
     actionStatus.setAttribute('role','status');
     actions.append(check,actionStatus);
     note.after(actions);
     let revision = 0, checking = false, installing = false, access;
+    let restartAfterSetup = false, restartAttempted = false;
     const syncButtons = () => {
         const busy = !online || installing || checking || elevating || Boolean(running(runs['discovery-sender']));
         install.disabled = grant.disabled = busy;
         check.setAttribute('aria-disabled',String(busy));
         elevate.setAttribute('aria-disabled',String(busy));
+        restart.setAttribute('aria-disabled',String(busy));
         UseEthernet.disabled = busy || !access?.canEnableEthernet;
     };
     const refresh = async () => {
@@ -402,18 +405,23 @@ function configureDiscoverySender(form,picker) {
                 picker.select(form.discoverySenderSelection);
                 delete form.discoverySenderSelection;
             }
-            const reasons = adapterReason ? [adapterReason] : [ethernetReason,udpReason];
+            const ethernetGuidance = access.canEnableEthernet && !UseEthernet.checked ? '' : ethernetReason;
+            const reasons = adapterReason ? [adapterReason] : [ethernetGuidance,udpReason];
             if (ethernetTransport) reasons.push(ethernetTransport + ' selected for LLDP and CDP.');
             else if (windows && access.canEnableEthernet && !xdp.usable) reasons.push('Npcap is available.');
             const mayInstall = xdp?.supported && xdp.canInstall && !xdp.installed && !xdp.usable && !pendingRestart;
-            if (!mayInstall && xdpReason && !ethernetReason.includes(xdpReason)) reasons.push(xdpReason);
+            const mayRestart = xdp?.canRestartDriver && !pendingRestart && !restartAttempted && (!xdp.usable || restartAfterSetup);
+            if (!mayInstall && !mayRestart && !xdp?.canElevate && xdpReason && !ethernetReason.includes(xdpReason)) reasons.push(xdpReason);
             note.textContent = reasons.filter(Boolean).join(' ');
+            if ((mayInstall || mayRestart || xdp?.canElevate) && note.textContent) note.append(' ');
             if (mayInstall) {
-                if (note.textContent) note.append(' ');
                 note.append(install,access.canEnableEthernet ? ' to use the preferred transport.' : ' to enable Ethernet transmission.');
+            } else if (mayRestart) {
+                note.append('Your XDP permission is saved. ',restart,' to use XDP.');
             } else if (xdp?.canElevate && !pendingRestart) {
-                note.append(' ',elevate,' to use XDP.');
-                if (xdp.canEnableForCurrentUser) note.append(' ',grant,' for access without elevation on future runs.');
+                note.append('To use XDP, ',elevate);
+                if (xdp.canEnableForCurrentUser && !xdp.canRestartDriver) note.append(' or ',grant);
+                note.append('.');
             }
             note.hidden = !note.textContent;
             form.discoverySenderReady = !ethernetReason || !udpReason;
@@ -439,7 +447,9 @@ function configureDiscoverySender(form,picker) {
             const response = await fetch(path,toolRequest('discovery-sender',{}));
             const result = await response.json().catch(() => ({}));
             if (!response.ok) throw Error(result.message || 'Could not start the XDP installer.');
-            actionStatus.textContent = result.message;
+            restartAfterSetup = result.state === 'PendingDriverRestart' || result.state === 'AccessUnchanged';
+            if (restartAfterSetup) restartAttempted = false;
+            actionStatus.textContent = restartAfterSetup ? '' : result.message;
         } catch (error) {
             actionStatus.textContent = error.message;
         } finally {
@@ -473,6 +483,27 @@ function configureDiscoverySender(form,picker) {
     elevate.onclick = event => {
         event.preventDefault();
         if (elevate.getAttribute('aria-disabled') === 'false') return elevateWebTool('discovery-sender',actionStatus);
+    };
+    restart.onclick = async event => {
+        event.preventDefault();
+        if (restart.getAttribute('aria-disabled') !== 'false') return;
+        installing = true;
+        form.discoverySenderReady = false;
+        controls();
+        actionStatus.textContent = 'Restarting XDP. Approve the Windows prompt if it appears.';
+        try {
+            const response = await fetch('/tools/discovery-sender/restart-xdp',toolRequest('discovery-sender',{}));
+            const result = await response.json().catch(() => ({}));
+            if (!response.ok) throw Error(result.message || 'Could not restart XDP.');
+            restartAttempted = result.state === 'Ready' || result.state === 'Unavailable';
+            if (restartAttempted) restartAfterSetup = false;
+            actionStatus.textContent = result.message;
+        } catch (error) {
+            actionStatus.textContent = error.message;
+        } finally {
+            installing = false;
+            await refresh();
+        }
     };
     InterfaceName.addEventListener('change',refresh);
     UseEthernet.addEventListener('change',refresh);

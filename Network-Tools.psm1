@@ -23458,7 +23458,7 @@ function Get-NetworkToolsXdpStatus {
 
     $type = "$Namespace.WindowsXdpTransmitter" -as [type]
     $status = @{ supported = $type::IsSupported; installed = $false; usable = $false; canInstall = $false
-        canElevate = $false; canEnableForCurrentUser = $false; reason = '' }
+        canElevate = $false; canEnableForCurrentUser = $false; canRestartDriver = $false; reason = '' }
     if ($IsWindows) { $status.installed = Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\xdp' }
     if (!$status.supported) {
         $status.reason = 'XDP requires native x64 or Arm64 PowerShell on Windows build 17763 or later.'
@@ -23479,7 +23479,13 @@ function Get-NetworkToolsXdpStatus {
         }
     }
     if ($status.installed) {
-        $status.canEnableForCurrentUser = ($status.canElevate -or $status.usable) -and (Test-NetworkToolsXdpUserAccessSupport)
+        if (Test-NetworkToolsXdpUserAccessSupport) {
+            $status.canEnableForCurrentUser = $status.canElevate -or $status.usable
+            if ([Environment]::UserInteractive -or (Test-DhcpPacketPrivileges)) {
+                try { $status.canRestartDriver = Test-NetworkToolsXdpCurrentUserEntry }
+                catch { Write-Verbose "Could not read the XDP socket permissions. $($_.Exception.GetBaseException().Message)" }
+            }
+        }
     } else {
         $x64 = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'X64'
         $status.canInstall = $x64 -and ([Environment]::UserInteractive -or (Test-DhcpPacketPrivileges))
@@ -23500,7 +23506,7 @@ function Get-DiscoverySenderXdpAccess {
     $status = Get-NetworkToolsXdpStatus $Namespace
     if ($PendingRestart) {
         $status.reason = 'Windows requires a restart to finish XDP setup.'
-        $status.canInstall = $status.usable = $status.canElevate = $status.canEnableForCurrentUser = $false
+        $status.canInstall = $status.usable = $status.canElevate = $status.canEnableForCurrentUser = $status.canRestartDriver = $false
     }
     $status
 }
@@ -23617,18 +23623,26 @@ public static class NetworkToolsXdpSocketAccess {
         return new RawSecurityDescriptor(buffer, 0);
     }
 
-    public static bool AddSocketAccess(RawSecurityDescriptor descriptor, SecurityIdentifier user) {
-        RawAcl acl = descriptor.DiscretionaryAcl;
+    public static bool HasSocketAccess(RawAcl acl, SecurityIdentifier user) {
         if (acl == null) return false;
-        int insert = acl.Count;
-        for (int i = 0; i < acl.Count; i++) {
-            GenericAce entry = acl[i];
-            if (entry.IsInherited && i < insert) insert = i;
+        foreach (GenericAce entry in acl) {
             var ace = entry as CommonAce;
             if (ace == null || ace.IsCallback || (ace.AceFlags & AceFlags.InheritOnly) != 0 ||
                 ace.AceQualifier != AceQualifier.AccessAllowed || !ace.SecurityIdentifier.Equals(user)) continue;
-            if ((ace.AccessMask & GenericAll) != 0 || (ace.AccessMask & OpenSocketAccess) == OpenSocketAccess) return false;
+            if ((ace.AccessMask & GenericAll) != 0 || (ace.AccessMask & OpenSocketAccess) == OpenSocketAccess) return true;
         }
+        return false;
+    }
+
+    public static bool HasConfiguredSocketAccess(SecurityIdentifier user) {
+        return HasSocketAccess(ReadSocketDescriptor().DiscretionaryAcl, user);
+    }
+
+    public static bool AddSocketAccess(RawSecurityDescriptor descriptor, SecurityIdentifier user) {
+        RawAcl acl = descriptor.DiscretionaryAcl;
+        if (acl == null || HasSocketAccess(acl, user)) return false;
+        int insert = 0;
+        while (insert < acl.Count && !acl[insert].IsInherited) insert++;
         acl.InsertAce(insert, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, OpenSocketAccess, user, false, null));
         return true;
     }
@@ -23645,14 +23659,29 @@ public static class NetworkToolsXdpSocketAccess {
 }
 '@
 
+function Test-NetworkToolsXdpCurrentUserEntry {
+    if (!('NetworkToolsXdpSocketAccess' -as [type])) { Add-Type -TypeDefinition $script:XdpSocketAccessSource -ErrorAction Stop }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { [NetworkToolsXdpSocketAccess]::HasConfiguredSocketAccess($identity.User) }
+    finally { $identity.Dispose() }
+}
+
+function New-NetworkToolsXdpProcessStartInfo {
+    param ([string]$Executable, [string[]]$Arguments)
+
+    $start = [Diagnostics.ProcessStartInfo]::new($Executable)
+    $start.WorkingDirectory = [Environment]::SystemDirectory
+    $start.UseShellExecute = $true
+    $start.WindowStyle = 'Hidden'
+    if (!(Test-DhcpPacketPrivileges)) { $start.Verb = 'runas' }
+    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    $start
+}
+
 function New-NetworkToolsXdpInstallStartInfo {
     param ([string]$InfPath, [Security.Principal.SecurityIdentifier]$UserSid)
 
     $netcfg = Join-Path ([Environment]::SystemDirectory) 'netcfg.exe'
-    $start = [Diagnostics.ProcessStartInfo]::new($netcfg)
-    $start.WorkingDirectory = [Environment]::SystemDirectory
-    $start.UseShellExecute = $true
-    if (!(Test-DhcpPacketPrivileges)) { $start.Verb = 'runas' }
     if ($UserSid) {
         # Carry the requesting SID through UAC even when another account supplies administrator credentials.
         $install = if ($InfPath) {
@@ -23682,20 +23711,76 @@ exit 0x20000005
         $encodedSource = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script:XdpSocketAccessSource))
         $command = $command.Replace('__CONFIG_SOURCE__', $encodedSource).Replace('__USER_SID__', $UserSid.Value).
             Replace('__INSTALL_SCRIPT__', [string]$install)
-        $start.FileName = Join-Path $PSHOME 'pwsh.exe'
-        foreach ($argument in '-NoProfile','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))) {
-            $start.ArgumentList.Add($argument)
-        }
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        New-NetworkToolsXdpProcessStartInfo (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile','-EncodedCommand',$encoded)
     } else {
-        foreach ($argument in '/v', '/l', $InfPath, '/c', 's', '/i', 'ms_xdp') { $start.ArgumentList.Add($argument) }
+        New-NetworkToolsXdpProcessStartInfo $netcfg @('/v', '/l', $InfPath, '/c', 's', '/i', 'ms_xdp')
     }
-    $start
 }
 
 function Start-NetworkToolsXdpInstall {
     param ([string]$InfPath, [Security.Principal.SecurityIdentifier]$UserSid)
 
     [Diagnostics.Process]::Start((New-NetworkToolsXdpInstallStartInfo $InfPath $UserSid))
+}
+
+function New-NetworkToolsXdpRestartStartInfo {
+    $command = @'
+$ErrorActionPreference = 'Stop'
+$service = [ServiceProcess.ServiceController]::new('xdp')
+$wait = [timespan]::FromSeconds(15)
+$sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
+try {
+    if ($service.Status -notin 'Stopped','StopPending') {
+        & $sc stop xdp | Out-Null
+        if ($LASTEXITCODE -notin 0,1062) { exit 10 }
+    }
+    try { $service.WaitForStatus('Stopped', $wait) } catch { exit 10 }
+    & $sc start xdp | Out-Null
+    if ($LASTEXITCODE -notin 0,1056) { exit 11 }
+    try { $service.WaitForStatus('Running', $wait) } catch { exit 11 }
+    exit 0
+} finally { $service.Dispose() }
+'@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    New-NetworkToolsXdpProcessStartInfo (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile','-EncodedCommand',$encoded)
+}
+
+function Start-NetworkToolsXdpRestart {
+    [Diagnostics.Process]::Start((New-NetworkToolsXdpRestartStartInfo))
+}
+
+function Restart-NetworkToolsXdpDriver {
+    $mutex = [Threading.Mutex]::new($false, 'NetworkTools.XdpInstall')
+    $locked = $false
+    try {
+        try { $locked = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $locked = $true }
+        if (!$locked) { throw 'An XDP setup operation is already in progress.' }
+        $process = Start-NetworkToolsXdpRestart
+        try {
+            $process.WaitForExit()
+            switch ($process.ExitCode) {
+                0 {
+                    $access = Get-NetworkToolsXdpStatus
+                    if ($access.usable) { return @{ state = 'Ready'; message = 'The XDP driver restarted. XDP is available in this session.' } }
+                    return @{ state = 'Unavailable'; message = "The XDP driver restarted. This session still cannot open XDP. $($access.reason)" }
+                }
+                10 { throw 'Windows could not stop the XDP driver. Close tools using XDP, then try again.' }
+                11 { throw 'The XDP driver stopped but did not start. Try restarting it again or restart Windows.' }
+                default { throw "Windows could not restart the XDP driver (exit code $($process.ExitCode))." }
+            }
+        } finally { $process.Dispose() }
+    } catch {
+        $failure = $_.Exception.GetBaseException()
+        if ($failure -is [ComponentModel.Win32Exception] -and $failure.NativeErrorCode -eq 1223) {
+            return @{ state = 'Canceled'; message = 'Windows elevation was declined.' }
+        }
+        @{ state = 'Failed'; message = $failure.Message }
+    } finally {
+        if ($locked) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
 }
 
 function Get-NetworkToolsXdpInstallResult {
@@ -25887,6 +25972,10 @@ function Start-NetworkToolsWebUI {
             Network-Tools\Invoke-DhcpServer @arguments -AsObject -LeaseSnapshot
             return
         }
+        if ($command -eq 'Restart-NetworkToolsXdpDriver') {
+            & $loaded { Restart-NetworkToolsXdpDriver }
+            return
+        }
         if ($command -ne 'Invoke-DnsQuery') {
             & ("Network-Tools\" + $command) @arguments
             return
@@ -26425,20 +26514,33 @@ function Start-NetworkToolsWebUI {
                     }
                     $response.StatusCode = 202
                     $shutdownRequested = $true
-                } elseif ($request.HttpMethod -eq 'POST' -and $path -ceq '/tools/discovery-sender/install-xdp') {
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cin '/tools/discovery-sender/install-xdp','/tools/discovery-sender/restart-xdp') {
                     if (!$IsWindows -or $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1' -or
                         $request.ContentType -notmatch '^application/json(;|$)') {
                         $response.StatusCode = 403
                         continue
                     }
                     if ($xdpInstall -or $xdpPendingRestart) {
-                        $reason = if ($xdpInstall) { 'An XDP installation is already in progress.' } else { 'Windows requires a restart before retrying XDP setup.' }
+                        $reason = if ($xdpInstall) { 'An XDP setup operation is already in progress.' } else { 'Restart Windows to finish XDP setup.' }
                         & $sendSenderJson $response @{ message = $reason } 409
                         continue
                     }
-                    $setup = @{ Confirm = $false; EnableForCurrentUser = ($request.QueryString['enableForCurrentUser'] -ceq '1') }
-                    $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,'Install-NetworkToolsXdp',$setup -ThrottleLimit $capacity
-                    $xdpInstall = @{ Job = $job; Response = $response }
+                    $restartDriver = $path -ceq '/tools/discovery-sender/restart-xdp'
+                    if ($restartDriver) {
+                        if ($runs['discovery-sender'].Job) {
+                            & $sendSenderJson $response @{ message = 'Stop the Discovery sender before restarting the driver.' } 409
+                            continue
+                        }
+                        if (!(Get-NetworkToolsXdpStatus $namespace).canRestartDriver) {
+                            & $sendSenderJson $response @{ message = 'The XDP driver restart is unavailable. Check availability and try again.' } 403
+                            continue
+                        }
+                        $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,'Restart-NetworkToolsXdpDriver',@{} -ThrottleLimit $capacity
+                    } else {
+                        $setup = @{ Confirm = $false; EnableForCurrentUser = ($request.QueryString['enableForCurrentUser'] -ceq '1') }
+                        $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,'Install-NetworkToolsXdp',$setup -ThrottleLimit $capacity
+                    }
+                    $xdpInstall = @{ Job = $job; Response = $response; RestartDriver = $restartDriver }
                     $isStream = $true
                 } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(dhcp|discovery|discovery-sender)/elevate$') {
                     $initial = $Matches[1]
@@ -26602,6 +26704,13 @@ function Start-NetworkToolsWebUI {
                             }
                         }
                         foreach ($key in $tool.required) { if (!$argsMap[$key]) { throw "Missing field: $key" } }
+                        if ($id -eq 'discovery-sender' -and $argsMap.UseEthernet -and $xdpInstall.RestartDriver) {
+                            $response.StatusCode = 409
+                            $response.ContentType = 'text/plain; charset=utf-8'
+                            $bytes = [Text.Encoding]::UTF8.GetBytes('Wait for the XDP driver restart to finish.')
+                            $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                            continue
+                        }
                         if ($id -eq 'tftpserver') {
                             $requestPort = 69
                             if ($argsMap.Contains('Port') -and (![int]::TryParse([string]$argsMap.Port, [ref]$requestPort) -or

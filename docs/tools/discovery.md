@@ -89,7 +89,7 @@ Select **Enable Ethernet announcements** for LLDP and CDP. The sender tries Micr
 
 On eligible x64 Windows hosts without XDP, select the inline **Install XDP** action and approve the Windows elevation prompt. Network Tools checks the bundled runtime and signed driver catalog. Windows loads the driver as part of installation or startup. Select **Check availability** to see if the driver is ready. [Bundled runtime and license](../../data/xdp/README.md)
 
-Select **Enable for current user** in the setup dialog to give programs running as your Windows account access to AF_XDP sockets. The setting applies when XDP next starts. For an existing XDP 1.4 or later installation that denies access, use the inline **Enable for current user** action. Run `Install-NetworkToolsXdp` without the switch to use the default permissions.
+Select **Enable for current user** in the setup dialog to give programs running as your Windows account access to AF_XDP sockets. For an existing XDP 1.4 or later installation that denies access, use the inline **enable for current user** action. When the permission is saved, select **Restart the driver** and approve the Windows prompt. Run `Install-NetworkToolsXdp` without the switch to use the default permissions.
 
 ```powershell
 Install-NetworkToolsXdp -EnableForCurrentUser

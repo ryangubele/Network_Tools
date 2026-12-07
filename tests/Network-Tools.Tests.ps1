@@ -9571,7 +9571,9 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
             if (!('NetworkToolsXdpSocketAccess' -as [type])) { Add-Type -TypeDefinition $script:XdpSocketAccessSource }
             $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new('D:P(D;;GW;;;BG)(A;;GA;;;SY)(A;;GA;;;BA)')
             $user = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1001')
+            [NetworkToolsXdpSocketAccess]::HasSocketAccess($descriptor.DiscretionaryAcl,$user) | Should -BeFalse
             [NetworkToolsXdpSocketAccess]::AddSocketAccess($descriptor,$user) | Should -BeTrue
+            [NetworkToolsXdpSocketAccess]::HasSocketAccess($descriptor.DiscretionaryAcl,$user) | Should -BeTrue
             $descriptor.GetSddlForm('All') | Should -Be 'D:P(D;;GW;;;BG)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0xc0100000;;;S-1-5-21-1-2-3-1001)'
             [NetworkToolsXdpSocketAccess]::AddSocketAccess($descriptor,$user) | Should -BeFalse
             $descriptor.DiscretionaryAcl.Count | Should -Be 4
@@ -9606,6 +9608,35 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         (Install-NetworkToolsXdp -EnableForCurrentUser -Confirm:$false).state | Should -Be 'PendingDriverRestart'
         Should -Invoke Start-NetworkToolsXdpInstall -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter { !$InfPath -and $UserSid }
         Should -Invoke Save-NetworkToolsXdpDriver -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
+    It 'requests elevation for XDP restart and restarts only the xdp service' {
+        InModuleScope Network-Tools {
+            Mock Test-DhcpPacketPrivileges { $false }
+            $launch = New-NetworkToolsXdpRestartStartInfo
+            $launch.Verb | Should -Be 'runas'
+            $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($launch.ArgumentList[2]))
+            $tokens = $parseErrors = $null
+            $null = [Management.Automation.Language.Parser]::ParseInput($command,[ref]$tokens,[ref]$parseErrors)
+            $parseErrors | Should -BeNullOrEmpty
+            $command | Should -Match 'stop xdp'
+            $command | Should -Match 'start xdp'
+            $command | Should -Not -Match 'Restart-Computer|shutdown|Force'
+        }
+    }
+
+    It 'rechecks the requesting session after an XDP restart and reports driver start failure' {
+        InModuleScope Network-Tools {
+            $fixture = [pscustomobject]@{ ExitCode = 0 }
+            $fixture | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
+            $fixture | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+            Mock Start-NetworkToolsXdpRestart { $fixture }
+            Mock Get-NetworkToolsXdpStatus { @{ usable = $true } }
+            (Restart-NetworkToolsXdpDriver).state | Should -Be 'Ready'
+            $fixture.ExitCode = 11
+            (Restart-NetworkToolsXdpDriver).message | Should -Match 'did not start'
+            Should -Invoke Get-NetworkToolsXdpStatus -Times 1 -Exactly
+        }
     }
 
     It 'rejects missing and modified bundled XDP packages before requesting elevation' {
@@ -9947,6 +9978,12 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             -Headers @{'X-Network-Tools'='1'} -Body '{}' -SkipHttpErrorCheck
         $reply.StatusCode | Should -Be 403
         $reply = Invoke-WebRequest "$base/tools/discovery-sender/elevate" -Method Post -ContentType application/json `
+            -Headers @{Origin=$base} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 403
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/restart-xdp" -Method Post -ContentType application/json `
+            -Headers @{'X-Network-Tools'='1'} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 403
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/restart-xdp" -Method Post -ContentType application/json `
             -Headers @{Origin=$base} -Body '{}' -SkipHttpErrorCheck
         $reply.StatusCode | Should -Be 403
         $reply = Invoke-WebRequest "$base/tools/discovery-sender/start" -Method Post -ContentType application/json `
