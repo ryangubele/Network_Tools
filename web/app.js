@@ -17,7 +17,7 @@ const labels = {
     TotalInDiscards:'In discards', TotalOutDiscards:'Out discards', InBps:'Inbound', OutBps:'Outbound',
     InRate:'Inbound', OutRate:'Outbound', SpeedMbps:'Speed (Mbps)', InAvgBps:'Average in', OutAvgBps:'Average out',
     InLossPct:'In loss (%)', OutLossPct:'Out loss (%)', RttMsAvg:'RTT (ms)', PayloadSize:'Payload (bytes)',
-    RemoteFile:'File', Time:'Time',
+    RemoteFile:'File', Time:'Time', LastSend:'Last send', NextSend:'Next send', InterfaceName:'Adapter',
     AddressFamily:'Family', LocalAddress:'Local address', LocalPort:'Local port', RemoteAddress:'Remote address',
     RemotePort:'Remote port', ProcessId:'PID', ProcessName:'Process'
 };
@@ -29,6 +29,7 @@ const emptyMessages = {
     dhcpserver:'Start a server to see assigned leases and DHCP packets.',
     scan:'Discovered hosts appear here as they reply.',
     discovery:'Start listening to see local discovery traffic.',
+    'discovery-sender':'Start advertising to see protocol status.',
     interfaces:'Read a device to see its interfaces and counters.',
     sockets:'Refresh sockets to read the local socket table.',
     tcp:'Run a port test to see reachability and connection times.',
@@ -268,6 +269,11 @@ function createProtocolPicker(config) {
     return {
         field,
         read:() => automatic.checked ? null : selected(),
+        select(values) {
+            automatic.checked = false;
+            for (const input of protocols) input.checked = !input.disabled && values.includes(input.value);
+            refresh();
+        },
         setAvailability(reasons) {
             for (const input of protocols) {
                 const reason = reasons[input.value] || '';
@@ -341,6 +347,98 @@ function configureDiscoveryAccess(form, picker) {
     form.discoveryProtocols = picker;
     form.addEventListener('change',refresh);
     refresh();
+}
+
+function configureDiscoverySender(form,picker) {
+    const {InterfaceName,UseXdp} = form.elements;
+    const windows = catalog.discoveryAccess.windows;
+    const label = UseXdp.closest('label');
+    const note = el('p','Checking discovery capabilities…','field-note field-hint');
+    note.id = 'discovery-sender-access';
+    note.setAttribute('role','status');
+    label.hidden = !windows;
+    label.after(note);
+    UseXdp.setAttribute('aria-describedby',note.id);
+    picker.field.querySelector('summary').setAttribute('aria-describedby',note.id);
+    const actions = el('div',undefined,'discovery-access-actions');
+    const install = el('button','Install XDP');
+    install.type = 'button';
+    install.hidden = true;
+    const check = el('button','Check availability');
+    check.type = 'button';
+    const installStatus = el('span',undefined,'field-note');
+    installStatus.setAttribute('role','status');
+    actions.append(install,check,installStatus);
+    note.after(actions);
+    let revision = 0, checking = false, installing = false, access;
+    const syncButtons = () => {
+        const busy = !online || installing || checking || Boolean(running(runs['discovery-sender']));
+        install.disabled = check.disabled = busy;
+        UseXdp.disabled = busy || !access?.xdp?.usable;
+    };
+    const refresh = async () => {
+        const requestId = ++revision;
+        checking = true;
+        form.discoverySenderReady = false;
+        if (form.isConnected) controls();
+        else syncButtons();
+        try {
+            const query = new URLSearchParams({interface:InterfaceName.value,useXdp:UseXdp.checked && windows ? '1' : '0'});
+            const response = await fetch('/tools/discovery-sender/capabilities?' + query,{
+                headers:{'X-Network-Tools':'1'},cache:'no-store'
+            });
+            if (!response.ok) throw Error(await response.text() || 'Could not check discovery capabilities.');
+            const result = await response.json();
+            if (requestId !== revision) return;
+            access = result;
+            if (windows && !access.xdp?.usable) UseXdp.checked = false;
+            install.hidden = !access.xdp?.canInstall;
+            const {adapterReason,ethernetReason,udpReason,xdp} = access;
+            picker.setAvailability({LLDP:ethernetReason,CDP:ethernetReason,MNDP:udpReason,UBNT:udpReason});
+            if (form.discoverySenderSelection) {
+                picker.select(form.discoverySenderSelection);
+                delete form.discoverySenderSelection;
+            }
+            const reasons = adapterReason ? [adapterReason,xdp?.reason] : [ethernetReason,udpReason];
+            note.textContent = [...new Set(reasons.filter(Boolean))].join(' ');
+            note.hidden = !note.textContent;
+            form.discoverySenderReady = !ethernetReason || !udpReason;
+        } catch (error) {
+            if (requestId !== revision) return;
+            note.hidden = false;
+            note.textContent = error.message;
+        } finally {
+            if (requestId === revision) {
+                checking = false;
+                if (form.isConnected) controls();
+                else syncButtons();
+            }
+        }
+    };
+    install.onclick = async () => {
+        if (install.disabled) return;
+        installing = true;
+        syncButtons();
+        installStatus.textContent = 'Preparing Microsoft XDP. Approve the Windows prompt if it appears.';
+        try {
+            const response = await fetch('/tools/discovery-sender/install-xdp',toolRequest('discovery-sender',{}));
+            const result = await response.json().catch(() => ({}));
+            if (!response.ok) throw Error(result.message || 'Could not start the XDP installer.');
+            installStatus.textContent = result.message;
+        } catch (error) {
+            installStatus.textContent = error.message;
+        } finally {
+            installing = false;
+            await refresh();
+        }
+    };
+    check.onclick = refresh;
+    InterfaceName.addEventListener('change',refresh);
+    UseXdp.addEventListener('change',refresh);
+    picker.field.addEventListener('change',() => { if (form.isConnected) controls(); });
+    form.discoveryProtocols = picker;
+    form.syncDiscoverySender = syncButtons;
+    form.refreshDiscoverySender = refresh;
 }
 
 function buildForm(t,slot) {
@@ -424,6 +522,7 @@ function buildForm(t,slot) {
     if (catalog.discoveryAccess && t.id === 'discovery') {
         configureDiscoveryAccess(form,protocolPickers.get('Protocol'));
     }
+    if (t.id === 'discovery-sender') configureDiscoverySender(form,protocolPickers.get('Protocol'));
     if (t.id === 'tftpclient') {
         if (fieldDef(t,'TftpFolder').confirmOverwrite) configureTftpOverwrite(form);
         const actions = el('div',undefined,'actions tftp-actions');
@@ -774,6 +873,10 @@ function controls() {
             start.textContent = running(run) ? 'Apply changes' : tool.action;
         }
         if (form.discoveryProtocols) start.disabled ||= form.discoveryProtocols.read()?.length === 0;
+        if (tool.id === 'discovery-sender') {
+            start.disabled ||= !form.discoverySenderReady;
+            form.syncDiscoverySender();
+        }
         stop.hidden = !running(run);
         stop.disabled = !online || pending || run?.status === 'Stopping';
         if (tool.id === 'discovery') extra.disabled = !online || pending || !(run?.packetCount || run?.discovery?.length || run?.rows?.length);
@@ -853,11 +956,16 @@ function showForm() {
     const form = forms.get(key);
     byId('settings').replaceWith(form);
     form.refreshTftpOverwrite?.();
+    if (!form.discoverySenderReady && !running(runs[slot])) form.refreshDiscoverySender?.();
     renderToolHint(form);
 }
 function fillForm(form,settings,monitor = false) {
     for (const [name,value] of Object.entries(settings || {})) {
         const input = form.elements.namedItem(name);
+        if (!input && name === 'Protocol' && form.refreshDiscoverySender) {
+            form.discoverySenderSelection = value;
+            continue;
+        }
         if (input.type === 'checkbox') input.checked = value;
         else if (name === 'Version' && value === '2') input.value = '2c';
         else input.value = Array.isArray(value) ? value.join(', ') : value;
@@ -1011,7 +1119,7 @@ function downloadTable(columns,rows,file) {
     a.href = url; a.download = file + '.csv'; a.click();
     setTimeout(() => URL.revokeObjectURL(url),1000);
 }
-function createTable(columns) {
+function createTable(columns,download = true) {
     const container = el('div',undefined,'scroll');
     const grid = el('table'), head = grid.createTHead().insertRow();
     for (const key of columns) head.append(el('th',labels[key] || key));
@@ -1020,16 +1128,17 @@ function createTable(columns) {
     const section = el('div',undefined,'table-result');
     const button = el('button','Download table CSV');
     button.type = 'button';
-    section.append(button,container);
+    if (download) section.append(button);
+    section.append(container);
     return {section,body,button};
 }
 function table(columns,rows,file = tool.id) {
-    const {section,body,button} = createTable(columns);
+    const {section,body,button} = createTable(columns,file !== null);
     for (const item of rows) {
         const tr = body.insertRow();
         for (const key of columns) tr.insertCell().textContent = printable(key,item[key]);
     }
-    button.onclick = () => downloadTable(columns,rows,file);
+    if (file !== null) button.onclick = () => downloadTable(columns,rows,file);
     return section;
 }
 function tiles(items,strip = el('div',undefined,'tiles')) {
@@ -1695,6 +1804,15 @@ function render() {
     socketView = null;
     if (run?.dns) {
         nodes.push(dnsReadings(run,box));
+    } else if (tool.id === 'discovery-sender' && run?.sender && Object.keys(run.sender).length) {
+        const rows = Object.values(run.sender).map(row => ({
+            ...row,
+            Protocol:row.Protocol === 'UBNT' ? 'UBDP' : row.Protocol,
+            LastSend:row.Time ? printable('Time',row.Time) : null,
+            NextSend:run.status !== 'Running' ? null :
+                row.AwaitingProbe ? 'On probe' : row.NextSend ? printable('Time',row.NextSend) : null
+        }));
+        nodes.push(table(tool.columns,rows,null));
     } else if (ownsDhcpTabs(tool.id) && run?.rows?.length) {
         byId('updated').textContent = (run.rows.length + run.omitted).toLocaleString() + ' events';
         if (tool.id === 'dhcpserver' && running(run) && run.leases) {

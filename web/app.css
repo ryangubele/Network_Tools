@@ -160,6 +160,7 @@ button,.downloads a{cursor:pointer;border-radius:5px;padding:8px 14px;border:1px
 .field-hint{margin-inline-start:21px;color:#ffd392}
 .field-hint a{color:var(--accent);text-underline-offset:2px}
 .field-hint a[aria-disabled=true]{opacity:.55;cursor:default}
+.discovery-access-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:8px}
 #tool-hint{margin-inline-start:6px;color:var(--sub);font-size:13px;line-height:1.4}
 @media(max-width:680px){.heading{flex-wrap:wrap;row-gap:6px}#tool-hint{flex:0 0 100%;margin-inline-start:0}}
 .dns-results{padding:0 clamp(10px,2vw,18px) 15px;min-width:0}

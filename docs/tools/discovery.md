@@ -62,3 +62,34 @@ The [version 1 schema](../../data/discovery-signatures.schema.v1.json) defines t
 ## Find the switch port for a host
 
 Select the host's wired adapter and listen for LLDP or CDP. When the switch advertises on that port, the listener shows the switch name and port ID in the device row.
+
+## Advertise this host
+
+Open **Discovery sender** under **Servers** and select an adapter. **Automatic** uses the available protocols, or you can choose them individually. The sender uses the computer's hostname and the selected adapter's addresses.
+
+| CLI protocol | What the sender does |
+|---|---|
+| `LLDP` | Sends an Ethernet announcement and sends a zero-TTL shutdown frame when stopped. |
+| `CDP` | Sends an Ethernet announcement. |
+| `MNDP` | Broadcasts MikroTik Neighbor Discovery on IPv4 UDP port 5678. |
+| `UBNT` | Waits on IPv4 UDP port 10001 and replies to Ubiquiti Discovery v1 and v2 probes from the adapter's subnet. |
+
+Announcements run every 15 seconds by default. LLDP and CDP advertise a hold time of three intervals. Set `-DurationSeconds` to stop automatically, or use **Stop** in the web UI or Ctrl+C in PowerShell. The status table shows each protocol's last send and next scheduled send. Ubiquiti Discovery shows **On probe** while it waits.
+
+```powershell
+Send-DiscoveryAdvertisement -InterfaceName Ethernet -Protocol MNDP,UBNT -DurationSeconds 60
+Send-DiscoveryAdvertisement -InterfaceName eth0 -Protocol LLDP,CDP -IntervalSeconds 30
+```
+
+MNDP and Ubiquiti Discovery use .NET sockets and require an IPv4 address on the adapter. On Linux, Ethernet transmission uses native packet sockets with `CAP_NET_RAW`.
+
+### Enable Ethernet announcements on Windows
+
+LLDP and CDP use [Microsoft XDP for Windows](https://github.com/microsoft/xdp-for-windows). Select **Install XDP** on x64 Windows and approve the Windows elevation prompt. The module checks the pinned Microsoft runtime package and its signed driver catalog before starting Windows network configuration. If Windows reports a required restart, restart at a time you choose. Select **Check availability** after installing elsewhere or changing adapter settings, then select **Enable XDP for Ethernet announcements**.
+
+```powershell
+Install-NetworkToolsXdp
+Send-DiscoveryAdvertisement -InterfaceName Ethernet -UseXdp -Protocol LLDP,CDP
+```
+
+The one-click and CLI installers use the official x64 runtime. To use an existing compatible Arm64 XDP installation, run native Arm64 PowerShell. If Windows denies access to the installed XDP socket, start PowerShell or the web UI as administrator. Adapter binding and switch policy determine whether announcements reach a neighbor. [Microsoft XDP installation and platform details](https://github.com/microsoft/xdp-for-windows/blob/main/docs/usage.md)

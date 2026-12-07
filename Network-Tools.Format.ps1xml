@@ -2,6 +2,29 @@
 <Configuration>
   <ViewDefinitions>
     <View>
+      <Name>NetworkToolsDiscoveryAdvertisement</Name>
+      <ViewSelectedBy><TypeName>NetworkTools.DiscoveryAdvertisement</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Protocol</Label><Width>8</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Last send</Label><Width>10</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Next send</Label><Width>10</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Status</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <Wrap />
+            <TableColumnItems>
+              <TableColumnItem><ScriptBlock>if ($_.Protocol -eq 'UBNT') { 'UBDP' } else { $_.Protocol }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($_.Time) { $_.Time.ToLocalTime().ToString('HH:mm:ss') }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($_.AwaitingProbe) { 'On probe' } elseif ($_.NextSend) { $_.NextSend.ToLocalTime().ToString('HH:mm:ss') }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><PropertyName>Summary</PropertyName></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+    <View>
       <Name>NetworkToolsHostInfoList</Name>
       <ViewSelectedBy><TypeName>NetworkTools.HostInfo</TypeName></ViewSelectedBy>
       <ListControl>

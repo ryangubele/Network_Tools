@@ -25,7 +25,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [SNMP interfaces](docs/tools/get-snmpinterface.md) | `Get-SnmpInterface` |
 | [Local sockets](docs/tools/get-localsocket.md) | `Get-LocalSocket` |
 | [Network scan](docs/tools/invoke-networkscan.md) | `Invoke-NetworkScan` |
-| [Discovery](docs/tools/discovery.md) | `Invoke-DiscoveryListener` |
+| [Discovery](docs/tools/discovery.md) | `Invoke-DiscoveryListener`, `Send-DiscoveryAdvertisement` |
 | [DNS client](docs/tools/invoke-dnsquery.md) | `Invoke-DnsQuery` |
 | [DNS server](docs/tools/invoke-dnsserver.md) | `Invoke-DnsServer` |
 | [DHCP client](docs/tools/invoke-dhcpclient.md) | `Invoke-DhcpClient` |

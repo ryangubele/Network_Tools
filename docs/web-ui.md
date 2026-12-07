@@ -85,6 +85,8 @@ DHCP client and server tabs share a limit of 16 sessions across the web UI. Clos
 
 Open **Discovery listener** under **Discover** to watch an adapter. The inventory retains sightings across runs until you select **Reset inventory**. See the [discovery guide](tools/discovery.md) for protocol support and capture requirements.
 
+Open **Discovery sender** under **Servers** to advertise the host on one adapter. **Automatic** uses the available protocols. Choose protocols individually in the checkboxes. The status table shows each protocol's last and next send. Ubiquiti Discovery waits for a probe. On Windows, select **Install XDP** if needed, then enable XDP for LLDP and CDP. [Sender setup and CLI examples](tools/discovery.md#advertise-this-host)
+
 ## Security
 
 The HTTP dashboard binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the web UI's origin can control the same runs. Each DNS server tab opens separate UDP and TCP sockets on the address and port in its form. Clients that can reach those sockets can query the DNS listener.

@@ -592,6 +592,33 @@
       }
     },
     {
+      "id": "discovery-sender",
+      "title": "Discovery sender",
+      "command": "Send-DiscoveryAdvertisement",
+      "hint": "Make this host discoverable to other devices on the selected network.",
+      "group": "Servers",
+      "action": "Start advertising",
+      "fields": ["InterfaceName", "Protocol", "UseXdp", "IntervalSeconds", "DurationSeconds"],
+      "required": [],
+      "advanced": 3,
+      "columns": ["Protocol", "LastSend", "NextSend", "Summary", "InterfaceName", "Source", "Name"],
+      "overrides": {
+        "DurationSeconds": {"label": "Stop after (seconds)", "type": "number", "min": 0, "max": 86400, "placeholder": "Until stopped"},
+        "UseXdp": {"label": "Enable XDP for Ethernet announcements", "type": "switch"},
+        "Protocol": {
+          "label": "Protocols",
+          "type": "list",
+          "options": [
+            {"value": "LLDP", "label": "LLDP"},
+            {"value": "CDP", "label": "CDP"},
+            {"value": "MNDP", "label": "MikroTik (MNDP)"},
+            {"value": "UBNT", "label": "Ubiquiti (UBDP)"}
+          ]
+        },
+        "IntervalSeconds": {"label": "Announcement interval (seconds)", "type": "number", "min": 1, "max": 85, "placeholder": "15"}
+      }
+    },
+    {
       "id": "vendor",
       "title": "MAC lookup",
       "command": "Resolve-MacVendor",

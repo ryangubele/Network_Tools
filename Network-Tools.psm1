@@ -19715,7 +19715,293 @@ namespace __NAMESPACE__ {
         }
     }
 
-    public enum EthernetCapture { Dhcp, Discovery, DiscoveryUdp }
+    public enum EthernetCapture { Dhcp, Discovery, DiscoveryUdp, TransmitOnly }
+
+    // AF_XDP v3 user-mode ABI from Microsoft's afxdp.h and xdp/details/afxdp.h.
+    public sealed class WindowsXdpTransmitter : IDisposable {
+        private const int ChunkSize = 4096, RingSize = 1;
+        private const int Pending = 0x103, Timeout = 0x102;
+        private const int NameNotFound = unchecked((int)0xc0000034), PathNotFound = unchecked((int)0xc000003a);
+        private const uint Bind = 0x128000, Activate = 0x128004, GetOption = 0x128008,
+            SetOption = 0x12800c, Notify = 0x128013;
+        private const int UmemOption = 1, TxSizeOption = 4, CompletionSizeOption = 5, RingInfoOption = 6;
+        private const int TxGeneric = 0x2 | 0x4, PokeTx = 0x2, WaitTx = 0x8, RingError = 0x1;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct UnicodeString {
+            public ushort Length, MaximumLength;
+            public IntPtr Buffer;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ObjectAttributes {
+            public int Length;
+            public IntPtr Root, Name;
+            public int Flags;
+            public IntPtr Security, QualityOfService;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoStatus {
+            public IntPtr Status, Information;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RingInfo {
+            public IntPtr Ring;
+            public int Descriptors, Producer, Consumer, Flags, Size, Stride, Reserved;
+
+            public int Read(int offset) {
+                int value = Marshal.ReadInt32(Ring, offset);
+                Thread.MemoryBarrier();
+                return value;
+            }
+
+            public void Publish(int offset, int value) {
+                Thread.MemoryBarrier();
+                Marshal.WriteInt32(Ring, offset, value);
+            }
+
+            public IntPtr Element(int index) {
+                return IntPtr.Add(Ring, Descriptors + (index & (Size - 1)) * Stride);
+            }
+
+            public bool IsValid(int descriptorSize) {
+                return Ring != IntPtr.Zero && Size == RingSize && Stride >= descriptorSize;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RingInfoSet {
+            public RingInfo Fill, Completion, Rx, Tx;
+        }
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtCreateFile(out Microsoft.Win32.SafeHandles.SafeFileHandle file, uint access,
+            ref ObjectAttributes attributes, out IoStatus ioStatus, IntPtr allocation, uint flags,
+            uint share, uint disposition, uint options, byte[] ea, int eaLength);
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtDeviceIoControlFile(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+            Microsoft.Win32.SafeHandles.SafeWaitHandle completed, IntPtr apc, IntPtr context, IntPtr ioStatus,
+            uint code, IntPtr input, int inputLength, IntPtr output, int outputLength);
+
+        [DllImport("ntdll.dll")]
+        private static extern int RtlNtStatusToDosError(int status);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFileCompletionNotificationModes(Microsoft.Win32.SafeHandles.SafeFileHandle file, byte flags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr VirtualAlloc(IntPtr address, UIntPtr size, uint allocation, uint protection);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool VirtualFree(IntPtr address, UIntPtr size, uint allocation);
+
+        private readonly object gate = new object();
+        private Microsoft.Win32.SafeHandles.SafeFileHandle socket;
+        private IntPtr umem;
+        private RingInfo tx, completion;
+
+        public static bool IsSupported {
+            get {
+                return RuntimeInformation.IsOSPlatform(OSPlatform.Windows) &&
+                    Environment.OSVersion.Version.Build >= 17763 &&
+                    RuntimeInformation.ProcessArchitecture == RuntimeInformation.OSArchitecture &&
+                    (RuntimeInformation.OSArchitecture == Architecture.X64 || RuntimeInformation.OSArchitecture == Architecture.Arm64);
+            }
+        }
+
+        private static Exception Error(string operation, int status) {
+            var detail = new Win32Exception(RtlNtStatusToDosError(status));
+            return new InvalidOperationException(operation + " failed (0x" + status.ToString("X8") + "). " + detail.Message);
+        }
+
+        private static byte[] OpenPacket() {
+            byte[] name = Encoding.ASCII.GetBytes("XdpOpenPacket000\0");
+            const int packetSize = 12;
+            var ea = new byte[12 + name.Length + packetSize];
+            ea[5] = (byte)(name.Length - 1);
+            ea[6] = packetSize;
+            name.CopyTo(ea, 8);
+            int packet = 8 + name.Length;
+            ea[packet] = 1;      // XDP_OPEN_PACKET major version
+            ea[packet + 4] = 3;  // XDP_API_VERSION_3
+            ea[packet + 8] = 1;  // XDP_OBJECT_TYPE_XSK
+            return ea;
+        }
+
+        private static int OpenDevice(string name, out Microsoft.Win32.SafeHandles.SafeFileHandle file) {
+            IntPtr chars = Marshal.StringToHGlobalUni(name);
+            IntPtr nativeName = Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeString>());
+            try {
+                var unicode = new UnicodeString {
+                    Length = (ushort)(name.Length * 2), MaximumLength = (ushort)((name.Length + 1) * 2), Buffer = chars
+                };
+                Marshal.StructureToPtr(unicode, nativeName, false);
+                var attributes = new ObjectAttributes { Length = Marshal.SizeOf<ObjectAttributes>(), Name = nativeName, Flags = 0x40 };
+                byte[] ea = OpenPacket();
+                return NtCreateFile(out file, 0xc0100000, ref attributes, out _, IntPtr.Zero, 0, 3, 2, 0, ea, ea.Length);
+            } finally {
+                Marshal.FreeHGlobal(nativeName);
+                Marshal.FreeHGlobal(chars);
+            }
+        }
+
+        private static Microsoft.Win32.SafeHandles.SafeFileHandle OpenSocket() {
+            if (!IsSupported) throw new PlatformNotSupportedException("XDP requires native x64 or Arm64 PowerShell on Windows build 17763 or later.");
+            int status = OpenDevice(@"\Device\xdpapi\xsk", out var file);
+            if (status == NameNotFound || status == PathNotFound) {
+                file?.Dispose();
+                status = OpenDevice(@"\Device\xdp", out file);
+            }
+            if (status < 0) {
+                file?.Dispose();
+                throw Error("Opening the XDP socket", status);
+            }
+            if (!SetFileCompletionNotificationModes(file, 2)) {
+                var error = new Win32Exception(Marshal.GetLastWin32Error());
+                file.Dispose();
+                throw error;
+            }
+            return file;
+        }
+
+        public static void Probe() {
+            using (OpenSocket()) { }
+        }
+
+        private int Control(uint code, string operation, byte[] input, IntPtr output, int outputLength) {
+            var pinned = GCHandle.Alloc(input, GCHandleType.Pinned);
+            IntPtr statusBlock = Marshal.AllocHGlobal(Marshal.SizeOf<IoStatus>());
+            try {
+                using (var completed = new AutoResetEvent(false)) {
+                    Marshal.StructureToPtr(new IoStatus(), statusBlock, false);
+                    int status = NtDeviceIoControlFile(socket, completed.SafeWaitHandle, IntPtr.Zero, IntPtr.Zero,
+                        statusBlock, code, pinned.AddrOfPinnedObject(), input.Length, output, outputLength);
+                    if (status == Pending) {
+                        completed.WaitOne();
+                        status = Marshal.ReadInt32(statusBlock);
+                    }
+                    if ((status == Timeout || status == unchecked((int)0xc00000b5)) && code == Notify) return 0;
+                    if (status < 0) throw Error(operation, status);
+                    return Marshal.PtrToStructure<IoStatus>(statusBlock).Information.ToInt32();
+                }
+            } finally {
+                Marshal.FreeHGlobal(statusBlock);
+                pinned.Free();
+            }
+        }
+
+        private void Set(int option, byte[] value) {
+            var pinned = GCHandle.Alloc(value, GCHandleType.Pinned);
+            try {
+                byte[] request = new byte[16];
+                BitConverter.GetBytes(option).CopyTo(request, 0);
+                BitConverter.GetBytes(value.Length).CopyTo(request, 4);
+                BitConverter.GetBytes(pinned.AddrOfPinnedObject().ToInt64()).CopyTo(request, 8);
+                Control(SetOption, "Configuring XDP option " + option, request, IntPtr.Zero, 0);
+            } finally { pinned.Free(); }
+        }
+
+        private RingInfoSet GetRings() {
+            int length = Marshal.SizeOf<RingInfoSet>();
+            IntPtr output = Marshal.AllocHGlobal(length);
+            try {
+                if (Control(GetOption, "Reading XDP rings", BitConverter.GetBytes(RingInfoOption), output, length) != length)
+                    throw new InvalidOperationException("XDP returned an incomplete ring layout.");
+                return Marshal.PtrToStructure<RingInfoSet>(output);
+            } finally { Marshal.FreeHGlobal(output); }
+        }
+
+        public WindowsXdpTransmitter(int interfaceIndex) {
+            if (interfaceIndex <= 0) throw new ArgumentOutOfRangeException(nameof(interfaceIndex));
+            try {
+                socket = OpenSocket();
+                umem = VirtualAlloc(IntPtr.Zero, (UIntPtr)ChunkSize, 0x3000, 4);
+                if (umem == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                var registration = new byte[24];
+                BitConverter.GetBytes((long)ChunkSize).CopyTo(registration, 0);
+                BitConverter.GetBytes(ChunkSize).CopyTo(registration, 8);
+                BitConverter.GetBytes(umem.ToInt64()).CopyTo(registration, 16);
+                Set(UmemOption, registration);
+                Set(TxSizeOption, BitConverter.GetBytes(RingSize));
+                Set(CompletionSizeOption, BitConverter.GetBytes(RingSize));
+
+                var binding = new byte[12];
+                BitConverter.GetBytes(interfaceIndex).CopyTo(binding, 0);
+                BitConverter.GetBytes(TxGeneric).CopyTo(binding, 8);
+                Control(Bind, "Binding XDP TX to interface " + interfaceIndex, binding, IntPtr.Zero, 0);
+                Control(Activate, "Activating XDP TX", new byte[4], IntPtr.Zero, 0);
+                var rings = GetRings();
+                tx = rings.Tx;
+                completion = rings.Completion;
+                if (!tx.IsValid(16) || !completion.IsValid(8))
+                    throw new InvalidOperationException("XDP returned an invalid transmit ring layout.");
+            } catch {
+                Dispose();
+                throw;
+            }
+        }
+
+        public void Send(byte[] frame) {
+            if (frame == null || frame.Length < 14 || frame.Length > ChunkSize)
+                throw new ArgumentException("An XDP Ethernet frame must contain 14 to " + ChunkSize + " bytes.", nameof(frame));
+            lock (gate) {
+                if (socket == null) throw new ObjectDisposedException(nameof(WindowsXdpTransmitter));
+                try {
+                    CheckRings();
+                    int producer = tx.Read(tx.Producer);
+                    if (producer != tx.Read(tx.Consumer))
+                        throw new InvalidOperationException("The previous XDP frame is still queued.");
+                    Marshal.Copy(frame, 0, umem, frame.Length);
+                    IntPtr descriptor = tx.Element(producer);
+                    Marshal.WriteInt64(descriptor, 0); // UMEM chunk zero, offset zero
+                    Marshal.WriteInt32(descriptor, 8, frame.Length);
+                    Marshal.WriteInt32(descriptor, 12, 0);
+                    tx.Publish(tx.Producer, unchecked(producer + 1));
+
+                    var notification = new byte[8];
+                    BitConverter.GetBytes(PokeTx | WaitTx).CopyTo(notification, 0);
+                    BitConverter.GetBytes(500).CopyTo(notification, 4);
+                    int consumer = completion.Read(completion.Consumer);
+                    for (int attempt = 0; attempt < 4; attempt++) {
+                        Control(Notify, "Waiting for XDP TX", notification, IntPtr.Zero, 0);
+                        CheckRings();
+                        if (completion.Read(completion.Producer) == consumer) continue;
+                        if (Marshal.ReadInt64(completion.Element(consumer)) != 0)
+                            throw new InvalidOperationException("XDP completed an unexpected UMEM address.");
+                        completion.Publish(completion.Consumer, unchecked(consumer + 1));
+                        return;
+                    }
+                    throw new TimeoutException("XDP did not complete the Ethernet transmission.");
+                } catch {
+                    // The driver may still own the UMEM chunk after a failed send.
+                    Dispose();
+                    throw;
+                }
+            }
+        }
+
+        private void CheckRings() {
+            if (((tx.Read(tx.Flags) | completion.Read(completion.Flags)) & RingError) != 0)
+                throw new InvalidOperationException("The XDP transmit rings reported an error. Check the adapter connection.");
+        }
+
+        public void Dispose() {
+            lock (gate) {
+                socket?.Dispose();
+                socket = null;
+                if (umem != IntPtr.Zero) {
+                    VirtualFree(umem, UIntPtr.Zero, 0x8000);
+                    umem = IntPtr.Zero;
+                }
+            }
+            GC.SuppressFinalize(this);
+        }
+
+        ~WindowsXdpTransmitter() { Dispose(); }
+    }
 
     public sealed class PktmonDiscoveryLink : IDisposable {
         private const string Library = "Pktmonapi.dll";
@@ -20023,6 +20309,7 @@ namespace __NAMESPACE__ {
                     : "Check that the Linux environment supports packet sockets, then retry.";
                 throw new DhcpTransportException("Linux could not open the Ethernet packet socket. " + action, new Win32Exception(error));
             }
+            if (capture == EthernetCapture.TransmitOnly) return;
             try {
                 InstallFilter(capture == EthernetCapture.Dhcp ? DhcpFilter(server) :
                     capture == EthernetCapture.DiscoveryUdp ? DiscoveryUdpFilter(ports) : DiscoveryFilter());
@@ -20292,6 +20579,7 @@ namespace __NAMESPACE__ {
     }
 
     public static class DiscoveryWire {
+        private static readonly byte[] LldpMulticast = { 1, 128, 194, 0, 0, 14 };
         private static readonly byte[] CdpMulticast = { 1, 0, 12, 204, 204, 204 };
         private static readonly byte[] CdpSnap = { 170, 170, 3, 0, 0, 12, 32, 0 };
 
@@ -20713,6 +21001,100 @@ namespace __NAMESPACE__ {
             return entry.Summary == null ? null : entry;
         }
 
+        private static void Put16(List<byte> bytes, int value) {
+            bytes.Add((byte)(value >> 8));
+            bytes.Add((byte)value);
+        }
+
+        private static void PutTlv(List<byte> bytes, int type, byte[] value, string protocol) {
+            if (protocol == "LLDP") Put16(bytes, (type << 9) | value.Length);
+            else {
+                if (protocol == "UBNT") bytes.Add((byte)type);
+                else Put16(bytes, type);
+                Put16(bytes, value.Length + (protocol == "CDP" ? 4 : 0));
+            }
+            bytes.AddRange(value);
+        }
+
+        private static byte[] EncodeName(string value, int maximum) {
+            var bytes = new byte[maximum];
+            Encoding.UTF8.GetEncoder().Convert(value.ToCharArray(), 0, value.Length, bytes, 0, maximum, true,
+                out _, out int written, out _);
+            return Wire.Slice(bytes, 0, written);
+        }
+
+        public static byte[] BuildUbdpReply(int version, byte[] mac, string hostName, IPAddress ipv4) {
+            if (version != 1 && version != 2) throw new ArgumentOutOfRangeException(nameof(version));
+            var bytes = new List<byte> { (byte)version, (byte)(version == 1 ? 0 : 9), 0, 0 };
+            var addresses = new List<byte>(mac);
+            addresses.AddRange(ipv4.GetAddressBytes());
+            PutTlv(bytes, 1, mac, "UBNT");
+            PutTlv(bytes, 2, addresses.ToArray(), "UBNT");
+            PutTlv(bytes, 11, EncodeName(hostName, 255), "UBNT");
+            PutTlv(bytes, 12, Encoding.ASCII.GetBytes("Network Tools"), "UBNT");
+            var reply = bytes.ToArray();
+            Wire.Set16(reply, 2, reply.Length - 4);
+            return reply;
+        }
+
+        public static byte[] BuildAdvertisement(string protocol, byte[] mac, string hostName, string adapter,
+            int ttl, int sequence, IPAddress ipv4) {
+            if (protocol != "LLDP" && protocol != "CDP" && protocol != "MNDP")
+                throw new ArgumentOutOfRangeException(nameof(protocol));
+            byte[] name = EncodeName(hostName, 255), port = EncodeName("NetworkTools:" + adapter, 254);
+            byte[] platform = Encoding.ASCII.GetBytes("Network Tools");
+            var payload = new List<byte>();
+            if (protocol == "MNDP") {
+                Put16(payload, 0);
+                Put16(payload, sequence);
+                PutTlv(payload, 1, mac, protocol);
+                PutTlv(payload, 5, name, protocol);
+                PutTlv(payload, 8, platform, protocol);
+                PutTlv(payload, 16, EncodeName(adapter, 255), protocol);
+                if (ipv4 != null) PutTlv(payload, 17, ipv4.GetAddressBytes(), protocol);
+                return payload.ToArray();
+            }
+
+            var frame = new List<byte>();
+            frame.AddRange(protocol == "LLDP" ? LldpMulticast : CdpMulticast);
+            frame.AddRange(mac);
+            if (protocol == "LLDP") {
+                Put16(frame, 0x88cc);
+                var chassisId = new List<byte> { 4 };
+                chassisId.AddRange(mac);
+                var portId = new List<byte> { 7 };
+                portId.AddRange(port);
+                PutTlv(payload, 1, chassisId.ToArray(), protocol);
+                PutTlv(payload, 2, portId.ToArray(), protocol);
+                PutTlv(payload, 3, new byte[] { (byte)(ttl >> 8), (byte)ttl }, protocol);
+                if (ttl != 0) {
+                    PutTlv(payload, 5, name, protocol);
+                    PutTlv(payload, 7, new byte[] { 0, 128, 0, 128 }, protocol);
+                }
+                Put16(payload, 0);
+            } else {
+                payload.AddRange(new byte[] { 2, (byte)ttl, 0, 0 });
+                PutTlv(payload, 1, name, protocol);
+                PutTlv(payload, 3, port, protocol);
+                PutTlv(payload, 4, new byte[] { 0, 0, 0, 16 }, protocol);
+                PutTlv(payload, 5, platform, protocol);
+                PutTlv(payload, 6, platform, protocol);
+                int sum = 0;
+                for (int i = 0; i < payload.Count - 1; i += 2) sum += (payload[i] << 8) | payload[i + 1];
+                // Cisco's odd-byte checksum treats the last byte as a signed low byte.
+                if ((payload.Count & 1) == 1) sum += payload[payload.Count - 1] < 128 ?
+                    payload[payload.Count - 1] : 0xfeff + payload[payload.Count - 1];
+                while (sum > 0xffff) sum = (sum & 0xffff) + (sum >> 16);
+                int checksum = (~sum) & 0xffff;
+                payload[2] = (byte)(checksum >> 8);
+                payload[3] = (byte)checksum;
+                Put16(frame, CdpSnap.Length + payload.Count);
+                frame.AddRange(CdpSnap);
+            }
+            frame.AddRange(payload);
+            while (frame.Count < 60) frame.Add(0);
+            return frame.ToArray();
+        }
     }
 
     internal static class Wire {
@@ -23035,6 +23417,436 @@ function Invoke-DiscoveryListener {
     }
 }
 
+function New-NetworkToolsEthernetTransmitter {
+    param ($Adapter, [string]$Namespace = (Initialize-DhcpClient))
+
+    if ($IsWindows) {
+        $properties = $Adapter.GetIPProperties()
+        $index = $null
+        try { $index = $properties.GetIPv4Properties().Index }
+        catch [Net.NetworkInformation.NetworkInformationException] {}
+        if (!$index) { $index = $properties.GetIPv6Properties().Index }
+        if (!$index) { throw "Windows did not report an interface index for '$($Adapter.Name)'." }
+        $type = "$Namespace.WindowsXdpTransmitter" -as [type]
+        return $type::new($index)
+    }
+    if ($IsLinux) {
+        $type = "$Namespace.LinuxPacketLink" -as [type]
+        return $type::new($Adapter.Name, 'TransmitOnly')
+    }
+    throw 'Ethernet transmission is available on Windows and Linux.'
+}
+
+function Get-NetworkToolsXdpStatus {
+    param ([string]$Namespace = (Initialize-DhcpClient))
+
+    $type = "$Namespace.WindowsXdpTransmitter" -as [type]
+    $status = @{ supported = $type::IsSupported; installed = $false; usable = $false; canInstall = $false; reason = '' }
+    if (!$status.supported) {
+        $status.reason = 'XDP requires native x64 or Arm64 PowerShell on Windows build 17763 or later.'
+        return $status
+    }
+    $status.installed = Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\xdp'
+    try {
+        $type::Probe()
+        $status.installed = $status.usable = $true
+    } catch {
+        if ($status.installed) {
+            $status.reason = "XDP is installed. Check that the driver is running and try PowerShell as administrator if access is denied. $($_.Exception.GetBaseException().Message)"
+        } else {
+            $status.reason = 'Install Microsoft XDP for Windows to enable LLDP and CDP.'
+        }
+    }
+    if (!$status.installed) {
+        $x64 = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'X64'
+        $status.canInstall = $x64 -and ([Environment]::UserInteractive -or (Test-DhcpPacketPrivileges))
+        if (!$x64) { $status.reason = 'Install a Microsoft-signed Arm64 XDP runtime to enable LLDP and CDP.' }
+        elseif (!$status.canInstall) { $status.reason = 'Run Install-NetworkToolsXdp in an interactive or elevated PowerShell session.' }
+    }
+    $status
+}
+
+function Get-DiscoverySenderAccess {
+    param ([string]$InterfaceName, [switch]$UseXdp, [switch]$PendingRestart)
+
+    $adapter = $null
+    try { $adapter = Get-DhcpAdapter $InterfaceName }
+    catch { $adapterReason = $_.Exception.Message }
+    $udpReason = $adapterReason
+    if ($adapter -and !$adapter.GetIPProperties().UnicastAddresses.Where({ $_.Address.AddressFamily -eq 'InterNetwork' }, 'First').Count) {
+        $udpReason = "MNDP and UBDP require an IPv4 address on '$($adapter.Name)'."
+    }
+    $ethernetReason = $adapterReason
+    $xdp = if ($IsWindows) { Get-NetworkToolsXdpStatus }
+    if ($PendingRestart -and $xdp) {
+        $xdp.reason = 'Windows requires a restart to complete the XDP installation.'
+        $xdp.canInstall = $xdp.usable = $false
+    }
+    if ($IsWindows -and $adapter) {
+        if (!$xdp.usable) { $ethernetReason = $xdp.reason }
+        elseif (!$UseXdp) { $ethernetReason = 'Enable XDP for LLDP and CDP on Windows.' }
+    }
+    if ($IsLinux -and $adapter -and !(Test-DhcpPacketPrivileges)) {
+        $ethernetReason = 'LLDP and CDP require CAP_NET_RAW. Run PowerShell with that capability.'
+    }
+    if ($adapter -and !$ethernetReason -and (!$IsWindows -or $UseXdp)) {
+        try {
+            $transmitter = New-NetworkToolsEthernetTransmitter $adapter
+            $transmitter.Dispose()
+        } catch {
+            $ethernetReason = "Ethernet transmission is unavailable on '$($adapter.Name)'. $($_.Exception.GetBaseException().Message) Check the adapter connection or select another adapter."
+        }
+    }
+    @{
+        windows = $IsWindows; xdp = $xdp; pendingRestart = [bool]$PendingRestart
+        ethernetReason = [string]$ethernetReason; udpReason = [string]$udpReason; adapterReason = [string]$adapterReason
+    }
+}
+
+function Start-NetworkToolsXdpInstall {
+    param ([string]$InfPath)
+
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::SystemDirectory) 'netcfg.exe'))
+    $start.WorkingDirectory = [Environment]::SystemDirectory
+    $start.UseShellExecute = $true
+    if (!(Test-DhcpPacketPrivileges)) { $start.Verb = 'runas' }
+    foreach ($argument in '/v', '/l', $InfPath, '/c', 's', '/i', 'ms_xdp') { $start.ArgumentList.Add($argument) }
+    [Diagnostics.Process]::Start($start)
+}
+
+function Get-NetworkToolsXdpInstallResult {
+    param ([int]$Code)
+
+    switch ($Code) {
+        0 { @{ state = 'Installed'; message = 'Microsoft XDP installation completed.' } }
+        0x0004a020 { @{ state = 'PendingRestart'; message = 'Windows requires a restart to complete the XDP installation.' } }
+        0x8004a025 { @{ state = 'PendingRestart'; message = 'Windows requires a restart before XDP can be installed. Restart Windows, then retry.' } }
+        1223 { @{ state = 'Canceled'; message = 'Windows elevation was declined. Select Install XDP to try again.' } }
+        default {
+            @{ state = 'Failed'; message = "Microsoft XDP installation failed (netcfg exit 0x$($Code.ToString('X8'))). Check Windows setup logs or run Install-NetworkToolsXdp from elevated PowerShell." }
+        }
+    }
+}
+
+function Save-NetworkToolsXdpDriver {
+    param ([string]$Directory, [Collections.Generic.List[IO.Stream]]$Locks)
+
+    $version = '1.4.0'
+    $packageId = 'microsoft.xdp-for-windows.runtime.x64'
+    $expectedHash = 'F78F091C3EDA1D17D2BF4F7E0DDC593FBEA1DAAC6A53CA69DE2F1854E8070D23'
+    $package = Join-Path $Directory 'xdp.nupkg'
+    $url = "https://api.nuget.org/v3-flatcontainer/$packageId/$version/$packageId.$version.nupkg"
+    Invoke-WebRequest -Uri $url -OutFile $package -TimeoutSec 60 -ErrorAction Stop
+    $stream = [IO.File]::Open($package, 'Open', 'Read', 'Read')
+    try {
+        if ((Get-FileHash -InputStream $stream).Hash -cne $expectedHash) { throw 'The Microsoft XDP package checksum did not match.' }
+        $stream.Position = 0
+        $archive = [IO.Compression.ZipArchive]::new($stream, 'Read', $true)
+        try {
+            foreach ($name in 'xdp.inf', 'xdp.cat', 'xdp.sys', 'xdpapi.dll') {
+                $entry = $archive.GetEntry("runtime/native/$name")
+                if (!$entry) { throw "The Microsoft XDP package is missing $name." }
+                $path = Join-Path $Directory $name
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path)
+                $Locks.Add([IO.File]::Open($path, 'Open', 'Read', 'Read'))
+            }
+        } finally { $archive.Dispose() }
+    } finally { $stream.Dispose() }
+    $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $Directory 'xdp.cat')
+    if ($signature.Status -ne 'Valid' -or
+        $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -cne 'Microsoft Windows Hardware Compatibility Publisher') {
+        throw 'Windows could not verify the Microsoft XDP driver catalog signature.'
+    }
+}
+
+function Install-NetworkToolsXdp {
+    <#
+    .SYNOPSIS
+    Installs Microsoft's signed XDP driver package for Ethernet transmission on x64 Windows.
+    .DESCRIPTION
+    Downloads the pinned Microsoft runtime package, verifies its checksum and catalog,
+    then uses Windows network configuration to install the driver. Windows requests
+    administrator approval when needed. A required restart is reported in the result.
+    .EXAMPLE
+    Install-NetworkToolsXdp
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param ()
+
+    $status = Get-NetworkToolsXdpStatus
+    if ($status.installed) {
+        return [pscustomobject]@{ state = if ($status.usable) { 'Ready' } else { 'Unavailable' }
+            message = if ($status.usable) { 'Microsoft XDP is ready. Enable XDP to send LLDP and CDP.' } else { $status.reason } }
+    }
+    if (!$status.canInstall) { throw $status.reason }
+    if (!$PSCmdlet.ShouldProcess('Windows network stack', 'Install Microsoft XDP')) { return }
+
+    $mutex = [Threading.Mutex]::new($false, 'NetworkTools.XdpInstall')
+    $locked = $false
+    $folder = $null
+    $files = [Collections.Generic.List[IO.Stream]]::new()
+    try {
+        try { $locked = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $locked = $true }
+        if (!$locked) { throw 'An XDP installation is already in progress.' }
+        $folder = Join-Path ([IO.Path]::GetTempPath()) ('networktools-xdp-' + [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($folder)
+        Save-NetworkToolsXdpDriver $folder $files
+        try {
+            # Use the driver installation step from Microsoft's xdp-setup.ps1 and retain the netcfg result.
+            $process = Start-NetworkToolsXdpInstall (Join-Path $folder 'xdp.inf')
+            try {
+                $process.WaitForExit()
+                $result = Get-NetworkToolsXdpInstallResult $process.ExitCode
+            } finally { $process.Dispose() }
+        } catch {
+            $failure = $_.Exception.GetBaseException()
+            if ($failure -isnot [ComponentModel.Win32Exception] -or $failure.NativeErrorCode -ne 1223) { throw }
+            $result = Get-NetworkToolsXdpInstallResult 1223
+        }
+        if ($result.state -eq 'Installed') {
+            for ($attempt = 0; $attempt -lt 10; $attempt++) {
+                $status = Get-NetworkToolsXdpStatus
+                if ($status.usable) { break }
+                Start-Sleep -Milliseconds 400
+            }
+            $result = if ($status.usable) { @{ state = 'Ready'; message = 'Microsoft XDP is ready. Enable XDP to send LLDP and CDP.' } }
+                else { @{ state = 'Unavailable'; message = "Setup completed. Windows has not opened the XDP socket. $($status.reason)" } }
+        }
+        [pscustomobject]$result
+    } catch {
+        [pscustomobject]@{ state = 'Failed'; message = $_.Exception.GetBaseException().Message }
+    } finally {
+        foreach ($file in $files) { $file.Dispose() }
+        if ($folder -and [IO.Directory]::Exists($folder)) {
+            try {
+                foreach ($name in 'xdp.nupkg', 'xdp.inf', 'xdp.cat', 'xdp.sys', 'xdpapi.dll') {
+                    [IO.File]::Delete((Join-Path $folder $name))
+                }
+                [IO.Directory]::Delete($folder)
+            }
+            catch { Write-Verbose "Could not remove the XDP staging directory. $_" }
+        }
+        if ($locked) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
+function Send-DiscoveryAdvertisement {
+    <#
+    .SYNOPSIS
+    Advertises the local host over LLDP, CDP, MikroTik Neighbor Discovery, or Ubiquiti Discovery.
+    .DESCRIPTION
+    Periodically advertises the selected adapter's MAC address and the local hostname.
+    If the run sent LLDP, it sends a zero-TTL LLDP shutdown frame on stop.
+    .PARAMETER InterfaceName
+    Local adapter name or ID. Automatically selects a single active adapter or one with an IPv4 gateway.
+    .PARAMETER Protocol
+    LLDP, CDP, MNDP, or UBNT. By default, select every protocol the adapter can support. UBNT replies to discovery probes.
+    .PARAMETER IntervalSeconds
+    Time between announcements. Defaults to 15 seconds. LLDP and CDP hold times are three intervals.
+    .PARAMETER DurationSeconds
+    Optional run time limit in seconds. Zero runs until Ctrl+C or Stop in the web UI.
+    .PARAMETER UseXdp
+    Opt in to Microsoft XDP for Windows for LLDP and CDP. Install the runtime with Install-NetworkToolsXdp.
+    .EXAMPLE
+    Send-DiscoveryAdvertisement -InterfaceName eth0 -DurationSeconds 600
+    #>
+    [CmdletBinding()]
+    param (
+        [string]$InterfaceName,
+        [ValidateNotNullOrEmpty()][ValidateSet('LLDP','CDP','MNDP','UBNT')][string[]]$Protocol,
+        [ValidateRange(1,85)][int]$IntervalSeconds = 15,
+        [ValidateRange(0,86400)][int]$DurationSeconds = 0,
+        [switch]$UseXdp,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken
+    )
+
+    $adapter = Get-DhcpAdapter $InterfaceName
+    $namespace = Initialize-DhcpClient
+    $wire = "$namespace.DiscoveryWire" -as [type]
+    $ethernet = $null
+    $udp = $null
+    $ubdpReceiver = $null
+    $ubdpSender = $null
+    $local = $null
+    $advertisedLldp = $false
+    $mac = $adapter.GetPhysicalAddress().GetAddressBytes()
+    $hostname = [Environment]::MachineName
+    $ttl = $IntervalSeconds * 3
+    $macString = [BitConverter]::ToString($mac).Replace('-',':')
+    $automatic = !$PSBoundParameters.ContainsKey('Protocol')
+    $requested = if ($automatic) { 'LLDP','CDP','MNDP','UBNT' }
+        else { $Protocol | ForEach-Object { $_.ToUpperInvariant() } | Select-Object -Unique }
+    $requested = @($requested)
+    $failures = @{}
+    $states = @{}
+    try {
+        $ethernetProtocols = @($requested.Where({ $_ -in 'LLDP','CDP' }))
+        if ($IsWindows -and !$UseXdp) {
+            if (!$automatic) {
+                foreach ($name in $ethernetProtocols) { $failures[$name] = 'Enable -UseXdp to send LLDP and CDP on Windows.' }
+            }
+        } elseif ($ethernetProtocols.Count) {
+            try {
+                if ($IsWindows) {
+                    $xdp = Get-NetworkToolsXdpStatus $namespace
+                    if (!$xdp.usable) {
+                        $instruction = if ($xdp.canInstall) { ' Run Install-NetworkToolsXdp.' }
+                        throw ($xdp.reason + $instruction)
+                    }
+                }
+                $ethernet = New-NetworkToolsEthernetTransmitter $adapter $namespace
+            } catch {
+                $reason = $_.Exception.GetBaseException().Message
+                if (!$automatic -or $UseXdp) {
+                    foreach ($name in $ethernetProtocols) { $failures[$name] = $reason }
+                } else { Write-Verbose $reason }
+            }
+        }
+
+        $udpProtocols = @($requested.Where({ $_ -in 'MNDP','UBNT' }))
+        if ($udpProtocols.Count) {
+            $properties = $adapter.GetIPProperties()
+            $local = $properties.UnicastAddresses |
+                Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1
+            if (!$local -and !$automatic) {
+                foreach ($name in $udpProtocols) { $failures[$name] = "Select an adapter with an IPv4 address." }
+            }
+        }
+        if ($local -and 'MNDP' -in $requested) {
+            try {
+                $udp = [Net.Sockets.Socket]::new('InterNetwork','Dgram','Udp')
+                if ($IsWindows) { $udp.ExclusiveAddressUse = $false }
+                $udp.SetSocketOption('Socket','ReuseAddress',$true)
+                $udp.EnableBroadcast = $true
+                $port = $script:DiscoveryUdpProtocols.MNDP.Port
+                $udp.Bind([Net.IPEndPoint]::new($local.Address, $port))
+                $destination = [Net.IPEndPoint]::new((Get-DiscoveryBroadcast $local), $port)
+            } catch {
+                if ($udp) { $udp.Dispose(); $udp = $null }
+                $failures['MNDP'] = $_.Exception.GetBaseException().Message
+            }
+        }
+        if ($local -and 'UBNT' -in $requested) {
+            try {
+                $udpType = "$namespace.DiscoveryDatagramSocket" -as [type]
+                $definition = $script:DiscoveryUdpProtocols.UBNT
+                $index = $properties.GetIPv4Properties().Index
+                $family = [Net.Sockets.AddressFamily]::InterNetwork
+                $group = [ipaddress]$definition.IPv4
+                $broadcast = Get-DiscoveryBroadcast $local
+                $ubdpReceiver = $udpType::new($family, $definition.Port, $group, $index)
+                $ubdpSender = $udpType::new($family, $definition.Port, $null, $index, $local.Address)
+            } catch {
+                if ($ubdpReceiver) { $ubdpReceiver.Dispose(); $ubdpReceiver = $null }
+                $failures['UBNT'] = $_.Exception.GetBaseException().Message
+            }
+        }
+        $protocols = @($requested.Where({ ($_ -in 'LLDP','CDP' -and $ethernet) -or ($_ -eq 'MNDP' -and $udp) }))
+        foreach ($name in $requested) {
+            $layer2 = $name -in 'LLDP','CDP'
+            $states[$name] = @{
+                Protocol = $name; InterfaceName = $adapter.Name; Name = $hostname
+                Source = if ($layer2) { $macString } elseif ($local) { $local.Address.ToString() }
+                PortId = if ($layer2) { 'NetworkTools:' + $adapter.Name } elseif ($name -eq 'MNDP') { $adapter.Name }
+                TtlSeconds = if ($layer2) { $ttl }
+                Time = $null; NextSend = $null; AwaitingProbe = $false; Summary = ''
+            }
+            if ($failures.ContainsKey($name)) {
+                $states[$name].Summary = "Unavailable. $($failures[$name])"
+                [pscustomobject](@{ PSTypeName = 'NetworkTools.DiscoveryAdvertisement' } + $states[$name])
+                Write-Warning "$name is unavailable on '$($adapter.Name)'. $($failures[$name])"
+            }
+        }
+        if (!$protocols.Count -and !$ubdpSender) {
+            throw "No requested discovery sender protocol is available on '$($adapter.Name)'."
+        }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $nextSend = $nextReply = 0.0
+        $sequence = 0
+        if ($ubdpSender) {
+            $replies = @{
+                1 = $wire::BuildUbdpReply(1, $mac, $hostname, $local.Address)
+                2 = $wire::BuildUbdpReply(2, $mac, $hostname, $local.Address)
+            }
+            $replyStatus = $states['UBNT']
+            $replyStatus.AwaitingProbe = $true
+            $replyStatus.Summary = 'Waiting for probe'
+            [pscustomobject](@{ PSTypeName = 'NetworkTools.DiscoveryAdvertisement' } + $replyStatus)
+        }
+        while (($protocols.Count -or $ubdpSender) -and !$StopToken.IsCancellationRequested -and
+            (!$DurationSeconds -or $clock.Elapsed.TotalSeconds -lt $DurationSeconds)) {
+            $elapsed = $clock.Elapsed.TotalSeconds
+            if ($ubdpSender -and $elapsed -ge $nextReply) {
+                try {
+                    $probe = $ubdpSender.Receive() ?? $ubdpReceiver.Receive()
+                } catch {
+                    $replyStatus.AwaitingProbe = $false
+                    $replyStatus.Summary = "Receiving stopped. $($_.Exception.GetBaseException().Message)"
+                    [pscustomobject](@{ PSTypeName = 'NetworkTools.DiscoveryAdvertisement' } + $replyStatus)
+                    Write-Warning "UBDP $($replyStatus.Summary)"
+                    $ubdpSender.Dispose()
+                    $ubdpSender = $null
+                    $probe = $null
+                }
+                if ($probe -and $probe.Bytes.Length -eq 4 -and $probe.Source.Port -gt 0 -and
+                    $probe.Destination -in $local.Address,$broadcast,$group,[ipaddress]::Broadcast -and
+                    (Test-DiscoveryOnLinkIpv4 $probe.Source.Address $local)) {
+                    $query = $wire::ReadVendorUdp('UBNT', $probe.Bytes)
+                    if ($query.Summary -eq 'Query') {
+                        $nextReply = $elapsed + 0.25
+                        try {
+                            $ubdpSender.SendProbe($replies[[int]$query.Details['Version']], $probe.Source)
+                            $replyStatus.Time = [datetime]::UtcNow
+                            $replyStatus.Summary = "Discovery v$($query.Details['Version']) reply sent"
+                        } catch { $replyStatus.Summary = "Could not send the reply. $($_.Exception.GetBaseException().Message)" }
+                        [pscustomobject](@{ PSTypeName = 'NetworkTools.DiscoveryAdvertisement' } + $replyStatus)
+                    }
+                }
+            }
+            if (!$protocols.Count -or $elapsed -lt $nextSend) {
+                Start-Sleep -Milliseconds $(if ($ubdpSender) { 25 } else { 100 })
+                continue
+            }
+            $nextSend = $clock.Elapsed.TotalSeconds + $IntervalSeconds
+            $nextTime = if (!$DurationSeconds -or $nextSend -lt $DurationSeconds) { [datetime]::UtcNow.AddSeconds($IntervalSeconds) }
+            foreach ($name in $protocols) {
+                if ($StopToken.IsCancellationRequested) { break }
+                $state = $states[$name]
+                $frame = $wire::BuildAdvertisement($name, $mac, $hostname, $adapter.Name, $ttl, $sequence, $local.Address)
+                try {
+                    if ($name -eq 'MNDP') { [void]$udp.SendTo($frame, $destination) }
+                    else { $ethernet.Send($frame) }
+                    if ($name -eq 'LLDP') { $advertisedLldp = $true }
+                    $state.Time = [datetime]::UtcNow
+                    $state.NextSend = $nextTime
+                    $state.Summary = 'Advertisement sent'
+                } catch {
+                    $state.NextSend = $null
+                    $state.Summary = "Sending stopped. $($_.Exception.GetBaseException().Message)"
+                    Write-Warning "$name $($state.Summary)"
+                    $protocols = @($protocols -ne $name)
+                }
+                [pscustomobject](@{ PSTypeName = 'NetworkTools.DiscoveryAdvertisement' } + $state)
+            }
+            $sequence = ($sequence + 1) -band 0xffff
+        }
+    } finally {
+        if ($ubdpSender) { $ubdpSender.Dispose() }
+        if ($ubdpReceiver) { $ubdpReceiver.Dispose() }
+        if ($udp) { $udp.Dispose() }
+        if ($ethernet) {
+            try {
+                if ($advertisedLldp) {
+                    $ethernet.Send($wire::BuildAdvertisement('LLDP', $mac, $hostname, $adapter.Name, 0, 0, $null))
+                }
+            } catch { Write-Verbose "Could not send the LLDP shutdown frame. $($_.Exception.GetBaseException().Message)" }
+            finally { $ethernet.Dispose() }
+        }
+    }
+}
+
 function Add-DiscoveryEvidence {
     param ([Collections.Specialized.OrderedDictionary]$Evidence, $Observation)
 
@@ -24809,6 +25621,8 @@ function Start-NetworkToolsWebUI {
         canElevate = $canElevateDhcp; npcap = Get-DiscoveryNpcapAccess $namespace $dhcpAvailable }
     $listener = $null
     $elevation = $null
+    $xdpInstall = $null
+    $xdpPendingRestart = $false
     $hostJob = $null
     $hostBytes = $null
     $hostCollectedAt = [datetime]::MinValue
@@ -24880,6 +25694,14 @@ function Start-NetworkToolsWebUI {
             }
         }
     }
+    $sendSenderJson = {
+        param ($Response, $Value, [int]$StatusCode = 200)
+        $Response.StatusCode = $StatusCode
+        $Response.ContentType = 'application/json; charset=utf-8'
+        $Response.Headers['Cache-Control'] = 'no-store'
+        $payload = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Value -Depth 5 -Compress))
+        $Response.OutputStream.Write($payload, 0, $payload.Length)
+    }
 
     try {
         for ($attempt = 0; $attempt -lt $maxAttempts; $attempt++) {
@@ -24920,6 +25742,23 @@ function Start-NetworkToolsWebUI {
         $pending = $listener.GetContextAsync()
         $shutdownRequested = $false
         while ($listener.IsListening -and !$shutdownRequested) {
+            if ($xdpInstall -and $xdpInstall.Job.State -in 'Completed','Failed','Stopped') {
+                try {
+                    $result = Receive-Job $xdpInstall.Job -ErrorAction Stop
+                    if (!$result) { throw 'The XDP installer returned no result.' }
+                    $xdpPendingRestart = $result.state -eq 'PendingRestart'
+                    & $sendSenderJson $xdpInstall.Response $result
+                    $xdpInstall.Response.Close()
+                } catch {
+                    try {
+                        & $sendSenderJson $xdpInstall.Response @{ message = $_.Exception.GetBaseException().Message } 500
+                        $xdpInstall.Response.Close()
+                    } catch { $xdpInstall.Response.Abort() }
+                } finally {
+                    Remove-Job $xdpInstall.Job -Force
+                    $xdpInstall = $null
+                }
+            }
             if ($elevation -and $elevation.Process.HasExited) {
                 try {
                     switch ($elevation.Process.ExitCode) {
@@ -25009,6 +25848,8 @@ function Start-NetworkToolsWebUI {
                         $run.View.dns = $record
                     } elseif ($record.PSObject.TypeNames -contains 'NetworkTools.DhcpServerSnapshot') {
                         $run.View.leases = $record.Leases
+                    } elseif ($run.View.tool -eq 'discovery-sender') {
+                        $run.View.sender[$record.Protocol] = $record
                     } elseif ($record.PSObject.TypeNames -contains 'NetworkTools.BandwidthTestSnapshot') {
                         $run.View.live = $record
                     } elseif ($record.PSObject.TypeNames -contains 'NetworkTools.BandwidthTestRecording') {
@@ -25115,6 +25956,13 @@ function Start-NetworkToolsWebUI {
                 }
                 $path = $request.Url.AbsolutePath
                 if ($request.HttpMethod -eq 'GET') {
+                    if ($path -ceq '/tools/discovery-sender/capabilities') {
+                        $adapterName = $request.QueryString['interface']
+                        $checkXdp = $request.QueryString['useXdp'] -ceq '1' -and $request.Headers['X-Network-Tools'] -ceq '1'
+                        $access = Get-DiscoverySenderAccess $adapterName -UseXdp:$checkXdp -PendingRestart:$xdpPendingRestart
+                        & $sendSenderJson $response $access
+                        continue
+                    }
                     if ($path -ceq '/host-info') {
                         if ($request.Headers['X-Network-Tools'] -cne '1') { $response.StatusCode = 403; continue }
                         if ($hostJob -and $hostJob.State -in 'Completed','Failed','Stopped') {
@@ -25368,6 +26216,20 @@ function Start-NetworkToolsWebUI {
                     }
                     $response.StatusCode = 202
                     $shutdownRequested = $true
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -ceq '/tools/discovery-sender/install-xdp') {
+                    if (!$IsWindows -or $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1' -or
+                        $request.ContentType -notmatch '^application/json(;|$)') {
+                        $response.StatusCode = 403
+                        continue
+                    }
+                    if ($xdpInstall -or $xdpPendingRestart) {
+                        $reason = if ($xdpInstall) { 'An XDP installation is already in progress.' } else { 'Windows requires a restart before retrying XDP setup.' }
+                        & $sendSenderJson $response @{ message = $reason } 409
+                        continue
+                    }
+                    $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,'Install-NetworkToolsXdp',@{ Confirm = $false } -ThrottleLimit $capacity
+                    $xdpInstall = @{ Job = $job; Response = $response }
+                    $isStream = $true
                 } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(dhcp|discovery)/elevate$') {
                     $initial = $Matches[1]
                     if (!$canElevateDhcp -or $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1') {
@@ -25378,7 +26240,7 @@ function Start-NetworkToolsWebUI {
                     $elevation = @{ Process = Start-NetworkToolsWebElevation -Manifest $manifest -OutputPath $folder -Tool $initial
                         Response = $response }
                     $isStream = $true
-                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/([a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply|reset)$') {
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(discovery-sender|[a-z]+)(?:/([a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply|reset)$') {
                     $id = $Matches[1]
                     $slot = if ($Matches[2]) { $Matches[2] } else { $id }
                     # Tab ids are only unique within a tool, so runs are keyed by tool/tab.
@@ -25626,7 +26488,7 @@ function Start-NetworkToolsWebUI {
                             [void]$argsMap.Remove('SaveRecordings')
                         }
                         $settings = @{}
-                        if ($null -ne $tabs -or $owner -or $id -eq 'discovery') {
+                        if ($null -ne $tabs -or $owner -or $id -in 'discovery','discovery-sender') {
                             foreach ($key in $argsMap.Keys) {
                                 if ($catalog.fields[$key].type -ne 'password') { $settings[$key] = $argsMap[$key] }
                             }
@@ -25645,7 +26507,7 @@ function Start-NetworkToolsWebUI {
                                 throw 'The DHCP session limit is full. Close a DHCP tab with a session to start another.'
                             }
                         }
-                        if ($owner -or $id -eq 'discovery') {
+                        if ($owner -or $id -in 'discovery','discovery-sender') {
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
@@ -25667,6 +26529,7 @@ function Start-NetworkToolsWebUI {
                             RowLimit = if ($owner) { 200 } else { 2000 }
                             View = @{ id=$runId; tool=$id; slot=$slot; settings=$settings; status='Running'; started=[datetime]::UtcNow.ToString('o')
                                 rows=$resultRows; omitted=if ($reuseBoard) { $run.View.omitted } else { 0 }; message=''; monitor=$null; plot=$null; files=@()
+                                sender = if ($id -eq 'discovery-sender') { [ordered]@{} }
                                 boardId = if ($reuseBoard) { $run.View.boardId } elseif ($id -eq 'discovery') { [guid]::NewGuid().ToString('N') }
                                 discovery = if ($reuseBoard) { ,@($run.DiscoveryEvidence.Values) } elseif ($id -eq 'discovery') { ,@() }
                                 packetCount = if ($reuseBoard) { $run.View.packetCount } elseif ($id -eq 'discovery') { 0 }
@@ -25710,12 +26573,16 @@ function Start-NetworkToolsWebUI {
         }
         $tftpShutdown.Dispose()
         if ($elevation) { $elevation.Response.Abort(); $elevation.Process.Dispose() }
-        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','discovery') }))
+        if ($xdpInstall) { $xdpInstall.Response.Abort() }
+        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','discovery','discovery-sender') }))
         foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }
             if ($r.Job) {
-                if ($r -in $cancelOnClose) { [void]$r.Job.Finished.WaitOne(1000) }
+                if ($r -in $cancelOnClose) {
+                    $grace = if ($r.View.tool -eq 'discovery-sender') { 4500 } else { 1000 }
+                    [void]$r.Job.Finished.WaitOne($grace)
+                }
                 Remove-Job $r.Job -Force -ErrorAction SilentlyContinue
             }
             if ($r.StopSource) { $r.StopSource.Dispose() }
@@ -25729,4 +26596,4 @@ function Start-NetworkToolsWebUI {
 }
 
 Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Invoke-DnsServer, Update-DnsTxtProviderList, Invoke-DhcpClient, Start-TftpServer, Invoke-TftpClient, Get-LocalSocket, Invoke-DhcpServer -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
-Export-ModuleMember -Function Get-NetworkHostInfo, Invoke-DiscoveryListener
+Export-ModuleMember -Function Get-NetworkHostInfo, Invoke-DiscoveryListener, Send-DiscoveryAdvertisement, Install-NetworkToolsXdp
