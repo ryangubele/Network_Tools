@@ -9555,6 +9555,55 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         }
     }
 
+    It 'keeps Windows web discovery on UDP when XDP cannot use the Wi-Fi adapter' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            $wireless = [pscustomobject]@{ Name = 'Wi-Fi'; NetworkInterfaceType = 'Wireless80211' }
+            $wireless | Add-Member -MemberType ScriptMethod -Name GetIpProperties -Value {
+                @{ UnicastAddresses = @([pscustomobject]@{ Address = [ipaddress]::Loopback }) }
+            }
+            Mock Get-DhcpAdapter { $wireless }
+            Mock Get-NetworkToolsXdpStatus { @{ installed = $true; usable = $true } }
+            Mock New-NetworkToolsEthernetTransmitter { throw 'Unexpected XDP socket' }
+            Mock Get-DiscoveryNpcapAccess { @{ available = $true } }
+            $access = Get-DiscoverySenderAccess 'Wi-Fi' -ProbeXdp
+            $access.ethernetReason | Should -Match 'select the wired adapter'
+            $access.udpReason | Should -BeNullOrEmpty
+            $access.npcapAvailable | Should -BeFalse
+            Should -Invoke New-NetworkToolsEthernetTransmitter -Times 0 -Exactly
+            Should -Invoke Get-DiscoveryNpcapAccess -Times 0 -Exactly
+        }
+    }
+
+    It 'sends an early announcement and schedules the next send from that round' {
+        $adapter = [pscustomobject]@{ Name = 'discovery-fixture'; Mac = $mac }
+        $adapter | Add-Member -MemberType ScriptMethod -Name GetPhysicalAddress -Value {
+            [Net.NetworkInformation.PhysicalAddress]::new($this.Mac)
+        }
+        $link = [pscustomobject]@{ Frames = [Collections.Generic.List[byte[]]]::new() }
+        $link | Add-Member -MemberType ScriptMethod -Name Send -Value { param($frame) $this.Frames.Add($frame) }
+        $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+        Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
+        Mock Get-NetworkToolsXdpStatus { @{ usable = $true } } -ModuleName Network-Tools
+        Mock New-NetworkToolsEthernetTransmitter { $link } -ModuleName Network-Tools
+        Mock Get-DiscoveryNpcapAccess { throw 'Unexpected Npcap fallback' } -ModuleName Network-Tools
+        $stop = [Threading.CancellationTokenSource]::new()
+        $signal = [Threading.AutoResetEvent]::new($false)
+        try {
+            $sent = @(Send-DiscoveryAdvertisement -Protocol CDP -AutomaticXdp:$IsWindows -SendEarly $signal `
+                    -IntervalSeconds 10 -DurationSeconds 15 -StopToken $stop.Token |
+                ForEach-Object {
+                    if ($link.Frames.Count -eq 1) { [void]$signal.Set() }
+                    else { $stop.Cancel() }
+                    $_
+                })
+            $sent.Count | Should -Be 2
+            $sent[1].Time | Should -BeLessThan $sent[0].NextSend
+            [Math]::Abs(($sent[1].NextSend - $sent[1].Time).TotalSeconds - 10) | Should -BeLessThan 1
+            $link.Frames.Count | Should -Be 2
+            Should -Invoke Get-DiscoveryNpcapAccess -ModuleName Network-Tools -Times 0 -Exactly
+        } finally { $signal.Dispose(); $stop.Dispose() }
+    }
+
     It 'exports the local XDP installer and ships the pinned runtime and MIT license' {
         $installer = Get-Command Install-NetworkToolsXdp -Module Network-Tools -ErrorAction Stop
         $installer.Parameters.Keys | Should -Contain 'EnableForCurrentUser'
@@ -9962,12 +10011,16 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $sender.overrides.Protocol.options.value | Should -Be @('LLDP','CDP','MNDP','UBNT')
         $sender.columns | Should -Contain 'LastSend'
         $sender.columns | Should -Contain 'NextSend'
+        $sender.fields | Should -Not -Contain 'UseEthernet'
         $capabilities = Invoke-RestMethod "$base/tools/discovery-sender/capabilities?interface=discovery-nonexistent-fixture" -TimeoutSec 5
         $capabilities.udpReason | Should -Match 'choose an active adapter'
         $capabilities.ethernetReason | Should -Match 'choose an active adapter'
         $reply = Invoke-WebRequest "$base/tools/discovery-sender/install-xdp" -Method Post -ContentType application/json `
             -Headers @{'X-Network-Tools'='1'; Origin='http://other.invalid'} -Body '{}' -SkipHttpErrorCheck
         $reply.StatusCode | Should -Be 403
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/send-early" -Method Post -ContentType application/json `
+            -Headers @{'X-Network-Tools'='1'; Origin=$base} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 409
         $reply = Invoke-WebRequest "$base/tools/discovery-sender/install-xdp" -Method Post -ContentType application/json `
             -Headers @{Origin=$base} -Body '{}' -SkipHttpErrorCheck
         $reply.StatusCode | Should -Be 403

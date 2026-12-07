@@ -23535,8 +23535,21 @@ function Open-DiscoveryWindowsTransmitter {
     throw "LLDP and CDP require XDP or Npcap. $xdpReason $npcapReason".Trim()
 }
 
+function New-DiscoveryXdpTransmitter {
+    param ($Adapter, [string]$Namespace)
+
+    if ($Adapter.NetworkInterfaceType -eq 'Wireless80211') {
+        throw 'For LLDP and CDP, connect an Ethernet cable and select the wired adapter. UDP discovery can use Wi-Fi.'
+    }
+    try { New-NetworkToolsEthernetTransmitter $Adapter $Namespace }
+    catch {
+        Write-Verbose $_.Exception.GetBaseException().Message
+        throw "XDP could not open '$($Adapter.Name)'. Select another wired adapter for LLDP and CDP."
+    }
+}
+
 function Get-DiscoverySenderAccess {
-    param ([string]$InterfaceName, [switch]$UseEthernet, [switch]$PendingRestart)
+    param ([string]$InterfaceName, [switch]$ProbeXdp, [switch]$PendingRestart)
 
     $adapter = $null
     try { $adapter = Get-DhcpAdapter $InterfaceName }
@@ -23546,24 +23559,23 @@ function Get-DiscoverySenderAccess {
         $udpReason = "MNDP and UBDP require an IPv4 address on '$($adapter.Name)'."
     }
     $ethernetReason = $adapterReason
-    $xdp = $npcap = $null
-    $transport = $xdpReason = ''
+    $xdp = $null
+    $npcapAvailable = $false
     if ($IsWindows) {
         $namespace = Initialize-DhcpClient
         $xdp = Get-DiscoverySenderXdpAccess $namespace -PendingRestart:$PendingRestart
-        $npcap = Get-DiscoveryNpcapAccess $namespace (Test-DhcpPacketPrivileges)
-        $xdpReason = $xdp.reason
+        if ($xdp.canInstall) {
+            $npcapAvailable = (Get-DiscoveryNpcapAccess $namespace (Test-DhcpPacketPrivileges)).available
+        }
         if ($adapter) {
-            if (!$xdp.usable -and !$npcap.available) {
-                $ethernetReason = "LLDP and CDP require XDP or Npcap. $($npcap.reason)"
-            } elseif (!$UseEthernet) {
-                $ethernetReason = 'Enable Ethernet announcements for LLDP and CDP.'
+            if (!$xdp.usable) {
+                $ethernetReason = 'LLDP and CDP require XDP.'
+            } elseif (!$ProbeXdp) {
+                $ethernetReason = 'Check XDP availability on the selected adapter.'
             } else {
                 try {
-                    $opened = Open-DiscoveryWindowsTransmitter $adapter $namespace $xdp $npcap
-                    $opened.link.Dispose()
-                    $transport = $opened.transport
-                    $xdpReason = $opened.xdpReason
+                    $transmitter = New-DiscoveryXdpTransmitter $adapter $namespace
+                    $transmitter.Dispose()
                 } catch { $ethernetReason = $_.Exception.Message }
             }
         }
@@ -23581,8 +23593,7 @@ function Get-DiscoverySenderAccess {
     }
     @{
         windows = $IsWindows; xdp = $xdp; pendingRestart = [bool]$PendingRestart
-        canEnableEthernet = [bool]($adapter -and ($xdp.usable -or $npcap.available))
-        ethernetTransport = $transport; xdpReason = $xdpReason
+        npcapAvailable = $npcapAvailable
         ethernetReason = [string]$ethernetReason; udpReason = [string]$udpReason; adapterReason = [string]$adapterReason
     }
 }
@@ -23949,7 +23960,9 @@ function Send-DiscoveryAdvertisement {
         [ValidateRange(1,85)][int]$IntervalSeconds = 15,
         [ValidateRange(0,86400)][int]$DurationSeconds = 0,
         [Alias('UseXdp')][switch]$UseEthernet,
+        [Parameter(DontShow)][switch]$AutomaticXdp,
         [Parameter(DontShow)][switch]$XdpPendingRestart,
+        [Parameter(DontShow)][Threading.AutoResetEvent]$SendEarly,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken
     )
 
@@ -23974,7 +23987,7 @@ function Send-DiscoveryAdvertisement {
     $states = @{}
     try {
         $ethernetProtocols = @($requested.Where({ $_ -in 'LLDP','CDP' }))
-        if ($IsWindows -and !$UseEthernet) {
+        if ($IsWindows -and !$UseEthernet -and !$AutomaticXdp) {
             if (!$automatic) {
                 foreach ($name in $ethernetProtocols) { $failures[$name] = 'Enable -UseEthernet to send LLDP and CDP on Windows.' }
             }
@@ -23982,17 +23995,22 @@ function Send-DiscoveryAdvertisement {
             try {
                 if ($IsWindows) {
                     $xdp = Get-DiscoverySenderXdpAccess $namespace -PendingRestart:$XdpPendingRestart
-                    if ($xdp.canInstall) { $xdp.reason += ' Run Install-NetworkToolsXdp.' }
-                    $npcap = Get-DiscoveryNpcapAccess $namespace (Test-DhcpPacketPrivileges)
-                    $opened = Open-DiscoveryWindowsTransmitter $adapter $namespace $xdp $npcap
-                    $ethernet = $opened.link
-                    if ($opened.xdpReason) { Write-Verbose "$($opened.xdpReason) Using Npcap." }
+                    if ($AutomaticXdp) {
+                        if (!$xdp.usable) { throw $xdp.reason }
+                        $ethernet = New-DiscoveryXdpTransmitter $adapter $namespace
+                    } else {
+                        if ($xdp.canInstall) { $xdp.reason += ' Run Install-NetworkToolsXdp.' }
+                        $npcap = Get-DiscoveryNpcapAccess $namespace (Test-DhcpPacketPrivileges)
+                        $opened = Open-DiscoveryWindowsTransmitter $adapter $namespace $xdp $npcap
+                        $ethernet = $opened.link
+                        if ($opened.xdpReason) { Write-Verbose "$($opened.xdpReason) Using Npcap." }
+                    }
                 } else {
                     $ethernet = New-NetworkToolsEthernetTransmitter $adapter $namespace
                 }
             } catch {
                 $reason = $_.Exception.GetBaseException().Message
-                if (!$automatic -or $UseEthernet) {
+                if (!$automatic -or ($UseEthernet -and !$AutomaticXdp)) {
                     foreach ($name in $ethernetProtocols) { $failures[$name] = $reason }
                 } else { Write-Verbose $reason }
             }
@@ -24098,7 +24116,8 @@ function Send-DiscoveryAdvertisement {
                     }
                 }
             }
-            if (!$protocols.Count -or $elapsed -lt $nextSend) {
+            $advance = $protocols.Count -and $SendEarly -and $SendEarly.WaitOne(0)
+            if (!$protocols.Count -or ($elapsed -lt $nextSend -and !$advance)) {
                 Start-Sleep -Milliseconds $(if ($ubdpSender) { 25 } else { 100 })
                 continue
             }
@@ -26196,6 +26215,7 @@ function Start-NetworkToolsWebUI {
                         'Stopped'
                     } else { $job.State.ToString() }
                     if ($run.StopSource) { $run.StopSource.Dispose(); $run.StopSource = $null }
+                    if ($run.SendEarly) { $run.SendEarly.Dispose(); $run.SendEarly = $null }
                     $run.Job = $null
                     Remove-Job $job -Force
                     if ($run.Closing) { $runs.Remove($run.Key) }
@@ -26255,9 +26275,8 @@ function Start-NetworkToolsWebUI {
                 if ($request.HttpMethod -eq 'GET') {
                     if ($path -ceq '/tools/discovery-sender/capabilities') {
                         $adapterName = $request.QueryString['interface']
-                        $checkEthernet = $request.Headers['X-Network-Tools'] -ceq '1' -and
-                            '1' -cin $request.QueryString['useEthernet'],$request.QueryString['useXdp']
-                        $access = Get-DiscoverySenderAccess $adapterName -UseEthernet:$checkEthernet -PendingRestart:$xdpPendingRestart
+                        $checkEthernet = $request.Headers['X-Network-Tools'] -ceq '1'
+                        $access = Get-DiscoverySenderAccess $adapterName -ProbeXdp:$checkEthernet -PendingRestart:$xdpPendingRestart
                         & $sendSenderJson $response $access
                         continue
                     }
@@ -26556,7 +26575,7 @@ function Start-NetworkToolsWebUI {
                     $elevation = @{ Process = Start-NetworkToolsWebElevation -Manifest $manifest -OutputPath $folder -Tool $initial
                         Response = $response }
                     $isStream = $true
-                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(discovery-sender|[a-z]+)(?:/([a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply|reset)$') {
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(discovery-sender|[a-z]+)(?:/([a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply|reset|send-early)$') {
                     $id = $Matches[1]
                     $slot = if ($Matches[2]) { $Matches[2] } else { $id }
                     # Tab ids are only unique within a tool, so runs are keyed by tool/tab.
@@ -26619,6 +26638,19 @@ function Start-NetworkToolsWebUI {
                         continue
                     }
                     $run = $runs[$runKey]
+                    if ($action -eq 'send-early') {
+                        if ($id -ne 'discovery-sender') { $response.StatusCode = 404; continue }
+                        if ($request.Headers['Origin'] -cne $address) { $response.StatusCode = 403; continue }
+                        $scheduled = $run.View.sender.Values | Where-Object NextSend | Select-Object -First 1
+                        if ($run.View.status -ne 'Running' -or !$run.SendEarly -or !$scheduled) {
+                            $response.StatusCode = 409
+                            $response.StatusDescription = 'There are no scheduled announcements to send'
+                            continue
+                        }
+                        [void]$run.SendEarly.Set()
+                        $response.StatusCode = 202
+                        continue
+                    }
                     if ($action -eq 'reset') {
                         if ($id -ne 'discovery' -or !$run) { $response.StatusCode = 404; continue }
                         $run.DiscoveryResetAfter = [datetime]::UtcNow
@@ -26704,7 +26736,7 @@ function Start-NetworkToolsWebUI {
                             }
                         }
                         foreach ($key in $tool.required) { if (!$argsMap[$key]) { throw "Missing field: $key" } }
-                        if ($id -eq 'discovery-sender' -and $argsMap.UseEthernet -and $xdpInstall.RestartDriver) {
+                        if ($id -eq 'discovery-sender' -and $xdpInstall.RestartDriver) {
                             $response.StatusCode = 409
                             $response.ContentType = 'text/plain; charset=utf-8'
                             $bytes = [Text.Encoding]::UTF8.GetBytes('Wait for the XDP driver restart to finish.')
@@ -26834,16 +26866,27 @@ function Start-NetworkToolsWebUI {
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
-                        if ($id -eq 'discovery-sender' -and $xdpPendingRestart) { $argsMap.XdpPendingRestart = $true }
+                        $sendEarly = $null
+                        if ($id -eq 'discovery-sender') {
+                            $argsMap.AutomaticXdp = $IsWindows
+                            $argsMap.XdpPendingRestart = $xdpPendingRestart
+                            $sendEarly = [Threading.AutoResetEvent]::new($false)
+                            $argsMap.SendEarly = $sendEarly
+                        }
                         $reuseBoard = $id -eq 'discovery' -and $null -ne $run.DiscoveryEvidence
                         $resultRows = if ($reuseBoard) { ,$run.View.rows } else { ,[Collections.Generic.Queue[object]]::new() }
                         $workerArgs = @($manifest, $tool.command, $argsMap)
                         if ($elevateTftp) { $workerArgs += $tftpBind.launcher }
                         try { $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $workerArgs -ThrottleLimit $capacity }
-                        catch { if ($stopSource) { $stopSource.Dispose() }; throw }
+                        catch {
+                            if ($stopSource) { $stopSource.Dispose() }
+                            if ($sendEarly) { $sendEarly.Dispose() }
+                            throw
+                        }
                         $runs[$runKey] = @{
                             Key = $runKey; Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($dir) { Join-Path $dir 'plot.svg' }
                             StopSource = $stopSource; Recording = @{}; MemoryCsv = $memoryCsv
+                            SendEarly = $sendEarly
                             DiscoveryEvidence = if ($reuseBoard) { $run.DiscoveryEvidence }
                                 elseif ($id -eq 'discovery') { [Collections.Specialized.OrderedDictionary]::new() }
                             DiscoveryPackets = if ($reuseBoard) { ,$run.DiscoveryPackets }
@@ -26910,6 +26953,7 @@ function Start-NetworkToolsWebUI {
                 Remove-Job $r.Job -Force -ErrorAction SilentlyContinue
             }
             if ($r.StopSource) { $r.StopSource.Dispose() }
+            if ($r.SendEarly) { $r.SendEarly.Dispose() }
         }
         foreach ($download in $downloads) { $download.Response.Abort(); $download.File.Dispose() }
         foreach ($download in $packetDownloads) {

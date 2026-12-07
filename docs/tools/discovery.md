@@ -74,7 +74,7 @@ Open **Discovery sender** under **Servers** and select an adapter. **Automatic**
 | `MNDP` | Broadcasts MikroTik Neighbor Discovery on IPv4 UDP port 5678. |
 | `UBNT` | Waits on IPv4 UDP port 10001 and replies to Ubiquiti Discovery v1 and v2 probes from the adapter's subnet. |
 
-Announcements run every 15 seconds by default. LLDP and CDP advertise a hold time of three intervals. Set `-DurationSeconds` to stop automatically, or use **Stop** in the web UI or Ctrl+C in PowerShell. The status table shows each protocol's last send and next scheduled send. Ubiquiti Discovery shows **On probe** while it waits.
+Announcements run every 15 seconds by default. LLDP and CDP advertise a hold time of three intervals. Select **Send early** while announcements are scheduled to send them immediately and begin a fresh interval. Ubiquiti Discovery still waits for probes. Set `-DurationSeconds` to stop automatically, or use **Stop** in the web UI or Ctrl+C in PowerShell. The status table shows each protocol's last send and next scheduled send.
 
 ```powershell
 Send-DiscoveryAdvertisement -InterfaceName Ethernet -Protocol MNDP,UBNT -DurationSeconds 60
@@ -85,7 +85,7 @@ MNDP and Ubiquiti Discovery use .NET sockets and require an IPv4 address on the 
 
 ### Enable Ethernet announcements on Windows
 
-Select **Enable Ethernet announcements** for LLDP and CDP. The sender tries Microsoft XDP for Windows first and falls back to an available Npcap installation if XDP cannot open the selected adapter.
+The web sender enables LLDP and CDP when Microsoft XDP can open the selected wired adapter. Choose a wired adapter for these announcements. MNDP and Ubiquiti Discovery can also use Wi-Fi. In PowerShell, `-UseEthernet` tries XDP first and can use an existing Npcap installation as a fallback.
 
 On eligible x64 Windows hosts without XDP, select the inline **Install XDP** action and approve the Windows elevation prompt. Network Tools checks the bundled runtime and signed driver catalog. Windows loads the driver as part of installation or startup. Select **Check availability** to see if the driver is ready. [Bundled runtime and license](../../data/xdp/README.md)
 

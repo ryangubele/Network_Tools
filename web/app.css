@@ -161,6 +161,7 @@ button,.downloads a{cursor:pointer;border-radius:5px;padding:8px 14px;border:1px
 .field-hint a{color:var(--accent);text-underline-offset:2px}
 .field-hint a[aria-disabled=true]{opacity:.55;cursor:default}
 .discovery-access-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:8px}
+.discovery-access-actions[hidden]{display:none}
 .field-hint .inline-link{padding:0;border:0;background:none;color:var(--accent);font:inherit;text-decoration:underline;text-underline-offset:2px}
 #xdp-setup{max-width:min(28rem,calc(100% - 32px))}
 #xdp-setup .path-nav{justify-content:flex-end;margin-top:16px}
