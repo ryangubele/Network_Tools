@@ -19738,6 +19738,292 @@ namespace __NAMESPACE__ {
 
     public enum EthernetCapture { Dhcp, Discovery, DiscoveryUdp }
 
+    // AF_XDP v3 user-mode ABI from Microsoft's afxdp.h and xdp/details/afxdp.h.
+    public sealed class WindowsXdpTransmitter : IDisposable {
+        private const int ChunkSize = 4096, RingSize = 1;
+        private const int Pending = 0x103, Timeout = 0x102;
+        private const int NameNotFound = unchecked((int)0xc0000034), PathNotFound = unchecked((int)0xc000003a);
+        private const uint Bind = 0x128000, Activate = 0x128004, GetOption = 0x128008,
+            SetOption = 0x12800c, Notify = 0x128013;
+        private const int UmemOption = 1, TxSizeOption = 4, CompletionSizeOption = 5, RingInfoOption = 6;
+        private const int TxGeneric = 0x2 | 0x4, PokeTx = 0x2, WaitTx = 0x8, RingError = 0x1;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct UnicodeString {
+            public ushort Length, MaximumLength;
+            public IntPtr Buffer;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ObjectAttributes {
+            public int Length;
+            public IntPtr Root, Name;
+            public int Flags;
+            public IntPtr Security, QualityOfService;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoStatus {
+            public IntPtr Status, Information;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RingInfo {
+            public IntPtr Ring;
+            public int Descriptors, Producer, Consumer, Flags, Size, Stride, Reserved;
+
+            public int Read(int offset) {
+                int value = Marshal.ReadInt32(Ring, offset);
+                Thread.MemoryBarrier();
+                return value;
+            }
+
+            public void Publish(int offset, int value) {
+                Thread.MemoryBarrier();
+                Marshal.WriteInt32(Ring, offset, value);
+            }
+
+            public IntPtr Element(int index) {
+                return IntPtr.Add(Ring, Descriptors + (index & (Size - 1)) * Stride);
+            }
+
+            public bool IsValid(int descriptorSize) {
+                return Ring != IntPtr.Zero && Size == RingSize && Stride >= descriptorSize;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RingInfoSet {
+            public RingInfo Fill, Completion, Rx, Tx;
+        }
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtCreateFile(out Microsoft.Win32.SafeHandles.SafeFileHandle file, uint access,
+            ref ObjectAttributes attributes, out IoStatus ioStatus, IntPtr allocation, uint flags,
+            uint share, uint disposition, uint options, byte[] ea, int eaLength);
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtDeviceIoControlFile(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+            Microsoft.Win32.SafeHandles.SafeWaitHandle completed, IntPtr apc, IntPtr context, IntPtr ioStatus,
+            uint code, IntPtr input, int inputLength, IntPtr output, int outputLength);
+
+        [DllImport("ntdll.dll")]
+        private static extern int RtlNtStatusToDosError(int status);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFileCompletionNotificationModes(Microsoft.Win32.SafeHandles.SafeFileHandle file, byte flags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr VirtualAlloc(IntPtr address, UIntPtr size, uint allocation, uint protection);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool VirtualFree(IntPtr address, UIntPtr size, uint allocation);
+
+        private readonly object gate = new object();
+        private Microsoft.Win32.SafeHandles.SafeFileHandle socket;
+        private IntPtr umem;
+        private RingInfo tx, completion;
+
+        public static bool IsSupported {
+            get {
+                return RuntimeInformation.IsOSPlatform(OSPlatform.Windows) &&
+                    Environment.OSVersion.Version.Build >= 17763 &&
+                    RuntimeInformation.ProcessArchitecture == RuntimeInformation.OSArchitecture &&
+                    (RuntimeInformation.OSArchitecture == Architecture.X64 || RuntimeInformation.OSArchitecture == Architecture.Arm64);
+            }
+        }
+
+        private static Exception Error(string operation, int status) {
+            var detail = new Win32Exception(RtlNtStatusToDosError(status));
+            return new InvalidOperationException(operation + " failed (0x" + status.ToString("X8") + "). " + detail.Message);
+        }
+
+        private static byte[] OpenPacket() {
+            byte[] name = Encoding.ASCII.GetBytes("XdpOpenPacket000\0");
+            const int packetSize = 12;
+            var ea = new byte[12 + name.Length + packetSize];
+            ea[5] = (byte)(name.Length - 1);
+            ea[6] = packetSize;
+            name.CopyTo(ea, 8);
+            int packet = 8 + name.Length;
+            ea[packet] = 1;      // XDP_OPEN_PACKET major version
+            ea[packet + 4] = 3;  // XDP_API_VERSION_3
+            ea[packet + 8] = 1;  // XDP_OBJECT_TYPE_XSK
+            return ea;
+        }
+
+        private static int OpenDevice(string name, out Microsoft.Win32.SafeHandles.SafeFileHandle file) {
+            IntPtr chars = Marshal.StringToHGlobalUni(name);
+            IntPtr nativeName = Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeString>());
+            try {
+                var unicode = new UnicodeString {
+                    Length = (ushort)(name.Length * 2), MaximumLength = (ushort)((name.Length + 1) * 2), Buffer = chars
+                };
+                Marshal.StructureToPtr(unicode, nativeName, false);
+                var attributes = new ObjectAttributes { Length = Marshal.SizeOf<ObjectAttributes>(), Name = nativeName, Flags = 0x40 };
+                byte[] ea = OpenPacket();
+                return NtCreateFile(out file, 0xc0100000, ref attributes, out _, IntPtr.Zero, 0, 3, 2, 0, ea, ea.Length);
+            } finally {
+                Marshal.FreeHGlobal(nativeName);
+                Marshal.FreeHGlobal(chars);
+            }
+        }
+
+        private static Microsoft.Win32.SafeHandles.SafeFileHandle OpenSocket() {
+            if (!IsSupported) throw new PlatformNotSupportedException("XDP requires native x64 or Arm64 PowerShell on Windows build 17763 or later.");
+            int status = OpenDevice(@"\Device\xdpapi\xsk", out var file);
+            if (status == NameNotFound || status == PathNotFound) {
+                file?.Dispose();
+                status = OpenDevice(@"\Device\xdp", out file);
+            }
+            if (status < 0) {
+                file?.Dispose();
+                throw Error("Opening the XDP socket", status);
+            }
+            if (!SetFileCompletionNotificationModes(file, 2)) {
+                var error = new Win32Exception(Marshal.GetLastWin32Error());
+                file.Dispose();
+                throw error;
+            }
+            return file;
+        }
+
+        public static void Probe() {
+            using (OpenSocket()) { }
+        }
+
+        private int Control(uint code, string operation, byte[] input, IntPtr output, int outputLength) {
+            var pinned = GCHandle.Alloc(input, GCHandleType.Pinned);
+            IntPtr statusBlock = Marshal.AllocHGlobal(Marshal.SizeOf<IoStatus>());
+            try {
+                using (var completed = new AutoResetEvent(false)) {
+                    Marshal.StructureToPtr(new IoStatus(), statusBlock, false);
+                    int status = NtDeviceIoControlFile(socket, completed.SafeWaitHandle, IntPtr.Zero, IntPtr.Zero,
+                        statusBlock, code, pinned.AddrOfPinnedObject(), input.Length, output, outputLength);
+                    if (status == Pending) {
+                        completed.WaitOne();
+                        status = Marshal.ReadInt32(statusBlock);
+                    }
+                    if ((status == Timeout || status == unchecked((int)0xc00000b5)) && code == Notify) return 0;
+                    if (status < 0) throw Error(operation, status);
+                    return Marshal.PtrToStructure<IoStatus>(statusBlock).Information.ToInt32();
+                }
+            } finally {
+                Marshal.FreeHGlobal(statusBlock);
+                pinned.Free();
+            }
+        }
+
+        private void Set(int option, byte[] value) {
+            var pinned = GCHandle.Alloc(value, GCHandleType.Pinned);
+            try {
+                byte[] request = new byte[16];
+                BitConverter.GetBytes(option).CopyTo(request, 0);
+                BitConverter.GetBytes(value.Length).CopyTo(request, 4);
+                BitConverter.GetBytes(pinned.AddrOfPinnedObject().ToInt64()).CopyTo(request, 8);
+                Control(SetOption, "Configuring XDP option " + option, request, IntPtr.Zero, 0);
+            } finally { pinned.Free(); }
+        }
+
+        private RingInfoSet GetRings() {
+            int length = Marshal.SizeOf<RingInfoSet>();
+            IntPtr output = Marshal.AllocHGlobal(length);
+            try {
+                if (Control(GetOption, "Reading XDP rings", BitConverter.GetBytes(RingInfoOption), output, length) != length)
+                    throw new InvalidOperationException("XDP returned an incomplete ring layout.");
+                return Marshal.PtrToStructure<RingInfoSet>(output);
+            } finally { Marshal.FreeHGlobal(output); }
+        }
+
+        public WindowsXdpTransmitter(int interfaceIndex) {
+            if (interfaceIndex <= 0) throw new ArgumentOutOfRangeException(nameof(interfaceIndex));
+            try {
+                socket = OpenSocket();
+                umem = VirtualAlloc(IntPtr.Zero, (UIntPtr)ChunkSize, 0x3000, 4);
+                if (umem == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                var registration = new byte[24];
+                BitConverter.GetBytes((long)ChunkSize).CopyTo(registration, 0);
+                BitConverter.GetBytes(ChunkSize).CopyTo(registration, 8);
+                BitConverter.GetBytes(umem.ToInt64()).CopyTo(registration, 16);
+                Set(UmemOption, registration);
+                Set(TxSizeOption, BitConverter.GetBytes(RingSize));
+                Set(CompletionSizeOption, BitConverter.GetBytes(RingSize));
+
+                var binding = new byte[12];
+                BitConverter.GetBytes(interfaceIndex).CopyTo(binding, 0);
+                BitConverter.GetBytes(TxGeneric).CopyTo(binding, 8);
+                Control(Bind, "Binding XDP TX to interface " + interfaceIndex, binding, IntPtr.Zero, 0);
+                Control(Activate, "Activating XDP TX", new byte[4], IntPtr.Zero, 0);
+                var rings = GetRings();
+                tx = rings.Tx;
+                completion = rings.Completion;
+                if (!tx.IsValid(16) || !completion.IsValid(8))
+                    throw new InvalidOperationException("XDP returned an invalid transmit ring layout.");
+            } catch {
+                Dispose();
+                throw;
+            }
+        }
+
+        public void Send(byte[] frame) {
+            if (frame == null || frame.Length < 14 || frame.Length > ChunkSize)
+                throw new ArgumentException("An XDP Ethernet frame must contain 14 to " + ChunkSize + " bytes.", nameof(frame));
+            lock (gate) {
+                if (socket == null) throw new ObjectDisposedException(nameof(WindowsXdpTransmitter));
+                try {
+                    CheckRings();
+                    int producer = tx.Read(tx.Producer);
+                    if (producer != tx.Read(tx.Consumer))
+                        throw new InvalidOperationException("The previous XDP frame is still queued.");
+                    Marshal.Copy(frame, 0, umem, frame.Length);
+                    IntPtr descriptor = tx.Element(producer);
+                    Marshal.WriteInt64(descriptor, 0); // UMEM chunk zero, offset zero
+                    Marshal.WriteInt32(descriptor, 8, frame.Length);
+                    Marshal.WriteInt32(descriptor, 12, 0);
+                    tx.Publish(tx.Producer, unchecked(producer + 1));
+
+                    var notification = new byte[8];
+                    BitConverter.GetBytes(PokeTx | WaitTx).CopyTo(notification, 0);
+                    BitConverter.GetBytes(500).CopyTo(notification, 4);
+                    int consumer = completion.Read(completion.Consumer);
+                    for (int attempt = 0; attempt < 4; attempt++) {
+                        Control(Notify, "Waiting for XDP TX", notification, IntPtr.Zero, 0);
+                        CheckRings();
+                        if (completion.Read(completion.Producer) == consumer) continue;
+                        if (Marshal.ReadInt64(completion.Element(consumer)) != 0)
+                            throw new InvalidOperationException("XDP completed an unexpected UMEM address.");
+                        completion.Publish(completion.Consumer, unchecked(consumer + 1));
+                        return;
+                    }
+                    throw new TimeoutException("XDP did not complete the Ethernet transmission.");
+                } catch {
+                    // The driver may still own the UMEM chunk after a failed send.
+                    Dispose();
+                    throw;
+                }
+            }
+        }
+
+        private void CheckRings() {
+            if (((tx.Read(tx.Flags) | completion.Read(completion.Flags)) & RingError) != 0)
+                throw new InvalidOperationException("The XDP transmit rings reported an error. Check the adapter connection.");
+        }
+
+        public void Dispose() {
+            lock (gate) {
+                socket?.Dispose();
+                socket = null;
+                if (umem != IntPtr.Zero) {
+                    VirtualFree(umem, UIntPtr.Zero, 0x8000);
+                    umem = IntPtr.Zero;
+                }
+            }
+            GC.SuppressFinalize(this);
+        }
+
+        ~WindowsXdpTransmitter() { Dispose(); }
+    }
+
     public sealed class PktmonDiscoveryLink : IDisposable {
         private const string Library = "Pktmonapi.dll";
         private const uint ApiVersion = 0x00010000, NetworkInterface = 1;
