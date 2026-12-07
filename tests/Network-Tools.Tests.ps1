@@ -9652,7 +9652,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $catalog.tools.Where({ $_.navTitle -eq 'DNS' -and $_.group -eq 'Discover' }).id | Should -Be 'dns'
         $catalog.tools.Where({ $_.navTitle -eq 'DHCP' -and $_.group -eq 'Discover' }).id | Should -Be 'dhcp'
         $webCommands = @(Get-Command -Module Network-Tools -CommandType Function).Name.Where({
-            $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Get-NetworkHostInfo'
+            $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Get-NetworkHostInfo', 'Install-NetworkToolsXdp'
         })
         $catalog.tools.Count | Should -Be $webCommands.Count
         @($catalog.tools.command | Sort-Object) | Should -Be ($webCommands | Sort-Object)

@@ -42,7 +42,8 @@ Inspect DHCPv4 exchanges with Invoke-DhcpClient. Run Invoke-DhcpServer on a loca
         'Invoke-TftpClient',
         'Get-LocalSocket',
         'Invoke-DhcpServer',
-        'Invoke-DiscoveryListener'
+        'Invoke-DiscoveryListener',
+        'Install-NetworkToolsXdp'
     )
 
     AliasesToExport = @(

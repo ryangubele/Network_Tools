@@ -22281,6 +22281,167 @@ function Test-DhcpPacketPrivileges {
     return $false
 }
 
+$script:NetworkToolsXdpRuntimePath = Join-Path $PSScriptRoot 'data/xdp/microsoft-xdp-runtime-x64-1.4.0.zip'
+
+function Get-NetworkToolsXdpStatus {
+    param ([string]$Namespace = (Initialize-DhcpClient))
+
+    $type = "$Namespace.WindowsXdpTransmitter" -as [type]
+    $status = @{ supported = $type::IsSupported; installed = $false; usable = $false; canInstall = $false; reason = '' }
+    if ($IsWindows) { $status.installed = Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\xdp' -ErrorAction Stop }
+    if (!$status.supported) {
+        $status.reason = 'XDP requires native x64 or Arm64 PowerShell on Windows build 17763 or later.'
+        return $status
+    }
+    try {
+        $type::Probe()
+        $status.installed = $status.usable = $true
+    } catch {
+        if ($status.installed) {
+            $status.reason = "XDP is installed. Check that the driver is running and try PowerShell as administrator if access is denied. $($_.Exception.GetBaseException().Message)"
+        } else {
+            $status.reason = 'Microsoft XDP for Windows is missing.'
+        }
+    }
+    if (!$status.installed) {
+        $x64 = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'X64'
+        $status.canInstall = $x64 -and ([Environment]::UserInteractive -or (Test-DhcpPacketPrivileges))
+        if (!$x64) { $status.reason = 'Install a Microsoft-signed Arm64 XDP runtime.' }
+        elseif (!$status.canInstall) { $status.reason = 'Run Install-NetworkToolsXdp in an interactive or elevated PowerShell session.' }
+        elseif (![IO.File]::Exists($script:NetworkToolsXdpRuntimePath)) {
+            $status.canInstall = $false
+            $status.reason = 'The bundled Microsoft XDP package is missing. Reinstall Network Tools.'
+        }
+    }
+    $status
+}
+
+function Start-NetworkToolsXdpInstall {
+    param ([string]$InfPath)
+
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::SystemDirectory) 'netcfg.exe'))
+    $start.WorkingDirectory = [Environment]::SystemDirectory
+    $start.UseShellExecute = $true
+    if (!(Test-DhcpPacketPrivileges)) { $start.Verb = 'runas' }
+    foreach ($argument in '/v', '/l', $InfPath, '/c', 's', '/i', 'ms_xdp') { $start.ArgumentList.Add($argument) }
+    [Diagnostics.Process]::Start($start)
+}
+
+function Get-NetworkToolsXdpInstallResult {
+    param ([int]$Code)
+
+    switch ($Code) {
+        0 { @{ state = 'Installed'; message = 'Microsoft XDP installation completed.' } }
+        0x0004a020 { @{ state = 'PendingRestart'; message = 'Windows requires a restart to complete the XDP installation.' } }
+        0x8004a025 { @{ state = 'PendingRestart'; message = 'Windows requires a restart before XDP can be installed. Restart Windows, then retry.' } }
+        1223 { @{ state = 'Canceled'; message = 'Windows elevation was declined. Select Install XDP to try again.' } }
+        default {
+            @{ state = 'Failed'; message = "Microsoft XDP installation failed (netcfg exit 0x$($Code.ToString('X8'))). Check Windows setup logs or run Install-NetworkToolsXdp from elevated PowerShell." }
+        }
+    }
+}
+
+function Save-NetworkToolsXdpDriver {
+    param ([string]$Directory, [Collections.Generic.List[IO.Stream]]$Locks)
+
+    $expectedHash = 'F78F091C3EDA1D17D2BF4F7E0DDC593FBEA1DAAC6A53CA69DE2F1854E8070D23'
+    $package = $script:NetworkToolsXdpRuntimePath
+    if (![IO.File]::Exists($package)) { throw 'The bundled Microsoft XDP package is missing. Reinstall Network Tools.' }
+    $stream = [IO.File]::Open($package, 'Open', 'Read', 'Read')
+    try {
+        if ((Get-FileHash -InputStream $stream).Hash -cne $expectedHash) { throw 'The Microsoft XDP package checksum did not match.' }
+        $stream.Position = 0
+        $archive = [IO.Compression.ZipArchive]::new($stream, 'Read', $true)
+        try {
+            foreach ($name in 'xdp.inf', 'xdp.cat', 'xdp.sys', 'xdpapi.dll') {
+                $entry = $archive.GetEntry("runtime/native/$name")
+                if (!$entry) { throw "The Microsoft XDP package is missing $name." }
+                $path = Join-Path $Directory $name
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path)
+                $Locks.Add([IO.File]::Open($path, 'Open', 'Read', 'Read'))
+            }
+        } finally { $archive.Dispose() }
+    } finally { $stream.Dispose() }
+    $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $Directory 'xdp.cat')
+    if ($signature.Status -ne 'Valid' -or
+        $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -cne 'Microsoft Windows Hardware Compatibility Publisher') {
+        throw 'Windows could not verify the Microsoft XDP driver catalog signature.'
+    }
+}
+
+function Install-NetworkToolsXdp {
+    <#
+    .SYNOPSIS
+    Installs Microsoft's signed XDP driver package for Ethernet transmission on x64 Windows.
+    .DESCRIPTION
+    Verifies the checksum and catalog of the bundled Microsoft runtime package,
+    then uses Windows network configuration to install the driver. Windows requests
+    administrator approval when needed. A required restart is reported in the result.
+    .EXAMPLE
+    Install-NetworkToolsXdp
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param ()
+
+    $status = Get-NetworkToolsXdpStatus
+    if ($status.installed) {
+        return [pscustomobject]@{ state = if ($status.usable) { 'Ready' } else { 'Unavailable' }
+            message = if ($status.usable) { 'Microsoft XDP is ready for Ethernet transmission.' } else { $status.reason } }
+    }
+    if (!$status.canInstall) { throw $status.reason }
+    if (!$PSCmdlet.ShouldProcess('Windows network stack', 'Install Microsoft XDP')) { return }
+
+    $mutex = [Threading.Mutex]::new($false, 'NetworkTools.XdpInstall')
+    $locked = $false
+    $folder = $null
+    $files = [Collections.Generic.List[IO.Stream]]::new()
+    try {
+        try { $locked = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $locked = $true }
+        if (!$locked) { throw 'An XDP installation is already in progress.' }
+        $folder = Join-Path ([IO.Path]::GetTempPath()) ('networktools-xdp-' + [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($folder)
+        Save-NetworkToolsXdpDriver $folder $files
+        try {
+            # Use the driver installation step from Microsoft's xdp-setup.ps1 and retain the netcfg result.
+            $process = Start-NetworkToolsXdpInstall (Join-Path $folder 'xdp.inf')
+            try {
+                $process.WaitForExit()
+                $result = Get-NetworkToolsXdpInstallResult $process.ExitCode
+            } finally { $process.Dispose() }
+        } catch {
+            $failure = $_.Exception.GetBaseException()
+            if ($failure -isnot [ComponentModel.Win32Exception] -or $failure.NativeErrorCode -ne 1223) { throw }
+            $result = Get-NetworkToolsXdpInstallResult 1223
+        }
+        if ($result.state -eq 'Installed') {
+            for ($attempt = 0; $attempt -lt 10; $attempt++) {
+                $status = Get-NetworkToolsXdpStatus
+                if ($status.usable) { break }
+                Start-Sleep -Milliseconds 400
+            }
+            $result = if ($status.usable) { @{ state = 'Ready'; message = 'Microsoft XDP is ready for Ethernet transmission.' } }
+                else { @{ state = 'Unavailable'; message = "Setup completed. Windows has not opened the XDP socket. $($status.reason)" } }
+        }
+        [pscustomobject]$result
+    } catch {
+        [pscustomobject]@{ state = 'Failed'; message = $_.Exception.GetBaseException().Message }
+    } finally {
+        foreach ($file in $files) { $file.Dispose() }
+        if ($folder -and [IO.Directory]::Exists($folder)) {
+            try {
+                foreach ($name in 'xdp.inf', 'xdp.cat', 'xdp.sys', 'xdpapi.dll') {
+                    [IO.File]::Delete((Join-Path $folder $name))
+                }
+                [IO.Directory]::Delete($folder)
+            }
+            catch { Write-Verbose "Could not remove the XDP staging directory. $_" }
+        }
+        if ($locked) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
 function Start-NetworkToolsWebElevation {
     param ([string]$Manifest, [string]$OutputPath, [ValidateSet('dhcp','discovery')][string]$Tool)
 
@@ -26127,4 +26288,4 @@ function Start-NetworkToolsWebUI {
 }
 
 Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Invoke-DnsServer, Update-DnsTxtProviderList, Invoke-DhcpClient, Start-TftpServer, Invoke-TftpClient, Get-LocalSocket, Invoke-DhcpServer -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
-Export-ModuleMember -Function Get-NetworkHostInfo, Invoke-DiscoveryListener
+Export-ModuleMember -Function Get-NetworkHostInfo, Invoke-DiscoveryListener, Install-NetworkToolsXdp
