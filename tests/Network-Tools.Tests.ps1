@@ -9512,6 +9512,28 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         } finally { $stop.Dispose() }
     }
 
+    It 'reports an Ethernet send failure before cleaning up the transmitter' {
+        $adapter = [pscustomobject]@{ Name = 'discovery-fixture'; Mac = $mac }
+        $adapter | Add-Member -MemberType ScriptMethod -Name GetPhysicalAddress -Value {
+            [Net.NetworkInformation.PhysicalAddress]::new($this.Mac)
+        }
+        $link = [pscustomobject]@{ Disposed = $false }
+        $link | Add-Member -MemberType ScriptMethod -Name Send -Value { param($frame) throw 'Adapter disconnected' }
+        $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed = $true }
+        Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
+        Mock Get-NetworkToolsXdpStatus { @{ usable = $true } } -ModuleName Network-Tools
+        Mock New-NetworkToolsEthernetTransmitter { $link } -ModuleName Network-Tools
+        $rows = @(Send-DiscoveryAdvertisement -Protocol LLDP -AutomaticXdp:$IsWindows -DurationSeconds 2 -WarningAction SilentlyContinue |
+            ForEach-Object {
+                $link.Disposed | Should -BeFalse
+                $_
+            })
+        $rows.Count | Should -Be 1
+        $rows[0].Summary | Should -Match 'Sending stopped.*Adapter disconnected'
+        $rows[0].NextSend | Should -BeNullOrEmpty
+        $link.Disposed | Should -BeTrue
+    }
+
     It 'keeps Windows UDP available with XDP disabled or unavailable' -Skip:(!$IsWindows) {
         $adapter = [pscustomobject]@{ Name = 'discovery-loopback'; Mac = $mac }
         $adapter | Add-Member -MemberType ScriptMethod -Name GetPhysicalAddress -Value {

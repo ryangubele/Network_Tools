@@ -1090,6 +1090,12 @@ function fillForm(form,settings,monitor = false) {
             form.discoverySenderSelection = value;
             continue;
         }
+        if (form.refreshDiscoverySender && name === 'InterfaceName' && value &&
+            !Array.from(input.options).some(option => option.value === value)) {
+            const previous = new Option(value + ' (unavailable)',value);
+            previous.disabled = true;
+            input.add(previous);
+        }
         if (input.type === 'checkbox') input.checked = value;
         else if (name === 'Version' && value === '2') input.value = '2c';
         else input.value = Array.isArray(value) ? value.join(', ') : value;
@@ -2057,6 +2063,13 @@ async function init() {
         for (const run of change.runs) {
             if (!ownsDhcpTabs(run.tool) || tabs[run.tool].includes(run.slot)) runs[run.slot || run.tool] = run;
             if (run.tool === 'dnsserver') syncDnsServer(forms.get(run.slot),run);
+            if (change.reset && run.tool === 'discovery-sender' && running(run)) {
+                const form = forms.get(run.slot);
+                if (form) {
+                    fillForm(form,run.settings);
+                    form.refreshDiscoverySender();
+                }
+            }
         }
         for (const [id,next] of [['monitor',change.monitors],['dns',change.dnsTabs],['dnsserver',change.dnsServers ?? []]]) {
             for (const slot of tabs[id].filter(slot => !next.includes(slot))) {

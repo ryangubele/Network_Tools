@@ -19983,8 +19983,13 @@ namespace __NAMESPACE__ {
                     }
                     throw new TimeoutException("XDP did not complete the Ethernet transmission.");
                 } catch {
-                    // The driver may still own the UMEM chunk after a failed send.
-                    Dispose();
+                    // Windows can block closing an XDP socket after a send fails.
+                    // Keep the UMEM alive until the driver releases the socket.
+                    var failedSocket = socket;
+                    var failedUmem = umem;
+                    socket = null;
+                    umem = IntPtr.Zero;
+                    ThreadPool.QueueUserWorkItem(_ => Release(failedSocket, failedUmem));
                     throw;
                 }
             }
@@ -19997,14 +20002,16 @@ namespace __NAMESPACE__ {
 
         public void Dispose() {
             lock (gate) {
-                socket?.Dispose();
+                Release(socket, umem);
                 socket = null;
-                if (umem != IntPtr.Zero) {
-                    VirtualFree(umem, UIntPtr.Zero, 0x8000);
-                    umem = IntPtr.Zero;
-                }
+                umem = IntPtr.Zero;
             }
             GC.SuppressFinalize(this);
+        }
+
+        private static void Release(Microsoft.Win32.SafeHandles.SafeFileHandle file, IntPtr memory) {
+            file?.Dispose();
+            if (memory != IntPtr.Zero) VirtualFree(memory, UIntPtr.Zero, 0x8000);
         }
 
         ~WindowsXdpTransmitter() { Dispose(); }
