@@ -360,19 +360,24 @@ function configureDiscoverySender(form,picker) {
     label.after(note);
     UseEthernet.setAttribute('aria-describedby',note.id);
     picker.field.querySelector('summary').setAttribute('aria-describedby',note.id);
-    const actions = el('div',undefined,'discovery-access-actions');
+    const actions = el('div',undefined,'discovery-access-actions field-note field-hint');
     const install = el('button','Install XDP','inline-link');
     install.type = 'button';
-    const check = el('button','Check availability');
-    check.type = 'button';
-    const installStatus = el('span',undefined,'field-note');
-    installStatus.setAttribute('role','status');
-    actions.append(check,installStatus);
+    const grant = el('button','Enable for current user','inline-link');
+    grant.type = 'button';
+    const check = el('a','Check availability');
+    const elevate = el('a','Open as administrator');
+    check.href = elevate.href = '#discovery-sender';
+    const actionStatus = el('span',undefined,'field-note');
+    actionStatus.setAttribute('role','status');
+    actions.append(check,actionStatus);
     note.after(actions);
     let revision = 0, checking = false, installing = false, access;
     const syncButtons = () => {
-        const busy = !online || installing || checking || Boolean(running(runs['discovery-sender']));
-        install.disabled = check.disabled = busy;
+        const busy = !online || installing || checking || elevating || Boolean(running(runs['discovery-sender']));
+        install.disabled = grant.disabled = busy;
+        check.setAttribute('aria-disabled',String(busy));
+        elevate.setAttribute('aria-disabled',String(busy));
         UseEthernet.disabled = busy || !access?.canEnableEthernet;
     };
     const refresh = async () => {
@@ -406,6 +411,9 @@ function configureDiscoverySender(form,picker) {
             if (mayInstall) {
                 if (note.textContent) note.append(' ');
                 note.append(install,access.canEnableEthernet ? ' to use the preferred transport.' : ' to enable Ethernet transmission.');
+            } else if (xdp?.canElevate && !pendingRestart) {
+                note.append(' ',elevate,' to use XDP.');
+                if (xdp.canEnableForCurrentUser) note.append(' ',grant,' for access without elevation on future runs.');
             }
             note.hidden = !note.textContent;
             form.discoverySenderReady = !ethernetReason || !udpReason;
@@ -421,24 +429,51 @@ function configureDiscoverySender(form,picker) {
             }
         }
     };
-    install.onclick = async () => {
-        if (install.disabled) return;
+    const setupXdp = async (configureOnly,enableForCurrentUser) => {
         installing = true;
         syncButtons();
-        installStatus.textContent = 'Preparing Microsoft XDP. Approve the Windows prompt if it appears.';
+        actionStatus.textContent = configureOnly ? 'Waiting for Windows approval to grant XDP access…' :
+            'Preparing Microsoft XDP. Approve the Windows prompt if it appears.';
         try {
-            const response = await fetch('/tools/discovery-sender/install-xdp',toolRequest('discovery-sender',{}));
+            const path = '/tools/discovery-sender/install-xdp' + (enableForCurrentUser ? '?enableForCurrentUser=1' : '');
+            const response = await fetch(path,toolRequest('discovery-sender',{}));
             const result = await response.json().catch(() => ({}));
             if (!response.ok) throw Error(result.message || 'Could not start the XDP installer.');
-            installStatus.textContent = result.message;
+            actionStatus.textContent = result.message;
         } catch (error) {
-            installStatus.textContent = error.message;
+            actionStatus.textContent = error.message;
         } finally {
             installing = false;
             await refresh();
         }
     };
-    check.onclick = refresh;
+    const openXdpSetup = configureOnly => {
+        const dialog = byId('xdp-setup');
+        const currentUser = byId('xdp-current-user');
+        const apply = byId('xdp-setup-apply');
+        byId('xdp-setup-title').textContent = configureOnly ? 'Enable XDP access' : 'Install XDP';
+        apply.textContent = configureOnly ? 'Apply' : 'Install';
+        currentUser.checked = false;
+        apply.disabled = configureOnly;
+        currentUser.onchange = () => { apply.disabled = configureOnly && !currentUser.checked; };
+        dialog.returnValue = '';
+        dialog.onclose = () => {
+            if (dialog.returnValue === 'apply' && !install.disabled && (!configureOnly || currentUser.checked)) {
+                setupXdp(configureOnly,currentUser.checked);
+            }
+        };
+        dialog.showModal();
+    };
+    install.onclick = () => { if (!install.disabled) openXdpSetup(false); };
+    grant.onclick = () => { if (!grant.disabled) openXdpSetup(true); };
+    check.onclick = event => {
+        event.preventDefault();
+        if (check.getAttribute('aria-disabled') === 'false') return refresh();
+    };
+    elevate.onclick = event => {
+        event.preventDefault();
+        if (elevate.getAttribute('aria-disabled') === 'false') return elevateWebTool('discovery-sender',actionStatus);
+    };
     InterfaceName.addEventListener('change',refresh);
     UseEthernet.addEventListener('change',refresh);
     picker.field.addEventListener('change',() => { if (form.isConnected) controls(); });

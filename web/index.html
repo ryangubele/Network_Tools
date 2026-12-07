@@ -79,5 +79,16 @@
 <button id="path-select" class="primary" type="button">Choose folder</button>
 </div>
 </dialog>
+<dialog id="xdp-setup" aria-labelledby="xdp-setup-title">
+<form method="dialog">
+<h2 id="xdp-setup-title">Install XDP</h2>
+<label class="check"><input id="xdp-current-user" type="checkbox" aria-describedby="xdp-current-user-help"><span>Enable for current user</span></label>
+<p id="xdp-current-user-help" class="field-note">Gives programs running as this Windows account access to AF_XDP sockets after the driver restarts. Windows asks for administrator approval.</p>
+<div class="path-nav">
+<button value="cancel" autofocus>Cancel</button>
+<button id="xdp-setup-apply" value="apply" class="primary">Install</button>
+</div>
+</form>
+</dialog>
 <noscript>Enable JavaScript to use the web UI.</noscript>
 </body></html>

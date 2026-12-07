@@ -87,11 +87,15 @@ MNDP and Ubiquiti Discovery use .NET sockets and require an IPv4 address on the 
 
 Select **Enable Ethernet announcements** for LLDP and CDP. The sender tries Microsoft XDP for Windows first and falls back to an available Npcap installation if XDP cannot open the selected adapter.
 
-On eligible x64 Windows hosts without XDP, select the inline **Install XDP** link and approve the Windows elevation prompt. Network Tools checks the bundled Microsoft runtime and its signed driver catalog before starting Windows network configuration. If Windows requires a restart, the form shows when to restart. Select **Check availability** after installing elsewhere or changing adapter settings. [Bundled runtime and license](../../data/xdp/README.md)
+On eligible x64 Windows hosts without XDP, select the inline **Install XDP** action and approve the Windows elevation prompt. Network Tools checks the bundled runtime and signed driver catalog. Windows loads the driver as part of installation or startup. Select **Check availability** to see if the driver is ready. [Bundled runtime and license](../../data/xdp/README.md)
+
+Select **Enable for current user** in the setup dialog to give programs running as your Windows account access to AF_XDP sockets. The setting applies when XDP next starts. For an existing XDP 1.4 or later installation that denies access, use the inline **Enable for current user** action. Run `Install-NetworkToolsXdp` without the switch to use the default permissions.
 
 ```powershell
-Install-NetworkToolsXdp
+Install-NetworkToolsXdp -EnableForCurrentUser
 Send-DiscoveryAdvertisement -InterfaceName Ethernet -UseEthernet -Protocol LLDP,CDP
 ```
 
-The one-click and CLI installers use the official x64 runtime. To use an existing compatible Arm64 XDP installation, run native Arm64 PowerShell. If Windows denies access to the installed XDP socket, start PowerShell or the web UI as administrator. Adapter binding and switch policy determine whether announcements reach a neighbor. [Microsoft XDP installation and platform details](https://github.com/microsoft/xdp-for-windows/blob/main/docs/usage.md)
+The one-click and CLI installers use the official x64 runtime. To use an existing compatible Arm64 XDP installation, run native Arm64 PowerShell. If Windows denies a standard session access to XDP, select **Open as administrator** to open a separate Discovery sender session. Adapter binding and switch policy determine whether announcements reach a neighbor. [Microsoft XDP installation and platform details](https://github.com/microsoft/xdp-for-windows/blob/main/docs/usage.md)
+
+To remove the bundled XDP installation, stop tools using it and run `netcfg.exe /u ms_xdp` from administrator PowerShell. Follow any Windows restart prompt. [Microsoft netcfg reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netcfg)

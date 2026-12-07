@@ -9556,13 +9556,56 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
     }
 
     It 'exports the local XDP installer and ships the pinned runtime and MIT license' {
-        (Get-Command Install-NetworkToolsXdp -Module Network-Tools -ErrorAction Stop).Name | Should -Be 'Install-NetworkToolsXdp'
+        $installer = Get-Command Install-NetworkToolsXdp -Module Network-Tools -ErrorAction Stop
+        $installer.Parameters.Keys | Should -Contain 'EnableForCurrentUser'
         $moduleRoot = Split-Path (Get-Module Network-Tools).Path
         (Import-PowerShellDataFile (Join-Path $moduleRoot 'Network-Tools.psd1')).FunctionsToExport |
             Should -Contain 'Install-NetworkToolsXdp'
         (Get-FileHash (Join-Path $moduleRoot 'data/xdp/microsoft-xdp-runtime-x64-1.4.0.zip')).Hash |
             Should -Be 'F78F091C3EDA1D17D2BF4F7E0DDC593FBEA1DAAC6A53CA69DE2F1854E8070D23'
         (Get-Content (Join-Path $moduleRoot 'data/xdp/LICENSE.txt') -Raw) | Should -Match 'Copyright \(c\) Microsoft Corporation'
+    }
+
+    It 'adds only the requesting account to the socket ACL and preserves existing entries' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            if (!('NetworkToolsXdpSocketAccess' -as [type])) { Add-Type -TypeDefinition $script:XdpSocketAccessSource }
+            $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new('D:P(D;;GW;;;BG)(A;;GA;;;SY)(A;;GA;;;BA)')
+            $user = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1001')
+            [NetworkToolsXdpSocketAccess]::AddSocketAccess($descriptor,$user) | Should -BeTrue
+            $descriptor.GetSddlForm('All') | Should -Be 'D:P(D;;GW;;;BG)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0xc0100000;;;S-1-5-21-1-2-3-1001)'
+            [NetworkToolsXdpSocketAccess]::AddSocketAccess($descriptor,$user) | Should -BeFalse
+            $descriptor.DiscretionaryAcl.Count | Should -Be 4
+        }
+    }
+
+    It 'builds one elevated setup command with the original user SID' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            Mock Test-DhcpPacketPrivileges { $false }
+            $sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1001')
+            $launch = New-NetworkToolsXdpInstallStartInfo "C:\Setup\user's runtime\xdp.inf" $sid
+            $launch.Verb | Should -Be 'runas'
+            $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($launch.ArgumentList[2]))
+            $tokens = $parseErrors = $null
+            $null = [Management.Automation.Language.Parser]::ParseInput($command,[ref]$tokens,[ref]$parseErrors)
+            $parseErrors | Should -BeNullOrEmpty
+            $command | Should -Match ([regex]::Escape("C:\Setup\user''s runtime\xdp.inf"))
+            $command | Should -Match ([regex]::Escape("Grant('S-1-5-21-1-2-3-1001')"))
+            $launch = New-NetworkToolsXdpInstallStartInfo $null $sid
+            $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($launch.ArgumentList[2]))
+            $command | Should -Not -Match 'netcfg'
+        }
+    }
+
+    It 'configures current-user access on an installed XDP driver without staging another driver' -Skip:(!$IsWindows) {
+        $fixtureProcess = [pscustomobject]@{ ExitCode = 0x20000001 }
+        $fixtureProcess | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
+        $fixtureProcess | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+        Mock Get-NetworkToolsXdpStatus { @{ installed = $true; canEnableForCurrentUser = $true } } -ModuleName Network-Tools
+        Mock Save-NetworkToolsXdpDriver { throw 'Unexpected driver staging' } -ModuleName Network-Tools
+        Mock Start-NetworkToolsXdpInstall { $fixtureProcess } -ModuleName Network-Tools
+        (Install-NetworkToolsXdp -EnableForCurrentUser -Confirm:$false).state | Should -Be 'PendingDriverRestart'
+        Should -Invoke Start-NetworkToolsXdpInstall -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter { !$InfPath -and $UserSid }
+        Should -Invoke Save-NetworkToolsXdpDriver -ModuleName Network-Tools -Times 0 -Exactly
     }
 
     It 'rejects missing and modified bundled XDP packages before requesting elevation' {
@@ -9899,6 +9942,12 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $reply.StatusCode | Should -Be 403
         $reply = Invoke-WebRequest "$base/tools/discovery-sender/install-xdp" -Method Post -ContentType application/json `
             -Headers @{'X-Network-Tools'='1'} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 403
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/elevate" -Method Post -ContentType application/json `
+            -Headers @{'X-Network-Tools'='1'} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 403
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/elevate" -Method Post -ContentType application/json `
+            -Headers @{Origin=$base} -Body '{}' -SkipHttpErrorCheck
         $reply.StatusCode | Should -Be 403
         $reply = Invoke-WebRequest "$base/tools/discovery-sender/start" -Method Post -ContentType application/json `
             -Headers @{'X-Network-Tools'='1'} -Body '{"Protocol":["invalid"]}' -SkipHttpErrorCheck
