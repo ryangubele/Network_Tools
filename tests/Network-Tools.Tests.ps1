@@ -5834,7 +5834,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
             $inputBuffer = [Management.Automation.PSDataCollection[psobject]]::new()
             $inputBuffer.Complete()
             $output = [Management.Automation.PSDataCollection[psobject]]::new()
-            $handle = $shell.BeginInvoke[psobject, psobject]($inputBuffer, $output)
+            $handle = $shell.BeginInvoke($inputBuffer, $output)
             $instance = @{ Shell = $shell; Handle = $handle; Output = $output; Metrics = $metrics; Latest = $latest }
             $loopbackFixtures.Add($instance)
             return $instance
@@ -7926,7 +7926,9 @@ Describe 'Get-NetworkHostInfo' -Tag 'HostInfo' {
         InModuleScope Network-Tools {
             Mock Get-ItemProperty {
                 throw [InvalidCastException]::new("Unable to cast object of type 'System.Byte[]' to type 'System.Int32'.")
-            } -ParameterFilter { $LiteralPath -eq 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' }
+            } -ParameterFilter {
+                $LiteralPath -eq 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -and !$Name
+            }
             Mock Get-ItemPropertyValue { ' Test CPU ' } -ParameterFilter {
                 $LiteralPath -eq 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -and $Name -eq 'ProcessorNameString'
             }
