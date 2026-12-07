@@ -351,6 +351,12 @@ function configureDiscoveryAccess(form, picker) {
 
 function configureDiscoverySender(form,picker) {
     const {InterfaceName,UseNpcap} = form.elements;
+    const adapterNote = el('p',undefined,'field-note adapter-note');
+    adapterNote.id = 'discovery-sender-adapter';
+    adapterNote.hidden = true;
+    adapterNote.setAttribute('role','status');
+    InterfaceName.setAttribute('aria-describedby',adapterNote.id);
+    InterfaceName.closest('label').after(adapterNote);
     const npcapLabel = UseNpcap.closest('label');
     const npcapOption = el('div',undefined,'discovery-npcap-option');
     const licenseHelp = el('details',undefined,'npcap-license-help');
@@ -424,6 +430,8 @@ function configureDiscoverySender(form,picker) {
             if (requestId !== revision) return;
             access = result;
             const {adapterReason,ethernetReason,udpReason,xdp,npcapAvailable,pendingRestart} = access;
+            adapterNote.textContent = adapterReason;
+            adapterNote.hidden = !adapterReason;
             const xdpReady = Boolean(xdp?.usable && !ethernetReason);
             npcapOption.hidden = !npcapAvailable || xdpReady;
             if (npcapOption.hidden) UseNpcap.checked = false;
@@ -434,7 +442,7 @@ function configureDiscoverySender(form,picker) {
             }
             const mayInstall = xdp?.supported && xdp.canInstall && !xdp.installed && !xdp.usable && !pendingRestart;
             const mayRestart = !xdp?.usable && xdp?.canRestartDriver && !pendingRestart && !restartAttempted;
-            const reasons = adapterReason ? [adapterReason] : [udpReason];
+            const reasons = adapterReason ? [] : [udpReason];
             if (!mayInstall && !mayRestart && !xdp?.canElevate) {
                 if (xdp && !xdp.usable) reasons.push(xdp.reason);
                 else if (!adapterReason) reasons.push(ethernetReason);
@@ -458,6 +466,7 @@ function configureDiscoverySender(form,picker) {
         } catch (error) {
             if (requestId !== revision) return;
             npcapOption.hidden = true;
+            adapterNote.hidden = true;
             note.hidden = false;
             note.textContent = error.message;
             check.hidden = false;
@@ -538,6 +547,7 @@ function configureDiscoverySender(form,picker) {
         }
     };
     InterfaceName.addEventListener('change',() => {
+        adapterNote.hidden = true;
         UseNpcap.checked = false;
         refresh();
     });

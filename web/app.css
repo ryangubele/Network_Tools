@@ -160,6 +160,7 @@ button,.downloads a{cursor:pointer;border-radius:5px;padding:8px 14px;border:1px
 .field-hint{margin-inline-start:21px;color:#ffd392}
 .field-hint a{color:var(--accent);text-underline-offset:2px}
 .field-hint a[aria-disabled=true]{opacity:.55;cursor:default}
+.adapter-note{margin:-6px 0 12px}
 .discovery-access-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:8px}
 .discovery-npcap-option{position:relative;display:flex;align-items:center;gap:6px}
 .discovery-access-actions[hidden],.discovery-npcap-option[hidden]{display:none}

@@ -22271,6 +22271,20 @@ function Get-DhcpAdapters {
     })
 }
 
+function Get-DiscoverySenderAdapters {
+    param ([object[]]$Adapters = @(Get-DhcpAdapters))
+
+    if (!$IsWindows -or !$Adapters.Count) { return $Adapters }
+
+    try {
+        $visibleIds = @(Get-NetAdapter -ErrorAction Stop | ForEach-Object { [guid]$_.InterfaceGuid })
+        return $Adapters.Where({ [guid]$_.Id -in $visibleIds })
+    } catch {
+        Write-Verbose "Could not read visible Windows adapters. $($_.Exception.GetBaseException().Message)"
+        $Adapters.Where({ $_.Supports('IPv4') -or $_.Supports('IPv6') })
+    }
+}
+
 function Select-DhcpAutomaticAdapter {
     param ([object[]]$Adapters)
 
@@ -22282,9 +22296,9 @@ function Select-DhcpAutomaticAdapter {
 }
 
 function Get-DhcpAdapter {
-    param ([string]$InterfaceName)
+    param ([string]$InterfaceName, [switch]$ForDiscoverySender)
 
-    $adapters = @(Get-DhcpAdapters)
+    $adapters = @(if ($ForDiscoverySender) { Get-DiscoverySenderAdapters } else { Get-DhcpAdapters })
     if ($InterfaceName) {
         $adapters = @($adapters.Where({ $_.Name -eq $InterfaceName -or $_.Id -eq $InterfaceName }))
         if ($adapters.Count -eq 1) { return $adapters[0] }
@@ -22293,6 +22307,7 @@ function Get-DhcpAdapter {
     if (!$adapters.Count) { throw 'No active Ethernet adapter is available. Connect or enable an adapter, then retry.' }
     $automatic = Select-DhcpAutomaticAdapter $adapters
     if ($automatic) { return $automatic }
+    if ($ForDiscoverySender) { throw 'Choose the adapter connected to the network you want to advertise on.' }
     throw "Automatic selection found multiple eligible adapters ($($adapters.Name -join ', ')). Choose an adapter in the web UI or pass its name with -InterfaceName."
 }
 
@@ -23559,7 +23574,7 @@ function Get-DiscoverySenderAccess {
     param ([string]$InterfaceName, [switch]$ProbeTransports, [switch]$PendingRestart)
 
     $adapter = $null
-    try { $adapter = Get-DhcpAdapter $InterfaceName }
+    try { $adapter = Get-DhcpAdapter $InterfaceName -ForDiscoverySender }
     catch { $adapterReason = $_.Exception.Message }
     $udpReason = $adapterReason
     if ($adapter -and !$adapter.GetIPProperties().UnicastAddresses.Where({ $_.Address.AddressFamily -eq 'InterNetwork' }, 'First').Count) {
@@ -23568,27 +23583,25 @@ function Get-DiscoverySenderAccess {
     $ethernetReason = $adapterReason
     $xdp = $null
     $npcapAvailable = $false
-    if ($IsWindows) {
+    if ($IsWindows -and $adapter) {
         $namespace = Initialize-DhcpClient
         $xdp = Get-DiscoverySenderXdpAccess $namespace -PendingRestart:$PendingRestart
-        if ($adapter) {
-            if (!$xdp.usable) {
-                $ethernetReason = 'LLDP and CDP require XDP.'
-            } elseif (!$ProbeTransports) {
-                $ethernetReason = 'Check XDP availability on the selected adapter.'
-            } else {
-                try {
-                    $transmitter = New-DiscoveryXdpTransmitter $adapter $namespace
-                    $transmitter.Dispose()
-                } catch { $ethernetReason = $_.Exception.Message }
-            }
-            if ($ethernetReason -and $ProbeTransports -and (Get-DiscoveryNpcapAccess $namespace (Test-DhcpPacketPrivileges)).available) {
-                try {
-                    $transmitter = New-DiscoveryNpcapTransmitter $adapter $namespace
-                    $transmitter.Dispose()
-                    $npcapAvailable = $true
-                } catch { Write-Verbose $_.Exception.GetBaseException().Message }
-            }
+        if (!$xdp.usable) {
+            $ethernetReason = 'LLDP and CDP require XDP.'
+        } elseif (!$ProbeTransports) {
+            $ethernetReason = 'Check XDP availability on the selected adapter.'
+        } else {
+            try {
+                $transmitter = New-DiscoveryXdpTransmitter $adapter $namespace
+                $transmitter.Dispose()
+            } catch { $ethernetReason = $_.Exception.Message }
+        }
+        if ($ethernetReason -and $ProbeTransports -and (Get-DiscoveryNpcapAccess $namespace (Test-DhcpPacketPrivileges)).available) {
+            try {
+                $transmitter = New-DiscoveryNpcapTransmitter $adapter $namespace
+                $transmitter.Dispose()
+                $npcapAvailable = $true
+            } catch { Write-Verbose $_.Exception.GetBaseException().Message }
         }
     }
     if ($IsLinux -and $adapter -and !(Test-DhcpPacketPrivileges)) {
@@ -23978,7 +23991,7 @@ function Send-DiscoveryAdvertisement {
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken
     )
 
-    $adapter = Get-DhcpAdapter $InterfaceName
+    $adapter = Get-DhcpAdapter $InterfaceName -ForDiscoverySender
     $namespace = Initialize-DhcpClient
     $wire = "$namespace.DiscoveryWire" -as [type]
     $ethernet = $null
@@ -25910,6 +25923,7 @@ function Start-NetworkToolsWebUI {
     $manifest = Join-Path $PSScriptRoot 'Network-Tools.psd1'
     $catalog = Get-Content (Join-Path $assets 'tools.json') -Raw | ConvertFrom-Json -AsHashtable
     $dhcpServerTool = $catalog.tools.Where({ $_.id -ceq 'dhcpserver' }, 'First')[0]
+    $discoverySenderTool = $catalog.tools.Where({ $_.id -ceq 'discovery-sender' }, 'First')[0]
     $dhcpAvailable = Test-DhcpPacketPrivileges
     $canElevateDhcp = $IsWindows -and !$dhcpAvailable -and [Environment]::UserInteractive
     $catalog.dhcpAccess = @{ available = $dhcpAvailable; canElevate = $canElevateDhcp; windows = $IsWindows }
@@ -26342,6 +26356,11 @@ function Start-NetworkToolsWebUI {
                     if ($path -eq '/tools.json') {
                         $adapters = @(Get-DhcpAdapters | Sort-Object -Property Name)
                         $catalog.fields.InterfaceName.options = @($adapters | ForEach-Object Name)
+                        $senderAdapters = @(Get-DiscoverySenderAdapters $adapters)
+                        $senderAdapterField = $catalog.fields.InterfaceName.Clone()
+                        $senderAdapterField.options = @($senderAdapters | ForEach-Object Name)
+                        if (!(Select-DhcpAutomaticAdapter $senderAdapters)) { $senderAdapterField.defaultLabel = 'Select an adapter' }
+                        $discoverySenderTool.overrides.InterfaceName = $senderAdapterField
                         $dhcpServerTool.overrides.InterfaceName.options = @(Get-DhcpAdapters -IncludeDown | Sort-Object -Property Name | ForEach-Object Name)
                         $automatic = Select-DhcpAutomaticAdapter $adapters
                         $catalog.dhcpAccess.automaticAdapter = $automatic.Name

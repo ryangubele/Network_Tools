@@ -9555,6 +9555,42 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         }
     }
 
+    It 'lists visible Windows adapters and asks for a choice when two have gateways' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            $gateway = [ipaddress]'192.0.2.1'
+            $adapters = @(
+                foreach ($name in 'Ethernet 2','Wi-Fi','vEthernet (VM)','Ethernet 2-XDP Lightweight Filter-0000') {
+                    $adapter = [pscustomobject]@{ Name = $name; Id = [guid]::NewGuid().ToString('B')
+                        Gateway = if ($name -in 'Ethernet 2','Wi-Fi') { $gateway } else { [ipaddress]::Any } }
+                    $adapter | Add-Member -MemberType ScriptMethod -Name GetIpProperties -Value {
+                        @{ GatewayAddresses = @([pscustomobject]@{ Address = $this.Gateway }) }
+                    }
+                    $adapter | Add-Member -MemberType ScriptMethod -Name Supports -Value {
+                        param($family)
+                        $this.Name -notlike '*Lightweight Filter*'
+                    }
+                    $adapter
+                }
+            )
+            Mock Get-DhcpAdapters { $adapters }
+            Mock Get-NetAdapter {
+                $adapters[0..2] | ForEach-Object { [pscustomobject]@{ InterfaceGuid = [guid]$_.Id } }
+            }
+            Mock Get-DiscoverySenderXdpAccess { throw 'Unexpected XDP probe' }
+
+            (Get-DiscoverySenderAdapters).Name | Should -Be @('Ethernet 2','Wi-Fi','vEthernet (VM)')
+            (Get-DhcpAdapter 'Wi-Fi' -ForDiscoverySender).Name | Should -Be 'Wi-Fi'
+            { Get-DhcpAdapter $adapters[3].Name -ForDiscoverySender } | Should -Throw '*choose an active adapter*'
+            $access = Get-DiscoverySenderAccess -ProbeTransports
+            $access.adapterReason | Should -Be 'Choose the adapter connected to the network you want to advertise on.'
+            $access.xdp | Should -BeNullOrEmpty
+            Should -Invoke Get-DiscoverySenderXdpAccess -Times 0 -Exactly
+
+            Mock Get-NetAdapter { throw 'Windows adapter inventory unavailable' }
+            (Get-DiscoverySenderAdapters).Name | Should -Be @('Ethernet 2','Wi-Fi','vEthernet (VM)')
+        }
+    }
+
     It 'offers Npcap on Wi-Fi only when it can open the selected adapter' -Skip:(!$IsWindows) {
         InModuleScope Network-Tools {
             $wireless = [pscustomobject]@{ Name = 'Wi-Fi'; NetworkInterfaceType = 'Wireless80211' }
@@ -10053,6 +10089,8 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
     It 'puts the sender under Servers and reports capability and route errors without sending' -Tag 'DiscoverySender' {
         $sender = $catalog.tools.Where({ $_.id -eq 'discovery-sender' })[0]
         $sender.group | Should -Be 'Servers'
+        $localAdapters = @(& (Get-Module Network-Tools) { Get-DiscoverySenderAdapters | Sort-Object Name })
+        $sender.overrides.InterfaceName.options -join ',' | Should -Be ($localAdapters.Name -join ',')
         $sender.overrides.Protocol.options.value | Should -Be @('LLDP','CDP','MNDP','UBNT')
         $sender.columns | Should -Contain 'LastSend'
         $sender.columns | Should -Contain 'NextSend'
