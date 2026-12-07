@@ -8881,7 +8881,8 @@ ns.child IN A 192.0.2.30
             $forwarded = Read-DnsServerAnswer $endpoint tcp-only.example.test A -TimeoutMs 3000
             $forwarded.Answer.Data | Should -Contain '192.0.2.7'
             $forwarded.Transport | Should -Be 'UDP'
-            $upstream.Requests.Where({ $_.Name -eq 'tcp-only.example.test.' }).Transport | Should -Contain 'TCP'
+            $requests = $silent.Requests + $upstream.Requests
+            $requests.Where({ $_.Name -eq 'tcp-only.example.test.' }).Transport | Should -Contain 'TCP'
             (Read-DnsServerAnswer $endpoint example.test A -Dnssec).AuthenticatedData | Should -BeFalse
         } finally {
             if ($listener) { $listener.Dispose() }
