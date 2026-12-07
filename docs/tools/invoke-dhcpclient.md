@@ -25,6 +25,10 @@ Invoke-DhcpClient -InterfaceName Ethernet -AsObject
 
 The client uses a temporary MAC and client identifier for each run. It leaves the operating system's addresses, routes, and DNS settings alone. A successful exchange reserves a real server lease until the client releases it or it expires. The client sends DHCPRELEASE on exit, including Ctrl+C.
 
+### Lease renewal on Windows
+
+The built-in Windows socket mode can acquire a lease and miss unicast replies during renewal or rebinding. It leaves the temporary lease address off the adapter, so Windows does not answer ARP for that address. Use the optional `-UseNpcap` mode to test renewal. That mode can answer ARP for the temporary address without applying the lease to Windows.
+
 ## Web UI
 
 Open **DHCP** under **Discover**. Use **+** to open another client tab. Each tab keeps receiving replies, renews and rebinds according to the lease timers, and starts discovery again if its lease expires. Choose **Stop and release**, close the client or browser tab, or press Ctrl+C in the PowerShell session to end the DHCP session. If a browser disconnects without notifying the server, the server releases its lease after a reconnect window of about 20 seconds.

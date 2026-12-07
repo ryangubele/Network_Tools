@@ -21,7 +21,7 @@ Press Ctrl+C in the PowerShell session to stop the server and all of its tools.
 
 The tool menu groups the tools as **Measure**, **Discover**, **Utilities**, and **Servers**. The form fields and available result columns are defined in `web/tools.json`.
 
-Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is running and the SNMP monitor is polling. Switching tools or refreshing the browser keeps those runs alive. Closing the PowerShell server stops them all.
+Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is running and the SNMP monitor is polling. Switching tools keeps runs alive. Refreshing the browser ends the DHCP sessions on that page. Closing the PowerShell server stops all runs.
 
 ### Local host information
 
@@ -74,6 +74,12 @@ Open **Servers → DNS server**. Use **+** to create a listener tab with its own
 Under **Measure**, open **Local sockets** to see which ports are in use on the computer running the web UI and which processes own them. Select **Refresh sockets** to take a snapshot of TCP connections, TCP listeners, and bound UDP sockets. The table shows local and remote endpoints, TCP state, and process details where available.
 
 Use **Filter sockets** to find an address, port, or process in the snapshot. Sort by column, copy individual values, or save the displayed rows with **Download table CSV**. See [Local sockets](tools/get-localsocket.md) for the PowerShell command and field details.
+
+### DHCP server
+
+Open **Servers → DHCP server**. Each tab has its own local interface, address pool, and network and boot options. Use **+** for another interface, and open a packet to inspect the options the server sent. See [DHCP server](tools/invoke-dhcpserver.md) for setup and custom option syntax.
+
+DHCP client and server tabs share a limit of 16 sessions across the web UI. Closing a tab frees its session slot after the session stops.
 
 ## Security
 

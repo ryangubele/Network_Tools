@@ -16,6 +16,8 @@ Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams resul
 Compare DNS and DNS-over-HTTPS answers with Invoke-DnsQuery, trace delegations from the roots, and check mail policy records. Domain-verification TXT records are labeled from a schema-versioned vendor list that refreshes itself (opt out with NETWORK_TOOLS_NO_AUTO_UPDATE=1; refresh on demand with Update-DnsTxtProviderList). Start-NetworkToolsWebUI runs independent DNS watches alongside the other tools.
 
 Run a temporary DNS server with Invoke-DnsServer. Serve authoritative zones or individual overrides, forward queries to existing resolvers, or resolve them from the public roots. The web UI can run and edit multiple DNS listeners.
+
+Inspect DHCPv4 exchanges with Invoke-DhcpClient. Run Invoke-DhcpServer on a local interface to assign leases and advertise network and PXE boot settings.
 '@
     PowerShellVersion = '7.0'
 
@@ -36,7 +38,8 @@ Run a temporary DNS server with Invoke-DnsServer. Serve authoritative zones or i
         'Invoke-DhcpClient',
         'Start-TftpServer',
         'Invoke-TftpClient',
-        'Get-LocalSocket'
+        'Get-LocalSocket',
+        'Invoke-DhcpServer'
     )
 
     AliasesToExport = @(

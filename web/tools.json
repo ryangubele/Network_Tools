@@ -495,6 +495,41 @@
       "advanced": 3
     },
     {
+      "id": "dhcpserver",
+      "title": "DHCP server",
+      "command": "Invoke-DhcpServer",
+      "group": "Servers",
+      "action": "Start server",
+      "hint": "Select an adapter on the provisioning link and a dedicated address pool.",
+      "fields": [
+        "InterfaceName", "PoolStart", "PoolEnd", "LeaseSeconds", "ServerAddress",
+        "Router", "DnsServer", "DomainName", "NtpServer", "NextServer", "TftpServerName", "BootFileName", "CustomOptions"
+      ],
+      "required": ["InterfaceName", "PoolStart", "PoolEnd"],
+      "advanced": 4,
+      "columns": [],
+      "overrides": {
+        "InterfaceName": {"label": "Local interface", "type": "select", "defaultLabel": "Select an interface", "options": []},
+        "PoolStart": {"label": "First pool address", "type": "text", "placeholder": "192.0.2.100"},
+        "PoolEnd": {"label": "Last pool address", "type": "text", "placeholder": "192.0.2.120"},
+        "LeaseSeconds": {"label": "Lease duration (seconds)", "type": "number", "min": 60, "max": 2592000, "placeholder": "600"},
+        "ServerAddress": {"label": "Server IPv4 address", "type": "text", "placeholder": "Use the interface IPv4 address"},
+        "Router": {"label": "Gateways", "type": "list", "placeholder": "192.0.2.1"},
+        "DnsServer": {"label": "DNS servers", "type": "list", "placeholder": "192.0.2.53"},
+        "DomainName": {"label": "DNS domain", "type": "text", "placeholder": "lab.example"},
+        "NtpServer": {"label": "NTP servers", "type": "list", "placeholder": "192.0.2.123"},
+        "NextServer": {"label": "Next server (IPv4)", "type": "text", "placeholder": "192.0.2.10"},
+        "TftpServerName": {"label": "TFTP server name (66)", "type": "text", "placeholder": "192.0.2.10"},
+        "BootFileName": {"label": "Boot file name (67)", "type": "text", "placeholder": "bootx64.efi"},
+        "CustomOptions": {
+          "label": "Custom DHCP options",
+          "type": "textarea",
+          "placeholder": "150 ipv4 192.0.2.10\n43 hex 01:04:C0:00:02:0A",
+          "hint": "One per line in CODE ENCODING VALUE format. Use text, hex, ipv4, uint8, uint16, or uint32."
+        }
+      }
+    },
+    {
       "id": "tcp",
       "title": "TCP ports",
       "command": "Test-TcpPort",

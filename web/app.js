@@ -26,6 +26,7 @@ const emptyMessages = {
     monitor:'Start monitoring to see interface traffic and errors.',
     dns:'Enter a name to compare DNS replies.',
     dhcp:'Start a client to see DHCP packets and options.',
+    dhcpserver:'Start a server to see assigned leases and DHCP packets.',
     scan:'Discovered hosts appear here as they reply.',
     interfaces:'Read a device to see its interfaces and counters.',
     sockets:'Refresh sockets to read the local socket table.',
@@ -60,11 +61,15 @@ function printable(key, value) {
 }
 let catalog, tool, online = false, runs = {}, pending = false;
 let elevating = false;
+let dhcpSlotsAvailable;
 const randomId = () => crypto.randomUUID().replaceAll('-','');
 const dhcpOwner = randomId();
-const tabs = {monitor:[], dns:[], dnsserver:[], dhcp:['h-' + randomId()]};
+const dhcpPrefixes = {dhcp:'h-',dhcpserver:'v-'};
+const ownsDhcpTabs = id => Object.hasOwn(dhcpPrefixes,id);
+const newDhcpSlot = id => dhcpPrefixes[id] + randomId();
+const tabs = {monitor:[], dns:[], dnsserver:[], dhcp:[newDhcpSlot('dhcp')], dhcpserver:[newDhcpSlot('dhcpserver')]};
 const selected = {monitor:sessionStorage.getItem('network-tools.monitor'), dns:sessionStorage.getItem('network-tools.dns'),
-    dnsserver:sessionStorage.getItem('network-tools.dnsserver'), dhcp:tabs.dhcp[0]};
+    dnsserver:sessionStorage.getItem('network-tools.dnsserver'), dhcp:tabs.dhcp[0], dhcpserver:tabs.dhcpserver[0]};
 const activeSlot = () => Object.hasOwn(tabs,tool.id) ? selected[tool.id] : tool.id;
 const forms = new Map();
 const rowFilters = new Map();
@@ -74,7 +79,8 @@ const tftpClient = {id:sessionStorage.getItem('network-tools.tftp'), transfers:[
 const activeTftpTransfer = () => tftpClient.transfers.find(transfer => transfer.id === tftpClient.id);
 const activeTftp = transfer => transfer && ['Uploading','Downloading','Stopping'].includes(transfer.status);
 const running = run => run && ['Running','Stopping'].includes(run.status);
-const dhcpLocked = () => tool.id === 'dhcp' && !catalog.dhcpAccess.available;
+const dhcpLocked = id => ownsDhcpTabs(id) && !(id === 'dhcp' ? catalog.dhcpAccess : catalog.dhcpServerAccess)?.available;
+const dhcpCapacityReached = (id,slot) => ownsDhcpTabs(id) && !runs[slot] && dhcpSlotsAvailable === 0;
 function tftpNeedsElevation(form) {
     const port = Number(form.elements.Port.value || 69);
     return catalog.tftpBind && !catalog.tftpBind.available && port > 0 && port < catalog.tftpBind.firstUnprivilegedPort;
@@ -222,7 +228,8 @@ function configureTftpOverwrite(form) {
 }
 function renderToolHint(form) {
     const hint = byId('tool-hint');
-    hint.textContent = form.dataset.hint;
+    hint.textContent = dhcpCapacityReached(tool.id,activeSlot()) ?
+        'Close a DHCP tab with a session to start another.' : form.dataset.hint;
     hint.hidden = !hint.textContent;
 }
 function buildForm(t,slot) {
@@ -248,7 +255,8 @@ function buildForm(t,slot) {
             for (const v of f.options) input.append(new Option(snmp && key === 'Version' ? 'v' + v : v,v));
             input.value = f.defaultValue ?? '';
         } else {
-            if (f.type !== 'textarea') input.type = {switch:'checkbox',number:'number',password:'password',file:'file'}[f.type] || 'text';
+            if (f.type === 'textarea') input.rows = 4;
+            else input.type = {switch:'checkbox',number:'number',password:'password',file:'file'}[f.type] || 'text';
             if (f.type === 'password') input.autocomplete = 'off';
             for (const attr of ['min','max','step','placeholder']) if (f[attr] !== undefined) input[attr] = f[attr];
             if (f.defaultValue !== undefined) input.value = f.defaultValue;
@@ -286,8 +294,8 @@ function buildForm(t,slot) {
             input.setAttribute('list',list.id);
             label.append(list);
         }
-        if (f.disabledReason) {
-            const hint = el('p',f.disabledReason,'field-note field-hint');
+        if (f.disabledReason || f.hint) {
+            const hint = el('p',f.disabledReason || f.hint,'field-note field-hint');
             hint.id = `${slot || t.id}-${key}-hint`;
             input.setAttribute('aria-describedby',hint.id);
             section.append(hint);
@@ -481,7 +489,7 @@ function buildForm(t,slot) {
     form.append(buttons);
     form.onsubmit = async e => {
         e.preventDefault();
-        if (t.id === 'dhcp' && !catalog.dhcpAccess.available) return;
+        if (dhcpLocked(t.id) || dhcpCapacityReached(t.id,slot)) return;
         const elevate = e.submitter?.name === 'TftpElevate';
         if (t.id === 'tftpserver' && Boolean(tftpNeedsElevation(form)) !== elevate) return;
         const args = {};
@@ -602,7 +610,7 @@ async function stopTftpTransfer() {
 }
 function toolRequest(id,args) {
     const headers = {'Content-Type':'application/json','X-Network-Tools':'1'};
-    if (id === 'dhcp') headers['X-Network-Tools-Owner'] = dhcpOwner;
+    if (ownsDhcpTabs(id)) headers['X-Network-Tools-Owner'] = dhcpOwner;
     return {method:'POST',headers,body:JSON.stringify(args)};
 }
 function controls() {
@@ -611,7 +619,7 @@ function controls() {
     const [start,stop,extra] = form.querySelectorAll('.actions > button');
     form.querySelectorAll('[data-path-browse]').forEach(button => { button.disabled = !online; });
     const run = runs[activeSlot()];
-    const locked = dhcpLocked();
+    const locked = dhcpLocked(tool.id);
     if (tool.id === 'tftpclient') {
         const transfer = activeTftpTransfer();
         const busy = activeTftp(transfer);
@@ -621,7 +629,7 @@ function controls() {
         byId('state').textContent = transfer?.status || (tftpClient.submitting || tftpClient.awaiting ? 'Starting' : tftpClient.error ? 'Failed' : 'Idle');
     } else {
         start.disabled = locked || !online || (tabs[tool.id] && !tabs[tool.id].includes(activeSlot())) || pending ||
-            (tool.id !== 'dnsserver' && Boolean(running(run)));
+            (tool.id !== 'dnsserver' && Boolean(running(run))) || dhcpCapacityReached(tool.id,activeSlot());
         if (tool.id === 'dnsserver') {
             form.elements.ListenAddress.disabled = form.elements.Port.disabled = Boolean(running(run));
             start.textContent = running(run) ? 'Apply changes' : tool.action;
@@ -646,7 +654,18 @@ function controls() {
     }
     byId('tool-content').inert = locked;
     byId('dhcp-access').hidden = !locked;
+    if (locked) {
+        const access = catalog.dhcpAccess;
+        const server = tool.id === 'dhcpserver';
+        byId('dhcp-access-title').textContent = access.windows ? 'Administrator access required' : 'Packet privileges required';
+        byId('dhcp-access-hint').textContent = server ? catalog.dhcpServerAccess?.reason || 'Restart Network Tools to load DHCP server support.' :
+            access.canElevate ? 'Approve the Windows prompt to open DHCP in a separate web UI.' :
+            access.windows ? 'Start Network Tools from an administrator PowerShell session.' :
+                'Start Network Tools with CAP_NET_RAW or from a root PowerShell session.';
+        byId('dhcp-elevate').hidden = server || !access.canElevate;
+    }
     byId('dhcp-elevate').disabled = !online || elevating;
+    renderToolHint(form);
     renderTabs();
 }
 async function elevateDhcp() {
@@ -677,7 +696,7 @@ function openTool() {
     byId('title').textContent = tool.title;
     document.title = tool.title + ' · Network Tools';
     byId('command').textContent = tool.command;
-    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tftpserver:'Server activity',tftpclient:'Transfer'})[tool.id] || 'Results';
+    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tftpserver:'Server activity',tftpclient:'Transfer'})[tool.id] || 'Results';
     renderNav(); render(); controls();
 }
 function showForm() {
@@ -716,7 +735,7 @@ function syncDnsServer(form,run) {
 function dnsServerRevision(run) { return run.id + ':' + run.revision; }
 function selectTab(id,slot) {
     selected[id] = slot;
-    if (id !== 'dhcp') sessionStorage.setItem('network-tools.' + id,slot);
+    if (!ownsDhcpTabs(id)) sessionStorage.setItem('network-tools.' + id,slot);
     if (tool.id === id) {
         byId('results').replaceChildren();
         showForm(); render(); controls();
@@ -726,16 +745,17 @@ function renderTabs() {
     const strip = byId('tool-tabs'), t = tool, list = tabs[t.id];
     strip.hidden = !list;
     if (strip.hidden) return;
-    const noun = {monitor:'monitor',dns:'DNS query',dnsserver:'DNS server',dhcp:'DHCP client'}[t.id];
+    const noun = {monitor:'monitor',dns:'DNS query',dnsserver:'DNS server',dhcp:'DHCP client',dhcpserver:'DHCP server'}[t.id];
     strip.setAttribute('aria-label',noun + ' tabs');
     const names = list.map((slot,i) => {
         const config = runs[slot]?.settings;
-        if (t.id === 'dhcp') return config?.InterfaceName || 'Client ' + (i + 1);
+        if (ownsDhcpTabs(t.id)) return config?.InterfaceName || (t.id === 'dhcp' ? 'Client ' : 'Server ') + (i + 1);
         if (t.id === 'dnsserver') return runs[slot]?.endpoint || 'Server ' + (i + 1);
         return t.id === 'dns' ? (config?.Name ? [config.Name,config.Type].filter(Boolean).join(' · ') : 'Query ' + (i + 1)) :
             config?.ComputerName || 'Monitor ' + (i + 1);
     });
-    const signature = JSON.stringify([t.id,list,names,selected[t.id],online,pending]);
+    const dhcpTabLimitReached = ownsDhcpTabs(t.id) && tabs.dhcp.length + tabs.dhcpserver.length >= catalog.dhcpTabLimit;
+    const signature = JSON.stringify([t.id,list,names,selected[t.id],online,pending,dhcpTabLimitReached]);
     if (strip.dataset.layout === signature) return;
     strip.dataset.layout = signature;
     strip.replaceChildren();
@@ -750,11 +770,11 @@ function renderTabs() {
         close.title = 'Close ' + names[i];
         close.disabled = !online || pending;
         close.onclick = async () => {
-            if (!await send(t,slot,'close',{}) || t.id !== 'dhcp') return;
+            if (!await send(t,slot,'close',{}) || !ownsDhcpTabs(t.id)) return;
             list.splice(list.indexOf(slot),1);
             delete runs[slot]; forms.delete(slot);
-            if (!list.length) list.push('h-' + randomId());
-            if (selected.dhcp === slot) selectTab('dhcp',list[Math.min(i,list.length - 1)]);
+            if (!list.length) list.push(newDhcpSlot(t.id));
+            if (selected[t.id] === slot) selectTab(t.id,list[Math.min(i,list.length - 1)]);
             renderTabs(); renderNav();
         };
         group.append(pick,close);
@@ -763,9 +783,10 @@ function renderTabs() {
     const add = el('button','+','tab-add');
     add.title = 'Add ' + noun;
     add.setAttribute('aria-label','Add ' + noun);
-    add.disabled = !online || pending || list.length >= 9;
+    if (dhcpTabLimitReached) add.title = 'DHCP clients and servers share the tab limit.';
+    add.disabled = !online || pending || list.length >= 9 || dhcpTabLimitReached;
     add.onclick = async () => {
-        const slot = t.id === 'dhcp' ? 'h-' + randomId() : await send(t,t.id,'add',{});
+        const slot = ownsDhcpTabs(t.id) ? newDhcpSlot(t.id) : await send(t,t.id,'add',{});
         if (slot) {
             if (!tabs[t.id].includes(slot)) tabs[t.id].push(slot);
             selectTab(t.id,slot);
@@ -1526,8 +1547,17 @@ function render() {
     socketView = null;
     if (run?.dns) {
         nodes.push(dnsReadings(run,box));
-    } else if (tool.id === 'dhcp' && run?.rows?.length) {
+    } else if (ownsDhcpTabs(tool.id) && run?.rows?.length) {
         byId('updated').textContent = (run.rows.length + run.omitted).toLocaleString() + ' events';
+        if (tool.id === 'dhcpserver' && running(run) && run.leases) {
+            nodes.push(el('h3','Active leases (' + run.leases.length + ')','subheading'));
+            if (run.leases.length) {
+                const leases = run.leases.map(lease => ({
+                    IPAddress:lease.Address, MACAddress:lease.ClientMac, Expires:dhcpDate.format(new Date(lease.ExpiresAt))
+                }));
+                nodes.push(table(['IPAddress','MACAddress','Expires'],leases,'dhcp-leases'));
+            }
+        }
         nodes.push(dhcpReadings(run,box));
         if (run.omitted) nodes.push(el('p','Showing the latest ' + run.rows.length + ' events.','details'));
     } else {
@@ -1560,7 +1590,7 @@ function render() {
         }
         if (run?.omitted) nodes.push(el('p','Showing the latest ' + run.rows.length + ' rows.','details'));
     }
-    if (!nodes.length && !(tool.id === 'dhcp' && run?.status === 'Failed' && run.message)) {
+    if (!nodes.length && !(ownsDhcpTabs(tool.id) && run?.status === 'Failed' && run.message)) {
         const failure = tool.id === 'dhcp' ? 'The DHCP client stopped unexpectedly. Check the PowerShell session hosting the web UI for details, then retry.' : 'Run failed.';
         const text = run?.status === 'Completed' ? 'Completed with no results.' : run?.status === 'Failed' ? failure :
             run?.status === 'Stopped' ? 'Run stopped.' : running(run) ? 'Waiting for results…' : emptyMessages[tool.id];
@@ -1575,26 +1605,20 @@ async function init() {
     const response = await fetch('/tools.json');
     if (!response.ok) throw Error('Could not load tool definitions.');
     catalog = await response.json();
-    const access = catalog.dhcpAccess;
     catalog.dhcpAccess ??= {available:false};
-    byId('dhcp-access-title').textContent = !access ? 'Restart required' : access.windows ? 'Administrator access required' : 'Packet privileges required';
-    byId('dhcp-access-hint').textContent = !access ? 'Restart Network Tools to load the adapter list and DHCP privileges.' :
-        access.canElevate ? 'Approve the Windows prompt to open DHCP in a separate web UI.' :
-            access.windows ? 'Start Network Tools from an administrator PowerShell session.' : 'Start Network Tools with CAP_NET_RAW or from a root PowerShell session.';
-    byId('dhcp-elevate').hidden = !access?.canElevate;
     byId('dhcp-elevate').onclick = elevateDhcp;
     buildNav();
     openTool();
     window.addEventListener('hashchange',openTool);
     const events = new EventSource('/events?owner=' + dhcpOwner);
     window.addEventListener('pagehide',() => {
-        if (tabs.dhcp.some(slot => runs[slot] || forms.has(slot))) {
+        if ([...tabs.dhcp,...tabs.dhcpserver].some(slot => runs[slot] || forms.has(slot))) {
             fetch('/tools/dhcp/leave',{...toolRequest('dhcp',{}),keepalive:true}).catch(() => {});
         }
     });
     window.addEventListener('pageshow',event => {
         if (!event.persisted) return;
-        for (const slot of tabs.dhcp) delete runs[slot];
+        for (const slot of [...tabs.dhcp,...tabs.dhcpserver]) delete runs[slot];
         renderNav(); render(); controls();
     });
     setInterval(updateDnsClock, 500);
@@ -1612,6 +1636,7 @@ async function init() {
     };
     events.onmessage = e => {
         const change = JSON.parse(e.data);
+        dhcpSlotsAvailable = change.dhcpSlotsAvailable;
         if (change.reset) runs = {};
         const oldTftp = activeTftpTransfer();
         tftpClient.transfers = change.tftp || [];
@@ -1622,7 +1647,7 @@ async function init() {
             if (tftpClient.id) sessionStorage.setItem('network-tools.tftp',tftpClient.id);
         }
         for (const run of change.runs) {
-            if (run.tool !== 'dhcp' || tabs.dhcp.includes(run.slot)) runs[run.slot || run.tool] = run;
+            if (!ownsDhcpTabs(run.tool) || tabs[run.tool].includes(run.slot)) runs[run.slot || run.tool] = run;
             if (run.tool === 'dnsserver') syncDnsServer(forms.get(run.slot),run);
         }
         for (const [id,next] of [['monitor',change.monitors],['dns',change.dnsTabs],['dnsserver',change.dnsServers ?? []]]) {

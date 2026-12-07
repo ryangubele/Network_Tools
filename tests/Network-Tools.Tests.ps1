@@ -7749,6 +7749,7 @@ namespace NetworkTools.Dhcp.Tests {
         $first.Message -join ',' | Should -Be 'DHCPOFFER,DHCPREQUEST'
         $first[1].TransactionId | Should -Be $discover.TransactionId
         $fixture.Latest[51] | Should -Be 0
+        $fixture.Latest[58..61] -join ',' | Should -Be '0,0,0,0'
         ($first[1].Options | Where-Object Code -eq 50).Value | Should -Be '192.0.2.10'
         $fixture.Reply(5, 2, 10)
         $fixture.Reply(5, 1, 10, $true)
@@ -8689,6 +8690,306 @@ service.test. A 127.0.0.2
     }
 }
 
+Describe 'DHCP server' -Tag 'Dhcp' {
+    BeforeAll {
+        if (!('NetworkTools.Dhcp.ServerTests.Fixture' -as [type])) {
+            $source = & (Get-Module Network-Tools) { $script:DhcpClientSource }
+            $fixtureSource = @'
+namespace NetworkTools.Dhcp.ServerTests {
+    public sealed class Fixture : DhcpLink {
+        private static readonly byte[] ServerMac = { 2, 0, 0, 0, 0, 1 };
+        private const uint Network = 0xc0000200;
+        private byte[] incoming;
+        public readonly Server Server;
+        public DateTime Time = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        public byte[] Sent { get; private set; }
+        public DhcpEvent Status { get; private set; }
+        public bool FailNextSend { get; set; }
+        public byte EthernetClient { get; set; }
+        public ushort UdpChecksum { get; set; }
+        public bool CorruptIpChecksum { get; set; }
+        public Fixture(bool largeOptions = false) {
+            var options = new Dictionary<byte, byte[]> {
+                { 3, new byte[] { 192, 0, 2, 1 } }, { 6, new byte[] { 192, 0, 2, 53 } },
+                { 42, new byte[] { 192, 0, 2, 123 } }, { 66, Encoding.ASCII.GetBytes("boot.example") },
+                { 67, Encoding.ASCII.GetBytes("bootx64.efi") }, { 224, new byte[] { 0xde, 0xad } }
+            };
+            if (largeOptions) {
+                options[67] = Encoding.ASCII.GetBytes(new string('x', 255));
+                options[224] = new byte[255];
+            }
+            Server = new Server(this, ServerMac, IPAddress.Parse("192.0.2.1"), IPAddress.Parse("192.0.2.100"),
+                IPAddress.Parse("192.0.2.101"), 24, 60, IPAddress.Parse("192.0.2.10"), 1500, options, () => Time);
+            Server.NextEvent();
+        }
+        public override byte[] Receive() { var frame = incoming; incoming = null; return frame; }
+        public override void Send(byte[] frame) {
+            if (FailNextSend) {
+                FailNextSend = false;
+                throw new DhcpTransportException("The fixture could not send the reply.");
+            }
+            Sent = frame;
+        }
+        public override void Dispose() { }
+        public DhcpEvent Exchange(byte type, byte client, uint transaction, int requested = 0, int selected = 0,
+            int current = 0, bool broadcast = true, bool relay = false, bool foreign = false, bool malformed = false) {
+            byte[] mac = { 2, 0, 0, 0, 1, client };
+            var request = new Message { Id = transaction, ClientAddress = current == 0 ? 0 : Network + (uint)current };
+            request.Options.Add(53, new[] { type });
+            request.Options.Add(61, new byte[] { 0, client });
+            if (requested != 0) request.AddAddress(50, Network + (uint)requested);
+            if (selected != 0) request.AddAddress(54, Network + (uint)selected);
+            var payload = request.Encode(mac, broadcast, 0);
+            if (relay) Wire.Set32(payload, 24, Network + 2);
+            if (malformed) payload[241] = 255;
+            byte[] target = foreign ? new byte[] { 2, 0, 0, 0, 0, 2 } : broadcast ? Wire.Broadcast : ServerMac;
+            byte[] source = EthernetClient == 0 ? mac : new byte[] { 2, 0, 0, 0, 1, EthernetClient };
+            if (UdpChecksum != 0) Array.Resize(ref payload, payload.Length + 1);
+            incoming = Wire.Datagram(source, target, request.ClientAddress, broadcast ? Wire.All : Network + 1, payload);
+            Wire.Set16(incoming, 40, UdpChecksum);
+            if (CorruptIpChecksum) incoming[24] ^= 1;
+            Sent = null;
+            Status = null;
+            Server.Update();
+            DhcpEvent result = null;
+            for (var record = Server.NextEvent(); record != null; record = Server.NextEvent()) {
+                if (record.Direction == "Sent") result = record;
+                if (record.Direction == "Status") Status = record;
+            }
+            return result;
+        }
+        public void Advance(double seconds) { Time = Time.AddSeconds(seconds); Server.Update(); }
+
+        public static string CheckWindowsUdp() {
+            int loopback = NetworkInterface.LoopbackInterfaceIndex;
+            using (var client = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)) {
+                client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
+                client.Bind(new IPEndPoint(IPAddress.Any, 0));
+                client.ReceiveTimeout = 1500;
+                int clientPort = ((IPEndPoint)client.LocalEndPoint).Port;
+                using (var server = new WindowsDhcpServerLink(IPAddress.Loopback, loopback, 0, clientPort))
+                using (var other = new WindowsDhcpServerLink(IPAddress.Loopback, loopback + 1, 0, clientPort)) {
+                    var transport = (IDhcpServerLink)server;
+                    var otherTransport = (IDhcpServerLink)other;
+                    var request = new Message { Id = 12 };
+                    request.Options.Add(53, new byte[] { 1 });
+                    var payload = request.Encode(ServerMac, false, 0);
+                    client.SendTo(payload, new IPEndPoint(IPAddress.Loopback, server.LocalPort));
+                    var wait = Stopwatch.StartNew();
+                    Message received = null;
+                    while (received == null && wait.ElapsedMilliseconds < 1500) {
+                        otherTransport.Read(out var wrong, out _);
+                        if (wrong != null) throw new InvalidOperationException("The request reached a different adapter.");
+                        transport.Read(out received, out _);
+                        if (received == null) Thread.Sleep(10);
+                    }
+                    if (received == null || received.Id != 12 || received.Type != 1 || received.Destination != 0x7f000001)
+                        throw new InvalidOperationException("The selected adapter did not receive the DHCP datagram.");
+                    var response = new Message { Id = received.Id };
+                    response.Options.Add(53, new byte[] { 5 });
+                    byte[] reply = response.Encode(received.ClientMac, false, 0, true);
+                    transport.Send(received, reply, 0x7f000001, 0x7f000001);
+                    EndPoint sender = new IPEndPoint(IPAddress.Any, 0);
+                    var data = new byte[4096];
+                    int size = client.ReceiveFrom(data, ref sender);
+                    var decoded = Message.DecodePayload(data, 0, size, true);
+                    if (decoded == null || decoded.Id != 12 || decoded.Type != 5)
+                        throw new InvalidOperationException("The client did not receive the DHCP reply.");
+                    if (!sender.Equals(new IPEndPoint(IPAddress.Loopback, server.LocalPort)))
+                        throw new InvalidOperationException("The reply did not use the selected source address and server port.");
+                    var offered = IPAddress.Parse("127.0.0.100");
+                    using (var engine = new Server(server, IPAddress.Loopback, offered, offered, 24,
+                        60, null, 1500, new Dictionary<byte, byte[]>())) {
+                        client.SendTo(payload, new IPEndPoint(IPAddress.Loopback, server.LocalPort));
+                        var now = Stopwatch.StartNew();
+                        do {
+                            engine.Update();
+                            if (client.Poll(10000, SelectMode.SelectRead)) break;
+                        } while (now.ElapsedMilliseconds < 1500);
+                        SocketFlags flags = SocketFlags.None;
+                        size = client.ReceiveMessageFrom(data, 0, data.Length, ref flags, ref sender, out var info);
+                        if (info.Interface != loopback || !info.Address.Equals(IPAddress.Broadcast) ||
+                            !sender.Equals(new IPEndPoint(IPAddress.Loopback, server.LocalPort)))
+                            throw new InvalidOperationException("The broadcast reply did not use the selected interface and source.");
+                        decoded = Message.DecodePayload(data, 0, size, true);
+                        if (decoded == null || decoded.Type != 2 || decoded.Address != 0x7f000064)
+                            throw new InvalidOperationException("The server did not broadcast the expected DHCP offer.");
+                        return Message.TypeName(decoded.Type);
+                    }
+                }
+            }
+        }
+    }
+}
+'@
+            Add-Type -TypeDefinition ($source.Replace('__NAMESPACE__', 'NetworkTools.Dhcp.ServerTests') + "`n" + $fixtureSource) -ErrorAction Stop
+        }
+    }
+
+    It 'receives and sends DHCP through Windows UDP on the selected interface' -Skip:(!$IsWindows) {
+        [NetworkTools.Dhcp.ServerTests.Fixture]::CheckWindowsUdp() | Should -Be 'DHCPOFFER'
+    }
+
+    It 'offers and acknowledges a lease with standard, PXE, and custom options' {
+        $fixture = [NetworkTools.Dhcp.ServerTests.Fixture]::new()
+        $offer = $fixture.Exchange(1, 4, 12, 101)
+        $offer.Message | Should -Be 'DHCPOFFER'
+        $offer.Address | Should -Be '192.0.2.101'
+        $offer.Destination | Should -Be '255.255.255.255'
+        $offer.Options.Code -join ',' | Should -Be '53,54,51,58,59,61,1,3,6,42,66,67,224'
+        ($offer.Options | Where-Object Code -eq 61).Hex | Should -Be '00:04'
+        ($offer.Options | Where-Object Code -eq 224).Hex | Should -Be 'DE:AD'
+        $fixture.Sent[62..65] -join ',' | Should -Be '192,0,2,10'
+        [Text.Encoding]::ASCII.GetString($fixture.Sent, 150, 11) | Should -Be 'bootx64.efi'
+        $fixture.Sent[34..37] -join ',' | Should -Be '0,67,0,68'
+        $fixture.Server.GetLeases().Count | Should -Be 0
+        $ack = $fixture.Exchange(3, 4, 12, 101, 1, 0, $false)
+        $ack.Message | Should -Be 'DHCPACK'
+        $ack.Destination | Should -Be '192.0.2.101'
+        $ack.EthernetDestinationMac | Should -Be '02:00:00:00:01:04'
+        $fixture.Server.GetLeases()[0].ExpiresAt | Should -Be ($fixture.Time.AddSeconds(60))
+        $fixture.Advance(30)
+        $renewed = $fixture.Exchange(3, 4, 13, 0, 0, 101, $false)
+        $renewed.Message | Should -Be 'DHCPACK'
+        $fixture.Advance(59)
+        $fixture.Server.GetLeases().Count | Should -Be 1
+        $fixture.Advance(2)
+        $fixture.Server.GetLeases().Count | Should -Be 0
+    }
+
+    It 'reuses offers after timeout and a different server selection, and quarantines declined addresses' {
+        $fixture = [NetworkTools.Dhcp.ServerTests.Fixture]::new()
+        $fixture.Exchange(1, 1, 1).Address | Should -Be '192.0.2.100'
+        $fixture.Exchange(1, 2, 2, 100).Address | Should -Be '192.0.2.101'
+        $fixture.Exchange(1, 3, 3) | Should -BeNullOrEmpty
+        $fixture.Exchange(3, 1, 1, 100, 2) | Should -BeNullOrEmpty
+        $fixture.Exchange(1, 3, 3).Address | Should -Be '192.0.2.100'
+        $fixture.Exchange(3, 3, 3, 100, 1).Message | Should -Be 'DHCPACK'
+        $fixture.Exchange(4, 3, 3, 100, 1) | Should -BeNullOrEmpty
+        $fixture.Server.GetLeases().Count | Should -Be 0
+        $fixture.Exchange(1, 1, 4) | Should -BeNullOrEmpty
+        $fixture.Advance(46)
+        $fixture.Exchange(1, 1, 4, 100).Address | Should -Be '192.0.2.101'
+        $fixture.Exchange(3, 1, 4, 101, 1).Message | Should -Be 'DHCPACK'
+        $fixture.Exchange(7, 1, 5, 0, 1, 101, $false) | Should -BeNullOrEmpty
+        $fixture.Server.GetLeases().Count | Should -Be 0
+        $fixture.Advance(555)
+        $fixture.Exchange(1, 2, 6, 100).Address | Should -Be '192.0.2.100'
+    }
+
+    It 'handles INIT-REBOOT and INFORM and ignores relayed, foreign, and malformed packets' {
+        $fixture = [NetworkTools.Dhcp.ServerTests.Fixture]::new()
+        $fixture.Exchange(1, 1, 1, 0, 0, 0, $true, $true) | Should -BeNullOrEmpty
+        $fixture.Exchange(1, 1, 1, 0, 0, 0, $true, $false, $true) | Should -BeNullOrEmpty
+        $fixture.Exchange(1, 1, 1, 0, 0, 0, $true, $false, $false, $true) | Should -BeNullOrEmpty
+        $fixture.Exchange(3, 1, 1, 100) | Should -BeNullOrEmpty
+        $nak = $fixture.Exchange(3, 1, 1, 255)
+        $nak.Message | Should -Be 'DHCPNAK'
+        $nak.Destination | Should -Be '255.255.255.255'
+        $nak.Options.Code -join ',' | Should -Be '53,54,61'
+        $inform = $fixture.Exchange(8, 1, 2, 0, 0, 30, $false)
+        $inform.Message | Should -Be 'DHCPACK'
+        $inform.Destination | Should -Be '192.0.2.30'
+        $inform.Options.Code | Should -Not -Contain 51
+        $fixture.Sent[58..61] -join ',' | Should -Be '0,0,0,0'
+        $fixture.Server.GetLeases().Count | Should -Be 0
+    }
+
+    It 'keeps the existing lease through a failed renewal reply and uses the Ethernet peer on retry' {
+        $fixture = [NetworkTools.Dhcp.ServerTests.Fixture]::new()
+        $fixture.Exchange(1, 4, 12, 101).Message | Should -Be 'DHCPOFFER'
+        $fixture.Exchange(3, 4, 12, 101, 1).Message | Should -Be 'DHCPACK'
+        $expiry = $fixture.Server.GetLeases()[0].ExpiresAt
+        $fixture.Advance(30)
+        $fixture.EthernetClient = 0x45
+        $fixture.FailNextSend = $true
+        $fixture.Exchange(3, 4, 13, 0, 0, 101, $false) | Should -BeNullOrEmpty
+        $fixture.Status.Message | Should -Be 'DHCP reply could not be sent'
+        $fixture.Server.GetLeases()[0].ExpiresAt | Should -Be $expiry
+        $reply = $fixture.Exchange(3, 4, 13, 0, 0, 101, $false)
+        $reply.Message | Should -Be 'DHCPACK'
+        $reply.EthernetDestinationMac | Should -Be '02:00:00:00:01:45'
+        $fixture.Sent[70..75] -join ',' | Should -Be '2,0,0,0,1,4'
+        $fixture.Server.GetLeases()[0].ExpiresAt | Should -Be ($fixture.Time.AddSeconds(60))
+    }
+
+    It 'declines an INIT-REBOOT address with another current binding' {
+        $fixture = [NetworkTools.Dhcp.ServerTests.Fixture]::new()
+        $fixture.Exchange(1, 4, 12, 101).Message | Should -Be 'DHCPOFFER'
+        $fixture.Exchange(3, 4, 12, 101, 1).Message | Should -Be 'DHCPACK'
+        $fixture.Exchange(3, 5, 13, 101).Message | Should -Be 'DHCPNAK'
+        $fixture.Exchange(3, 5, 14, 100) | Should -BeNullOrEmpty
+        $fixture.Exchange(3, 4, 15, 101).Message | Should -Be 'DHCPACK'
+        $fixture.Advance(61)
+        $fixture.Exchange(3, 5, 16, 101) | Should -BeNullOrEmpty
+    }
+
+    It 'validates raw IPv4 headers and nonzero UDP checksums' {
+        $fixture = [NetworkTools.Dhcp.ServerTests.Fixture]::new()
+        # The DHCPINFORM fixture uses a 309-byte UDP datagram when checksummed.
+        $fixture.UdpChecksum = 0xb497
+        $fixture.Exchange(8, 1, 2, 0, 0, 30, $false).Message | Should -Be 'DHCPACK'
+        $fixture.UdpChecksum = 0xb496
+        $fixture.Exchange(8, 1, 2, 0, 0, 30, $false) | Should -BeNullOrEmpty
+        $fixture.UdpChecksum = 0
+        $fixture.CorruptIpChecksum = $true
+        $fixture.Exchange(8, 1, 2, 0, 0, 30, $false) | Should -BeNullOrEmpty
+        $fixture.CorruptIpChecksum = $false
+        $fixture.Exchange(8, 1, 2, 0, 0, 30, $false).Message | Should -Be 'DHCPACK'
+    }
+
+    It 'reports configured options omitted from a reply to fit the default message size' {
+        $fixture = [NetworkTools.Dhcp.ServerTests.Fixture]::new($true)
+        $offer = $fixture.Exchange(1, 4, 12, 101)
+        $offer.Message | Should -Be 'DHCPOFFER'
+        $offer.Options.Code | Should -Not -Contain 67
+        $offer.Options.Code | Should -Not -Contain 224
+        $offer.Detail | Should -Match '67, 224'
+        ($fixture.Sent.Length - 14) | Should -BeLessOrEqual 576
+    }
+
+    It 'rejects pools containing a known gateway or configured service address' {
+        InModuleScope Network-Tools {
+            Mock Get-DhcpAdapters {
+                $adapter = [pscustomobject]@{ Id = 'fixture'; Name = 'fixture' }
+                $adapter | Add-Member ScriptMethod GetIPProperties {
+                    [pscustomobject]@{
+                        UnicastAddresses = @([pscustomobject]@{ Address = [ipaddress]'192.0.2.1'; PrefixLength = 24 })
+                        GatewayAddresses = @([pscustomobject]@{ Address = [ipaddress]'192.0.2.100' })
+                    } | Add-Member ScriptMethod GetIPv4Properties { throw 'Pool validation passed.' } -PassThru
+                }
+                $adapter
+            }
+            { Invoke-DhcpServer -InterfaceName fixture -PoolStart 192.0.2.100 -PoolEnd 192.0.2.105 } |
+                Should -Throw '*192.0.2.100*adapter gateway*'
+            foreach ($service in 'DnsServer','NtpServer','NextServer','TftpServerName') {
+                $options = @{ InterfaceName = 'fixture'; PoolStart = '192.0.2.110'; PoolEnd = '192.0.2.120'; $service = '192.0.2.115' }
+                { Invoke-DhcpServer @options } | Should -Throw "*192.0.2.115*$service*"
+            }
+            foreach ($custom in '3 ipv4 192.0.2.115','6 ipv4 192.0.2.53,192.0.2.115','42 ipv4 192.0.2.115',
+                '66 text 192.0.2.115','150 hex C0:00:02:73') {
+                $code = ($custom -split ' ', 2)[0]
+                { Invoke-DhcpServer -InterfaceName fixture -PoolStart 192.0.2.110 -PoolEnd 192.0.2.120 -CustomOptions $custom } |
+                    Should -Throw "*192.0.2.115*DHCP option $code*"
+            }
+            { Invoke-DhcpServer -InterfaceName fixture -PoolStart 192.0.2.110 -PoolEnd 192.0.2.120 `
+                    -TftpServerName boot.example -CustomOptions '150 ipv4 192.0.2.10' } | Should -Throw '*Pool validation passed.*'
+        }
+    }
+
+    It 'encodes custom option values and rejects invalid input before opening the adapter' {
+        InModuleScope Network-Tools {
+            (ConvertTo-DhcpOptionData hex 'de:ad BE-ef' 'Option 224') -join ',' | Should -Be '222,173,190,239'
+            (ConvertTo-DhcpOptionData ipv4 '192.0.2.10, 192.0.2.11' 'Option 150') -join ',' | Should -Be '192,0,2,10,192,0,2,11'
+            (ConvertTo-DhcpOptionData uint32 '4294967295' 'Option 224') -join ',' | Should -Be '255,255,255,255'
+            { ConvertTo-DhcpOptionData uint16 '65536' 'Option 224' } | Should -Throw '*16-bit*'
+            { ConvertTo-DhcpOptionData text 'café' 'Option 224' } | Should -Throw '*ASCII*'
+            { Invoke-DhcpServer -InterfaceName 'network-tools-no-such-interface' -PoolStart 192.0.2.10 -PoolEnd 192.0.2.11 } |
+                Should -Throw '*matched 0*'
+        }
+    }
+}
+
 Describe 'Network Tools web UI' -Tag 'WebUI' {
     BeforeAll {
         function Get-WebTestPort {
@@ -9122,6 +9423,36 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             Send-WebToolRequest "dnsserver/$slot/close" @{}
         }
         [void](Wait-WebTool dnsserver {param($r) $r.status -eq 'Stopped'})
+    }
+
+    It 'lists the DHCP server under Servers and requires browser ownership of server tabs' {
+        $tool = $catalog.tools | Where-Object id -eq dhcpserver
+        $tool.group | Should -Be 'Servers'
+        $tool.overrides.InterfaceName.defaultLabel | Should -Be 'Select an interface'
+        $tool.overrides.CustomOptions.type | Should -Be 'textarea'
+        $catalog.dhcpServerAccess.available | Should -BeOfType ([bool])
+        if ($IsWindows) {
+            $catalog.dhcpServerAccess.available | Should -BeTrue
+            $tool.hint | Should -Match 'Allow inbound UDP 67'
+        }
+        $catalog.dhcpTabLimit | Should -Be 16
+        $slot = 'v-' + [guid]::NewGuid().ToString('N')
+        $headers = @{'X-Network-Tools' = '1'}
+        $response = Invoke-WebRequest "$base/tools/dhcpserver/$slot/start" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
+        $response.StatusCode | Should -Be 403
+        $headers['X-Network-Tools-Owner'] = [guid]::NewGuid().ToString('N')
+        $response = Invoke-WebRequest "$base/tools/dhcpserver/$slot/start" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
+        $response.StatusCode | Should -Be $(if ($catalog.dhcpServerAccess.available) { 400 } else { 403 })
+        $response = Invoke-WebRequest "$base/tools/dhcpserver/$slot/close" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
+        $response.StatusCode | Should -Be 204
+        $owner = $headers['X-Network-Tools-Owner']
+        $ownerEvents = [IO.StreamReader]::new($http.GetStreamAsync("$base/events?owner=$owner").GetAwaiter().GetResult())
+        try {
+            $line = $ownerEvents.ReadLineAsync()
+            $line.Wait([timespan]::FromSeconds(5)) | Should -BeTrue
+            $line.Result | Should -Match '^data: '
+            ($line.Result.Substring(6) | ConvertFrom-Json).dhcpSlotsAvailable | Should -Be $catalog.dhcpTabLimit
+        } finally { $ownerEvents.Dispose() }
     }
 
     It 'offers Automatic and active DHCP adapters and rejects unelevated starts before launching a job' {

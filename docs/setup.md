@@ -11,6 +11,7 @@ Some tasks have additional requirements:
 - `Invoke-BandwidthTest` throughput accounting can use packet capture, and capture access can depend on privileges. Without it, socket counters are used. See [Bandwidth test](tools/invoke-bandwidthtest.md#reading-and-saving-results).
 - `Resolve-MacVendor -UseOnlineApi` needs outbound HTTPS access to the lookup API.
 - `Invoke-DhcpClient` needs an administrator session on Windows, or `CAP_NET_RAW` or root on Linux. See [DHCP client](tools/invoke-dhcpclient.md#requirements).
+- `Invoke-DhcpServer` uses built-in UDP sockets on Windows and needs inbound UDP 67 allowed on the provisioning adapter. On Linux, use root or grant `CAP_NET_RAW` and permission to bind UDP port 67. See [DHCP server](tools/invoke-dhcpserver.md).
 
 ## Get the module
 
