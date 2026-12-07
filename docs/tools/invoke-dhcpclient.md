@@ -8,7 +8,7 @@ Use `Invoke-DhcpClient` to see how DHCPv4 servers answer on a local network. The
 - On Linux, run with `CAP_NET_RAW` or use a root PowerShell session. The kernel packet socket can test an adapter before it has an IPv4 address.
 - Windows Ethernet mode uses XDP for transmission and built-in Packet Monitor to read DHCP and ARP frames without redirecting them. Packet Monitor requires an administrator PowerShell session. Ethernet mode can start before the adapter has an IPv4 address.
 - Windows Ethernet mode and Linux packet sockets use the temporary MAC in wired Ethernet frames. On Windows Wi-Fi, XDP and [Npcap](https://npcap.com/) use the adapter's MAC in Ethernet headers. DHCP uses a temporary MAC and client ID in all modes.
-- On wired Ethernet, the test can send from a temporary MAC while Windows keeps its normal adapter MAC. A server can unicast a reply to the temporary MAC. Packet Monitor can see the reply only if the adapter and Windows receive path present it. If that path misses replies, explicitly select `-UseNpcap` to try promiscuous capture. The switch and NIC still need to pass the frames.
+- On wired Windows, XDP sends from the temporary MAC while Windows keeps the adapter's normal MAC. The DHCP session requests promiscuous receive through a socket bound to an existing local IPv4 or IPv6 address. If Windows cannot enable it, the client warns and Packet Monitor still captures frames the adapter accepts. Unicast replies to the temporary MAC require the switch and adapter to pass those frames.
 
 ## Install XDP on Windows
 
@@ -35,7 +35,7 @@ Invoke-DhcpClient -InterfaceName Ethernet -AsObject
 | `-QuietSeconds` | `15` | End after this many seconds without a matching response. Each response resets the timer. If no server answers, the timer starts with discovery. |
 | `-UseEthernet` | Off | On Windows, use XDP with Packet Monitor. Equivalent to `-UseXdp`. |
 | `-UseXdp` | Off | On Windows, select XDP with Packet Monitor and report any startup failure. |
-| `-UseNpcap` | Off | On Windows, use an installed Npcap driver to send and capture Ethernet frames. |
+| `-UseNpcap` | Off | Use an installed Npcap driver as an alternate Windows Ethernet transport. |
 | `-AsObject` | Off | Return a structured object for every packet or status event. Each option includes its numeric code, name, decoded value, and raw hex. |
 
 The client uses a temporary MAC and client identifier for each run. It leaves the operating system's addresses, routes, and DNS settings alone. A successful exchange reserves a real server lease until the client releases it or it expires. The client sends DHCPRELEASE on exit, including Ctrl+C.
@@ -52,7 +52,7 @@ Open **DHCP** under **Discover**. Use **+** to open another client tab. Each tab
 
 The adapter list defaults to **Automatic**. On Windows, **Open as administrator** requests UAC and opens DHCP in a separate web UI. Offer details start expanded. The packet list shows local dates and times and expresses offered and granted lease durations in days, hours, minutes, and seconds as appropriate. Option 51 shows finite leases in seconds.
 
-Under **More options**, **Use XDP with Packet Monitor** selects the same transport as `-UseEthernet`. Select **Use Npcap for DHCP Ethernet** to choose Npcap explicitly. If **Automatic** finds no single adapter, select one explicitly. The options show their availability before you start a session.
+Under **More options**, **Use XDP with Packet Monitor** selects the same transport as `-UseEthernet`. The alternate **Use Npcap for DHCP Ethernet** option corresponds to `-UseNpcap`. If **Automatic** finds no single adapter, select one explicitly. The options show their availability before you start a session.
 
 The packet details show the DHCP client MAC and any available Ethernet source and destination MACs.
 

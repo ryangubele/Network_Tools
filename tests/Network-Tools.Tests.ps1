@@ -7776,6 +7776,9 @@ namespace NetworkTools.Dhcp.Tests {
         public byte[] ConflictFrame(byte[] destination) {
             return Wire.Arp(new byte[] { 2, 1, 2, 3, 4, 99 }, destination, 0xc000020au, 0, true);
         }
+        public byte[] ServerArpRequest() {
+            return Wire.Arp(new byte[] { 2, 1, 2, 3, 4, 1 }, null, 0xc0000201u, 0xc000020au);
+        }
     }
 }
 '@
@@ -7971,6 +7974,23 @@ namespace NetworkTools.Dhcp.Tests {
             if ($Wireless) {
                 Send-PktmonTestFrame $fixture.PacketMonitor ($fixture.ConflictFrame($recipient)) 1
                 ($fixture.Step(2.5)).Message | Should -Be @('Address conflict','DHCPDECLINE')
+            } else {
+                Send-PktmonTestFrame $fixture.PacketMonitor ($fixture.ServerArpRequest()) 1
+                $fixture.Step(3.5) | Should -BeNullOrEmpty
+                $reply = $fixture.LatestFrame
+                [BitConverter]::ToString($reply[0..5]) | Should -Be '02-01-02-03-04-01'
+                [BitConverter]::ToString($reply[6..11]) | Should -Be ([BitConverter]::ToString($recipient))
+                [BitConverter]::ToString($reply[20..21]) | Should -Be '00-02'
+                [BitConverter]::ToString($reply[22..27]) | Should -Be ([BitConverter]::ToString($recipient))
+                [BitConverter]::ToString($reply[28..31]) | Should -Be 'C0-00-02-0A'
+
+                $renewal = $fixture.Step(6)[0]
+                $renewal.Phase | Should -Be 'Renewing'
+                $renewal.EthernetSourceMac | Should -Be $discover.ClientMac
+                Send-PktmonTestFrame $fixture.PacketMonitor ($fixture.ReplyFrame(5, 1, 10, $recipient)) 1
+                $renewed = $fixture.Step(7)[0]
+                $renewed.Message | Should -Be 'DHCPACK'
+                $renewed.EthernetDestinationMac | Should -Be $discover.ClientMac
             }
         } finally { $fixture.Client.Dispose() }
         if (!$Wireless) { $fixture.Drain()[0].Message | Should -Be 'DHCPRELEASE' }

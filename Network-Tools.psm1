@@ -20344,29 +20344,65 @@ namespace __NAMESPACE__ {
         private readonly IDisposable transmitter;
         private readonly PktmonDiscoveryLink capture;
         private readonly byte[] adapterMac;
+        private readonly Socket promiscuousSocket;
         private byte[] clientMac;
         private bool closed;
 
         internal WindowsXdpDhcpLink(Action<byte[]> send, IDisposable transmitter, PktmonDiscoveryLink capture,
-                                   byte[] adapterMac, bool wireless) {
+                                   byte[] adapterMac, bool wireless, Socket promiscuousSocket = null) {
             this.send = send;
             this.transmitter = transmitter;
             this.capture = capture;
             this.adapterMac = adapterMac;
+            this.promiscuousSocket = promiscuousSocket;
             EthernetMac = wireless ? adapterMac : null;
         }
 
-        public static WindowsXdpDhcpLink Open(int index, string adapterId, string description, byte[] mac, bool wireless) {
-            var capture = new PktmonDiscoveryLink(adapterId, description, mac, false, false, Array.Empty<int>(), true);
+        public static WindowsXdpDhcpLink Open(int index, string adapterId, string description, byte[] mac, bool wireless,
+                                              IPAddress[] localAddresses) {
+            PktmonDiscoveryLink capture = null;
+            WindowsXdpTransmitter transmitter = null;
+            Socket promiscuous = null;
             try {
-                var transmitter = new WindowsXdpTransmitter(index);
-                return new WindowsXdpDhcpLink(transmitter.Send, transmitter, capture, mac, wireless);
+                capture = new PktmonDiscoveryLink(adapterId, description, mac, false, false, Array.Empty<int>(), true);
+                transmitter = new WindowsXdpTransmitter(index);
+                string warning = null;
+                if (!wireless) promiscuous = OpenPromiscuousSocket(localAddresses, out warning);
+                return new WindowsXdpDhcpLink(transmitter.Send, transmitter, capture, mac, wireless, promiscuous) {
+                    PromiscuousCaptureWarning = warning
+                };
             } catch {
-                capture.Dispose();
+                try { promiscuous?.Dispose(); }
+                finally {
+                    try { capture?.Dispose(); }
+                    finally { transmitter?.Dispose(); }
+                }
                 throw;
             }
         }
 
+        private static Socket OpenPromiscuousSocket(IPAddress[] addresses, out string warning) {
+            warning = "Wired promiscuous capture requires a local IPv4 or IPv6 address.";
+            foreach (var address in addresses.OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : a.IsIPv6LinkLocal ? 1 : 2)) {
+                Socket socket = null;
+                try {
+                    var protocol = address.AddressFamily == AddressFamily.InterNetwork ? ProtocolType.IP : ProtocolType.IPv6;
+                    socket = new Socket(address.AddressFamily, SocketType.Raw, protocol);
+                    socket.ReceiveBufferSize = 4096;
+                    socket.Bind(new IPEndPoint(address, 0));
+                    // Keep RCVALL_ON active while Packet Monitor reads Ethernet frames.
+                    socket.IOControl(IOControlCode.ReceiveAll, BitConverter.GetBytes(1), null);
+                    warning = null;
+                    return socket;
+                } catch (SocketException ex) {
+                    socket?.Dispose();
+                    warning = "Windows could not enable promiscuous capture (" + ex.SocketErrorCode + ").";
+                }
+            }
+            return null;
+        }
+
+        public string PromiscuousCaptureWarning { get; private set; }
         public override byte[] EthernetMac { get; }
         public override bool IsHostAddress(uint address) { return Wire.IsHostAddress(address); }
         public override void Register(byte[] mac) { clientMac = mac; }
@@ -20393,8 +20429,11 @@ namespace __NAMESPACE__ {
         public override void Dispose() {
             if (closed) return;
             closed = true;
-            try { capture.Dispose(); }
-            finally { transmitter.Dispose(); }
+            try { promiscuousSocket?.Dispose(); }
+            finally {
+                try { capture.Dispose(); }
+                finally { transmitter.Dispose(); }
+            }
         }
     }
 
@@ -22589,9 +22628,24 @@ function New-DhcpXdpLink {
     param ($Adapter, [string]$Namespace)
 
     $index = Get-DhcpXdpInterfaceIndex $Adapter
+    $wireless = $Adapter.NetworkInterfaceType -eq 'Wireless80211'
+    [Net.IPAddress[]]$addresses = @(
+        if (!$wireless) {
+            $Adapter.GetIPProperties().UnicastAddresses.Address | Where-Object { $_ -and
+                ![Net.IPAddress]::IsLoopback($_) -and $_ -ne [Net.IPAddress]::Any -and $_ -ne [Net.IPAddress]::IPv6Any }
+        }
+    )
     $type = "$Namespace.WindowsXdpDhcpLink" -as [type]
-    $type::Open($index, $Adapter.Id, $Adapter.Description, $Adapter.GetPhysicalAddress().GetAddressBytes(),
-        $Adapter.NetworkInterfaceType -eq 'Wireless80211')
+    $link = $type::Open($index, $Adapter.Id, $Adapter.Description, $Adapter.GetPhysicalAddress().GetAddressBytes(), $wireless, $addresses)
+    try {
+        if ($link.PromiscuousCaptureWarning) {
+            Write-Warning "$($link.PromiscuousCaptureWarning) Packet Monitor may miss replies addressed to the temporary MAC."
+        }
+        $link
+    } catch {
+        $link.Dispose()
+        throw
+    }
 }
 
 function New-DhcpNpcapLink {
