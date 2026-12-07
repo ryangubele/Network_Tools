@@ -23968,7 +23968,7 @@ function Send-DiscoveryAdvertisement {
     .PARAMETER Protocol
     LLDP, CDP, MNDP, or UBNT. By default, select every protocol the adapter can support. UBNT replies to discovery probes.
     .PARAMETER IntervalSeconds
-    Time between announcements. Defaults to 15 seconds. LLDP and CDP hold times are three intervals.
+    Time between announcements. Defaults to 30 seconds. LLDP and CDP hold times are three intervals.
     .PARAMETER DurationSeconds
     Optional run time limit in seconds. Zero runs until Ctrl+C or Stop in the web UI.
     .PARAMETER UseEthernet
@@ -23981,7 +23981,7 @@ function Send-DiscoveryAdvertisement {
     param (
         [string]$InterfaceName,
         [ValidateNotNullOrEmpty()][ValidateSet('LLDP','CDP','MNDP','UBNT')][string[]]$Protocol,
-        [ValidateRange(1,85)][int]$IntervalSeconds = 15,
+        [ValidateRange(1,85)][int]$IntervalSeconds = 30,
         [ValidateRange(0,86400)][int]$DurationSeconds = 0,
         [Alias('UseXdp')][switch]$UseEthernet,
         [Parameter(DontShow)][switch]$AutomaticXdp,

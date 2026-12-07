@@ -74,11 +74,11 @@ Open **Discovery sender** under **Servers** and select an adapter. **Automatic**
 | `MNDP` | Broadcasts MikroTik Neighbor Discovery on IPv4 UDP port 5678. |
 | `UBNT` | Waits on IPv4 UDP port 10001 and replies to Ubiquiti Discovery v1 and v2 probes from the adapter's subnet. |
 
-Announcements run every 15 seconds by default. LLDP and CDP advertise a hold time of three intervals. Select **Send early** while announcements are scheduled to send them immediately and begin a fresh interval. Ubiquiti Discovery still waits for probes. Set `-DurationSeconds` to stop automatically, or use **Stop** in the web UI or Ctrl+C in PowerShell. The status table shows each protocol's last send and next scheduled send.
+Announcements run every 30 seconds by default. LLDP and CDP advertise a hold time of three intervals (90 seconds by default). Select **Send early** while announcements are scheduled to send them immediately and begin a fresh interval. Ubiquiti Discovery still waits for probes. Set `-DurationSeconds` to stop automatically, or use **Stop** in the web UI or Ctrl+C in PowerShell. The status table shows each protocol's last send and next scheduled send.
 
 ```powershell
 Send-DiscoveryAdvertisement -InterfaceName Ethernet -Protocol MNDP,UBNT -DurationSeconds 60
-Send-DiscoveryAdvertisement -InterfaceName eth0 -Protocol LLDP,CDP -IntervalSeconds 30
+Send-DiscoveryAdvertisement -InterfaceName eth0 -Protocol LLDP,CDP -IntervalSeconds 60
 ```
 
 MNDP and Ubiquiti Discovery use .NET sockets and require an IPv4 address on the adapter. On Linux, Ethernet transmission uses native packet sockets with `CAP_NET_RAW`.

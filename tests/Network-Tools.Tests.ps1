@@ -9501,11 +9501,12 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         Mock New-NetworkToolsEthernetTransmitter { $link } -ModuleName Network-Tools
         $stop = [Threading.CancellationTokenSource]::new()
         try {
-            $sent = Send-DiscoveryAdvertisement -Protocol LLDP -UseXdp:$IsWindows -IntervalSeconds 5 -StopToken $stop.Token |
+            $sent = Send-DiscoveryAdvertisement -Protocol LLDP -UseXdp:$IsWindows -StopToken $stop.Token |
                 ForEach-Object { $stop.Cancel(); $_ }
             $sent.Name | Should -Be ([Environment]::MachineName)
-            $sent.NextSend | Should -BeGreaterThan $sent.Time
+            [Math]::Abs(($sent.NextSend - $sent.Time).TotalSeconds - 30) | Should -BeLessThan 1
             $link.Frames.Count | Should -Be 2
+            $wire::ReadEthernet($link.Frames[0]).TtlSeconds | Should -Be 90
             $wire::ReadEthernet($link.Frames[1]).Summary | Should -Be 'Shutdown'
             $link.Closed | Should -BeTrue
         } finally { $stop.Dispose() }
@@ -10092,6 +10093,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $localAdapters = @(& (Get-Module Network-Tools) { Get-DiscoverySenderAdapters | Sort-Object Name })
         $sender.overrides.InterfaceName.options -join ',' | Should -Be ($localAdapters.Name -join ',')
         $sender.overrides.Protocol.options.value | Should -Be @('LLDP','CDP','MNDP','UBNT')
+        $sender.overrides.IntervalSeconds.placeholder | Should -Be '30'
         $sender.columns | Should -Contain 'LastSend'
         $sender.columns | Should -Contain 'NextSend'
         $sender.fields | Should -Not -Contain 'UseEthernet'

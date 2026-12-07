@@ -615,7 +615,7 @@
             {"value": "UBNT", "label": "Ubiquiti (UBDP)"}
           ]
         },
-        "IntervalSeconds": {"label": "Announcement interval (seconds)", "type": "number", "min": 1, "max": 85, "placeholder": "15"}
+        "IntervalSeconds": {"label": "Announcement interval (seconds)", "type": "number", "min": 1, "max": 85, "placeholder": "30"}
       }
     },
     {
