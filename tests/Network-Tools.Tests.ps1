@@ -7922,6 +7922,34 @@ Describe 'Get-NetworkHostInfo' -Tag 'HostInfo' {
         (Get-NetworkHostInfo -InterfaceName 'missing-adapter-for-test-*').Primary | Should -BeNullOrEmpty
     }
 
+    It 'returns the Windows CPU model when reading the entire processor key fails' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            Mock Get-ItemProperty {
+                throw [InvalidCastException]::new("Unable to cast object of type 'System.Byte[]' to type 'System.Int32'.")
+            } -ParameterFilter { $LiteralPath -eq 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' }
+            Mock Get-ItemPropertyValue { ' Test CPU ' } -ParameterFilter {
+                $LiteralPath -eq 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -and $Name -eq 'ProcessorNameString'
+            }
+
+            $hostInfo = Get-NetworkHostInfo -ErrorAction Stop
+            $hostInfo.System.CpuModel | Should -Be 'Test CPU'
+        }
+    }
+
+    It 'returns Windows host information when the processor name is unavailable' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            Mock Get-ItemPropertyValue {
+                throw [System.Management.Automation.PSArgumentException]::new('ProcessorNameString does not exist.')
+            } -ParameterFilter {
+                $LiteralPath -eq 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -and $Name -eq 'ProcessorNameString'
+            }
+
+            $hostInfo = Get-NetworkHostInfo -ErrorAction Stop
+            $hostInfo.System.CpuModel | Should -BeNullOrEmpty
+            $hostInfo.System.LogicalProcessors | Should -BeGreaterThan 0
+        }
+    }
+
     It 'uses the lowest metric among usable default routes and honors a preferred source' {
         InModuleScope Network-Tools {
             $interfaces = @(
@@ -9181,6 +9209,11 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $hostInfo.Interfaces.Count | Should -BeGreaterThan 0
         $hostInfo.PSObject.Properties.Name | Should -Contain 'Dhcp'
         $hostInfo.PSObject.Properties.Name | Should -Contain 'Routes'
+        if ($IsWindows) {
+            $cpuName = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0', 'ProcessorNameString', $null)
+            $expectedCpuModel = if ($cpuName) { $cpuName.Trim() }
+            $hostInfo.System.CpuModel | Should -Be $expectedCpuModel
+        }
         (Invoke-RestMethod "$base/host-info" -Headers $headers -TimeoutSec 5).CapturedAt | Should -Be $hostInfo.CapturedAt
     }
 
