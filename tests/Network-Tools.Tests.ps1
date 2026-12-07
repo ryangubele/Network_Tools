@@ -9534,6 +9534,43 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         $link.Disposed | Should -BeTrue
     }
 
+    It 'reports an access-denied XDP socket as unauthorized so setup can offer elevation' -Skip:(!$IsWindows) {
+        $failure = ("$namespace.WindowsXdpTransmitter" -as [type]).GetMethod('Error', [Reflection.BindingFlags]'Static, NonPublic')
+        $failure | Should -Not -BeNullOrEmpty
+        # Native status codes: STATUS_ACCESS_DENIED and STATUS_OBJECT_NAME_NOT_FOUND.
+        $failure.Invoke($null, @('Opening the XDP socket', 0xC0000022)) | Should -BeOfType [UnauthorizedAccessException]
+        $failure.Invoke($null, @('Opening the XDP socket', 0xC0000034)) | Should -BeOfType [InvalidOperationException]
+    }
+
+    It 'leaves a failed XDP transmitter undisposed so its socket does not close on the sender' -Skip:(!$IsWindows) {
+        $type = "$namespace.WindowsXdpTransmitter" -as [type]
+        $flags = [Reflection.BindingFlags]'Instance, NonPublic'
+        # The constructor opens a real XDP socket, so skip it and supply rings that report a queued frame instead.
+        # Handle 42 is never a real handle, so closing it cannot touch a device.
+        $watch = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]42, $true)
+        $transmitter = [Runtime.Serialization.FormatterServices]::GetUninitializedObject($type)
+        $ring = [Runtime.InteropServices.Marshal]::AllocHGlobal(64)
+        try {
+            $type.GetField('gate', $flags).SetValue($transmitter, [object]::new())
+            foreach ($name in 'socket','tx','completion') {
+                $field = $type.GetField($name, $flags)
+                if ($name -eq 'socket') { $field.SetValue($transmitter, [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]42, $true)); continue }
+                $value = $field.GetValue($transmitter)
+                $value.Ring = $ring
+                if ($name -eq 'tx') { $value.Consumer = 4 }
+                $field.SetValue($transmitter, $value)
+            }
+            [Runtime.InteropServices.Marshal]::WriteInt32($ring, 4, 1)
+            { $transmitter.Send([byte[]]::new(60)) } | Should -Throw -ExpectedMessage '*The previous XDP frame is still queued.*'
+            # Disposing on the sender thread would suppress the finalizer. Give it a socket and collect the transmitter.
+            $type.GetField('socket', $flags).SetValue($transmitter, $watch)
+            $transmitter = $null
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+            $watch.IsClosed | Should -BeTrue -Because 'A failed send must release the socket away from the sender'
+        } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($ring) }
+    }
+
     It 'keeps Windows UDP available with XDP disabled or unavailable' -Skip:(!$IsWindows) {
         $adapter = [pscustomobject]@{ Name = 'discovery-loopback'; Mac = $mac }
         $adapter | Add-Member -MemberType ScriptMethod -Name GetPhysicalAddress -Value {
