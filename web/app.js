@@ -1622,6 +1622,22 @@ async function init() {
         renderNav(); render(); controls();
     });
     setInterval(updateDnsClock, 500);
+    byId('shutdown').onclick = async () => {
+        if (!confirm('Shut down Network Tools? Running tools will stop.')) return;
+        byId('shutdown').disabled = true;
+        try {
+            const response = await fetch('/shutdown',{method:'POST',headers:{'X-Network-Tools':'1'}});
+            if (!response.ok) throw Error();
+        } catch {
+            byId('shutdown').disabled = false;
+            return;
+        }
+        events.close();
+        online = false;
+        byId('connection').textContent = 'Server stopped';
+        byId('connection').className = '';
+        controls();
+    };
     events.onopen = () => {
         online = true;
         byId('connection').textContent = 'Connected';

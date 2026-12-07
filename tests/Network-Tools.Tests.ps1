@@ -9115,6 +9115,34 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         }
     }
 
+    It 'shuts down when the web UI requests it from the local origin' {
+        $shutdownPort = Get-WebTestPort
+        $shutdownBase = "http://127.0.0.1:$shutdownPort"
+        $shutdownServer = Start-ThreadJob -ArgumentList $manifest,$shutdownPort,$TestDrive {
+            param($manifest,$port,$folder)
+            Import-Module $manifest -ErrorAction Stop
+            Start-NetworkToolsWebUI -Port $port -NoBrowser -OutputPath $folder
+        }
+        try {
+            for ($i = 0; $i -lt 60; $i++) {
+                try { $null = Invoke-WebRequest "$shutdownBase/tools.json" -TimeoutSec 2; break }
+                catch { if ($shutdownServer.State -eq 'Failed') { Receive-Job $shutdownServer -ErrorAction Stop }; Start-Sleep -Milliseconds 100 }
+            }
+            (Invoke-WebRequest "$shutdownBase/shutdown" -Method Post -Headers @{'X-Network-Tools'='1'} -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
+            (Invoke-WebRequest "$shutdownBase/shutdown" -Method Post -Headers @{'X-Network-Tools'='1'; Origin='http://other.invalid'} -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
+            (Invoke-WebRequest "$shutdownBase/shutdown" -Method Post -Headers @{Origin=$shutdownBase} -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
+            $shutdownServer.State | Should -Be 'Running'
+            (Invoke-WebRequest "$shutdownBase/shutdown" -Method Post -Headers @{'X-Network-Tools'='1'; Origin=$shutdownBase} -TimeoutSec 5).StatusCode | Should -Be 202
+            $null = Wait-Job $shutdownServer -Timeout 10
+            $shutdownServer.State | Should -Be 'Completed'
+            $messages = @()
+            Receive-Job $shutdownServer -InformationVariable messages -InformationAction SilentlyContinue -ErrorAction Stop
+            ($messages -join ' ') | Should -Match 'shut down from the web UI'
+        } finally {
+            Remove-Job $shutdownServer -Force
+        }
+    }
+
     It 'serves the tool catalog and refuses cross-origin starts and unknown arguments' {
         $catalog.tools.command | Should -Contain 'Invoke-DhcpClient'
         $catalog.tools.Where({ $_.navTitle -eq 'DNS' -and $_.group -eq 'Discover' }).id | Should -Be 'dns'

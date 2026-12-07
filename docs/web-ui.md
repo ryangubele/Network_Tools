@@ -15,7 +15,7 @@ Start-NetworkToolsWebUI
 | `-OutputPath` | `.` | Directory for bandwidth recordings. Each test with disk saving enabled gets a new folder. |
 | `-NoBrowser` | | Print the URL without opening the default browser. |
 
-Press Ctrl+C in the PowerShell session to stop the server and all of its tools.
+Press Ctrl+C in the PowerShell session, or select **Shut down** at the bottom of the tool menu, to stop the server and all of its tools.
 
 ## Using the tools
 
