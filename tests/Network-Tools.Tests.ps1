@@ -4,6 +4,23 @@ BeforeAll {
     Remove-Module Network-Tools -ErrorAction SilentlyContinue
     Import-Module $modulePath -Force
     . $testAgentPath
+    function Send-PktmonTestFrame($Link, [byte[]]$Frame, [int16]$PacketType) {
+        $type = $Link.GetType()
+        $dataType = $type.GetNestedType('StreamData', [Reflection.BindingFlags]::NonPublic)
+        $capture = $type.GetMethod('Capture', [Reflection.BindingFlags]'Instance, NonPublic')
+        $metadataSize = 48
+        $memory = [Runtime.InteropServices.Marshal]::AllocHGlobal($metadataSize + $Frame.Length)
+        try {
+            [Runtime.InteropServices.Marshal]::WriteInt16($memory, 14, $PacketType)
+            [Runtime.InteropServices.Marshal]::Copy($Frame, 0, [IntPtr]::Add($memory, $metadataSize), $Frame.Length)
+            $data = [Activator]::CreateInstance($dataType)
+            $dataType.GetField('Data').SetValue($data, $memory)
+            $dataType.GetField('DataSize').SetValue($data, [uint32]($metadataSize + $Frame.Length))
+            $dataType.GetField('PacketOffset').SetValue($data, [uint32]$metadataSize)
+            $dataType.GetField('PacketLength').SetValue($data, [uint32]$Frame.Length)
+            $capture.Invoke($Link, @([IntPtr]::Zero, $data))
+        } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($memory) }
+    }
     # Keep the suite offline: no automatic vendor-list refresh, and a throwaway per-user cache folder.
     $script:savedAutoUpdateEnv = @{
         NETWORK_TOOLS_NO_AUTO_UPDATE = $env:NETWORK_TOOLS_NO_AUTO_UPDATE
@@ -7692,13 +7709,22 @@ namespace NetworkTools.Dhcp.Tests {
         public double Time { get; set; }
         public byte[] Latest { get { return requests[requests.Count - 1]; } }
         public byte[] LatestFrame { get; private set; }
+        public PktmonDiscoveryLink PacketMonitor { get; }
+        public DhcpLink Transport { get; }
+        public int DisposeCount { get; private set; }
         public override uint SourceAddress { get; }
         public override bool HasEthernetHeader { get { return SourceAddress == 0; } }
         public override byte[] EthernetMac { get; }
-        public Fixture(double quiet, bool hostSource = false, byte[] ethernetMac = null) {
+        public Fixture(double quiet, bool hostSource = false, byte[] ethernetMac = null, byte[] adapterMac = null) {
             SourceAddress = hostSource ? 0xc00002c8u : 0u;
             EthernetMac = ethernetMac;
-            Client = new Client(this, quiet, () => Time);
+            DhcpLink link = this;
+            if (adapterMac != null) {
+                PacketMonitor = new PktmonDiscoveryLink(false, false, Array.Empty<int>(), true);
+                link = new WindowsXdpDhcpLink(Send, this, PacketMonitor, adapterMac, ethernetMac != null);
+            }
+            Transport = link;
+            Client = new Client(link, quiet, () => Time);
         }
         public override bool IsHostAddress(uint address) { return address == SourceAddress; }
         public override byte[] Receive() { return replies.Count == 0 ? null : replies.Dequeue(); }
@@ -7706,7 +7732,7 @@ namespace NetworkTools.Dhcp.Tests {
             LatestFrame = frame;
             if (Wire.U16(frame, 12) == 0x800) requests.Add(frame);
         }
-        public override void Dispose() { }
+        public override void Dispose() { DisposeCount++; }
         public DhcpEvent[] Drain() {
             var events = new System.Collections.Generic.List<DhcpEvent>();
             for (var item = Client.NextEvent(); item != null; item = Client.NextEvent()) events.Add(item);
@@ -7714,6 +7740,10 @@ namespace NetworkTools.Dhcp.Tests {
         }
         public DhcpEvent[] Step(double at) { Time = at; Client.Update(); return Drain(); }
         public void Reply(int type, int server, int host, bool overloaded = false, bool mismatched = false, bool timers = true) {
+            replies.Enqueue(ReplyFrame(type, server, host, null, overloaded, mismatched, timers));
+        }
+        public byte[] ReplyFrame(int type, int server, int host, byte[] destination,
+                                 bool overloaded = false, bool mismatched = false, bool timers = true) {
             uint serverIp = 0xc0000200u + (uint)server;
             var from = new byte[] { 2, 1, 2, 3, 4, (byte)server };
             var hardware = Wire.Slice(Latest, 70, 6);
@@ -7738,10 +7768,13 @@ namespace NetworkTools.Dhcp.Tests {
             payload[0] = 2;
             Wire.Set32(payload, 16, response.Address);
             if (overloaded) new byte[] { 119, 6, 3, 115, 117, 98, 192, 0, 255 }.CopyTo(payload, 108);
-            var frame = Wire.Datagram(from, EthernetMac ?? hardware, serverIp, Wire.All, payload);
+            var frame = Wire.Datagram(from, destination ?? EthernetMac ?? hardware, serverIp, Wire.All, payload);
             Wire.Set16(frame, 34, 67);
             Wire.Set16(frame, 36, 68);
-            replies.Enqueue(frame);
+            return frame;
+        }
+        public byte[] ConflictFrame(byte[] destination) {
+            return Wire.Arp(new byte[] { 2, 1, 2, 3, 4, 99 }, destination, 0xc000020au, 0, true);
         }
     }
 }
@@ -7896,6 +7929,141 @@ namespace NetworkTools.Dhcp.Tests {
             $action = if ($IsWindows) { 'Open PowerShell as administrator' } else { 'Run PowerShell as root or with CAP_NET_RAW' }
             { Invoke-DhcpClient } | Should -Throw "*$action*"
             Should -Invoke Get-DhcpAdapter -Times 0 -Exactly
+        }
+    }
+
+    It 'feeds broadcast and directed DHCP replies through Packet Monitor for <Media>' -TestCases @(
+        @{ Media = 'wired'; Wireless = $false }
+        @{ Media = 'Wi-Fi'; Wireless = $true }
+    ) {
+        param ($Wireless)
+        [byte[]]$adapterMac = 2,3,4,5,6,7
+        $ethernetMac = if ($Wireless) { ,$adapterMac }
+        $fixture = [NetworkTools.Dhcp.Tests.Fixture]::new(0, $false, $ethernetMac, $adapterMac)
+        try {
+            $discover = $fixture.Step(0)[0]
+            $discover.Source | Should -Be '0.0.0.0'
+            $discover.EthernetSourceMac | Should -Be $(if ($Wireless) { '02:03:04:05:06:07' } else { $discover.ClientMac })
+            [byte[]]$foreign = 2,3,4,5,6,8
+            Send-PktmonTestFrame $fixture.PacketMonitor ($fixture.ReplyFrame(2, 1, 10, $foreign)) 1
+            $fixture.Step(0.5) | Should -BeNullOrEmpty
+
+            [byte[]]$broadcast = 255,255,255,255,255,255
+            Send-PktmonTestFrame $fixture.PacketMonitor ($fixture.ReplyFrame(2, 1, 10, $broadcast)) 1
+            ($fixture.Step(1)).Message | Should -Be @('DHCPOFFER','DHCPREQUEST')
+            [byte[]]$recipient = $discover.EthernetSourceMac.Split(':').ForEach({ [Convert]::ToByte($_, 16) })
+            $ack = $fixture.ReplyFrame(5, 1, 10, $recipient)
+            if ($Wireless) {
+                $header = [byte[]]::new(24)
+                $header[0] = 8
+                $header[1] = 2
+                [Array]::Copy($ack, 0, $header, 4, 6)
+                [Array]::Copy($ack, 6, $header, 16, 6)
+                $wifi = [byte[]]($header + @(0xaa,0xaa,3,0,0,0) + $ack[12..($ack.Length - 1)])
+                Send-PktmonTestFrame $fixture.PacketMonitor $wifi 2
+            } else {
+                $tagged = [byte[]]($ack[0..11] + @(0x81,0,0,42) + $ack[12..($ack.Length - 1)])
+                Send-PktmonTestFrame $fixture.PacketMonitor $tagged 1
+            }
+            $lease = $fixture.Step(2)[0]
+            $lease.ExpiresAt | Should -Not -BeNullOrEmpty
+            $lease.EthernetDestinationMac | Should -Be $discover.EthernetSourceMac
+            if ($Wireless) {
+                Send-PktmonTestFrame $fixture.PacketMonitor ($fixture.ConflictFrame($recipient)) 1
+                ($fixture.Step(2.5)).Message | Should -Be @('Address conflict','DHCPDECLINE')
+            }
+        } finally { $fixture.Client.Dispose() }
+        if (!$Wireless) { $fixture.Drain()[0].Message | Should -Be 'DHCPRELEASE' }
+        $fixture.Client.Dispose()
+        $fixture.DisposeCount | Should -Be 1
+    }
+
+    It 'opens only the selected Windows DHCP Ethernet transport and finds the interface index without IPv4' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            Mock Test-DhcpPacketPrivileges { $true }
+            Mock Get-DhcpAdapters {
+                $adapter = [pscustomobject]@{ Name = 'Selected'; Id = 'fixture' }
+                $adapter | Add-Member -MemberType ScriptMethod -Name GetIPProperties -Value {
+                    $properties = [pscustomobject]@{ UnicastAddresses = @() }
+                    $properties | Add-Member -MemberType ScriptMethod -Name GetIPv4Properties -Value {
+                        throw [Net.NetworkInformation.NetworkInformationException]::new()
+                    }
+                    $properties | Add-Member -MemberType ScriptMethod -Name GetIPv6Properties -Value { @{ Index = 7 } }
+                    $properties
+                }
+                $adapter
+            }
+            Mock Get-DhcpXdpAccess { @{ available = $true } }
+            Mock Get-NpcapAccess { @{ available = $true } }
+            Mock New-DhcpXdpLink { throw "fixture index $(Get-DhcpXdpInterfaceIndex $Adapter)" }
+            Mock New-DhcpNpcapLink { throw 'fixture Npcap' }
+            { Invoke-DhcpClient -InterfaceName Selected } | Should -Throw '*require an IPv4 address*'
+            { Invoke-DhcpClient -InterfaceName Selected -UseXdp -UseNpcap } | Should -Throw '*Choose one DHCP Ethernet transport*'
+            { Invoke-DhcpClient -InterfaceName Selected -UseXdp } | Should -Throw '*fixture index 7*'
+            { Invoke-DhcpClient -InterfaceName Selected -UseNpcap } | Should -Throw '*fixture Npcap*'
+            { Invoke-DhcpClient -InterfaceName Selected -UseEthernet } | Should -Throw '*fixture Npcap*'
+            Should -Invoke New-DhcpXdpLink -Times 2 -Exactly -ParameterFilter { $Adapter.Name -eq 'Selected' }
+            Should -Invoke New-DhcpNpcapLink -Times 2 -Exactly -ParameterFilter { $Adapter.Name -eq 'Selected' }
+
+            $stop = [Threading.CancellationTokenSource]::new()
+            try {
+                $stop.Cancel()
+                Invoke-DhcpClientSession -InterfaceName Selected -UseXdp -StopToken $stop.Token
+                Should -Invoke New-DhcpXdpLink -Times 2 -Exactly
+            } finally { $stop.Dispose() }
+        }
+    }
+
+    It 'prefers a usable XDP link and disposes it when stopping before the first send' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            $stop = [Threading.CancellationTokenSource]::new()
+            $fixture = [NetworkTools.Dhcp.Tests.Fixture]::new(0, $false, $null, [byte[]](2,3,4,5,6,7))
+            try {
+                Mock Test-DhcpPacketPrivileges { $true }
+                Mock Get-DhcpAdapter { @{ Name = 'fixture' } }
+                Mock Initialize-DhcpClient { 'NetworkTools.Dhcp.Tests' }
+                Mock Get-DhcpXdpAccess { @{ available = $true } }
+                Mock New-DhcpXdpLink { $stop.Cancel(); $fixture.Transport }
+                Mock New-DhcpNpcapLink { throw 'Unexpected Npcap fallback' }
+                Invoke-DhcpClientSession -InterfaceName fixture -UseEthernet -StopToken $stop.Token
+                Should -Invoke New-DhcpXdpLink -Times 1 -Exactly
+                Should -Invoke New-DhcpNpcapLink -Times 0 -Exactly
+                $fixture.LatestFrame | Should -BeNullOrEmpty
+                $fixture.DisposeCount | Should -Be 1
+            } finally { $stop.Dispose() }
+        }
+    }
+
+    It 'offers XDP setup only if the driver is absent and setup can run' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            Mock Get-NetworkToolsXdpStatus { @{ installed = $false; usable = $false; canInstall = $true; reason = 'Driver missing' } }
+            (Get-DhcpXdpAccess -Elevated $false).canInstall | Should -BeTrue
+            (Get-DhcpXdpAccess -Elevated $false -PendingRestart).canInstall | Should -BeFalse
+            Mock Get-NetworkToolsXdpStatus { @{ installed = $false; usable = $false; canInstall = $false; reason = 'Setup unavailable' } }
+            (Get-DhcpXdpAccess -Elevated $false).canInstall | Should -BeFalse
+            Mock Get-NetworkToolsXdpStatus { @{ installed = $true; usable = $false; canInstall = $false; reason = 'Access denied' } }
+            $access = Get-DhcpXdpAccess -Elevated $false
+            $access.installed | Should -BeTrue
+            $access.canInstall | Should -BeFalse
+            $access.reason | Should -Be 'Access denied'
+        }
+    }
+
+    It 'stages the shared signed XDP runtime from disk without downloading or installing' -Skip:(!$IsWindows) {
+        $folder = Join-Path $TestDrive 'xdp-fixture'
+        [void][IO.Directory]::CreateDirectory($folder)
+        InModuleScope Network-Tools -Parameters @{ Folder = $folder } {
+            param ($Folder)
+            Mock Invoke-WebRequest { throw 'Unexpected runtime download' }
+            Mock Start-NetworkToolsXdpInstall { throw 'Unexpected installation' }
+            $files = [Collections.Generic.List[IO.Stream]]::new()
+            try {
+                Save-NetworkToolsXdpDriver $Folder $files
+                $files.Count | Should -Be 4
+                (Get-ChildItem $Folder -Name | Sort-Object) | Should -Be @('xdp.cat','xdp.inf','xdp.sys','xdpapi.dll')
+            } finally { foreach ($file in $files) { $file.Dispose() } }
+            Should -Invoke Invoke-WebRequest -Times 0 -Exactly
+            Should -Invoke Start-NetworkToolsXdpInstall -Times 0 -Exactly
         }
     }
 
@@ -9019,22 +9187,6 @@ Describe 'Discovery listener' -Tag 'Discovery' {
         function Read-DiscoveryTestBytes([string]$Hex) {
             [byte[]]($Hex -split '\s+' | Where-Object { $_ } | ForEach-Object { [Convert]::ToByte($_,16) })
         }
-        function Send-DiscoveryPktmonFixture($Link, [byte[]]$Frame, [int16]$PacketType) {
-            $dataType = $pktmon.GetNestedType('StreamData', [Reflection.BindingFlags]::NonPublic)
-            $capture = $pktmon.GetMethod('Capture', [Reflection.BindingFlags]'Instance, NonPublic')
-            $metadataSize = 48
-            $memory = [Runtime.InteropServices.Marshal]::AllocHGlobal($metadataSize + $Frame.Length)
-            try {
-                [Runtime.InteropServices.Marshal]::WriteInt16($memory, 14, $PacketType)
-                [Runtime.InteropServices.Marshal]::Copy($Frame, 0, [IntPtr]::Add($memory, $metadataSize), $Frame.Length)
-                $data = [Activator]::CreateInstance($dataType)
-                $dataType.GetField('Data').SetValue($data, $memory)
-                $dataType.GetField('DataSize').SetValue($data, [uint32]($metadataSize + $Frame.Length))
-                $dataType.GetField('PacketOffset').SetValue($data, [uint32]$metadataSize)
-                $dataType.GetField('PacketLength').SetValue($data, [uint32]$Frame.Length)
-                $capture.Invoke($Link, @([IntPtr]::Zero, $data))
-            } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($memory) }
-        }
         [byte[]]$lldpFrame = Read-DiscoveryTestBytes @'
 01 80 c2 00 00 0e 02 01 02 03 04 05 88 cc 02 07 04 02 01 02 03 04 05
 04 12 07 4e 65 74 77 6f 72 6b 54 6f 6f 6c 73 3a 65 74 68 30 06 02 00 2d
@@ -9382,8 +9534,8 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
 
     It 'correlates tagged IPv4 and scoped IPv6 Packet Monitor frames with UDP sockets' {
         $datagramType = "$namespace.DiscoveryDatagram" -as [type]
-        $constructor = $pktmon.GetConstructor([Reflection.BindingFlags]'Instance, NonPublic', $null, [type[]]@([bool],[bool],[int[]]), $null)
-        $link = $constructor.Invoke(@($false, $false, [int[]]@(49152,5353)))
+        $constructor = $pktmon.GetConstructor([Reflection.BindingFlags]'Instance, NonPublic', $null, [type[]]@([bool],[bool],[int[]],[bool]), $null)
+        $link = $constructor.Invoke(@($false, $false, [int[]]@(49152,5353), $false))
         foreach ($fixture in @(
             @{
                 Source = '192.0.2.10'
@@ -9404,7 +9556,7 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
             $packet.Destination = [ipaddress]$fixture.Destination
             $packet.DestinationPort = $fixture.Port
             $packet.Bytes = [byte[]](1,2,3,4)
-            Send-DiscoveryPktmonFixture $link $frame 1
+            Send-PktmonTestFrame $link $frame 1
             $link.Receive() | Should -BeNullOrEmpty
             $metadata = $wire::ReadUdpFrameSource($link.ReceiveUdp())
             $metadata.Mac | Should -Be '00:50:56:11:22:33'
@@ -9417,7 +9569,7 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
             $wire::ReadUdpFrameSource($frame[0..($frame.Length-2)]) | Should -BeNullOrEmpty
             $unmatched = $frame.Clone()
             $unmatched[$unmatched.Length - 10] = 0
-            Send-DiscoveryPktmonFixture $link $unmatched 1
+            Send-PktmonTestFrame $link $unmatched 1
             $link.ReceiveUdp() | Should -BeNullOrEmpty
 
             $header = [byte[]]::new(24)
@@ -9426,7 +9578,7 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
             [Array]::Copy($frame, 0, $header, 4, 6)
             [Array]::Copy($frame, 6, $header, 16, 6)
             [byte[]]$wifi = $header + @(0xaa,0xaa,3,0,0,0) + $frame[12..($frame.Length-1)]
-            Send-DiscoveryPktmonFixture $link $wifi 2
+            Send-PktmonTestFrame $link $wifi 2
             $fromWifi = $wire::ReadUdpFrameSource($link.ReceiveUdp())
             $fromWifi.Key | Should -Be $metadata.Key
             $fromWifi.Mac | Should -Be $metadata.Mac
@@ -9452,8 +9604,8 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
     }
 
     It 'decodes CDP and LLDP from Packet Monitor Wi-Fi data frames' {
-        $constructor = $pktmon.GetConstructor([Reflection.BindingFlags]'Instance, NonPublic', $null, [type[]]@([bool],[bool],[int[]]), $null)
-        $link = $constructor.Invoke(@($true, $false, [int[]]@()))
+        $constructor = $pktmon.GetConstructor([Reflection.BindingFlags]'Instance, NonPublic', $null, [type[]]@([bool],[bool],[int[]],[bool]), $null)
+        $link = $constructor.Invoke(@($true, $false, [int[]]@(), $false))
         foreach ($protocol in 'LLDP','CDP') {
             $ethernet = if ($protocol -eq 'LLDP') { $lldpFrame } else { $cdpFrames.even }
             $header = [byte[]]::new(24)
@@ -9464,12 +9616,12 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
             $body = $ethernet[14..($ethernet.Length-1)]
             if ($protocol -eq 'LLDP') { $body = @(0xaa,0xaa,3,0,0,0,0x88,0xcc) + $body }
             [byte[]]$wifi = $header + $body
-            Send-DiscoveryPktmonFixture $link $wifi 2
+            Send-PktmonTestFrame $link $wifi 2
             $decoded = $wire::ReadEthernet($link.Receive())
             $decoded.Protocol | Should -Be $protocol
             $decoded.SourceMac | Should -Be '02:01:02:03:04:05'
             $decoded.Name | Should -Be $(if ($protocol -eq 'LLDP') { 'test-host' } else { 'even' })
-            Send-DiscoveryPktmonFixture $link $wifi[0..30] 2
+            Send-PktmonTestFrame $link $wifi[0..30] 2
             $link.Receive() | Should -BeNullOrEmpty
         }
     }
@@ -10008,6 +10160,12 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $npcapAvailable = $catalog.discoveryAccess.npcap.available
         $bandwidth = $catalog.tools | Where-Object id -eq 'bandwidth'
         $bandwidth.fields | Should -Contain 'UseNpcap'
+        ($catalog.tools | Where-Object id -eq 'dhcp').fields | Should -Contain 'UseEthernet'
+        if ($catalog.dhcpAccess.xdp.installed) { $catalog.dhcpAccess.xdp.canInstall | Should -BeFalse }
+        if (!$IsWindows) { $catalog.dhcpAccess.xdp.canInstall | Should -BeFalse }
+        $setup = Invoke-WebRequest "$base/tools/discovery-sender/install-xdp" -Method Post -Body '{}' `
+            -ContentType application/json -Headers @{'X-Network-Tools'='1'} -SkipHttpErrorCheck
+        $setup.StatusCode | Should -Be 403
         $catalog.fields.UseNpcap.disabled | Should -Be (!$npcapAvailable)
         $bandwidth.overrides.UseNpcap.disabled | Should -Be (!$npcapAvailable)
         if (!$npcapAvailable) {

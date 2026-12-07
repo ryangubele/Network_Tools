@@ -20033,7 +20033,7 @@ namespace __NAMESPACE__ {
         private readonly ConcurrentQueue<byte[]> frames = new ConcurrentQueue<byte[]>();
         private readonly ConcurrentQueue<byte[]> udpFrames = new ConcurrentQueue<byte[]>();
         private readonly DataCallback callback;
-        private readonly bool captureNeighbors, captureOspf;
+        private readonly bool captureNeighbors, captureOspf, captureDhcp;
         private readonly HashSet<int> udpPorts;
         private IntPtr handle, session, stream;
         private int queued, udpQueued;
@@ -20085,18 +20085,23 @@ namespace __NAMESPACE__ {
             }
         }
 
-        private PktmonDiscoveryLink(bool captureNeighbors, bool captureOspf, int[] ports) {
+        internal PktmonDiscoveryLink(bool captureNeighbors, bool captureOspf, int[] ports, bool captureDhcp) {
             callback = Capture;
             this.captureNeighbors = captureNeighbors;
             this.captureOspf = captureOspf;
+            this.captureDhcp = captureDhcp;
             udpPorts = new HashSet<int>(ports);
         }
 
         public PktmonDiscoveryLink(string adapterId, string description, byte[] mac, bool captureNeighbors,
-                                   bool captureOspf, int[] ports) : this(captureNeighbors, captureOspf, ports) {
+                                   bool captureOspf, int[] ports) : this(adapterId, description, mac, captureNeighbors, captureOspf, ports, false) { }
+
+        internal PktmonDiscoveryLink(string adapterId, string description, byte[] mac, bool captureNeighbors,
+                                     bool captureOspf, int[] ports, bool captureDhcp) : this(captureNeighbors, captureOspf, ports, captureDhcp) {
             try {
                 Check(PacketMonitorInitialize(ApiVersion, IntPtr.Zero, out handle), "open Packet Monitor");
-                Check(PacketMonitorCreateLiveSession(handle, "Network Tools discovery " + Guid.NewGuid(), out session), "create a capture session");
+                string tool = captureDhcp ? "DHCP" : "discovery";
+                Check(PacketMonitorCreateLiveSession(handle, "Network Tools " + tool + " " + Guid.NewGuid(), out session), "create a capture session");
                 SelectAdapter(adapterId, description, mac);
                 var config = new StreamConfiguration {
                     DataCallback = Marshal.GetFunctionPointerForDelegate(callback),
@@ -20164,12 +20169,15 @@ namespace __NAMESPACE__ {
             int size = (int)data.PacketLength;
             byte[] bytes;
             if (packetType == Wifi) {
-                bytes = ReadWifiFrame(packet, size, captureNeighbors, captureOspf, udpPorts, out bool udp);
+                bytes = ReadWifiFrame(packet, size, out bool udp);
                 if (bytes == null) return;
                 if (udp) Enqueue(udpFrames, ref udpQueued, bytes);
                 else Enqueue(frames, ref queued, bytes);
             } else if (packetType == Ethernet) {
-                if ((captureNeighbors && IsNeighborDestination(packet)) ||
+                if (captureDhcp) {
+                    bytes = ReadDhcpFrame(packet, size, 0, 6, ReadU16(packet, 12), 14);
+                    if (bytes != null) Enqueue(frames, ref queued, bytes);
+                } else if ((captureNeighbors && IsNeighborDestination(packet)) ||
                     (captureOspf && IsOspfFrame(packet, size))) {
                     bytes = new byte[size];
                     Marshal.Copy(packet, bytes, 0, size);
@@ -20198,8 +20206,7 @@ namespace __NAMESPACE__ {
                 (second == 0x80 && third == 0xc2 && fourth == 0 && fifth == 0 && (sixth == 0 || sixth == 3 || sixth == 14));
         }
 
-        private static byte[] ReadWifiFrame(IntPtr packet, int size, bool captureNeighbors, bool captureOspf,
-                                            HashSet<int> ports, out bool udp) {
+        private byte[] ReadWifiFrame(IntPtr packet, int size, out bool udp) {
             udp = false;
             if (size < 32) return null;
             int control = Marshal.ReadByte(packet) | (Marshal.ReadByte(packet, 1) << 8);
@@ -20218,12 +20225,13 @@ namespace __NAMESPACE__ {
                 (Marshal.ReadByte(packet, header + 4) << 8) | Marshal.ReadByte(packet, header + 5);
             bool lengthEncoded = vendor == 0x00000c;
             int type = (Marshal.ReadByte(packet, header + 6) << 8) | Marshal.ReadByte(packet, header + 7);
+            if (captureDhcp) return vendor == 0 ? ReadDhcpFrame(packet, size, dst, src, type, header + 8) : null;
             if (vendor != 0 && !lengthEncoded) return null;
             if (!captureNeighbors || !IsNeighborDestination(IntPtr.Add(packet, dst))) {
                 int network = header + 8, innerType = type;
                 if (vendor != 0 || !ReadVlanType(packet, size, ref network, ref innerType)) return null;
                 if (!captureOspf || !IsOspfPayload(packet, network, size, innerType)) {
-                    udp = ports.Count != 0 && IsDiscoveryUdpPayload(packet, network, size, innerType, ports);
+                    udp = udpPorts.Count != 0 && IsDiscoveryUdpPayload(packet, network, size, innerType, udpPorts);
                     if (!udp) return null;
                 }
             }
@@ -20237,6 +20245,26 @@ namespace __NAMESPACE__ {
             bytes[12] = (byte)(field >> 8);
             bytes[13] = (byte)field;
             Marshal.Copy(IntPtr.Add(packet, offset), bytes, 14, payload);
+            return bytes;
+        }
+
+        private static byte[] ReadDhcpFrame(IntPtr packet, int size, int dst, int src, int type, int offset) {
+            if (!ReadVlanType(packet, size, ref offset, ref type)) return null;
+            if (type == 0x0800) {
+                if (size - offset < 20 || Marshal.ReadByte(packet, offset + 9) != 17 ||
+                    (ReadU16(packet, offset + 6) & 0x3fff) != 0) return null;
+                int header = (Marshal.ReadByte(packet, offset) & 15) * 4;
+                int udp = offset + header;
+                if (header < 20 || size - udp < 8 || ReadU16(packet, udp) != 67 || ReadU16(packet, udp + 2) != 68)
+                    return null;
+            } else if (type != 0x0806 || size - offset < 28) return null;
+
+            // The DHCP parser expects a plain Ethernet header ahead of IP or ARP.
+            var bytes = new byte[14 + size - offset];
+            Marshal.Copy(IntPtr.Add(packet, dst), bytes, 0, 6);
+            Marshal.Copy(IntPtr.Add(packet, src), bytes, 6, 6);
+            Wire.Set16(bytes, 12, type);
+            Marshal.Copy(IntPtr.Add(packet, offset), bytes, 14, size - offset);
             return bytes;
         }
 
@@ -20303,6 +20331,65 @@ namespace __NAMESPACE__ {
             if (session != IntPtr.Zero) { PacketMonitorCloseSessionHandle(session); session = IntPtr.Zero; }
             if (handle != IntPtr.Zero) { PacketMonitorUninitialize(handle); handle = IntPtr.Zero; }
             GC.KeepAlive(callback);
+        }
+    }
+
+    public sealed class WindowsXdpDhcpLink : DhcpLink {
+        private readonly Action<byte[]> send;
+        private readonly IDisposable transmitter;
+        private readonly PktmonDiscoveryLink capture;
+        private readonly byte[] adapterMac;
+        private byte[] clientMac;
+        private bool closed;
+
+        internal WindowsXdpDhcpLink(Action<byte[]> send, IDisposable transmitter, PktmonDiscoveryLink capture,
+                                   byte[] adapterMac, bool wireless) {
+            this.send = send;
+            this.transmitter = transmitter;
+            this.capture = capture;
+            this.adapterMac = adapterMac;
+            EthernetMac = wireless ? adapterMac : null;
+        }
+
+        public static WindowsXdpDhcpLink Open(int index, string adapterId, string description, byte[] mac, bool wireless) {
+            var capture = new PktmonDiscoveryLink(adapterId, description, mac, false, false, Array.Empty<int>(), true);
+            try {
+                var transmitter = new WindowsXdpTransmitter(index);
+                return new WindowsXdpDhcpLink(transmitter.Send, transmitter, capture, mac, wireless);
+            } catch {
+                capture.Dispose();
+                throw;
+            }
+        }
+
+        public override byte[] EthernetMac { get; }
+        public override bool IsHostAddress(uint address) { return Wire.IsHostAddress(address); }
+        public override void Register(byte[] mac) { clientMac = mac; }
+
+        public override byte[] Receive() {
+            for (int i = 0; i < 128; i++) {
+                var frame = capture.Receive();
+                if (frame == null) return null;
+                if (Wire.U16(frame, 12) == 0x0806 || Wire.Matches(frame, 0, Wire.Broadcast) ||
+                    Wire.Matches(frame, 0, adapterMac) || (clientMac != null && Wire.Matches(frame, 0, clientMac)))
+                    return frame;
+            }
+            return null;
+        }
+
+        public override void Send(byte[] frame) {
+            try { send(frame); }
+            catch (Exception ex) when (ex is IOException || ex is Win32Exception || ex is InvalidOperationException || ex is TimeoutException) {
+                throw new DhcpTransportException("XDP could not send a DHCP Ethernet frame. " + ex.Message +
+                    " If the adapter supports Npcap, retry with -UseNpcap.", ex);
+            }
+        }
+
+        public override void Dispose() {
+            if (closed) return;
+            closed = true;
+            try { capture.Dispose(); }
+            finally { transmitter.Dispose(); }
         }
     }
 
@@ -22442,6 +22529,76 @@ function Install-NetworkToolsXdp {
     }
 }
 
+function Get-DhcpXdpAccess {
+    param ([string]$Namespace = (Initialize-DhcpClient), [bool]$Elevated, [switch]$PendingRestart)
+
+    $access = @{ installed = $false; available = $false; canInstall = $false; reason = '' }
+    if (!$IsWindows) {
+        $access.reason = 'XDP for Windows is available on Windows.'
+        return $access
+    }
+    if ($PendingRestart) {
+        $access.reason = 'Restart Windows to complete XDP setup.'
+        return $access
+    }
+    try { $driver = Get-NetworkToolsXdpStatus $Namespace }
+    catch {
+        $access.reason = 'Windows did not allow Network Tools to check the XDP installation.'
+        return $access
+    }
+    $access.installed = $driver.installed
+    $access.canInstall = !$driver.installed -and $driver.canInstall
+    if (!$driver.usable) {
+        $access.reason = $driver.reason
+        return $access
+    }
+    if (!$Elevated) {
+        $access.reason = 'Open PowerShell as administrator to capture DHCP replies with Packet Monitor.'
+        return $access
+    }
+    $capture = "$Namespace.PktmonDiscoveryLink" -as [type]
+    if (!$capture::IsAvailable) {
+        $access.reason = 'Packet Monitor streaming is unavailable on this Windows build.'
+        return $access
+    }
+    $access.available = $true
+    $access
+}
+
+function Get-DhcpXdpInterfaceIndex {
+    param ($Adapter)
+
+    $properties = $Adapter.GetIPProperties()
+    $index = $null
+    try { $index = $properties.GetIPv4Properties().Index }
+    catch { if ($_.Exception.GetBaseException() -isnot [Net.NetworkInformation.NetworkInformationException]) { throw } }
+    if (!$index) {
+        try { $index = $properties.GetIPv6Properties().Index }
+        catch { if ($_.Exception.GetBaseException() -isnot [Net.NetworkInformation.NetworkInformationException]) { throw } }
+    }
+    if (!$index) { throw "Windows did not report an interface index for '$($Adapter.Name)'." }
+    $index
+}
+
+function New-DhcpXdpLink {
+    param ($Adapter, [string]$Namespace)
+
+    $index = Get-DhcpXdpInterfaceIndex $Adapter
+    $type = "$Namespace.WindowsXdpDhcpLink" -as [type]
+    $type::Open($index, $Adapter.Id, $Adapter.Description, $Adapter.GetPhysicalAddress().GetAddressBytes(),
+        $Adapter.NetworkInterfaceType -eq 'Wireless80211')
+}
+
+function New-DhcpNpcapLink {
+    param ($Adapter, [string]$Namespace)
+
+    $type = "$Namespace.PcapLink" -as [type]
+    [byte[]]$ethernetMac = if ($Adapter.NetworkInterfaceType -eq 'Wireless80211') {
+        $Adapter.GetPhysicalAddress().GetAddressBytes()
+    }
+    $type::new(('\Device\NPF_' + $Adapter.Id), $Adapter.Name, $ethernetMac)
+}
+
 function Start-NetworkToolsWebElevation {
     param ([string]$Manifest, [string]$OutputPath, [ValidateSet('dhcp','discovery')][string]$Tool)
 
@@ -22486,11 +22643,16 @@ function Format-DhcpEvent {
 }
 
 function Invoke-DhcpClientSession {
-    param ([string]$InterfaceName, [double]$QuietSeconds, [switch]$UseNpcap, [switch]$AsObject, [Threading.CancellationToken]$StopToken)
+    param ([string]$InterfaceName, [double]$QuietSeconds, [switch]$UseEthernet, [switch]$UseXdp, [switch]$UseNpcap,
+        [switch]$AsObject, [switch]$XdpPendingRestart, [Threading.CancellationToken]$StopToken)
 
     if ($StopToken.IsCancellationRequested) { return }
+    if (@($UseEthernet, $UseXdp, $UseNpcap).Where({ $_ }).Count -gt 1) { throw 'Choose one DHCP Ethernet transport.' }
     if ($UseNpcap -and !$IsWindows) { throw 'Npcap is available on Windows. Clear the Npcap checkbox or omit -UseNpcap to use the Linux packet socket.' }
-    if (!$UseNpcap -and !(Test-DhcpPacketPrivileges)) {
+    $ethernet = $UseEthernet -or $UseXdp
+    if ($ethernet -and !$IsWindows) { throw 'Omit -UseEthernet and -UseXdp to use the Linux packet socket.' }
+    $elevated = !$UseNpcap -and (Test-DhcpPacketPrivileges)
+    if (!$UseNpcap -and !$ethernet -and !$elevated) {
         if ($IsWindows) { throw 'The DHCP reply socket requires administrator access. Open PowerShell as administrator and run Invoke-DhcpClient again.' }
         throw 'The DHCP packet socket requires CAP_NET_RAW. Run PowerShell as root or with CAP_NET_RAW, then run Invoke-DhcpClient again.'
     }
@@ -22503,18 +22665,33 @@ function Invoke-DhcpClientSession {
     $transportError = "$namespace.DhcpTransportException" -as [type]
     $sessionFailure = $null
     try {
-        if ($UseNpcap) {
-            $linkType = "$namespace.PcapLink" -as [type]
-            [byte[]]$ethernetMac = if ($adapter.NetworkInterfaceType -eq 'Wireless80211') {
-                $adapter.GetPhysicalAddress().GetAddressBytes()
+        if ($ethernet) {
+            $xdp = Get-DhcpXdpAccess $namespace $elevated -PendingRestart:$XdpPendingRestart
+            $reason = $xdp.reason
+            if ($xdp.available) {
+                try { $link = New-DhcpXdpLink $adapter $namespace }
+                catch { $reason = "Could not open XDP and Packet Monitor on '$($adapter.Name)'. $($_.Exception.GetBaseException().Message)" }
             }
-            $link = $linkType::new(('\Device\NPF_' + $adapter.Id), $adapter.Name, $ethernetMac)
+            if (!$link -and $StopToken.IsCancellationRequested) { return }
+            if (!$link -and $UseEthernet) {
+                $npcap = Get-NpcapAccess $elevated
+                if ($npcap.available) {
+                    $link = New-DhcpNpcapLink $adapter $namespace
+                    Write-Verbose "$reason Using Npcap."
+                } else { $reason = "$reason $($npcap.reason)" }
+            }
+            if (!$link) {
+                if ($xdp.canInstall) { $reason += ' Run Install-NetworkToolsXdp to use the bundled Microsoft runtime.' }
+                throw "$reason Use -UseNpcap if available, or Windows sockets on an adapter with IPv4 configured."
+            }
+        } elseif ($UseNpcap) {
+            $link = New-DhcpNpcapLink $adapter $namespace
         } elseif ($IsWindows) {
             $local = $adapter.GetIPProperties().UnicastAddresses.Where({
                 $_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address -ne [ipaddress]::Any
             }) | Sort-Object { $_.PrefixOrigin -ne 'Dhcp' } | Select-Object -First 1
             if (!$local) {
-                throw "Windows sockets require an IPv4 address on '$($adapter.Name)'. Select an adapter with IPv4 configured, or use Npcap if installed."
+                throw "Windows sockets require an IPv4 address on '$($adapter.Name)'. Select an adapter with IPv4 configured, or use -UseXdp or -UseNpcap if available."
             }
             $linkType = "$namespace.WindowsSocketLink" -as [type]
             $link = $linkType::new($local.Address)
@@ -22565,6 +22742,11 @@ function Invoke-DhcpClient {
     Local adapter name or ID. Defaults to the sole active Ethernet adapter or the sole one with an IPv4 gateway.
     .PARAMETER QuietSeconds
     Seconds to wait after the last matching server response. With no responses, waits this long from the start. Defaults to 15.
+    .PARAMETER UseEthernet
+    On Windows, try XDP transmission with Packet Monitor capture, then Npcap if the XDP transport cannot open.
+    .PARAMETER UseXdp
+    On Windows, send Ethernet frames with Microsoft XDP and receive replies passively with Packet Monitor.
+    Run from an administrator PowerShell session. The adapter can be used before it has an IPv4 address.
     .PARAMETER UseNpcap
     On Windows, use Npcap for Ethernet framing. On Wi-Fi, the Ethernet header uses the adapter's MAC and DHCP uses a temporary MAC and client ID.
     .PARAMETER AsObject
@@ -22576,11 +22758,13 @@ function Invoke-DhcpClient {
     param (
         [string]$InterfaceName,
         [ValidateRange(0.1, 3600.0)][double]$QuietSeconds = 15,
+        [switch]$UseEthernet,
+        [switch]$UseXdp,
         [switch]$UseNpcap,
         [switch]$AsObject
     )
 
-    Invoke-DhcpClientSession -InterfaceName $InterfaceName -QuietSeconds $QuietSeconds -UseNpcap:$UseNpcap -AsObject:$AsObject
+    Invoke-DhcpClientSession -InterfaceName $InterfaceName -QuietSeconds $QuietSeconds -UseEthernet:$UseEthernet -UseXdp:$UseXdp -UseNpcap:$UseNpcap -AsObject:$AsObject
 }
 
 function ConvertTo-DhcpIPv4 {
@@ -25361,6 +25545,8 @@ function Start-NetworkToolsWebUI {
     $catalog.discoveryAccess = @{ windows = $IsWindows; raw = $dhcpAvailable; pktmon = $pktmonAvailable
         canElevate = $canElevateDhcp }
     $listener = $null
+    $xdpInstall = $null
+    $xdpPendingRestart = $false
     $elevation = $null
     $hostJob = $null
     $hostBytes = $null
@@ -25473,6 +25659,25 @@ function Start-NetworkToolsWebUI {
         $pending = $listener.GetContextAsync()
         $shutdownRequested = $false
         while ($listener.IsListening -and !$shutdownRequested) {
+            if ($xdpInstall -and $xdpInstall.Job.State -in 'Completed','Failed','Stopped') {
+                try {
+                    $result = Receive-Job $xdpInstall.Job -ErrorAction Stop
+                    if (!$result) { throw 'The XDP installer returned no result.' }
+                    $xdpPendingRestart = $result.state -eq 'PendingRestart'
+                    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $result -Compress))
+                    $xdpInstall.Response.ContentType = 'application/json; charset=utf-8'
+                    $xdpInstall.Response.Close($bytes, $false)
+                } catch {
+                    try {
+                        $xdpInstall.Response.StatusCode = 500
+                        $bytes = [Text.Encoding]::UTF8.GetBytes($_.Exception.GetBaseException().Message)
+                        $xdpInstall.Response.Close($bytes, $false)
+                    } catch { $xdpInstall.Response.Abort() }
+                } finally {
+                    Remove-Job $xdpInstall.Job -Force
+                    $xdpInstall = $null
+                }
+            }
             if ($elevation -and $elevation.Process.HasExited) {
                 try {
                     switch ($elevation.Process.ExitCode) {
@@ -25724,6 +25929,7 @@ function Start-NetworkToolsWebUI {
                         $dhcpServerTool.overrides.InterfaceName.options = @(Get-DhcpAdapters -IncludeDown | Sort-Object -Property Name | ForEach-Object Name)
                         $automatic = Select-DhcpAutomaticAdapter $adapters
                         $catalog.dhcpAccess.automaticAdapter = $automatic.Name
+                        $catalog.dhcpAccess.xdp = Get-DhcpXdpAccess $namespace $dhcpAvailable -PendingRestart:$xdpPendingRestart
                         $catalog.fields.ListenAddress.suggestions = @(
                             foreach ($adapter in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
                                 if ($adapter.OperationalStatus -ne 'Up') { continue }
@@ -25735,6 +25941,7 @@ function Start-NetworkToolsWebUI {
                         $catalog.discoveryAccess.automaticAdapter = $automatic.Name
                         $npcap = Get-NpcapAccess $dhcpAvailable
                         $catalog.discoveryAccess.npcap = $npcap
+                        $catalog.dhcpAccess.npcap = $npcap
                         foreach ($field in $npcapFields) {
                             $field.disabled = !$npcap.available
                             $field.disabledReason = $npcap.reason
@@ -25926,6 +26133,26 @@ function Start-NetworkToolsWebUI {
                     }
                     $response.StatusCode = 202
                     $shutdownRequested = $true
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -ceq '/tools/discovery-sender/install-xdp') {
+                    if (!$IsWindows -or $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1' -or
+                        $request.ContentType -notmatch '^application/json(;|$)') {
+                        $response.StatusCode = 403
+                        continue
+                    }
+                    $access = Get-DhcpXdpAccess $namespace $dhcpAvailable -PendingRestart:$xdpPendingRestart
+                    if ($xdpInstall -or !$access.canInstall) {
+                        $response.StatusCode = 409
+                        $reason = if ($xdpInstall) { 'An XDP installation is already in progress.' }
+                            elseif ($access.installed) { 'Microsoft XDP for Windows is already installed.' }
+                            else { $access.reason }
+                        $response.ContentType = 'application/json; charset=utf-8'
+                        $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @{ message = $reason } -Compress))
+                        $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                        continue
+                    }
+                    $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,'Install-NetworkToolsXdp',@{ Confirm = $false } -ThrottleLimit $capacity
+                    $xdpInstall = @{ Job = $job; Response = $response }
+                    $isStream = $true
                 } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(dhcp|discovery)/elevate$') {
                     $initial = $Matches[1]
                     if (!$canElevateDhcp -or $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1') {
@@ -26084,6 +26311,9 @@ function Start-NetworkToolsWebUI {
                             }
                         }
                         foreach ($key in $tool.required) { if (!$argsMap[$key]) { throw "Missing field: $key" } }
+                        if ($id -eq 'dhcp' -and $argsMap.UseEthernet -and $argsMap.UseNpcap) {
+                            throw 'Choose one DHCP Ethernet transport.'
+                        }
                         if ($id -eq 'tftpserver') {
                             $requestPort = 69
                             if ($argsMap.Contains('Port') -and (![int]::TryParse([string]$argsMap.Port, [ref]$requestPort) -or
@@ -26203,6 +26433,7 @@ function Start-NetworkToolsWebUI {
                             if (!$run -and $runs.Values.Where({ $_.Owner }).Count -ge $dhcpTabLimit) {
                                 throw 'The DHCP session limit is full. Close a DHCP tab with a session to start another.'
                             }
+                            if ($id -eq 'dhcp' -and $xdpPendingRestart) { $argsMap.XdpPendingRestart = $true }
                         }
                         if ($owner -or $id -eq 'discovery') {
                             $stopSource = [Threading.CancellationTokenSource]::new()
@@ -26269,6 +26500,7 @@ function Start-NetworkToolsWebUI {
         }
         $tftpShutdown.Dispose()
         if ($elevation) { $elevation.Response.Abort(); $elevation.Process.Dispose() }
+        if ($xdpInstall) { $xdpInstall.Response.Abort() }
         $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','discovery') }))
         foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {

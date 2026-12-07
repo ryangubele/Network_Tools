@@ -65,6 +65,7 @@ function printable(key, value) {
 let catalog, tool, online = false, runs = {}, pending = false;
 let elevating = false;
 let dhcpSlotsAvailable;
+let xdpInstalling = false;
 const randomId = () => crypto.randomUUID().replaceAll('-','');
 const dhcpOwner = randomId();
 const dhcpTabTools = ['dhcp','dhcpserver'];
@@ -282,6 +283,71 @@ function createProtocolPicker(config) {
     };
 }
 
+function appendXdpInstallAction(note, access) {
+    if (!access || access.installed || !access.canInstall) return;
+    const link = el('a','Install XDP');
+    link.href = '#dhcp';
+    const status = el('span',undefined,'field-note');
+    status.setAttribute('role','status');
+    const panelTool = note.dataset.dhcpTool;
+    link.onclick = async event => {
+        event.preventDefault();
+        if (!online || xdpInstalling || catalog.dhcpAccess.xdp?.installed || !catalog.dhcpAccess.xdp?.canInstall) return;
+        xdpInstalling = true;
+        link.hidden = true;
+        status.textContent = 'Approve the Windows installation prompt if it appears.';
+        let message;
+        try {
+            const response = await fetch('/tools/discovery-sender/install-xdp',toolRequest('dhcp',{}));
+            message = response.headers.get('content-type')?.includes('application/json')
+                ? (await response.json()).message : await response.text();
+            const updated = await fetch('/tools.json',{cache:'no-store'});
+            if (!updated.ok) throw Error('Reload the page to check XDP availability.');
+            catalog.dhcpAccess.xdp = (await updated.json()).dhcpAccess.xdp;
+            for (const form of forms.values()) form.refreshDhcpTransport?.();
+            if (byId('dhcp-access-hint').dataset.dhcpTool === 'dhcp') refreshDhcpAccess('dhcp');
+        } catch (error) {
+            if (catalog.dhcpAccess.xdp) catalog.dhcpAccess.xdp.canInstall = false;
+            if (!message) message = error.message;
+        } finally {
+            xdpInstalling = false;
+            if (note.dataset.dhcpTool === panelTool) note.append(' ',status);
+            status.textContent = message || 'Could not start XDP setup.';
+        }
+    };
+    note.append(' ',link,' ',status);
+}
+
+function configureDhcpTransport(form, slot) {
+    const {InterfaceName,UseEthernet,UseNpcap} = form.elements;
+    const access = catalog.dhcpAccess;
+    const label = UseEthernet.closest('label');
+    const hint = el('p',undefined,'field-note field-hint');
+    hint.id = `${slot}-UseEthernet-hint`;
+    UseEthernet.setAttribute('aria-describedby',hint.id);
+    label.after(hint);
+    const refresh = event => {
+        const xdp = access.xdp;
+        const adapter = InterfaceName.value || access.automaticAdapter;
+        const npcap = access.npcap?.available;
+        UseEthernet.disabled = !adapter || !(xdp?.available || npcap);
+        if (UseEthernet.disabled) UseEthernet.checked = false;
+        label.hidden = hint.hidden = !access.windows;
+        label.classList.toggle('unavailable',UseEthernet.disabled);
+        const reason = !adapter ? 'Select a local adapter to use Ethernet framing.' : '';
+        const transport = xdp?.available ? 'Uses XDP to send frames and Packet Monitor to read replies.' +
+            (npcap ? ' Uses Npcap if that transport cannot open.' : '') :
+            [npcap ? 'Uses Npcap for Ethernet framing.' : '',xdp?.reason].filter(Boolean).join(' ');
+        hint.textContent = [reason,transport].filter(Boolean).join(' ');
+        appendXdpInstallAction(hint, xdp);
+        if (event?.target === UseEthernet && UseEthernet.checked) UseNpcap.checked = false;
+        if (event?.target === UseNpcap && UseNpcap.checked) UseEthernet.checked = false;
+    };
+    form.refreshDhcpTransport = refresh;
+    form.addEventListener('change',refresh);
+    refresh();
+}
+
 function configureDiscoveryAccess(form, picker) {
     const access = catalog.discoveryAccess;
     const {InterfaceName,UseNpcap} = form.elements;
@@ -454,6 +520,7 @@ function buildForm(t,slot) {
         form.append(actions);
         return form;
     }
+    if (t.id === 'dhcp') configureDhcpTransport(form,slot || t.id);
     if (t.id === 'dhcp' && !fieldDef(t,'UseNpcap').disabled) {
         const {InterfaceName,UseNpcap} = form.elements;
         const access = catalog.dhcpAccess;
@@ -800,16 +867,7 @@ function controls() {
     }
     byId('tool-content').inert = locked;
     byId('dhcp-access').hidden = !locked;
-    if (locked) {
-        const access = catalog.dhcpAccess;
-        const server = tool.id === 'dhcpserver';
-        byId('dhcp-access-title').textContent = access.windows ? 'Administrator access required' : 'Packet privileges required';
-        byId('dhcp-access-hint').textContent = server ? catalog.dhcpServerAccess?.reason || 'Restart Network Tools to load DHCP server support.' :
-            access.canElevate ? 'Approve the Windows prompt to open DHCP in a separate web UI.' :
-            access.windows ? 'Start Network Tools from an administrator PowerShell session.' :
-                'Start Network Tools with CAP_NET_RAW or from a root PowerShell session.';
-        byId('dhcp-elevate').hidden = server || !access.canElevate;
-    }
+    if (locked && byId('dhcp-access-hint').dataset.dhcpTool !== tool.id) refreshDhcpAccess(tool.id);
     byId('dhcp-elevate').disabled = !online || elevating;
     renderToolHint(form);
     const discoveryElevate = form.querySelector('[data-discovery-elevate]');
@@ -1754,6 +1812,22 @@ function render() {
     const scroll = box.querySelector('.scroll');
     if (scroll) scroll.scrollTop = previousScroll;
 }
+function refreshDhcpAccess(id) {
+    const access = catalog.dhcpAccess;
+    const server = id === 'dhcpserver';
+    byId('dhcp-access-title').textContent = access.windows ? 'Administrator access required' : 'Packet privileges required';
+    const note = byId('dhcp-access-hint');
+    note.dataset.dhcpTool = id;
+    note.textContent = server ? catalog.dhcpServerAccess?.reason || 'Restart Network Tools to load DHCP server support.' :
+        access.canElevate ? 'Approve the Windows prompt to open DHCP in a separate web UI.' :
+            access.windows ? 'Start Network Tools from an administrator PowerShell session.' : 'Start Network Tools with CAP_NET_RAW or from a root PowerShell session.';
+    if (!server && access.windows) {
+        if (access.xdp?.reason) note.append(' ',access.xdp.reason);
+        appendXdpInstallAction(note, access.xdp);
+    }
+    byId('dhcp-elevate').hidden = server || !access.canElevate;
+}
+
 async function init() {
     const response = await fetch('/tools.json');
     if (!response.ok) throw Error('Could not load tool definitions.');

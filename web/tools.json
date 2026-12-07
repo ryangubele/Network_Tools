@@ -54,6 +54,10 @@
       "label": "Use Npcap for additional detail on Windows (Ethernet framing)",
       "type": "switch"
     },
+    "UseEthernet": {
+      "label": "Use Ethernet framing on Windows",
+      "type": "switch"
+    },
     "InterfaceIP": {
       "label": "Local interface IPv4",
       "type": "text",
@@ -474,7 +478,7 @@
       "hint": "Requests a temporary lease without applying it to this computer.",
       "group": "Discover",
       "action": "Start client",
-      "fields": ["InterfaceName", "UseNpcap"],
+      "fields": ["InterfaceName", "UseEthernet", "UseNpcap"],
       "advanced": 1,
       "required": [],
       "columns": []
