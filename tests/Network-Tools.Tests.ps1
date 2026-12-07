@@ -9555,7 +9555,7 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         }
     }
 
-    It 'keeps Windows web discovery on UDP when XDP cannot use the Wi-Fi adapter' -Skip:(!$IsWindows) {
+    It 'offers Npcap on Wi-Fi only when it can open the selected adapter' -Skip:(!$IsWindows) {
         InModuleScope Network-Tools {
             $wireless = [pscustomobject]@{ Name = 'Wi-Fi'; NetworkInterfaceType = 'Wireless80211' }
             $wireless | Add-Member -MemberType ScriptMethod -Name GetIpProperties -Value {
@@ -9565,13 +9565,58 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
             Mock Get-NetworkToolsXdpStatus { @{ installed = $true; usable = $true } }
             Mock New-NetworkToolsEthernetTransmitter { throw 'Unexpected XDP socket' }
             Mock Get-DiscoveryNpcapAccess { @{ available = $true } }
-            $access = Get-DiscoverySenderAccess 'Wi-Fi' -ProbeXdp
+            $link = [pscustomobject]@{}
+            $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+            Mock New-DiscoveryNpcapTransmitter { $link }
+            $access = Get-DiscoverySenderAccess 'Wi-Fi' -ProbeTransports
             $access.ethernetReason | Should -Match 'select the wired adapter'
             $access.udpReason | Should -BeNullOrEmpty
-            $access.npcapAvailable | Should -BeFalse
+            $access.npcapAvailable | Should -BeTrue
             Should -Invoke New-NetworkToolsEthernetTransmitter -Times 0 -Exactly
+            Should -Invoke New-DiscoveryNpcapTransmitter -Times 1 -Exactly
+            Mock New-DiscoveryNpcapTransmitter { throw 'Npcap could not open this adapter' }
+            (Get-DiscoverySenderAccess 'Wi-Fi' -ProbeTransports).npcapAvailable | Should -BeFalse
+        }
+    }
+
+    It 'skips Npcap when XDP can open the selected wired adapter' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            $wired = [pscustomobject]@{ Name = 'Ethernet'; NetworkInterfaceType = 'Ethernet' }
+            $wired | Add-Member -MemberType ScriptMethod -Name GetIpProperties -Value {
+                @{ UnicastAddresses = @([pscustomobject]@{ Address = [ipaddress]::Loopback }) }
+            }
+            $link = [pscustomobject]@{}
+            $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+            Mock Get-DhcpAdapter { $wired }
+            Mock Get-NetworkToolsXdpStatus { @{ installed = $true; usable = $true } }
+            Mock New-NetworkToolsEthernetTransmitter { $link }
+            Mock Get-DiscoveryNpcapAccess { throw 'Unexpected Npcap probe' }
+            $access = Get-DiscoverySenderAccess 'Ethernet' -ProbeTransports
+            $access.ethernetReason | Should -BeNullOrEmpty
+            $access.npcapAvailable | Should -BeFalse
             Should -Invoke Get-DiscoveryNpcapAccess -Times 0 -Exactly
         }
+    }
+
+    It 'sends via Npcap from the Windows web path only when explicitly chosen' -Skip:(!$IsWindows) {
+        $adapter = [pscustomobject]@{ Name = 'discovery-fixture'; Mac = $mac }
+        $adapter | Add-Member -MemberType ScriptMethod -Name GetPhysicalAddress -Value {
+            [Net.NetworkInformation.PhysicalAddress]::new($this.Mac)
+        }
+        $link = [pscustomobject]@{}
+        $link | Add-Member -MemberType ScriptMethod -Name Send -Value { param($frame) }
+        $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+        Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
+        Mock Get-NetworkToolsXdpStatus { @{ usable = $false; reason = 'XDP is unavailable' } } -ModuleName Network-Tools
+        Mock Get-DiscoveryNpcapAccess { @{ available = $true } } -ModuleName Network-Tools
+        Mock New-DiscoveryNpcapTransmitter { $link } -ModuleName Network-Tools
+        { Send-DiscoveryAdvertisement -AutomaticXdp -Protocol CDP -DurationSeconds 1 -WarningAction SilentlyContinue } |
+            Should -Throw '*No requested discovery sender protocol is available*'
+        Should -Invoke New-DiscoveryNpcapTransmitter -ModuleName Network-Tools -Times 0 -Exactly
+
+        $rows = @(Send-DiscoveryAdvertisement -AutomaticXdp -UseNpcap -Protocol CDP -DurationSeconds 1)
+        $rows.Protocol | Should -Be 'CDP'
+        Should -Invoke New-DiscoveryNpcapTransmitter -ModuleName Network-Tools -Times 1 -Exactly
     }
 
     It 'sends an early announcement and schedules the next send from that round' {
@@ -10012,6 +10057,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $sender.columns | Should -Contain 'LastSend'
         $sender.columns | Should -Contain 'NextSend'
         $sender.fields | Should -Not -Contain 'UseEthernet'
+        $sender.fields | Should -Contain 'UseNpcap'
         $capabilities = Invoke-RestMethod "$base/tools/discovery-sender/capabilities?interface=discovery-nonexistent-fixture" -TimeoutSec 5
         $capabilities.udpReason | Should -Match 'choose an active adapter'
         $capabilities.ethernetReason | Should -Match 'choose an active adapter'

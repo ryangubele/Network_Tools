@@ -85,11 +85,11 @@ MNDP and Ubiquiti Discovery use .NET sockets and require an IPv4 address on the 
 
 ### Enable Ethernet announcements on Windows
 
-The web sender enables LLDP and CDP when Microsoft XDP can open the selected wired adapter. Choose a wired adapter for these announcements. MNDP and Ubiquiti Discovery can also use Wi-Fi. In PowerShell, `-UseEthernet` tries XDP first and can use an existing Npcap installation as a fallback.
+The web sender enables LLDP and CDP when Microsoft XDP can open the selected wired adapter. If XDP cannot use that adapter and your licensed Npcap installation can, select **Use my licensed Npcap installation** to send LLDP and CDP. MNDP and Ubiquiti Discovery can also use Wi-Fi. In PowerShell, `-UseEthernet` tries XDP first and can use an existing Npcap installation as a fallback.
 
 On eligible x64 Windows hosts without XDP, select the inline **Install XDP** action and approve the Windows elevation prompt. Network Tools checks the bundled runtime and signed driver catalog. Windows loads the driver as part of installation or startup. Select **Check availability** to see if the driver is ready. [Bundled runtime and license](../../data/xdp/README.md)
 
-Select **Enable for current user** in the setup dialog to give programs running as your Windows account access to AF_XDP sockets. For an existing XDP 1.4 or later installation that denies access, use the inline **enable for current user** action. When the permission is saved, select **Restart the driver** and approve the Windows prompt. Run `Install-NetworkToolsXdp` without the switch to use the default permissions.
+Select **Enable XDP for this Windows account** in the setup dialog to let apps under your account use XDP without running as administrator. For an existing XDP 1.4 or later installation that denies access, select **enable XDP for your account**. When prompted, select **Restart the driver** and approve the Windows prompt. Run `Install-NetworkToolsXdp` without the switch to use the default permissions.
 
 ```powershell
 Install-NetworkToolsXdp -EnableForCurrentUser

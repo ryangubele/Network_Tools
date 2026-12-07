@@ -23519,12 +23519,18 @@ function New-DiscoveryNpcapTransmitter {
 }
 
 function Open-DiscoveryWindowsTransmitter {
-    param ($Adapter, [string]$Namespace, [hashtable]$Xdp, [hashtable]$Npcap)
+    param ($Adapter, [string]$Namespace, [hashtable]$Xdp, [hashtable]$Npcap, [switch]$WiredXdp)
 
     $xdpReason = $Xdp.reason
     if ($Xdp.usable) {
-        try { return @{ link = (New-NetworkToolsEthernetTransmitter $Adapter $Namespace); transport = 'XDP' } }
-        catch { $xdpReason = "XDP could not open '$($Adapter.Name)'. $($_.Exception.GetBaseException().Message)" }
+        try {
+            $link = if ($WiredXdp) { New-DiscoveryXdpTransmitter $Adapter $Namespace }
+                else { New-NetworkToolsEthernetTransmitter $Adapter $Namespace }
+            return @{ link = $link; transport = 'XDP' }
+        } catch {
+            $detail = $_.Exception.GetBaseException().Message
+            $xdpReason = if ($WiredXdp) { $detail } else { "XDP could not open '$($Adapter.Name)'. $detail" }
+        }
     }
     $npcapReason = $Npcap.reason
     if ($Npcap.available) {
@@ -23532,14 +23538,15 @@ function Open-DiscoveryWindowsTransmitter {
             return @{ link = (New-DiscoveryNpcapTransmitter $Adapter $Namespace); transport = 'Npcap'; xdpReason = $xdpReason }
         } catch { $npcapReason = "Npcap could not open '$($Adapter.Name)'. $($_.Exception.Message)" }
     }
-    throw "LLDP and CDP require XDP or Npcap. $xdpReason $npcapReason".Trim()
+    if ($Npcap) { throw "LLDP and CDP require XDP or Npcap. $xdpReason $npcapReason".Trim() }
+    throw $xdpReason
 }
 
 function New-DiscoveryXdpTransmitter {
     param ($Adapter, [string]$Namespace)
 
     if ($Adapter.NetworkInterfaceType -eq 'Wireless80211') {
-        throw 'For LLDP and CDP, connect an Ethernet cable and select the wired adapter. UDP discovery can use Wi-Fi.'
+        throw 'To use XDP for LLDP and CDP, connect an Ethernet cable and select the wired adapter.'
     }
     try { New-NetworkToolsEthernetTransmitter $Adapter $Namespace }
     catch {
@@ -23549,7 +23556,7 @@ function New-DiscoveryXdpTransmitter {
 }
 
 function Get-DiscoverySenderAccess {
-    param ([string]$InterfaceName, [switch]$ProbeXdp, [switch]$PendingRestart)
+    param ([string]$InterfaceName, [switch]$ProbeTransports, [switch]$PendingRestart)
 
     $adapter = $null
     try { $adapter = Get-DhcpAdapter $InterfaceName }
@@ -23564,19 +23571,23 @@ function Get-DiscoverySenderAccess {
     if ($IsWindows) {
         $namespace = Initialize-DhcpClient
         $xdp = Get-DiscoverySenderXdpAccess $namespace -PendingRestart:$PendingRestart
-        if ($xdp.canInstall) {
-            $npcapAvailable = (Get-DiscoveryNpcapAccess $namespace (Test-DhcpPacketPrivileges)).available
-        }
         if ($adapter) {
             if (!$xdp.usable) {
                 $ethernetReason = 'LLDP and CDP require XDP.'
-            } elseif (!$ProbeXdp) {
+            } elseif (!$ProbeTransports) {
                 $ethernetReason = 'Check XDP availability on the selected adapter.'
             } else {
                 try {
                     $transmitter = New-DiscoveryXdpTransmitter $adapter $namespace
                     $transmitter.Dispose()
                 } catch { $ethernetReason = $_.Exception.Message }
+            }
+            if ($ethernetReason -and $ProbeTransports -and (Get-DiscoveryNpcapAccess $namespace (Test-DhcpPacketPrivileges)).available) {
+                try {
+                    $transmitter = New-DiscoveryNpcapTransmitter $adapter $namespace
+                    $transmitter.Dispose()
+                    $npcapAvailable = $true
+                } catch { Write-Verbose $_.Exception.GetBaseException().Message }
             }
         }
     }
@@ -23961,6 +23972,7 @@ function Send-DiscoveryAdvertisement {
         [ValidateRange(0,86400)][int]$DurationSeconds = 0,
         [Alias('UseXdp')][switch]$UseEthernet,
         [Parameter(DontShow)][switch]$AutomaticXdp,
+        [Parameter(DontShow)][switch]$UseNpcap,
         [Parameter(DontShow)][switch]$XdpPendingRestart,
         [Parameter(DontShow)][Threading.AutoResetEvent]$SendEarly,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken
@@ -23995,22 +24007,19 @@ function Send-DiscoveryAdvertisement {
             try {
                 if ($IsWindows) {
                     $xdp = Get-DiscoverySenderXdpAccess $namespace -PendingRestart:$XdpPendingRestart
-                    if ($AutomaticXdp) {
-                        if (!$xdp.usable) { throw $xdp.reason }
-                        $ethernet = New-DiscoveryXdpTransmitter $adapter $namespace
-                    } else {
-                        if ($xdp.canInstall) { $xdp.reason += ' Run Install-NetworkToolsXdp.' }
-                        $npcap = Get-DiscoveryNpcapAccess $namespace (Test-DhcpPacketPrivileges)
-                        $opened = Open-DiscoveryWindowsTransmitter $adapter $namespace $xdp $npcap
-                        $ethernet = $opened.link
-                        if ($opened.xdpReason) { Write-Verbose "$($opened.xdpReason) Using Npcap." }
+                    if (!$AutomaticXdp -and $xdp.canInstall) { $xdp.reason += ' Run Install-NetworkToolsXdp.' }
+                    $npcap = if (!$AutomaticXdp -or $UseNpcap) {
+                        Get-DiscoveryNpcapAccess $namespace (Test-DhcpPacketPrivileges)
                     }
+                    $opened = Open-DiscoveryWindowsTransmitter $adapter $namespace $xdp $npcap -WiredXdp:$AutomaticXdp
+                    $ethernet = $opened.link
+                    if ($opened.xdpReason) { Write-Verbose "$($opened.xdpReason) Using Npcap." }
                 } else {
                     $ethernet = New-NetworkToolsEthernetTransmitter $adapter $namespace
                 }
             } catch {
                 $reason = $_.Exception.GetBaseException().Message
-                if (!$automatic -or ($UseEthernet -and !$AutomaticXdp)) {
+                if (!$automatic -or $UseNpcap -or ($UseEthernet -and !$AutomaticXdp)) {
                     foreach ($name in $ethernetProtocols) { $failures[$name] = $reason }
                 } else { Write-Verbose $reason }
             }
@@ -26276,7 +26285,7 @@ function Start-NetworkToolsWebUI {
                     if ($path -ceq '/tools/discovery-sender/capabilities') {
                         $adapterName = $request.QueryString['interface']
                         $checkEthernet = $request.Headers['X-Network-Tools'] -ceq '1'
-                        $access = Get-DiscoverySenderAccess $adapterName -ProbeXdp:$checkEthernet -PendingRestart:$xdpPendingRestart
+                        $access = Get-DiscoverySenderAccess $adapterName -ProbeTransports:$checkEthernet -PendingRestart:$xdpPendingRestart
                         & $sendSenderJson $response $access
                         continue
                     }

@@ -598,12 +598,13 @@
       "hint": "Make this host discoverable to other devices on the selected network.",
       "group": "Servers",
       "action": "Start advertising",
-      "fields": ["InterfaceName", "Protocol", "IntervalSeconds", "DurationSeconds"],
+      "fields": ["InterfaceName", "Protocol", "UseNpcap", "IntervalSeconds", "DurationSeconds"],
       "required": [],
       "advanced": 3,
       "columns": ["Protocol", "LastSend", "NextSend", "Summary", "InterfaceName", "Source", "Name"],
       "overrides": {
         "DurationSeconds": {"label": "Stop after (seconds)", "type": "number", "min": 0, "max": 86400, "placeholder": "Until stopped"},
+        "UseNpcap": {"label": "Use my licensed Npcap installation", "type": "switch"},
         "Protocol": {
           "label": "Protocols",
           "type": "list",

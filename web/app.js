@@ -350,7 +350,10 @@ function configureDiscoveryAccess(form, picker) {
 }
 
 function configureDiscoverySender(form,picker) {
-    const {InterfaceName} = form.elements;
+    const {InterfaceName,UseNpcap} = form.elements;
+    const npcapOption = UseNpcap.closest('label');
+    npcapOption.classList.add('discovery-npcap-option');
+    npcapOption.hidden = UseNpcap.disabled = true;
     const note = el('p','Checking discovery capabilities…','field-note field-hint');
     note.id = 'discovery-sender-access';
     note.setAttribute('role','status');
@@ -359,7 +362,7 @@ function configureDiscoverySender(form,picker) {
     const actions = el('div',undefined,'discovery-access-actions field-note field-hint');
     const install = el('button','Install XDP','inline-link');
     install.type = 'button';
-    const grant = el('button','enable for current user','inline-link');
+    const grant = el('button','enable XDP for your account','inline-link');
     grant.type = 'button';
     const check = el('a','Check availability');
     const elevate = el('a','open as administrator');
@@ -369,15 +372,22 @@ function configureDiscoverySender(form,picker) {
     actionStatus.setAttribute('role','status');
     actions.append(check,actionStatus);
     note.after(actions);
-    let revision = 0, checking = false, installing = false;
-    let restartAfterSetup = false, restartAttempted = false;
+    let revision = 0, checking = false, installing = false, access;
+    let restartAttempted = false;
     const syncButtons = () => {
-        const busy = !online || installing || checking || elevating || Boolean(running(runs['discovery-sender']));
+        const busy = !online || pending || installing || checking || elevating || Boolean(running(runs['discovery-sender']));
         install.disabled = grant.disabled = busy;
+        UseNpcap.disabled = busy || npcapOption.hidden;
         check.setAttribute('aria-disabled',String(busy));
         elevate.setAttribute('aria-disabled',String(busy));
         restart.setAttribute('aria-disabled',String(busy));
         actions.hidden = check.hidden && !actionStatus.textContent;
+    };
+    const updateProtocols = () => {
+        const {ethernetReason,udpReason} = access;
+        const reason = UseNpcap.checked && !npcapOption.hidden ? '' : ethernetReason;
+        picker.setAvailability({LLDP:reason,CDP:reason,MNDP:udpReason,UBNT:udpReason});
+        form.discoverySenderReady = !reason || !udpReason;
     };
     const refresh = async () => {
         const requestId = ++revision;
@@ -391,18 +401,21 @@ function configureDiscoverySender(form,picker) {
                 headers:{'X-Network-Tools':'1'},cache:'no-store'
             });
             if (!response.ok) throw Error(await response.text() || 'Could not check discovery capabilities.');
-            const access = await response.json();
+            const result = await response.json();
             if (requestId !== revision) return;
+            access = result;
             const {adapterReason,ethernetReason,udpReason,xdp,npcapAvailable,pendingRestart} = access;
-            picker.setAvailability({LLDP:ethernetReason,CDP:ethernetReason,MNDP:udpReason,UBNT:udpReason});
+            const xdpReady = Boolean(xdp?.usable && !ethernetReason);
+            npcapOption.hidden = !npcapAvailable || xdpReady;
+            if (npcapOption.hidden) UseNpcap.checked = false;
+            updateProtocols();
             if (form.discoverySenderSelection) {
                 picker.select(form.discoverySenderSelection);
                 delete form.discoverySenderSelection;
             }
             const mayInstall = xdp?.supported && xdp.canInstall && !xdp.installed && !xdp.usable && !pendingRestart;
-            const mayRestart = xdp?.canRestartDriver && !pendingRestart && !restartAttempted && (!xdp.usable || restartAfterSetup);
+            const mayRestart = !xdp?.usable && xdp?.canRestartDriver && !pendingRestart && !restartAttempted;
             const reasons = adapterReason ? [adapterReason] : [udpReason];
-            if (mayInstall && npcapAvailable) reasons.push('Npcap is available.');
             if (!mayInstall && !mayRestart && !xdp?.canElevate) {
                 if (xdp && !xdp.usable) reasons.push(xdp.reason);
                 else if (!adapterReason) reasons.push(ethernetReason);
@@ -412,17 +425,20 @@ function configureDiscoverySender(form,picker) {
             if (mayInstall) {
                 note.append(install,' for wired LLDP and CDP.');
             } else if (mayRestart) {
-                note.append('Your XDP permission is saved. ',restart,' to use XDP.');
+                note.append('Your XDP access is saved. ',restart,' to apply it.');
+                if (xdp.canElevate) note.append(' You can also ',elevate,'.');
             } else if (xdp?.canElevate && !pendingRestart) {
-                note.append('To use XDP, ',elevate);
-                if (xdp.canEnableForCurrentUser && !xdp.canRestartDriver) note.append(' or ',grant);
+                note.append('To use XDP, ');
+                if (xdp.canEnableForCurrentUser && !xdp.canRestartDriver) note.append(grant,' or ');
+                note.append(elevate);
                 note.append('.');
             }
             note.hidden = !note.textContent;
             check.hidden = note.hidden || Boolean(xdp?.usable && !mayRestart);
-            form.discoverySenderReady = !ethernetReason || !udpReason;
+            if (xdpReady) actionStatus.textContent = '';
         } catch (error) {
             if (requestId !== revision) return;
+            npcapOption.hidden = true;
             note.hidden = false;
             note.textContent = error.message;
             check.hidden = false;
@@ -445,7 +461,7 @@ function configureDiscoverySender(form,picker) {
             const response = await fetch(path,toolRequest('discovery-sender',{}));
             const result = await response.json().catch(() => ({}));
             if (!response.ok) throw Error(result.message || 'Could not start the XDP installer.');
-            restartAfterSetup = result.state === 'PendingDriverRestart' || result.state === 'AccessUnchanged';
+            const restartAfterSetup = result.state === 'PendingDriverRestart' || result.state === 'AccessUnchanged';
             if (restartAfterSetup) restartAttempted = false;
             actionStatus.textContent = restartAfterSetup || result.state === 'Ready' ? '' : result.message;
         } catch (error) {
@@ -461,8 +477,8 @@ function configureDiscoverySender(form,picker) {
         const apply = byId('xdp-setup-apply');
         byId('xdp-setup-title').textContent = configureOnly ? 'Enable XDP access' : 'Install XDP';
         apply.textContent = configureOnly ? 'Apply' : 'Install';
-        currentUser.checked = false;
-        apply.disabled = configureOnly;
+        currentUser.checked = configureOnly;
+        apply.disabled = false;
         currentUser.onchange = () => { apply.disabled = configureOnly && !currentUser.checked; };
         dialog.returnValue = '';
         dialog.onclose = () => {
@@ -494,7 +510,6 @@ function configureDiscoverySender(form,picker) {
             const result = await response.json().catch(() => ({}));
             if (!response.ok) throw Error(result.message || 'Could not restart XDP.');
             restartAttempted = result.state === 'Ready' || result.state === 'Unavailable';
-            if (restartAttempted) restartAfterSetup = false;
             actionStatus.textContent = result.state === 'Ready' ? '' : result.message;
         } catch (error) {
             actionStatus.textContent = error.message;
@@ -503,7 +518,14 @@ function configureDiscoverySender(form,picker) {
             await refresh();
         }
     };
-    InterfaceName.addEventListener('change',refresh);
+    InterfaceName.addEventListener('change',() => {
+        UseNpcap.checked = false;
+        refresh();
+    });
+    UseNpcap.addEventListener('change',() => {
+        if (access) updateProtocols();
+        if (form.isConnected) controls();
+    });
     picker.field.addEventListener('change',() => { if (form.isConnected) controls(); });
     form.discoveryProtocols = picker;
     form.syncDiscoverySender = syncButtons;
