@@ -8,32 +8,50 @@ The listener runs until you stop it in the web UI, press Ctrl+C, or reach an opt
 
 The tools use an active adapter with a six-byte MAC address. Automatic selection uses the only eligible adapter or the only one with an IPv4 gateway. If several adapters qualify, choose the one connected to the network you want to use. On the command line, pass its name or ID with `-InterfaceName`.
 
-UDP discovery uses built-in .NET sockets on Windows and Linux.
+UDP discovery uses .NET sockets on Windows and Linux. An existing service may reserve a UDP port. Linux configurations that restrict low-numbered ports may also require permission to bind ports 320 (PTP) and 427 (SLP).
 
-CDP and LLDP use Ethernet frames. On Linux, the listener uses native packet sockets with `CAP_NET_RAW`. On Windows, it uses built-in Packet Monitor when its streaming API is available and PowerShell runs as administrator. Select **Open as administrator** to open a separate elevated listener without interrupting the current web UI.
+Ethernet discovery uses a Linux packet socket with `CAP_NET_RAW` or the built-in Windows Packet Monitor streaming API with administrator access. Select **Open as administrator** to open a separate elevated listener without interrupting the current web UI. Unavailable capture modes are disabled in the protocol picker. When you select them explicitly in the CLI, the listener warns and opens the other requested transports.
 
-Packet Monitor correlates UDP datagrams delivered to discovery and probe sockets with the source MACs in captured frames. On Windows, **Allow Npcap capture fallback** (or `-UseNpcap`) lets the listener use an installed Npcap driver if Packet Monitor cannot open. The checkbox starts off and is disabled when the driver is unavailable. Npcap may require a license. You are responsible for complying with the terms for your use. [Npcap licensing requirements](https://npcap.com/oem/)
+Packet Monitor receives Ethernet discovery and correlates UDP datagrams delivered to the listener with the source MACs in captured frames. On Windows, **Allow Npcap capture fallback** (or `-UseNpcap`) lets the listener use an installed Npcap driver for both paths if Packet Monitor is unavailable or cannot open. The checkbox starts off and is disabled when the driver is unavailable. Npcap may require a license. You are responsible for complying with the terms for your use. [Npcap licensing requirements](https://npcap.com/oem/)
 
 ## Listen for discovery
 
 ```powershell
 Invoke-DiscoveryListener -InterfaceName Ethernet
-Invoke-DiscoveryListener -InterfaceName eth0 -Protocol LLDP,CDP -DurationSeconds 90
+Invoke-DiscoveryListener -InterfaceName eth0 -Protocol LLDP,ARP,NDP,DHCPV4,STP -DurationSeconds 90
+Invoke-DiscoveryListener -InterfaceName Ethernet -Protocol SLP,ENIP -DurationSeconds 30
 Invoke-DiscoveryListener -InterfaceName Ethernet -Probe:$false
 ```
 
-| Protocol | Use |
-|---|---|
-| `LLDP`, `CDP` | Observe the adjacent device's advertised name, port ID, hold time, VLAN tags, and management addresses when present. |
-| `MDNS` | Read multicast DNS and DNS-SD queries and records from Avahi, Bonjour, and other Zeroconf implementations. |
-| `SSDP`, `WSD` | See UPnP and WS-Discovery activity from devices such as printers and media servers. |
-| `MNDP`, `UBNT` | Observe MikroTik and Ubiquiti discovery traffic. |
-| `LLMNR`, `NBNS` | See local multicast or broadcast name lookups and visible replies. |
-| `OSPF` | Listen for OSPFv2 and OSPFv3 Hello packets and see router ID, area, timers, and advertised neighbors. The listener tries raw IP capture first, which requires administrator privileges on Windows or `CAP_NET_RAW` on Linux. On Windows, it can also find Hellos in frames from Packet Monitor or opt-in Npcap. |
+| Protocol | Receive path | Signal |
+|---|---|---|
+| `LLDP`, `CDP` | Ethernet | Adjacent chassis, port, hold time, VLAN tags, management addresses, and LLDP-MED inventory fields when advertised. |
+| `ARP`, `NDP` | Ethernet | ARP sender claims, IPv6 router and neighbor messages, and tentative addresses. IPv6 router advertisements include prefix flags and lifetimes. |
+| `DHCPV4`, `DHCPV6` | Ethernet | DHCP address acquisition and relay traffic. IPv4 can expose the client hardware address, hostname, class, option list, server ID and lease. IPv6 can expose DUIDs, client FQDN, address assignments and delegated prefixes. |
+| `OSPF` | Raw IP, with Ethernet fallback | OSPFv2 and OSPFv3 Hellos with router and area IDs, timers, and advertised neighbors. Raw IP requires administrator access on Windows or `CAP_NET_RAW` on Linux. |
+| `HSRP`, `GLBP` | UDP | Gateway groups, role and timers, advertised virtual addresses, and virtual MAC evidence. |
+| `VRRP`, `CARP` | Ethernet | Redundancy advertisements on IP protocol 112. VRRP carries protected addresses. CARP exposes the virtual host ID and timing. |
+| `STP`, `LACP`, `UDLD` | Ethernet | Spanning Tree bridge and root IDs, LACP actor and partner, and Cisco UDLD port and device IDs. |
+| `PIM`, `EIGRP`, `ISIS` | Ethernet | Router Hellos with hold times, designated router or system identifiers, and EIGRP autonomous system. |
+| `PPPOE` | Ethernet | Discovery exchanges and access concentrator and service names from offers. |
+| `DCP`, `IEEE1905`, `LLTD` | Ethernet | PROFINET Identify and Hello, EasyMesh/IEEE 1905 topology messages, and Microsoft LLTD Discover and Hello. |
+| `MERAKI`, `EDP`, `FDP`, `SONMP` | Ethernet | Meraki, Extreme, Foundry, and Nortel discovery advertisements. |
+| `MDNS`, `SSDP`, `WSD` | UDP | DNS-SD, UPnP, and WS-Discovery names and services. |
+| `MNDP`, `UBNT`, `LLMNR`, `NBNS` | UDP | MikroTik and Ubiquiti discovery and local name lookups. |
+| `BACNET`, `ENIP`, `GVCP` | UDP | BACnet/IP device instances and vendor IDs, EtherNet/IP ListIdentity, and GigE Vision camera discovery. |
+| `ADP` | UDP | Aruba AP discovery queries and visible controller replies. |
+| `ARTNET`, `SACN`, `SAP` | UDP | ArtPollReply node and port data, sACN source and universes, and cleartext SDP session announcements. |
+| `PTP` | UDP or Ethernet | PTPv2 Announce clock domain, sending clock, and advertised grandmaster. |
+| `BLUOS`, `ROON`, `STEAM` | UDP | Lenbrook LSDP, SOOD, and Steam Remote Play discovery and status. |
+| `COAP`, `KASA` | UDP | Shelly Gen1 CoIoT device identity, CoRE resource links, and TP-Link Kasa/Tapo identity visible on ports 9999 and 20002. |
+| `RTPS`, `SOMEIP`, `DOIP` | UDP | DDS participant discovery, SOME/IP-SD service offers, and DoIP vehicle identification. DoIP observations omit the VIN. Packet CSV exports also omit the DoIP entity and group IDs. |
+| `SLP`, `ALLJOYN` | UDP | SLPv2 service URLs, agents and attributes, and legacy AllJoyn Name Service bus names and endpoints. |
 
-`-Protocol` defaults to all. The listener reports a warning for each requested transport that cannot open and uses the available transports. Another local service can reserve a UDP port. The socket must receive the datagram on the selected adapter. Unicast replies addressed to another host or another application can be absent. Joining multicast groups may generate the OS's normal IGMP or MLD traffic.
+The CLI default and the web UI's **Automatic** mode listen for all available protocols. Pass `-Protocol` or select individual protocols in the picker to limit the listener. A UDP socket receives packets delivered to it on the selected adapter. An Ethernet capture receives frames the network and adapter deliver to the capture path. A switched port normally misses other ports' unicast traffic. A mirror or TAP can expose more Ethernet traffic. Wi-Fi bridges, drivers and virtual adapters may suppress or rewrite link control frames. Joining a UDP multicast group can generate the OS's normal IGMP or MLD traffic.
 
-**Send discovery probes** is on by default. It sends MNDP and Ubiquiti neighbor requests, mDNS service enumeration and browse requests, SSDP searches, and WS-Discovery probes on the selected adapter. A round runs on startup and every 60 seconds by default. Use **Probe interval** or `-ProbeIntervalSeconds` to change that interval. CDP and LLDP announce on their own schedules. LLMNR and NBNS look up particular names. The listener observes those four protocols as traffic arrives.
+**Send discovery probes** is on by default. In **Automatic** mode it sends every supported discovery query available on the selected adapter. When you select specific protocols, it sends only their supported queries. Turn off the checkbox or use `-Probe:$false` to listen passively. Queries include MNDP and Ubiquiti neighbor requests, mDNS browse queries, SSDP searches, WS-Discovery probes, and read-only discovery for BACnet/IP, EtherNet/IP, GVCP, Art-Net, BluOS, Roon, Kasa/Tapo, DoIP, and SLP directory agents and printers. Select the adapter connected to the segment you intend to query. A round runs on startup and every 60 seconds by default. Use **Probe interval** or `-ProbeIntervalSeconds` to change that interval. Routing, link control and other protocols in the table are passive. DCP and LLTD depend on announcements or discovery traffic from other devices.
+
+The sockets use standard or common ports and multicast groups. Custom UDP ports or multicast destinations can reduce coverage, including DDS domains beyond the default SPDP group and port and site-specific SOME/IP-SD and SAP groups. The listener reads cleartext BACnet/IP and CoAP. BACnet/SC over TLS, DTLS-protected CoAP, encrypted TP-Link identity fields, and compressed or encrypted SAP announcements require other tooling. Bluetooth LE, Wi-Fi NAN and Zigbee need radio capture. Matter over DNS-SD is visible on the existing mDNS path.
 
 Each observation includes its time, protocol, source, destination, and available discovery fields. Use `Format-List *` or inspect `Details` for DNS records, URLs, and protocol-specific fields. Which frames reach the adapter depends on the link and network policy.
 
@@ -42,6 +60,8 @@ CDP and LLDP port IDs appear in the inventory row with copy buttons. Expand the 
 The web listener correlates sightings using advertised device IDs, matching DNS-SD endpoints, and addresses. A DNS-SD reply can use a link-local source and advertise a different IPv6 address. The listener can join it to other sightings when its Ethernet source and service endpoint match a reply that identified the host. Sightings from the selected local adapter are grouped under **Local host**.
 
 The listener can match UDP packets to their Ethernet source MAC when packet capture is available. It also checks the selected adapter's IPv4 and IPv6 neighbor cache. Raw protocol details distinguish the source of the MAC, and the bundled OUI database shows its registry organization when known. A frame's source MAC can belong to a forwarding neighbor.
+
+Redundancy group observations keep the virtual addresses separate from the packet sender and group updates across router failover. Relayed DHCP and BACnet traffic retains the relay or forwarding source in **Raw protocol details** and **Sightings**. ARP probes and IPv6 duplicate-address detection show tentative addresses in protocol details. A DHCP offer, DHCPv6 DUID, IPv6 router prefix, or PTP grandmaster ID does not establish ownership of the sender's interface.
 
 Hosts with limited identity evidence stay in the same inventory, labeled by their addresses. WS-Discovery includes the Windows Network computer query. The filter searches device names, addresses, protocols, and services. Sort by name, numeric IP address, or most recent sighting. First seen keeps devices in their original order.
 

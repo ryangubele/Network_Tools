@@ -19,6 +19,13 @@
     {"type": "_display._tcp.local.", "label": "Network display"},
     {"type": "_spotify-connect._tcp.local.", "label": "Spotify Connect"},
     {"type": "_home-assistant._tcp.local.", "label": "Home Assistant"},
+    {"type": "_esphomelib._tcp.local.", "label": "ESPHome native API"},
+    {"type": "_shelly._tcp.local.", "label": "Shelly device"},
+    {"type": "_hap._tcp.local.", "label": "HomeKit accessory"},
+    {"type": "_printer._tcp.local.", "label": "LPD printing"},
+    {"type": "_pdl-datastream._tcp.local.", "label": "Raw socket printing"},
+    {"type": "_uscan._tcp.local.", "label": "AirScan scanner"},
+    {"type": "_uscans._tcp.local.", "label": "Secure AirScan scanner"},
     {"type": "_http._tcp.local.", "label": "HTTP"},
     {"type": "_https._tcp.local.", "label": "HTTPS"},
     {"type": "_ssh._tcp.local.", "label": "SSH"},
@@ -29,6 +36,16 @@
     {"type": "_xbmc-jsonrpc._tcp.local.", "label": "Kodi JSON-RPC"}
   ],
   "rules": [
+    {
+      "label": "Shelly",
+      "kind": "Smart-home device",
+      "all": [{"field": "mdnsService", "match": "exact", "value": "_shelly._tcp.local."}]
+    },
+    {
+      "label": "ESPHome",
+      "kind": "Smart-home device",
+      "all": [{"field": "mdnsService", "match": "exact", "value": "_esphomelib._tcp.local."}]
+    },
     {
       "label": "Roku Streambar",
       "kind": "Streaming soundbar",

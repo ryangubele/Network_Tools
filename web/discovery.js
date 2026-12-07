@@ -128,21 +128,25 @@ function discoveryDnsFacts(row) {
 function discoveryIdentity(row, confirmedEndpoints = null) {
     const details = row.Details ?? {};
     const source = discoveryIp(row.Source);
-    const mac = discoveryMac(row.SourceMac || row.Source);
-    const frameMac = row.SourceMacOrigin === 'Frame' ? mac : '';
-    const hardMac = discoveryMac(row.Source) || (row.IsLocal || row.SourceMacOrigin === 'Advertisement' ||
+    const claim = row.ClaimId;
+    const identityMac = discoveryMac(row.IdentityMac);
+    const mac = claim ? identityMac : identityMac || discoveryMac(row.SourceMac || row.Source);
+    const frameMac = !claim && row.SourceMacOrigin === 'Frame' ? discoveryMac(row.SourceMac) : '';
+    const hardMac = claim ? '' : identityMac || discoveryMac(row.Source) || (row.IsLocal || row.SourceMacOrigin === 'Advertisement' ||
         (!row.SourceMacOrigin && ['CDP','LLDP','MNDP','UBNT'].includes(row.Protocol)) ? mac : '');
-    const query = /^(Query\b|M-SEARCH\b|Probe$|Resolve$)/i.test(row.Summary ?? '');
+    const query = /^(Query\b|M-SEARCH\b|Probe$|Resolve$)/i.test(row.Summary ?? '') && row.Protocol !== 'UDLD';
     const dns = row.Protocol === 'MDNS' ? discoveryDnsFacts(row) : null;
     const scope = row.InterfaceName ?? '';
     const key = (type,value) => scope + '\0' + type + ':' + value;
-    const addresses = new Set(source ? [source] : []);
+    const addresses = new Set((claim || row.IdentityAddresses != null)
+        ? String(row.IdentityAddresses ?? '').split(',').map(discoveryIp).filter(Boolean)
+        : source ? [source] : []);
     const frameEndpoints = new Map();
-    let name = ({CDP:row.Name,LLDP:row.Name,MNDP:row.Name,UBNT:row.Name})[row.Protocol] || '';
+    let name = !query && !['SSDP','WSD'].includes(row.Protocol) ? row.Name || '' : '';
     if (discoveryMac(name) || discoveryIp(name)) name = '';
     if (row.Protocol === 'OSPF' && details.RouterId) name = 'OSPF router ' + details.RouterId;
 
-    if (!query) {
+    if (!query && !claim) {
         for (const key of ['ManagementAddresses','Addresses','IPv4Address','IPv6Address','IPv4Addresses']) {
             for (const value of String(details[key] ?? '').split(',')) {
                 const address = discoveryIp(value);
@@ -204,9 +208,10 @@ function discoveryIdentity(row, confirmedEndpoints = null) {
             }
         }
     }
-    const keys = [...(macKey ? [macKey] : []), ...(uuid ? [key('uuid',uuid)] : []), ...deviceIds,...endpoints,
+    const keys = claim ? [key('claim',claim)] :
+        [...(macKey ? [macKey] : []), ...(uuid ? [key('uuid',uuid)] : []), ...deviceIds,...endpoints,
         ...Array.from(addresses,value => key('ip',value))];
-    return {row,keys,mac,hardMac,macKey,deviceIds,addresses,name,query,dns,source,key,frameEndpoints};
+    return {row,keys,mac,hardMac,macKey,deviceIds,addresses,name,query,dns,source,key,frameEndpoints,claim};
 }
 
 function discoveryHoldTime(observation, fallback) {
@@ -278,7 +283,7 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60) {
         }
     }
 
-    for (const type of ['mac','uuid','airplay','cast','service','ip']) {
+    for (const type of ['claim','mac','uuid','airplay','cast','service','ip']) {
         for (const [key,entries] of anchors) {
             if (!key.slice(key.indexOf('\0') + 1).startsWith(type + ':') || entries.length < 2) continue;
             const joined = [...new Set(entries.map(root))];
@@ -325,15 +330,17 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60) {
         const {row,keys,addresses,name,query,dns} = observation;
         if (row.HistorySource) group.historySources.add(row.HistorySource);
         if (observation.mac) {
-            const origin = row.SourceMacOrigin || (observation.hardMac ? 'Advertisement' : 'NeighborCache');
+            const origin = observation.claim ? 'Advertisement' : row.SourceMacOrigin ||
+                (observation.hardMac ? 'Advertisement' : 'NeighborCache');
             const current = group.macs.get(observation.mac);
             const rank = ({Frame:4,LocalAdapter:3,Advertisement:2,NeighborCache:1})[origin] ?? 0;
             if (!current || rank > current.rank || (rank === current.rank && row.Time >= current.time)) {
-                group.macs.set(observation.mac,{origin,rank,time:row.Time,vendor:row.MacVendor ?? current?.vendor});
+                group.macs.set(observation.mac,{origin,rank,time:row.Time,vendor:observation.claim ? null : row.MacVendor ?? current?.vendor});
             }
         }
         for (const key of keys) group.keys.add(key);
-        if (row.IsLocal) group.isLocal = true;
+        if (row.IsLocal && !observation.claim) group.isLocal = true;
+        if (observation.claim) group.claim = true;
         for (const address of addresses) group.addresses.add(address);
         group.protocols.add(row.Protocol);
         if (!group.first || row.Time < group.first) group.first = row.Time;
@@ -424,8 +431,9 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60) {
         group.macVendor = group.macs.get(group.mac)?.vendor;
         group.addresses = [...group.addresses].sort((a,b) => discoveryIpOrder(a).localeCompare(discoveryIpOrder(b)));
         group.ipOrder = discoveryIpOrder(group.addresses[0]);
-        group.title = ['MNDP','LLDP','CDP','UBNT','MDNS','OSPF'].map(protocol => group.names.get(protocol)?.name).find(Boolean)
-            || '';
+        group.title = ['MNDP','LLDP','CDP','UBNT','MDNS','DHCPV4','DHCPV6','LLTD','OSPF']
+            .map(protocol => group.names.get(protocol)?.name).find(Boolean)
+            || [...group.names.values()][0]?.name || '';
         const printServices = [...group.services.values()].filter(service => discoveryIppType.test(service.type));
         group.printDevice ||= printServices.length > 0;
         group.scanDevice ||= printServices.some(service => discoveryIppFeature(service,'scan'));
@@ -444,7 +452,8 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60) {
         group.host = group.title;
         const specificName = friendlyName || group.host || group.nasName || group.role;
         group.title = specificName && specificName.toLowerCase() !== group.signature?.label.toLowerCase()
-            ? specificName : group.signature?.label || group.addresses[0] || group.mac || 'Unknown source';
+            ? specificName : group.signature?.label || group.addresses[0] || group.mac ||
+                (group.claim ? [...group.protocols][0] + ' advertisement' : 'Unknown source');
         group.expires = Math.max(0,...[...group.heard.values()]
             .map(observation => Date.parse(observation.row.Time) + discoveryHoldTime(observation,fallback) * 1000));
         for (const {expires} of group.mdnsLifetimes.values()) group.expires = Math.max(group.expires,expires);
@@ -519,7 +528,7 @@ function discoveryTime(node, value) {
 function discoveryFields(row) {
     const fields = el('dl',undefined,'discovery-fields');
     const origin = ({Frame:'Ethernet frame',LocalAdapter:'Local adapter',Advertisement:'Advertisement',NeighborCache:'Neighbor cache'})[row.SourceMacOrigin];
-    const items = {'Port':row.PortId,'Hold time':row.TtlSeconds == null ? null : row.TtlSeconds + ' s',
+    const items = {'Observed source':row.Source,'Port':row.PortId,'Hold time':row.TtlSeconds == null ? null : row.TtlSeconds + ' s',
         'Source MAC':row.SourceMac,'MAC source':origin,'Frame source MAC':row.FrameSourceMac,'MAC registration':row.MacVendor,...row.Details};
     for (const [label,value] of Object.entries(items)) {
         if (value == null || value === '') continue;
@@ -530,7 +539,8 @@ function discoveryFields(row) {
             const list = el('ul');
             for (const line of value) list.append(el('li',line));
             data.append(list);
-        } else if (['Port','Source MAC','Frame source MAC','DestinationMac','ManagementAddresses','LOCATION','XAddrs'].includes(label)) {
+        } else if (['Observed source','Port','Source MAC','Frame source MAC','DestinationMac','ManagementAddresses',
+            'VirtualAddresses','VirtualMac','AdvertisedAddress','AdvertisedIPv4','AdvertisedIPv6','LOCATION','XAddrs'].includes(label)) {
             data.append(discoveryCopyValue(label.toLowerCase(),value));
         } else data.textContent = value;
         fields.append(term,data);
@@ -811,6 +821,9 @@ function discoveryNeighborDetails(row) {
         ['Native VLAN',details.NativeVlan],['Port VLAN',details.PortVlanId],['Frame VLAN tags',details.VlanTags],
         ['Platform',details.Platform],['System description',details.SystemDescription],
         ['Software version',details.SoftwareVersion],['Chassis ID',details.ChassisId],
+        ['Manufacturer',details.Manufacturer],['Model',details.Model],['Serial number',details.SerialNumber],
+        ['Hardware revision',details.HardwareRevision],['Firmware revision',details.FirmwareRevision],
+        ['Software revision',details.SoftwareRevision],['Asset ID',details.AssetId],
         ['Management addresses',details.ManagementAddresses ?? details.Addresses],
         ['Hold time',row.TtlSeconds == null ? null : row.TtlSeconds + ' s',row.TtlSeconds]
     ]);
@@ -846,8 +859,8 @@ function updateDiscoveryDeviceDetails(view) {
     view.fullAddresses.hidden = !group.addresses.length && !group.macs.size && !group.host;
     setDiscoveryCopyList(view.fullAddresses,[
         ...(group.host ? [['hostname',group.host]] : []),
-        ...group.addresses.map(address => ['IP address',address]),
-        ...Array.from(group.macs.keys(),mac => ['MAC address',mac])
+        ...group.addresses.map(address => [group.claim ? 'Advertised IP address' : 'IP address',address]),
+        ...Array.from(group.macs.keys(),mac => [group.claim ? 'Advertised MAC address' : 'MAC address',mac])
     ]);
     view.vendor.hidden = !group.macVendor;
     setText(view.vendor,group.macVendor ? 'MAC registration · ' + group.macVendor : '');
@@ -859,7 +872,8 @@ function updateDiscoveryDeviceDetails(view) {
         }
         const fields = () => {
             const current = node.detailsRow;
-            const signature = JSON.stringify([current.PortId,current.TtlSeconds,current.Details]);
+            const signature = JSON.stringify([current.Source,current.SourceMac,current.SourceMacOrigin,
+                current.FrameSourceMac,current.MacVendor,current.PortId,current.TtlSeconds,current.Details]);
             if (signature === node.fieldsSignature) return;
             const values = discoveryFields(current);
             if (node.lastElementChild.tagName === 'DL') node.lastElementChild.replaceWith(values);

@@ -9392,11 +9392,20 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
         $wire::ReadOspfHello($v3,$true).Details['InstanceId'] | Should -Be '66'
         $wire::ReadOspfHello($v3,$true).Details['InterfaceId'] | Should -Be '7'
         $headers = Read-DiscoveryTestBytes '01 00 5e 00 00 05 02 01 02 03 04 05 81 00 00 25 08 00 45 00 00 44 00 00 00 00 01 59 00 00 c0 00 02 01 e0 00 00 05'
-        $frame = $wire::ReadEthernet([byte[]]($headers + $v2))
+        [byte[]]$ospfFrame = $headers + $v2
+        $frame = $wire::ReadEthernet($ospfFrame)
         $frame.SourceAddress.ToString() | Should -Be '192.0.2.1'
         $frame.DestinationAddress.ToString() | Should -Be '224.0.0.5'
         $frame.Details['VlanTags'] | Should -Be '37'
         $frame.Details['AreaId'] | Should -Be '0.0.0.1'
+        $constructor = $pktmon.GetConstructor([Reflection.BindingFlags]'Instance, NonPublic', $null, [type[]]@([bool],[bool],[int[]],[bool]), $null)
+        $ospfOnly = $constructor.Invoke(@($false, $true, [int[]]@(), $false))
+        Send-PktmonTestFrame $ospfOnly $lldpFrame 1
+        Send-PktmonTestFrame $ospfOnly $ospfFrame 1
+        $wire::ReadEthernet($ospfOnly.Receive()).Protocol | Should -Be 'OSPF'
+        $topologyOnly = $constructor.Invoke(@($true, $false, [int[]]@(), $false))
+        Send-PktmonTestFrame $topologyOnly $ospfFrame 1
+        $topologyOnly.Receive() | Should -BeNullOrEmpty
         $wire::ReadOspfHello($v2,$true) | Should -BeNullOrEmpty
         $wire::ReadOspfHello($v3[0..38],$true) | Should -BeNullOrEmpty
         $v3[1] = 2
@@ -9555,7 +9564,7 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
     It 'correlates tagged IPv4 and scoped IPv6 Packet Monitor frames with UDP sockets' {
         $datagramType = "$namespace.DiscoveryDatagram" -as [type]
         $constructor = $pktmon.GetConstructor([Reflection.BindingFlags]'Instance, NonPublic', $null, [type[]]@([bool],[bool],[int[]],[bool]), $null)
-        $link = $constructor.Invoke(@($false, $false, [int[]]@(49152,5353), $false))
+        $link = $constructor.Invoke(@($true, $false, [int[]]@(49152,5353), $false))
         foreach ($fixture in @(
             @{
                 Source = '192.0.2.10'
@@ -9576,7 +9585,9 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
             $packet.Destination = [ipaddress]$fixture.Destination
             $packet.DestinationPort = $fixture.Port
             $packet.Bytes = [byte[]](1,2,3,4)
+            Send-PktmonTestFrame $link $lldpFrame 1
             Send-PktmonTestFrame $link $frame 1
+            $wire::ReadEthernet($link.Receive()).Protocol | Should -Be 'LLDP'
             $link.Receive() | Should -BeNullOrEmpty
             $metadata = $wire::ReadUdpFrameSource($link.ReceiveUdp())
             $metadata.Mac | Should -Be '00:50:56:11:22:33'
@@ -9662,6 +9673,137 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
             } while ($before)
             $packets.Count | Should -Be 1125
             $packets.ToArray() | Should -Be @(2249..1 | Where-Object { $_ % 2 })
+        }
+    }
+}
+
+Describe 'Expanded discovery receiver' -Tag 'Discovery' {
+    BeforeAll {
+        $discoveryModule = Get-Module Network-Tools
+        $namespace = & $discoveryModule { Initialize-DhcpClient }
+        $wire = "$namespace.DiscoveryWire" -as [type]
+        $pktmon = "$namespace.PktmonDiscoveryLink" -as [type]
+        $constructor = $pktmon.GetConstructor([Reflection.BindingFlags]'Instance, NonPublic', $null, [type[]]@([bool],[bool],[int[]],[bool]), $null)
+        $packetMonitor = $constructor.Invoke(@($true, $false, [int[]]@(), $false))
+        function Read-DiscoveryFixtureBytes([string]$Value) {
+            [byte[]]@([regex]::Matches($Value, '[a-fA-F0-9]{2}') | ForEach-Object { [Convert]::ToByte($_.Value, 16) })
+        }
+    }
+
+    It 'decodes <name> and handles every truncated prefix' -ForEach @(
+        Get-Content -Raw (Join-Path $PSScriptRoot 'fixtures/discovery-receiver.json') | ConvertFrom-Json -AsHashtable
+    ) {
+        [byte[]]$bytes = Read-DiscoveryFixtureBytes $hex
+        $entry = if ($path -eq 'Ethernet') { $wire::ReadEthernet($bytes) }
+            else { $wire::ReadService($protocol, $bytes, $port) }
+        $entry | Should -Not -BeNullOrEmpty
+        $entry.Protocol | Should -BeExactly $protocol
+        $entry.Details[$field] | Should -BeExactly $value
+        [bool]$entry.ClaimId | Should -Be ([bool]$claim)
+        if ($summary) { $entry.Summary | Should -BeExactly $summary }
+        if ($protocol -eq 'DOIP') { $entry.Details.Keys | Should -Not -Contain 'VIN' }
+        if ($path -eq 'Ethernet') {
+            Send-PktmonTestFrame $packetMonitor $bytes 1
+            $wire::ReadEthernet($packetMonitor.Receive()).Protocol | Should -BeExactly $protocol
+        }
+
+        for ($length = 0; $length -lt $bytes.Length; $length++) {
+            $prefix = [byte[]]::new($length)
+            [Array]::Copy($bytes, $prefix, $length)
+            if ($path -eq 'Ethernet') { $null = $wire::ReadEthernet($prefix) }
+            else { $null = $wire::ReadService($protocol, $prefix, $port) }
+        }
+    }
+
+    It 'preserves VLAN-scoped virtual identity without replacing the physical or frame source' {
+        $address = '4500002000000000FF700000C000020AE0000012312A640100640000C000022A'
+        [byte[]]$frame = Read-DiscoveryFixtureBytes ('01005E00001200005E00012A810000250800' + $address)
+        & $discoveryModule {
+            param ([byte[]]$frame)
+            $wire = "$(Initialize-DhcpClient).DiscoveryWire" -as [type]
+            $observation = ConvertTo-DiscoveryObservation ($wire::ReadEthernet($frame)) 'test'
+            $observation.Source | Should -Be '192.0.2.10'
+            $observation.SourceMac | Should -Be '00:00:5E:00:01:2A'
+            $observation.SourceMacOrigin | Should -Be 'Frame'
+            $observation.IdentityAddresses | Should -Be '192.0.2.42'
+            $observation.Details['VlanTags'] | Should -Be '37'
+            $history = [Collections.Specialized.OrderedDictionary]::new()
+            Add-DiscoveryEvidence $history $observation
+            $other = $observation.PSObject.Copy()
+            $other.Source = '192.0.2.11'
+            Add-DiscoveryEvidence $history $other
+            $history.Count | Should -Be 1
+            $history[0].Source | Should -Be '192.0.2.11'
+            $frame[15] = 38
+            $differentVlan = ConvertTo-DiscoveryObservation ($wire::ReadEthernet($frame)) 'test'
+            Add-DiscoveryEvidence $history $differentVlan
+            $history.Count | Should -Be 2
+        } $frame
+    }
+
+    It 'reads LLDP-MED inventory TLVs through the existing LLDP parser' {
+        [byte[]]$bytes = Read-DiscoveryFixtureBytes ('0180C200000E02010203040588CC020704020102030405040307703106020078' +
+            'FE070012BB09414243FE070012BB0A6D6F640000')
+        $entry = $wire::ReadEthernet($bytes)
+        $entry.Protocol | Should -Be 'LLDP'
+        $entry.Details['Manufacturer'] | Should -Be 'ABC'
+        $entry.Details['Model'] | Should -Be 'mod'
+    }
+
+    It 'builds conventional queries only for the supported UDP probes' {
+        & $discoveryModule {
+            $wire = "$(Initialize-DhcpClient).DiscoveryWire" -as [type]
+            foreach ($name in 'BACNET','ENIP','GVCP','ARTNET','BLUOS','ROON','KASA','DOIP','SLP') {
+                $definition = $script:DiscoveryUdpProtocols[$name]
+                $ports = @($definition.Port, $definition.AdditionalPort).Where({ $_ })
+                foreach ($port in $ports) {
+                    $target = [Net.IPEndPoint]::new([ipaddress]'192.0.2.255', $port)
+                    $queryBytes = @(New-DiscoveryProbePayload $name $target)
+                    $queryBytes.Count | Should -Be $(if ($name -eq 'SLP') { 2 } else { 1 })
+                    foreach ($bytes in $queryBytes) {
+                        $query = $wire::ReadService($name, $bytes, $port)
+                        $query.Summary | Should -Match '^Query '
+                    }
+                }
+            }
+            foreach ($name in $script:DiscoveryCaptureProtocols + @('HSRP','GLBP','OSPF','PTP','ALLJOYN')) {
+                @(New-DiscoveryProbePayload $name $null).Count | Should -Be 0
+            }
+        }
+    }
+
+    It 'honors the probe setting for <case>' -ForEach @(
+        @{ case = 'Automatic with probes on'; settings = @{}; expected = 'ARTNET','BACNET','BLUOS','DOIP','ENIP',
+            'GVCP','KASA','MDNS','MNDP','ROON','SLP','SSDP','UBNT','WSD' }
+        @{ case = 'an explicit subset with probes on'; settings = @{ Protocol = 'SLP','ARP','HSRP' }; expected = @('SLP') }
+        @{ case = 'Automatic with probes off'; settings = @{ Probe = $false }; expected = @() }
+        @{ case = 'an explicit subset with probes off'; settings = @{ Protocol = 'SLP','ARP','HSRP'; Probe = $false }; expected = @() }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Selection = $settings; ExpectedProtocols = $expected } {
+            param ($Selection, $ExpectedProtocols)
+            Mock Get-DhcpAdapter {
+                [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces().Where({
+                    $_.NetworkInterfaceType -eq 'Loopback'
+                })[0]
+            }
+            Mock Test-DhcpPacketPrivileges { $false }
+            Mock New-DiscoveryMacCapture {}
+            Mock New-DiscoveryProbeTransport {
+                $socket = [pscustomobject]@{ LocalPort = $Port }
+                $socket | Add-Member -MemberType ScriptMethod -Name Receive -Value { $null }
+                $socket | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+                @{ Protocol = $Protocol; Socket = $socket; Source = [ipaddress]::Loopback }
+            }
+            Mock Send-DiscoveryProbeRound {}
+
+            Invoke-DiscoveryListener @Selection -DurationSeconds 1 -WarningAction SilentlyContinue
+            if ($ExpectedProtocols.Count) {
+                Should -Invoke Send-DiscoveryProbeRound -ParameterFilter {
+                    (($Transports.Protocol | Sort-Object -Unique) -join ',') -eq ($ExpectedProtocols -join ',')
+                } -Times 1 -Exactly
+            } else {
+                Should -Invoke Send-DiscoveryProbeRound -Times 0 -Exactly
+            }
         }
     }
 }
@@ -9839,6 +9981,16 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $listener = $catalog.tools.Where({ $_.id -eq 'discovery' })[0]
         $listener.group | Should -Be 'Discover'
         $listener.overrides.Probe.defaultValue | Should -BeTrue
+        $listener.overrides.Probe.hint | Should -BeNullOrEmpty
+        $options = @($listener.overrides.Protocol.options.value | Sort-Object)
+        $cli = (Get-Command Invoke-DiscoveryListener).Parameters['Protocol'].Attributes |
+            Where-Object { $_ -is [Management.Automation.ValidateSetAttribute] }
+        $options | Should -Be @($cli.ValidValues | Sort-Object)
+        $catalog.discoveryAccess.captureProtocols | Should -Contain 'ARP'
+        $catalog.discoveryAccess.captureProtocols | Should -Contain 'LACP'
+        $catalog.discoveryAccess.captureProtocols | Should -Not -Contain 'SLP'
+        $options | Should -Not -Contain 'TIVO'
+        $options | Should -Not -Contain 'BITTORRENT'
         $catalog.tools.id | Should -Not -Contain 'discovery-sender'
         (Invoke-WebRequest "$base/discovery.js" -TimeoutSec 5).StatusCode | Should -Be 200
         (Invoke-RestMethod "$base/discovery-signatures.json" -TimeoutSec 5).schemaVersion | Should -Be 1

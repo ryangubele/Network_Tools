@@ -154,6 +154,7 @@ button,.downloads a{cursor:pointer;border-radius:5px;padding:8px 14px;border:1px
 .protocol-field legend{font-size:13px;font-weight:550;padding:0;margin-bottom:4px}
 .protocol-picker{min-width:0;background:#111820;border:1px solid #475565;border-radius:4px}
 .protocol-picker summary{margin:0;padding:8px 10px;color:var(--ink);overflow-wrap:anywhere}
+.protocol-choices{max-height:19rem;overflow:auto;border-top:1px solid #475565}
 .protocol-picker .check{margin:8px 10px}
 .discovery-history-actions{display:flex;gap:8px;margin-top:8px}
 .discovery-history-actions[hidden]{display:none}

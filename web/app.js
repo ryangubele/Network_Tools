@@ -239,29 +239,35 @@ function createProtocolPicker(config) {
     const field = el('fieldset',undefined,'field protocol-field');
     const menu = el('details',undefined,'protocol-picker');
     const summary = el('summary');
-    const addChoice = (label, value) => {
+    const choices = el('div',undefined,'protocol-choices');
+    const addChoice = (label, value, checked = false) => {
         const input = el('input');
         input.type = 'checkbox';
         input.value = value;
-        input.checked = true;
+        input.checked = checked;
         const choice = el('label',undefined,'check');
         choice.append(input,el('span',label));
-        menu.append(choice);
+        choices.append(choice);
         return input;
     };
-    menu.append(summary);
-    const automatic = addChoice('Automatic','');
+    menu.append(summary,choices);
+    const automatic = addChoice('Automatic','',true);
     const protocols = config.options.map(({label,value}) => addChoice(label,value));
     const selected = () => protocols.filter(input => !input.disabled && input.checked).map(input => input.value);
     const refresh = () => {
-        const caption = automatic.checked ? 'Automatic' : selected().join(', ') || 'Select protocols';
+        if (automatic.checked) for (const input of protocols) input.checked = !input.disabled;
+        const selection = selected();
+        const caption = automatic.checked ? 'Automatic' : selection.length > 3
+            ? selection.length + ' protocols selected' : selection.join(', ') || 'Select protocols';
         setText(summary,caption);
         summary.setAttribute('aria-label',config.label + ': ' + caption);
     };
     menu.onchange = event => {
-        if (event.target === automatic) {
-            if (automatic.checked) for (const input of protocols) input.checked = !input.disabled;
-        } else automatic.checked = false;
+        if (event.target !== automatic) {
+            automatic.checked = false;
+        } else if (!automatic.checked) {
+            for (const input of protocols) input.checked = false;
+        }
         refresh();
     };
     refresh();
@@ -272,7 +278,6 @@ function createProtocolPicker(config) {
         setAvailability(reasons) {
             for (const input of protocols) {
                 const reason = reasons[input.value] || '';
-                if (reason || input.disabled) input.checked = !reason && automatic.checked;
                 input.disabled = Boolean(reason);
                 const label = input.closest('label');
                 label.title = reason;
@@ -398,13 +403,14 @@ function configureDiscoveryAccess(form, picker) {
         const pktmonNeedsAdmin = access.windows && builtInCapture && !access.raw && !UseNpcap.checked;
         let ethernetReason = '';
         if (access.windows && !UseNpcap.checked && !(builtInCapture && access.raw)) {
-            ethernetReason = builtInCapture ? 'Open as administrator for Packet Monitor capture.' : 'CDP and LLDP require Npcap.';
+            ethernetReason = builtInCapture ? 'Open as administrator for Packet Monitor capture.' : 'Use Npcap for Ethernet capture.';
         } else if (!access.windows && !access.raw) {
-            ethernetReason = 'CDP and LLDP require CAP_NET_RAW.';
+            ethernetReason = 'Ethernet discovery requires CAP_NET_RAW.';
         }
         const ospfReason = !access.raw && !UseNpcap.checked
             ? 'OSPF requires ' + (access.windows ? 'administrator access or Npcap.' : 'CAP_NET_RAW.') : '';
-        picker.setAvailability({LLDP:ethernetReason,CDP:ethernetReason,OSPF:ospfReason});
+        const reasons = Object.fromEntries((access.captureProtocols ?? ['LLDP','CDP']).map(protocol => [protocol,ethernetReason]));
+        picker.setAvailability({...reasons,OSPF:ospfReason});
         note.replaceChildren();
         if (access.windows && npcapReason) note.append(npcapReason,' ');
         if (elevation && pktmonNeedsAdmin) note.append(elevation,' for Packet Monitor capture. ');
