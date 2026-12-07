@@ -12,7 +12,7 @@ UDP discovery uses built-in .NET sockets on Windows and Linux.
 
 CDP and LLDP use Ethernet frames. On Linux, the listener uses native packet sockets with `CAP_NET_RAW`. On Windows, it uses built-in Packet Monitor when its streaming API is available and PowerShell runs as administrator. Select **Open as administrator** to open a separate elevated listener without interrupting the current web UI.
 
-Packet Monitor also correlates the UDP datagrams delivered to discovery and probe sockets with the source MACs in captured frames. On Windows, **Use Npcap** (or `-UseNpcap`) selects an installed [Npcap](https://npcap.com/) driver for UDP source MAC matching and as an Ethernet capture fallback. The checkbox starts off and is disabled when the driver is unavailable. The UI shows why and offers the download or elevation action when applicable.
+Packet Monitor correlates UDP datagrams delivered to discovery and probe sockets with the source MACs in captured frames. On Windows, **Allow Npcap capture fallback** (or `-UseNpcap`) lets the listener use an installed Npcap driver if Packet Monitor cannot open. The checkbox starts off and is disabled when the driver is unavailable. Npcap may require a license. You are responsible for complying with the terms for your use. [Npcap licensing requirements](https://npcap.com/oem/)
 
 ## Listen for discovery
 

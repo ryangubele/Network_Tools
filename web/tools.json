@@ -51,11 +51,11 @@
       "options": []
     },
     "UseNpcap": {
-      "label": "Use Npcap for additional detail on Windows (Ethernet framing)",
+      "label": "Use Npcap for DHCP Ethernet",
       "type": "switch"
     },
     "UseEthernet": {
-      "label": "Use Ethernet framing on Windows",
+      "label": "Use XDP with Packet Monitor",
       "type": "switch"
     },
     "InterfaceIP": {
@@ -594,7 +594,7 @@
           {"label": "Ubiquiti", "value": "UBNT"}, {"label": "LLMNR", "value": "LLMNR"},
           {"label": "NetBIOS Name Service", "value": "NBNS"}, {"label": "OSPF Hellos", "value": "OSPF"}
         ]},
-        "UseNpcap": {"label": "Use Npcap for Ethernet capture", "type": "switch"},
+        "UseNpcap": {"label": "Allow Npcap capture fallback", "type": "switch"},
         "Probe": {"label": "Send discovery probes", "type": "switch", "defaultValue": true},
         "ProbeIntervalSeconds": {"label": "Probe interval (seconds)", "type": "number", "min": 10, "max": 3600, "placeholder": "60"}
       }

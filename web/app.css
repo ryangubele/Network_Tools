@@ -160,6 +160,13 @@ button,.downloads a{cursor:pointer;border-radius:5px;padding:8px 14px;border:1px
 .field-hint{margin-inline-start:21px;color:#ffd392}
 .field-hint a{color:var(--accent);text-underline-offset:2px}
 .field-hint a[aria-disabled=true]{opacity:.55;cursor:default}
+.npcap-option{display:flex;align-items:center;gap:8px}
+.npcap-option[hidden]{display:none}
+.npcap-license{position:relative}
+.npcap-license>summary{display:grid;place-items:center;width:20px;height:20px;margin:0;border:1px solid var(--line);border-radius:50%;font-size:12px;list-style:none}
+.npcap-license>summary::-webkit-details-marker{display:none}
+.npcap-license-note{position:absolute;z-index:4;inset-inline-end:0;width:min(260px,70vw);margin:6px 0 0;padding:10px;background:#212c36;border:1px solid var(--line);border-radius:4px;font-size:12px;line-height:1.5}
+.npcap-license-note a{color:var(--accent);text-underline-offset:2px}
 #tool-hint{margin-inline-start:6px;color:var(--sub);font-size:13px;line-height:1.4}
 @media(max-width:680px){.heading{flex-wrap:wrap;row-gap:6px}#tool-hint{flex:0 0 100%;margin-inline-start:0}}
 .dns-results{padding:0 clamp(10px,2vw,18px) 15px;min-width:0}

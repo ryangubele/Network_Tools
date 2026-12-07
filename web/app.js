@@ -329,15 +329,12 @@ function configureDhcpTransport(form, slot) {
     const refresh = event => {
         const xdp = access.xdp;
         const adapter = InterfaceName.value || access.automaticAdapter;
-        const npcap = access.npcap?.available;
-        UseEthernet.disabled = !adapter || !(xdp?.available || npcap);
+        UseEthernet.disabled = !adapter || !xdp?.available;
         if (UseEthernet.disabled) UseEthernet.checked = false;
         label.hidden = hint.hidden = !access.windows;
         label.classList.toggle('unavailable',UseEthernet.disabled);
         const reason = !adapter ? 'Select a local adapter to use Ethernet framing.' : '';
-        const transport = xdp?.available ? 'Uses XDP to send frames and Packet Monitor to read replies.' +
-            (npcap ? ' Uses Npcap if that transport cannot open.' : '') :
-            [npcap ? 'Uses Npcap for Ethernet framing.' : '',xdp?.reason].filter(Boolean).join(' ');
+        const transport = xdp?.available ? 'Uses XDP to send frames and Packet Monitor to read replies.' : xdp?.reason;
         hint.textContent = [reason,transport].filter(Boolean).join(' ');
         appendXdpInstallAction(hint, xdp);
         if (event?.target === UseEthernet && UseEthernet.checked) UseNpcap.checked = false;
@@ -348,22 +345,31 @@ function configureDhcpTransport(form, slot) {
     refresh();
 }
 
+function npcapLicenseHelp() {
+    const help = el('details',undefined,'npcap-license');
+    const summary = el('summary','?');
+    summary.setAttribute('aria-label','Npcap licensing');
+    const note = el('p','Npcap may require a license. You are responsible for complying with the terms for your use. ','npcap-license-note');
+    const terms = el('a','Npcap licensing requirements');
+    terms.href = 'https://npcap.com/oem/';
+    terms.target = '_blank';
+    terms.rel = 'noopener noreferrer';
+    note.append(terms);
+    help.append(summary,note);
+    return help;
+}
+
 function configureDiscoveryAccess(form, picker) {
     const access = catalog.discoveryAccess;
     const {InterfaceName,UseNpcap} = form.elements;
     const label = UseNpcap.closest('label');
+    const option = label.closest('.npcap-option');
     const note = el('p',undefined,'field-note field-hint');
     note.id = 'discovery-access-hint';
     UseNpcap.setAttribute('aria-describedby',note.id);
     picker.field.querySelector('summary').setAttribute('aria-describedby',note.id);
-    label.after(note);
-    let download, elevation, status;
-    if (access.npcap.install) {
-        download = el('a','Get Npcap');
-        download.href = 'https://npcap.com/#download';
-        download.target = '_blank';
-        download.rel = 'noopener noreferrer';
-    }
+    option.after(note);
+    let elevation, status;
     if (access.canElevate) {
         elevation = el('a','Open as administrator');
         elevation.href = '#discovery';
@@ -380,7 +386,7 @@ function configureDiscoveryAccess(form, picker) {
         const npcapReason = access.npcap.reason || (!adapter ? 'Select a local adapter to use Npcap.' : '');
         UseNpcap.disabled = Boolean(npcapReason);
         if (UseNpcap.disabled) UseNpcap.checked = false;
-        label.hidden = !access.windows;
+        option.hidden = !access.windows;
         label.classList.toggle('unavailable',UseNpcap.disabled);
         const builtInCapture = access.pktmon;
         const pktmonNeedsAdmin = access.windows && builtInCapture && !access.raw && !UseNpcap.checked;
@@ -399,7 +405,6 @@ function configureDiscoveryAccess(form, picker) {
         else if (ethernetReason) note.append(ethernetReason,' ');
         if (ospfReason) note.append(ospfReason,' ');
         if (elevation && !pktmonNeedsAdmin && ospfReason) note.append(elevation,'. ');
-        if (download) note.append(download,'. ');
         if (elevation && (pktmonNeedsAdmin || ospfReason)) note.append(status);
         note.hidden = !note.hasChildNodes();
         if (form.isConnected) controls();
@@ -471,6 +476,11 @@ function buildForm(t,slot) {
             browse.onclick = () => browseLocalPath(input,f.browse);
             field.append(label,browse);
             section.append(field);
+        } else if (key === 'UseNpcap') {
+            const option = el('div',undefined,'npcap-option');
+            option.hidden = !catalog.dhcpAccess?.windows;
+            option.append(label,npcapLicenseHelp());
+            section.append(option);
         } else section.append(label);
         if (f.suggestions?.length) {
             const list = el('datalist');
@@ -479,7 +489,7 @@ function buildForm(t,slot) {
             input.setAttribute('list',list.id);
             label.append(list);
         }
-        if (f.disabledReason || f.hint) {
+        if ((f.disabledReason || f.hint) && (key !== 'UseNpcap' || catalog.dhcpAccess?.windows)) {
             const hint = el('p',f.disabledReason || f.hint,'field-note field-hint');
             hint.id = `${slot || t.id}-${key}-hint`;
             input.setAttribute('aria-describedby',hint.id);
@@ -528,7 +538,7 @@ function buildForm(t,slot) {
         const hint = el('p',undefined,'field-note field-hint');
         hint.id = `${slot || t.id}-UseNpcap-hint`;
         UseNpcap.setAttribute('aria-describedby',hint.id);
-        label.after(hint);
+        label.closest('.npcap-option').after(hint);
         const updateNpcap = () => {
             const adapter = InterfaceName.value || access.automaticAdapter;
             const reason = !Object.hasOwn(access,'automaticAdapter') ? 'Restart the web UI to load adapter selection.' :
@@ -558,7 +568,7 @@ function buildForm(t,slot) {
                 input.closest('label').style.display = input.disabled ? 'none' : '';
             }
             npcap.disabled = Boolean(interop) || Boolean(fieldDef(t,'UseNpcap').disabled);
-            npcap.closest('label').style.display = interop ? 'none' : '';
+            npcap.closest('.npcap-option').hidden = Boolean(interop) || !catalog.dhcpAccess?.windows;
             if (npcapHint) form.querySelector(`#${npcapHint}`).hidden = Boolean(interop);
             form.elements.namedItem('InteropArgs').placeholder = interop === 'btest'
                 ? '-c 192.0.2.20 -r -d 10' : '-c 192.0.2.20 -R -t 10';

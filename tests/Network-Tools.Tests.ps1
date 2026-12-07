@@ -8001,9 +8001,9 @@ namespace NetworkTools.Dhcp.Tests {
             { Invoke-DhcpClient -InterfaceName Selected -UseXdp -UseNpcap } | Should -Throw '*Choose one DHCP Ethernet transport*'
             { Invoke-DhcpClient -InterfaceName Selected -UseXdp } | Should -Throw '*fixture index 7*'
             { Invoke-DhcpClient -InterfaceName Selected -UseNpcap } | Should -Throw '*fixture Npcap*'
-            { Invoke-DhcpClient -InterfaceName Selected -UseEthernet } | Should -Throw '*fixture Npcap*'
+            { Invoke-DhcpClient -InterfaceName Selected -UseEthernet } | Should -Throw '*fixture index 7*'
             Should -Invoke New-DhcpXdpLink -Times 2 -Exactly -ParameterFilter { $Adapter.Name -eq 'Selected' }
-            Should -Invoke New-DhcpNpcapLink -Times 2 -Exactly -ParameterFilter { $Adapter.Name -eq 'Selected' }
+            Should -Invoke New-DhcpNpcapLink -Times 1 -Exactly -ParameterFilter { $Adapter.Name -eq 'Selected' }
 
             $stop = [Threading.CancellationTokenSource]::new()
             try {
@@ -10156,7 +10156,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
     It 'offers Automatic and active DHCP adapters and rejects unelevated starts before launching a job' {
         $catalog.fields.InterfaceName.type | Should -Be 'select'
         $catalog.fields.InterfaceName.defaultLabel | Should -Be 'Automatic'
-        $catalog.fields.UseNpcap.label | Should -Be 'Use Npcap for additional detail on Windows (Ethernet framing)'
+        $catalog.fields.UseNpcap.label | Should -Be 'Use Npcap for DHCP Ethernet'
         $npcapAvailable = $catalog.discoveryAccess.npcap.available
         $bandwidth = $catalog.tools | Where-Object id -eq 'bandwidth'
         $bandwidth.fields | Should -Contain 'UseNpcap'

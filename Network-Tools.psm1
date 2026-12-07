@@ -12859,6 +12859,9 @@ function Format-BandwidthTestFrame {
         $last = $total.CurrentLayer
         if ($last) { $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart $last '2')) -Priority 2 }
     }
+    if ($State.UseNpcap) {
+        $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart 'Npcap opt-in' '2')) -Priority 4
+    }
     if ($State.Mode -eq 'Interop') {
         $status = if ($State.BandwidthInteropRun) { 'test connected' } else { 'waiting for test' }
         $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart $status)) -Priority 2
@@ -15609,7 +15612,8 @@ function Invoke-BandwidthTest {
     .PARAMETER NoDisplay
     Runs without the terminal UI. Use with Duration for scripted measurements.
     .PARAMETER UseNpcap
-    On Windows, use an installed Npcap driver for link-layer counts in native peer or multicast tests.
+    Explicitly enable an installed Npcap driver for link-layer counts in Windows peer or multicast tests.
+    Npcap may require a license. Check the terms for your use at https://npcap.com/oem/.
     .EXAMPLE
     PS> Invoke-BWTest -Peer 192.0.2.20
 
@@ -15957,6 +15961,7 @@ function Invoke-BandwidthTest {
     $state = @{
         Mode            = $mode
         ModeText        = $modeText
+        UseNpcap        = $useLinkCapture
         LocalName       = $localName
         ListenText      = if ($Interop) {
             if ($interopSettings.Host) { "connecting to $($interopSettings.Host) port $($interopSettings.Port)" }
@@ -22673,16 +22678,9 @@ function Invoke-DhcpClientSession {
                 catch { $reason = "Could not open XDP and Packet Monitor on '$($adapter.Name)'. $($_.Exception.GetBaseException().Message)" }
             }
             if (!$link -and $StopToken.IsCancellationRequested) { return }
-            if (!$link -and $UseEthernet) {
-                $npcap = Get-NpcapAccess $elevated
-                if ($npcap.available) {
-                    $link = New-DhcpNpcapLink $adapter $namespace
-                    Write-Verbose "$reason Using Npcap."
-                } else { $reason = "$reason $($npcap.reason)" }
-            }
             if (!$link) {
                 if ($xdp.canInstall) { $reason += ' Run Install-NetworkToolsXdp to use the bundled Microsoft runtime.' }
-                throw "$reason Use -UseNpcap if available, or Windows sockets on an adapter with IPv4 configured."
+                throw "$reason Use Windows sockets on an adapter with IPv4 configured, or explicitly select -UseNpcap if your use complies with the Npcap terms."
             }
         } elseif ($UseNpcap) {
             $link = New-DhcpNpcapLink $adapter $namespace
@@ -22743,12 +22741,13 @@ function Invoke-DhcpClient {
     .PARAMETER QuietSeconds
     Seconds to wait after the last matching server response. With no responses, waits this long from the start. Defaults to 15.
     .PARAMETER UseEthernet
-    On Windows, try XDP transmission with Packet Monitor capture, then Npcap if the XDP transport cannot open.
+    Use XDP transmission with passive Packet Monitor capture on Windows. Equivalent to -UseXdp.
     .PARAMETER UseXdp
     On Windows, send Ethernet frames with Microsoft XDP and receive replies passively with Packet Monitor.
     Run from an administrator PowerShell session. The adapter can be used before it has an IPv4 address.
     .PARAMETER UseNpcap
-    On Windows, use Npcap for Ethernet framing. On Wi-Fi, the Ethernet header uses the adapter's MAC and DHCP uses a temporary MAC and client ID.
+    Explicitly use Npcap for DHCP Ethernet on Windows. On Wi-Fi, the Ethernet header uses the adapter's MAC.
+    Npcap may require a license. Check the terms for your use at https://npcap.com/oem/.
     .PARAMETER AsObject
     Emits one object per DHCP packet or status event, with structured options and their original bytes in hex.
     .EXAMPLE
@@ -23148,14 +23147,14 @@ function Get-NpcapAccess {
     if (!$IsWindows) { return @{ available = $false; reason = 'Npcap is available on Windows.' } }
     $system = [Environment]::SystemDirectory
     if (!$system -or ![IO.File]::Exists([IO.Path]::Combine($system, 'Npcap', 'wpcap.dll'))) {
-        return @{ available = $false; install = $true; reason = 'Npcap is missing. Install it and reload this page.' }
+        return @{ available = $false; install = $true; reason = 'Npcap is missing.' }
     }
     $driver = Get-Service -Name npcap -ErrorAction SilentlyContinue
     if (!$driver) {
-        return @{ available = $false; install = $true; reason = 'The Npcap driver is missing. Repair the installation and reload this page.' }
+        return @{ available = $false; install = $true; reason = 'The Npcap driver service is missing.' }
     }
     if ($driver.Status -ne 'Running') {
-        return @{ available = $false; reason = 'The Npcap driver is stopped. Start the npcap service and reload this page.' }
+        return @{ available = $false; reason = 'The Npcap driver service is stopped.' }
     }
     if (!$Elevated) {
         $key = 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\npcap'
@@ -23459,7 +23458,8 @@ function Invoke-DiscoveryListener {
     .PARAMETER ProbeIntervalSeconds
     Time between probe rounds. Defaults to 60 seconds.
     .PARAMETER UseNpcap
-    On Windows, explicitly use an installed Npcap driver for UDP source MAC matching and as a fallback for Ethernet capture.
+    Allow Npcap as a passive capture fallback on Windows when Packet Monitor cannot open.
+    Npcap may require a license. Check the terms for your use at https://npcap.com/oem/.
     .EXAMPLE
     Invoke-DiscoveryListener -InterfaceName Ethernet -Protocol CDP,LLDP,MDNS
     #>
@@ -23570,26 +23570,24 @@ function Invoke-DiscoveryListener {
             }
         }
         [int[]]$ports = @($udp | Where-Object Protocol -ne OSPF | ForEach-Object { $_.Socket.LocalPort } | Sort-Object -Unique)
-        if ($ports.Count -and (!$IsWindows -or $npcap.available)) {
-            try { $macCapture = New-DiscoveryMacCapture $adapter $namespace $ports }
-            catch { Write-Verbose "Frame source addresses are unavailable. $($_.Exception.GetBaseException().Message)" }
-        }
         $ospfFallback = if ($pktmon -or $npcap.available) { @($ospfRawErrors.Keys) }
         $neighbors = 'CDP' -in $selectedProtocols -or 'LLDP' -in $selectedProtocols
         $linkRequested = $neighbors -or $ospfFallback
-        if ($pktmon -and ($linkRequested -or ($ports.Count -and !$macCapture))) {
-            [int[]]$monitorPorts = @()
-            if (!$macCapture) { $monitorPorts = $ports }
+        if ($pktmon -and ($linkRequested -or $ports.Count)) {
             try {
                 $monitor = $pktmonType::new($adapter.Id, $adapter.Description, $adapter.GetPhysicalAddress().GetAddressBytes(),
-                    $neighbors, [bool]$ospfFallback, $monitorPorts)
-                $monitorMac = $monitorPorts.Count -gt 0
+                    $neighbors, [bool]$ospfFallback, $ports)
+                $monitorMac = $ports.Count -gt 0
                 if ($linkRequested) { $ethernet = $monitor }
             } catch {
                 $failure = $_.Exception.GetBaseException().Message
                 if ($linkRequested) { $failures.Add($failure) }
                 else { Write-Verbose "Frame source addresses are unavailable. $failure" }
             }
+        }
+        if (!$monitor -and $ports.Count -and (!$IsWindows -or $npcap.available)) {
+            try { $macCapture = New-DiscoveryMacCapture $adapter $namespace $ports }
+            catch { Write-Verbose "Frame source addresses are unavailable. $($_.Exception.GetBaseException().Message)" }
         }
         if ($linkRequested -and !$ethernet -and (!$IsWindows -or $npcap.available)) {
             try { $ethernet = New-DiscoveryEthernetLink $adapter $namespace -OspfFamilies $ospfFallback }
@@ -25941,7 +25939,6 @@ function Start-NetworkToolsWebUI {
                         $catalog.discoveryAccess.automaticAdapter = $automatic.Name
                         $npcap = Get-NpcapAccess $dhcpAvailable
                         $catalog.discoveryAccess.npcap = $npcap
-                        $catalog.dhcpAccess.npcap = $npcap
                         foreach ($field in $npcapFields) {
                             $field.disabled = !$npcap.available
                             $field.disabledReason = $npcap.reason
