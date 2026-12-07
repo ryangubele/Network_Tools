@@ -35,7 +35,7 @@ Open **DHCP** under **Discover**. Use **+** to open another client tab. Each tab
 
 The adapter list defaults to **Automatic**. On Windows, **Open as administrator** requests UAC and opens DHCP in a separate web UI. Offer details start expanded. The packet list shows local dates and times and expresses offered and granted lease durations in days, hours, minutes, and seconds as appropriate. Option 51 shows finite leases in seconds.
 
-Under **More options**, **Use Npcap for additional detail on Windows (Ethernet framing)** selects the same transport as `-UseNpcap`. If **Automatic** finds no single adapter, select one explicitly. After installing Npcap, restart the web UI to detect it.
+Under **More options**, **Use Npcap for additional detail on Windows (Ethernet framing)** selects the same transport as `-UseNpcap`. The web UI shows when the driver is unavailable. If **Automatic** finds no single adapter, select one explicitly. After installing Npcap, reload the page to detect it.
 
 The packet details show the DHCP client MAC. When Ethernet headers are available through Npcap or Linux packet sockets, they also show the Ethernet source and destination MACs. Npcap presents Ethernet-format headers on connected Wi-Fi.
 

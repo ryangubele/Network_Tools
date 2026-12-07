@@ -479,6 +479,8 @@ function buildForm(t,slot) {
         const nativeFields = ['Peer','Duration','Port','LocalAddress','Direction','Bandwidth','Streams',
             'MaxStreams','MaxPerPeer','PacketRate','PacketSize','ProbeRate','Multicast','MulticastTtl'];
         const protocol = form.elements.namedItem('Interop');
+        const npcap = form.elements.namedItem('UseNpcap');
+        const npcapHint = npcap.getAttribute('aria-describedby');
         const updateMode = () => {
             const interop = protocol.value;
             for (const key of [...nativeFields, 'InteropArgs', 'InteropUsername', 'InteropPassword']) {
@@ -488,6 +490,9 @@ function buildForm(t,slot) {
                 else input.disabled = Boolean(interop);
                 input.closest('label').style.display = input.disabled ? 'none' : '';
             }
+            npcap.disabled = Boolean(interop) || Boolean(fieldDef(t,'UseNpcap').disabled);
+            npcap.closest('label').style.display = interop ? 'none' : '';
+            if (npcapHint) form.querySelector(`#${npcapHint}`).hidden = Boolean(interop);
             form.elements.namedItem('InteropArgs').placeholder = interop === 'btest'
                 ? '-c 192.0.2.20 -r -d 10' : '-c 192.0.2.20 -R -t 10';
             setHint(interop === 'btest'

@@ -7707,6 +7707,7 @@ namespace NetworkTools.BandwidthTest
         private readonly Dictionary<IPAddress, int> _interfaces = new Dictionary<IPAddress, int>();
         private readonly HashSet<int> _ports = new HashSet<int>();
         private readonly uint[] _linuxStats = new uint[2];
+        private readonly bool _useNpcap;
         private volatile bool _stopped, _failed;
         private int _disposeStarted;
         private int _fd = -1;
@@ -7720,8 +7721,18 @@ namespace NetworkTools.BandwidthTest
 
         public static PacketObservation TryOpen(int testPort, int[] remoteTestPorts)
         {
+            return TryOpen(testPort, remoteTestPorts, false);
+        }
+
+        private PacketObservation(bool useNpcap)
+        {
+            _useNpcap = useNpcap;
+        }
+
+        public static PacketObservation TryOpen(int testPort, int[] remoteTestPorts, bool useNpcap)
+        {
             if (testPort < 1 || testPort > 65535) { return null; }
-            var observer = new PacketObservation();
+            var observer = new PacketObservation(useNpcap);
             observer._ports.Add(testPort);
             if (remoteTestPorts != null)
             {
@@ -7916,7 +7927,7 @@ namespace NetworkTools.BandwidthTest
 
         private bool OpenWindows(IPAddress address, int index)
         {
-            if (OpenNpcap(address, index)) { return true; }
+            if (_useNpcap && OpenNpcap(address, index)) { return true; }
             if (_windows.ContainsKey(address)) { return true; }
             if (_windows.Count >= 32 || address.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(address)) { return false; }
             Socket socket = null;
@@ -15110,10 +15121,9 @@ function Get-BandwidthTestSummary {
 }
 
 function Open-BandwidthTestPacketObserver {
-    param ($Engine, [int]$Port, [int[]]$PeerPorts)
+    param ($Engine, [int]$Port, [int[]]$PeerPorts, [switch]$UseNpcap)
 
-    if ($PeerPorts) { return $Engine.PacketObservation::TryOpen($Port, $PeerPorts) }
-    return $Engine.PacketObservation::TryOpen($Port)
+    return $Engine.PacketObservation::TryOpen($Port, $PeerPorts, [bool]$UseNpcap)
 }
 
 function New-BandwidthTestUdpSocket {
@@ -15598,6 +15608,8 @@ function Invoke-BandwidthTest {
     Emit structured live readings once per second as well as the final summary.
     .PARAMETER NoDisplay
     Runs without the terminal UI. Use with Duration for scripted measurements.
+    .PARAMETER UseNpcap
+    On Windows, use an installed Npcap driver for link-layer counts in native peer or multicast tests.
     .EXAMPLE
     PS> Invoke-BWTest -Peer 192.0.2.20
 
@@ -15707,6 +15719,9 @@ function Invoke-BandwidthTest {
         [switch]$NoColor,
         [switch]$LiveSnapshot,
         [switch]$NoDisplay,
+        [Parameter(ParameterSetName = 'Peer')]
+        [Parameter(ParameterSetName = 'Multicast')]
+        [switch]$UseNpcap,
         [Parameter(DontShow)]
         [IO.StringWriter]$MemoryCsv,
         [Parameter(DontShow)]
@@ -15714,6 +15729,12 @@ function Invoke-BandwidthTest {
     )
 
     $MemoryRecording = $null -ne $MemoryCsv
+    $useLinkCapture = $false
+    if ($UseNpcap) {
+        $access = Get-NpcapAccess (Test-DhcpPacketPrivileges)
+        $useLinkCapture = $access.available
+        if (!$useLinkCapture) { Write-Warning $access.reason }
+    }
     $bandwidthBps = $null
     if ($PSBoundParameters.ContainsKey('Bandwidth')) {
         $bandwidthBps = ConvertFrom-BandwidthTestRate -Value $Bandwidth -Name 'Bandwidth'
@@ -16026,7 +16047,7 @@ function Invoke-BandwidthTest {
             $state.Group = $group
             $state.GroupPort = $groupSpec.Port
             $state.GroupInterface = $interfaceIndex
-            $state.PacketObserver = Open-BandwidthTestPacketObserver $engine $groupSpec.Port
+            $state.PacketObserver = Open-BandwidthTestPacketObserver $engine $groupSpec.Port -UseNpcap:$useLinkCapture
             if ($state.PacketObserver) {
                 $state.OutObservation = $state.PacketObserver.RegisterMulticast($script:BandwidthTestTotalName, $null, $group, $groupSpec.Port, $localIp, $interfaceIndex, $script:BandwidthTestMulticastToken, $state.Key, $true)
             }
@@ -16036,7 +16057,7 @@ function Invoke-BandwidthTest {
             $state.MulticastSender.Start()
         } else {
             try {
-                $state.PacketObserver = Open-BandwidthTestPacketObserver $engine $Port @($peers | ForEach-Object Port)
+                $state.PacketObserver = Open-BandwidthTestPacketObserver $engine $Port @($peers | ForEach-Object Port) -UseNpcap:$useLinkCapture
                 $state.Listener = if ($localIp) { [System.Net.Sockets.TcpListener]::new($localIp, $Port) } else { [System.Net.Sockets.TcpListener]::Create($Port) }
                 $state.Listener.Start()
                 $state.Udp = New-BandwidthTestUdpSocket -LocalAddress $localIp -Port $Port
@@ -19722,11 +19743,14 @@ namespace __NAMESPACE__ {
         private const uint ApiVersion = 0x00010000, NetworkInterface = 1;
         private const int SourceTextSize = 384, SourceFlagsOffset = 400, SourceDetailOffset = 408, SourceSize = 424;
         private const ushort CaptureSize = 4096, Ethernet = 1, Wifi = 2;
+        private const int QueueCapacity = 512;
         private readonly ConcurrentQueue<byte[]> frames = new ConcurrentQueue<byte[]>();
+        private readonly ConcurrentQueue<byte[]> udpFrames = new ConcurrentQueue<byte[]>();
         private readonly DataCallback callback;
-        private readonly bool captureOspf;
+        private readonly bool captureNeighbors, captureOspf;
+        private readonly HashSet<int> udpPorts;
         private IntPtr handle, session, stream;
-        private int queued;
+        private int queued, udpQueued;
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate void DataCallback(IntPtr context, ref StreamData data);
@@ -19775,9 +19799,15 @@ namespace __NAMESPACE__ {
             }
         }
 
-        public PktmonDiscoveryLink(string adapterId, string description, byte[] mac, bool captureOspf) {
+        private PktmonDiscoveryLink(bool captureNeighbors, bool captureOspf, int[] ports) {
             callback = Capture;
+            this.captureNeighbors = captureNeighbors;
             this.captureOspf = captureOspf;
+            udpPorts = new HashSet<int>(ports);
+        }
+
+        public PktmonDiscoveryLink(string adapterId, string description, byte[] mac, bool captureNeighbors,
+                                   bool captureOspf, int[] ports) : this(captureNeighbors, captureOspf, ports) {
             try {
                 Check(PacketMonitorInitialize(ApiVersion, IntPtr.Zero, out handle), "open Packet Monitor");
                 Check(PacketMonitorCreateLiveSession(handle, "Network Tools discovery " + Guid.NewGuid(), out session), "create a capture session");
@@ -19846,20 +19876,28 @@ namespace __NAMESPACE__ {
             int packetType = Marshal.ReadInt16(data.Data, (int)data.MetadataOffset + 14);
             var packet = IntPtr.Add(data.Data, (int)data.PacketOffset);
             int size = (int)data.PacketLength;
+            byte[] bytes;
             if (packetType == Wifi) {
-                Enqueue(ReadWifiFrame(packet, size, captureOspf));
-                return;
+                bytes = ReadWifiFrame(packet, size, captureNeighbors, captureOspf, udpPorts, out bool udp);
+                if (bytes == null) return;
+                if (udp) Enqueue(udpFrames, ref udpQueued, bytes);
+                else Enqueue(frames, ref queued, bytes);
+            } else if (packetType == Ethernet) {
+                if ((captureNeighbors && IsNeighborDestination(packet)) ||
+                    (captureOspf && IsOspfFrame(packet, size))) {
+                    bytes = new byte[size];
+                    Marshal.Copy(packet, bytes, 0, size);
+                    Enqueue(frames, ref queued, bytes);
+                } else if (udpPorts.Count != 0 && IsDiscoveryUdpFrame(packet, size, udpPorts)) {
+                    bytes = new byte[size];
+                    Marshal.Copy(packet, bytes, 0, size);
+                    Enqueue(udpFrames, ref udpQueued, bytes);
+                }
             }
-            if (packetType != Ethernet || (!IsNeighborDestination(packet) && (!captureOspf || !IsOspfFrame(packet, size))))
-                return;
-            var bytes = new byte[size];
-            Marshal.Copy(packet, bytes, 0, bytes.Length);
-            Enqueue(bytes);
         }
 
-        private void Enqueue(byte[] bytes) {
-            if (bytes == null) return;
-            if (Interlocked.Increment(ref queued) > 512) { Interlocked.Decrement(ref queued); return; }
+        private static void Enqueue(ConcurrentQueue<byte[]> frames, ref int queued, byte[] bytes) {
+            if (Interlocked.Increment(ref queued) > QueueCapacity) { Interlocked.Decrement(ref queued); return; }
             frames.Enqueue(bytes);
         }
 
@@ -19874,7 +19912,9 @@ namespace __NAMESPACE__ {
                 (second == 0x80 && third == 0xc2 && fourth == 0 && fifth == 0 && (sixth == 0 || sixth == 3 || sixth == 14));
         }
 
-        private static byte[] ReadWifiFrame(IntPtr packet, int size, bool captureOspf) {
+        private static byte[] ReadWifiFrame(IntPtr packet, int size, bool captureNeighbors, bool captureOspf,
+                                            HashSet<int> ports, out bool udp) {
+            udp = false;
             if (size < 32) return null;
             int control = Marshal.ReadByte(packet) | (Marshal.ReadByte(packet, 1) << 8);
             if ((control & 0x400f) != 8) return null;
@@ -19892,14 +19932,15 @@ namespace __NAMESPACE__ {
                 (Marshal.ReadByte(packet, header + 4) << 8) | Marshal.ReadByte(packet, header + 5);
             bool lengthEncoded = vendor == 0x00000c;
             int type = (Marshal.ReadByte(packet, header + 6) << 8) | Marshal.ReadByte(packet, header + 7);
-            int network = header + 8, innerType = type;
-            while ((innerType == 0x8100 || innerType == 0x88a8) && network + 4 <= size) {
-                innerType = (Marshal.ReadByte(packet, network + 2) << 8) | Marshal.ReadByte(packet, network + 3);
-                network += 4;
+            if (vendor != 0 && !lengthEncoded) return null;
+            if (!captureNeighbors || !IsNeighborDestination(IntPtr.Add(packet, dst))) {
+                int network = header + 8, innerType = type;
+                if (vendor != 0 || !ReadVlanType(packet, size, ref network, ref innerType)) return null;
+                if (!captureOspf || !IsOspfPayload(packet, network, size, innerType)) {
+                    udp = ports.Count != 0 && IsDiscoveryUdpPayload(packet, network, size, innerType, ports);
+                    if (!udp) return null;
+                }
             }
-            bool possibleOspf = captureOspf && IsOspfPayload(packet, network, size, innerType);
-            if ((vendor != 0 && !lengthEncoded) ||
-                (!possibleOspf && !IsNeighborDestination(IntPtr.Add(packet, dst)))) return null;
             int offset = lengthEncoded ? header : header + 8;
             int payload = size - offset;
             if (lengthEncoded && payload > 1500) return null;
@@ -19914,14 +19955,39 @@ namespace __NAMESPACE__ {
         }
 
         private static bool IsOspfFrame(IntPtr packet, int size) {
-            int offset = 12;
-            int type = (Marshal.ReadByte(packet, offset) << 8) | Marshal.ReadByte(packet, offset + 1);
-            while ((type == 0x8100 || type == 0x88a8) && offset + 6 <= size) {
+            int offset = 14, type = ReadU16(packet, 12);
+            return ReadVlanType(packet, size, ref offset, ref type) && IsOspfPayload(packet, offset, size, type);
+        }
+
+        private static bool ReadVlanType(IntPtr packet, int size, ref int offset, ref int type) {
+            for (int tags = 0; type == 0x8100 || type == 0x88a8 || type == 0x9100; tags++) {
+                if (tags == 4 || offset + 4 > size) return false;
+                type = ReadU16(packet, offset + 2);
                 offset += 4;
-                type = (Marshal.ReadByte(packet, offset) << 8) | Marshal.ReadByte(packet, offset + 1);
             }
-            offset += 2;
-            return IsOspfPayload(packet, offset, size, type);
+            return true;
+        }
+
+        private static int ReadU16(IntPtr packet, int offset) {
+            return (Marshal.ReadByte(packet, offset) << 8) | Marshal.ReadByte(packet, offset + 1);
+        }
+
+        private static bool IsDiscoveryUdpFrame(IntPtr packet, int size, HashSet<int> ports) {
+            int offset = 14, type = ReadU16(packet, 12);
+            return ReadVlanType(packet, size, ref offset, ref type) &&
+                IsDiscoveryUdpPayload(packet, offset, size, type, ports);
+        }
+
+        private static bool IsDiscoveryUdpPayload(IntPtr packet, int offset, int size, int type, HashSet<int> ports) {
+            int udp;
+            if (type == 0x0800 && offset + 20 <= size && Marshal.ReadByte(packet, offset + 9) == 17) {
+                int header = (Marshal.ReadByte(packet, offset) & 15) * 4;
+                if (header < 20) return false;
+                udp = offset + header;
+            } else if (type == 0x86dd && offset + 40 <= size && Marshal.ReadByte(packet, offset + 6) == 17) {
+                udp = offset + 40;
+            } else return false;
+            return udp + 8 <= size && ports.Contains(ReadU16(packet, udp + 2));
         }
 
         private static bool IsOspfPayload(IntPtr packet, int offset, int size, int type) {
@@ -19936,11 +20002,14 @@ namespace __NAMESPACE__ {
             return next == 89 && offset < size;
         }
 
-        public byte[] Receive() {
+        private static byte[] Dequeue(ConcurrentQueue<byte[]> frames, ref int queued) {
             if (!frames.TryDequeue(out var frame)) return null;
             Interlocked.Decrement(ref queued);
             return frame;
         }
+
+        public byte[] Receive() { return Dequeue(frames, ref queued); }
+        public byte[] ReceiveUdp() { return Dequeue(udpFrames, ref udpQueued); }
 
         public void Dispose() {
             if (session != IntPtr.Zero) { PacketMonitorSetSessionActive(session, 0); }
@@ -20355,16 +20424,18 @@ namespace __NAMESPACE__ {
             return true;
         }
 
-        private static string DatagramKey(byte[] source, int sourcePort, int destinationPort, byte[] bytes, int offset, int length) {
+        private static string DatagramKey(byte[] source, byte[] destination, int sourcePort, int destinationPort,
+                                          byte[] bytes, int offset, int length) {
             using (var sha = SHA256.Create()) {
-                return BitConverter.ToString(source) + "/" + sourcePort + "/" + destinationPort + "/" +
+                return BitConverter.ToString(source) + "/" + BitConverter.ToString(destination) + "/" +
+                    sourcePort + "/" + destinationPort + "/" +
                     Convert.ToBase64String(sha.ComputeHash(bytes, offset, length));
             }
         }
 
         public static string DatagramKey(DiscoveryDatagram datagram) {
-            return DatagramKey(datagram.Source.Address.GetAddressBytes(), datagram.Source.Port, datagram.DestinationPort,
-                datagram.Bytes, 0, datagram.Bytes.Length);
+            return DatagramKey(datagram.Source.Address.GetAddressBytes(), datagram.Destination.GetAddressBytes(),
+                datagram.Source.Port, datagram.DestinationPort, datagram.Bytes, 0, datagram.Bytes.Length);
         }
 
         public static DiscoveryFrameSource ReadUdpFrameSource(byte[] frame) {
@@ -20396,8 +20467,8 @@ namespace __NAMESPACE__ {
             if (length < 8 || length > end - udp) return null;
             return new DiscoveryFrameSource {
                 Mac = Mac(frame, 6),
-                Key = DatagramKey(Wire.Slice(frame, source, addressLength), Wire.U16(frame, udp), Wire.U16(frame, udp + 2),
-                    frame, udp + 8, length - 8)
+                Key = DatagramKey(Wire.Slice(frame, source, addressLength), Wire.Slice(frame, source + addressLength, addressLength),
+                    Wire.U16(frame, udp), Wire.U16(frame, udp + 2), frame, udp + 8, length - 8)
             };
         }
 
@@ -22440,12 +22511,12 @@ function Get-DiscoverySignatureCatalog {
     @{ schemaVersion = $script:DiscoverySignatureSchema; services = @(); rules = @() }
 }
 
-function Get-DiscoveryNpcapAccess {
-    param ([string]$Namespace, [bool]$Elevated)
+function Get-NpcapAccess {
+    param ([bool]$Elevated)
 
-    if (!$IsWindows) { return @{ available = $false; reason = 'Npcap is only used on Windows.' } }
-    $linkType = "$Namespace.PcapLink" -as [type]
-    if (!$linkType::IsAvailable) {
+    if (!$IsWindows) { return @{ available = $false; reason = 'Npcap is available on Windows.' } }
+    $system = [Environment]::SystemDirectory
+    if (!$system -or ![IO.File]::Exists([IO.Path]::Combine($system, 'Npcap', 'wpcap.dll'))) {
         return @{ available = $false; install = $true; reason = 'Npcap is missing. Install it and reload this page.' }
     }
     $driver = Get-Service -Name npcap -ErrorAction SilentlyContinue
@@ -22744,7 +22815,8 @@ function Invoke-DiscoveryListener {
     LLMNR, NetBIOS Name Service, and OSPF Hello observations until stopped. UDP uses built-in sockets.
     Sends local discovery probes for MNDP, Ubiquiti, mDNS/DNS-SD, SSDP, and WS-Discovery by default.
     Passive OSPF uses native raw IP sockets on the selected adapter.
-    Ethernet capture uses CAP_NET_RAW on Linux. On Windows, use -UseNpcap to add Ethernet capture.
+    Ethernet capture uses CAP_NET_RAW on Linux and Packet Monitor in an administrator session on Windows.
+    Packet Monitor can match UDP observations to their Ethernet source MACs while UDP sockets receive and probe.
     .PARAMETER InterfaceName
     Local adapter name or ID. Automatically selects a single active adapter or one with an IPv4 gateway.
     .PARAMETER Protocol
@@ -22756,7 +22828,7 @@ function Invoke-DiscoveryListener {
     .PARAMETER ProbeIntervalSeconds
     Time between probe rounds. Defaults to 60 seconds.
     .PARAMETER UseNpcap
-    On Windows, enable optional CDP and LLDP capture, source MAC capture, and Ethernet OSPF capture when native raw IP is unavailable.
+    On Windows, explicitly use an installed Npcap driver for UDP source MAC matching and as a fallback for Ethernet capture.
     .EXAMPLE
     Invoke-DiscoveryListener -InterfaceName Ethernet -Protocol CDP,LLDP,MDNS
     #>
@@ -22777,20 +22849,24 @@ function Invoke-DiscoveryListener {
     $wire = "$namespace.DiscoveryWire" -as [type]
     $udpType = "$namespace.DiscoveryDatagramSocket" -as [type]
     $automatic = !$PSBoundParameters.ContainsKey('Protocol')
+    $selectedProtocols = $Protocol
     $raw = Test-DhcpPacketPrivileges
     $pktmonType = "$namespace.PktmonDiscoveryLink" -as [type]
-    $pktmon = $IsWindows -and $raw -and $pktmonType::IsAvailable
-    $npcap = if ($UseNpcap) { Get-DiscoveryNpcapAccess $namespace $raw }
+    $pktmonAvailable = $IsWindows -and $pktmonType::IsAvailable
+    $pktmon = $pktmonAvailable -and $raw
+    $npcap = if ($UseNpcap) { Get-NpcapAccess $raw }
     if ($UseNpcap -and !$npcap.available) { Write-Warning $npcap.reason }
     if ($IsWindows -and !$pktmon -and !$npcap.available) {
-        if (!$automatic -and ('CDP' -in $Protocol -or 'LLDP' -in $Protocol) -and !$UseNpcap) {
-            Write-Warning 'CDP and LLDP capture on Windows needs administrator access with Packet Monitor or -UseNpcap.'
+        if (!$automatic -and ('CDP' -in $selectedProtocols -or 'LLDP' -in $selectedProtocols) -and !$UseNpcap) {
+            if ($pktmonAvailable) { Write-Warning 'Open PowerShell as administrator for CDP and LLDP capture with Packet Monitor.' }
+            else { Write-Warning 'Packet Monitor streaming is unavailable. Use -UseNpcap with an installed driver for CDP and LLDP capture.' }
         }
-        $Protocol = @($Protocol | Where-Object { $_ -notin 'CDP','LLDP' })
+        $selectedProtocols = @($selectedProtocols | Where-Object { $_ -notin 'CDP','LLDP' })
     }
-    if ($IsLinux -and $automatic -and !$raw) { $Protocol = @($Protocol | Where-Object { $_ -notin 'CDP','LLDP' }) }
-    if ($automatic -and !$raw -and !$npcap.available) { $Protocol = @($Protocol -ne 'OSPF') }
-    $dns = if ('MDNS' -in $Protocol -or 'LLMNR' -in $Protocol -or 'NBNS' -in $Protocol) { Initialize-DnsClient }
+    if ($IsLinux -and $automatic -and !$raw) { $selectedProtocols = @($selectedProtocols | Where-Object { $_ -notin 'CDP','LLDP' }) }
+    if ($automatic -and !$raw -and !$npcap.available) { $selectedProtocols = @($selectedProtocols -ne 'OSPF') }
+    if (!$selectedProtocols.Count) { return }
+    $dns = if ('MDNS' -in $selectedProtocols -or 'LLMNR' -in $selectedProtocols -or 'NBNS' -in $selectedProtocols) { Initialize-DnsClient }
     $properties = $adapter.GetIPProperties()
     $localAdapter = @{
         Mac = ($adapter.GetPhysicalAddress().GetAddressBytes() | ForEach-Object { $_.ToString('x2') }) -join ':'
@@ -22811,6 +22887,8 @@ function Invoke-DiscoveryListener {
     $probes = [Collections.Generic.List[object]]::new()
     $ethernet = $null
     $macCapture = $null
+    $monitor = $null
+    $monitorMac = $false
     $ouiMemo = @{}
     $frameSources = @{}
     $ssdpHttp = $null
@@ -22819,7 +22897,7 @@ function Invoke-DiscoveryListener {
     $failures = [Collections.Generic.List[string]]::new()
     $ospfRawErrors = @{}
     try {
-        if ('OSPF' -in $Protocol) {
+        if ('OSPF' -in $selectedProtocols) {
             foreach ($family in $families.Where({ $_.Index })) {
                 if (!($properties.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq $family.Family } | Select-Object -First 1)) { continue }
                 try {
@@ -22832,23 +22910,7 @@ function Invoke-DiscoveryListener {
                 $failures.Add("OSPF requires an IP address on '$($adapter.Name)'.")
             }
         }
-        $ospfFallback = if ($pktmon -or $npcap.available) { @($ospfRawErrors.Keys) }
-        if ('CDP' -in $Protocol -or 'LLDP' -in $Protocol -or $ospfFallback) {
-            if ($pktmon) {
-                try { $ethernet = $pktmonType::new($adapter.Id, $adapter.Description, $adapter.GetPhysicalAddress().GetAddressBytes(), [bool]$ospfFallback) }
-                catch { $failures.Add($_.Exception.GetBaseException().Message) }
-            }
-            if (!$ethernet -and (!$IsWindows -or $npcap.available)) {
-                try { $ethernet = New-DiscoveryEthernetLink $adapter $namespace -OspfFamilies $ospfFallback }
-                catch { $failures.Add("Ethernet capture is unavailable. $($_.Exception.GetBaseException().Message)") }
-            }
-        }
-        foreach ($familyKey in $ospfRawErrors.Keys) {
-            if (!$ethernet -or $familyKey -notin $ospfFallback) {
-                $failures.Add("OSPF $familyKey raw capture is unavailable on '$($adapter.Name)'. $($ospfRawErrors[$familyKey])")
-            }
-        }
-        foreach ($name in ($Protocol | Select-Object -Unique)) {
+        foreach ($name in ($selectedProtocols | Select-Object -Unique)) {
             $definition = $script:DiscoveryUdpProtocols[$name]
             if (!$definition) { continue }
             $opened = $false
@@ -22876,6 +22938,37 @@ function Invoke-DiscoveryListener {
                 $failures.Add("$name requires an IP interface on '$($adapter.Name)'.")
             }
         }
+        [int[]]$ports = @($udp | Where-Object Protocol -ne OSPF | ForEach-Object { $_.Socket.LocalPort } | Sort-Object -Unique)
+        if ($ports.Count -and (!$IsWindows -or $npcap.available)) {
+            try { $macCapture = New-DiscoveryMacCapture $adapter $namespace $ports }
+            catch { Write-Verbose "Frame source addresses are unavailable. $($_.Exception.GetBaseException().Message)" }
+        }
+        $ospfFallback = if ($pktmon -or $npcap.available) { @($ospfRawErrors.Keys) }
+        $neighbors = 'CDP' -in $selectedProtocols -or 'LLDP' -in $selectedProtocols
+        $linkRequested = $neighbors -or $ospfFallback
+        if ($pktmon -and ($linkRequested -or ($ports.Count -and !$macCapture))) {
+            [int[]]$monitorPorts = @()
+            if (!$macCapture) { $monitorPorts = $ports }
+            try {
+                $monitor = $pktmonType::new($adapter.Id, $adapter.Description, $adapter.GetPhysicalAddress().GetAddressBytes(),
+                    $neighbors, [bool]$ospfFallback, $monitorPorts)
+                $monitorMac = $monitorPorts.Count -gt 0
+                if ($linkRequested) { $ethernet = $monitor }
+            } catch {
+                $failure = $_.Exception.GetBaseException().Message
+                if ($linkRequested) { $failures.Add($failure) }
+                else { Write-Verbose "Frame source addresses are unavailable. $failure" }
+            }
+        }
+        if ($linkRequested -and !$ethernet -and (!$IsWindows -or $npcap.available)) {
+            try { $ethernet = New-DiscoveryEthernetLink $adapter $namespace -OspfFamilies $ospfFallback }
+            catch { $failures.Add("Ethernet capture is unavailable. $($_.Exception.GetBaseException().Message)") }
+        }
+        foreach ($familyKey in $ospfRawErrors.Keys) {
+            if (!$ethernet -or $familyKey -notin $ospfFallback) {
+                $failures.Add("OSPF $familyKey raw capture is unavailable on '$($adapter.Name)'. $($ospfRawErrors[$familyKey])")
+            }
+        }
         foreach ($failure in $failures) { Write-Warning $failure }
         if (!$ethernet -and !$udp.Count) { return }
         if ($probes.Where({ $_.Protocol -eq 'SSDP' }).Count) {
@@ -22888,12 +22981,6 @@ function Invoke-DiscoveryListener {
             $ssdpHttp.Timeout = [timespan]::FromSeconds(2)
             $ssdpHttp.MaxResponseContentBufferSize = 65536
         }
-        if ($udp.Count -and (!$IsWindows -or $npcap.available)) {
-            try {
-                $ports = @($udp | Where-Object Protocol -ne OSPF | ForEach-Object { $_.Socket.LocalPort } | Sort-Object -Unique)
-                $macCapture = New-DiscoveryMacCapture $adapter $namespace $ports
-            } catch { Write-Verbose "Frame source addresses are unavailable. $($_.Exception.GetBaseException().Message)" }
-        }
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $mdnsProbes = @($probes.Where({ $_.Protocol -eq 'MDNS' }))
         $localProbes = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -22905,6 +22992,7 @@ function Invoke-DiscoveryListener {
         $browse = [Collections.Generic.Queue[string]]::new()
         $nextProbe = $nextBrowse = $nextArpRead = 0.0
         $nextFramePrune = 0.0
+        $pendingUdp = [Collections.Generic.Queue[object]]::new()
         $arp = @{}
         while (($ethernet -or $udp.Count) -and !$StopToken.IsCancellationRequested -and (!$DurationSeconds -or $clock.Elapsed.TotalSeconds -lt $DurationSeconds)) {
             $elapsed = $clock.Elapsed.TotalSeconds
@@ -22933,7 +23021,7 @@ function Invoke-DiscoveryListener {
                 $nextBrowse = $elapsed + 0.15
             }
             $received = $false
-            if ($macCapture) {
+            if ($macCapture -or $monitorMac) {
                 try {
                     if ($elapsed -ge $nextFramePrune) {
                         foreach ($key in @($frameSources.Keys)) {
@@ -22942,7 +23030,7 @@ function Invoke-DiscoveryListener {
                         $nextFramePrune = $elapsed + 1
                     }
                     for ($i = 0; $i -lt 32; $i++) {
-                        $frame = $macCapture.Receive()
+                        if ($monitorMac) { $frame = $monitor.ReceiveUdp() } else { $frame = $macCapture.Receive() }
                         if ($null -eq $frame) { break }
                         $frameSource = $wire::ReadUdpFrameSource($frame)
                         if (!$frameSource -or ($frameSources.Count -ge 2048 -and !$frameSources.ContainsKey($frameSource.Key))) { continue }
@@ -22954,7 +23042,8 @@ function Invoke-DiscoveryListener {
                     }
                 } catch {
                     Write-Verbose "Frame source capture stopped. $($_.Exception.GetBaseException().Message)"
-                    $macCapture.Dispose()
+                    if ($macCapture) { $macCapture.Dispose() }
+                    $monitorMac = $false
                     $macCapture = $null
                     $frameSources.Clear()
                 }
@@ -22964,7 +23053,7 @@ function Invoke-DiscoveryListener {
                 try { $frame = $ethernet.Receive() }
                 catch {
                     Write-Warning "Ethernet capture stopped. $($_.Exception.GetBaseException().Message)"
-                    $ethernet.Dispose()
+                    if ($ethernet -ne $monitor) { $ethernet.Dispose() }
                     $ethernet = $null
                 }
                 if ($null -ne $frame) {
@@ -22974,16 +23063,38 @@ function Invoke-DiscoveryListener {
                         $familyKey = if ($message.SourceAddress.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) { 'IPv4' } else { 'IPv6' }
                         if ($familyKey -notin $ospfFallback) { $message = $null }
                     }
-                    if ($message -and $message.Protocol -in $Protocol) {
+                    if ($message -and $message.Protocol -in $selectedProtocols) {
                         ConvertTo-DiscoveryObservation $message $adapter.Name -VendorMemo $ouiMemo -LocalAdapter $localAdapter
                     }
                 }
             }
-            foreach ($inputSocket in $udp) {
-                $datagram = $inputSocket.Socket.Receive()
-                if (!$datagram) { continue }
-                $received = $true
-                $message = Read-DiscoveryDatagram $inputSocket.Protocol $datagram $wire $dns
+            $datagrams = @(
+                while ($pendingUdp.Count) {
+                    $pending = $pendingUdp.Peek()
+                    if ($monitorMac -and $elapsed -lt $pending.Deadline -and !$frameSources.ContainsKey($pending.Key)) { break }
+                    $pendingUdp.Dequeue()
+                }
+                foreach ($inputSocket in $udp) {
+                    $datagram = $inputSocket.Socket.Receive()
+                    if (!$datagram) { continue }
+                    $received = $true
+                    $entry = @{ Protocol = $inputSocket.Protocol; Datagram = $datagram }
+                    if ($monitorMac -and $entry.Protocol -ne 'OSPF') {
+                        $entry.Key = $wire::DatagramKey($datagram)
+                        # The user-mode Packet Monitor callback can arrive after the socket receives the same packet.
+                        if ($pendingUdp.Count -lt 128 -and (!$DurationSeconds -or $elapsed + 0.15 -lt $DurationSeconds) -and
+                            !$frameSources.ContainsKey($entry.Key)) {
+                            $entry.Deadline = $elapsed + 0.1
+                            $pendingUdp.Enqueue($entry)
+                            continue
+                        }
+                    }
+                    $entry
+                }
+            )
+            foreach ($entry in $datagrams) {
+                $datagram = $entry.Datagram
+                $message = Read-DiscoveryDatagram $entry.Protocol $datagram $wire $dns
                 if (!$message) { continue }
                 $sourceAddress = $datagram.Source.Address
                 if ($message.Summary -match '^(Query\b|M-SEARCH\b|Probe$)' -and
@@ -22996,7 +23107,7 @@ function Invoke-DiscoveryListener {
                     }
                 }
                 $frameMac = if ($frameSources.Count -and $message.Protocol -ne 'OSPF') {
-                    $matched = $frameSources[$wire::DatagramKey($datagram)]
+                    $matched = $frameSources[($entry.Key ?? $wire::DatagramKey($datagram))]
                     if ($matched -and $elapsed - $matched.At -le 2) { $matched.Mac }
                 }
                 $cachedMac = if (!$message.SourceMac -and !$frameMac) {
@@ -23029,7 +23140,8 @@ function Invoke-DiscoveryListener {
         }
     } finally {
         if ($ssdpHttp) { $ssdpHttp.Dispose() }
-        if ($ethernet) { $ethernet.Dispose() }
+        if ($ethernet -and $ethernet -ne $monitor) { $ethernet.Dispose() }
+        if ($monitor) { $monitor.Dispose() }
         if ($macCapture) { $macCapture.Dispose() }
         foreach ($inputSocket in $udp) { $inputSocket.Socket.Dispose() }
     }
@@ -24783,21 +24895,15 @@ function Start-NetworkToolsWebUI {
     $tftpBind = Get-TftpBindAccess
     $catalog.tftpBind = @{ available = $tftpBind.available; firstUnprivilegedPort = $tftpBind.firstUnprivilegedPort
         canElevate = [bool]$tftpBind.launcher }
-    $npcapAvailable = $false
     $pktmonAvailable = $false
     if ($IsWindows) {
         $dhcpServerTool.hint += ' Allow inbound UDP 67 for PowerShell on the selected adapter.'
         $namespace = Initialize-DhcpClient
-        $pcapType = "$namespace.PcapLink" -as [type]
-        $npcapAvailable = $pcapType::IsAvailable
         $pktmonType = "$namespace.PktmonDiscoveryLink" -as [type]
         $pktmonAvailable = $pktmonType::IsAvailable
     }
-    $catalog.fields.UseNpcap.disabled = !$npcapAvailable
-    if (!$npcapAvailable) {
-        $catalog.fields.UseNpcap.disabledReason = if ($IsWindows) { 'Install Npcap, then restart the web UI.' }
-            else { 'Npcap is available on Windows.' }
-    }
+    $bandwidthTool = $catalog.tools.Where({ $_.id -eq 'bandwidth' }, 'First')[0]
+    $npcapFields = @($catalog.fields.UseNpcap, $bandwidthTool.overrides.UseNpcap)
     $dhcpServerAvailable = $IsWindows -or $dhcpAvailable
     $dhcpServerUnavailableReason = if (!$dhcpServerAvailable) {
         'Start Network Tools as root or grant CAP_NET_RAW and permission to bind UDP port 67.'
@@ -24806,7 +24912,7 @@ function Start-NetworkToolsWebUI {
     $dhcpTabLimit = 16
     $catalog.dhcpTabLimit = $dhcpTabLimit
     $catalog.discoveryAccess = @{ windows = $IsWindows; raw = $dhcpAvailable; pktmon = $pktmonAvailable
-        canElevate = $canElevateDhcp; npcap = Get-DiscoveryNpcapAccess $namespace $dhcpAvailable }
+        canElevate = $canElevateDhcp }
     $listener = $null
     $elevation = $null
     $hostJob = $null
@@ -25180,7 +25286,12 @@ function Start-NetworkToolsWebUI {
                             }
                         )
                         $catalog.discoveryAccess.automaticAdapter = $automatic.Name
-                        $catalog.discoveryAccess.npcap = Get-DiscoveryNpcapAccess $namespace $dhcpAvailable
+                        $npcap = Get-NpcapAccess $dhcpAvailable
+                        $catalog.discoveryAccess.npcap = $npcap
+                        foreach ($field in $npcapFields) {
+                            $field.disabled = !$npcap.available
+                            $field.disabledReason = $npcap.reason
+                        }
                         $response.ContentType = 'application/json; charset=utf-8'
                         $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $catalog -Depth 10 -Compress))
                         $response.OutputStream.Write($bytes,0,$bytes.Length)
@@ -25588,7 +25699,8 @@ function Start-NetworkToolsWebUI {
                         $memoryCsv = $null
                         if ($id -eq 'bandwidth') {
                             if ($argsMap.Interop) {
-                                if ($argsMap.Interop -cnotin 'iperf3', 'iperf2', 'btest' -or !$argsMap.InteropArgs -or $argsMap.Peer -or $argsMap.Multicast) {
+                                if ($argsMap.Interop -cnotin 'iperf3', 'iperf2', 'btest' -or !$argsMap.InteropArgs -or
+                                    $argsMap.Peer -or $argsMap.Multicast -or $argsMap.UseNpcap) {
                                     throw 'Specify protocol arguments for the interoperability test.'
                                 }
                             } elseif ($argsMap.InteropArgs -or ((!$argsMap.Peer) -eq (!$argsMap.Multicast))) {

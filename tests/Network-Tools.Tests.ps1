@@ -5541,6 +5541,21 @@ Describe 'Bandwidth test plots and CSV' {
         }
     }
 
+    It 'requests Windows Npcap capture only after an available explicit opt-in' {
+        InModuleScope Network-Tools {
+            Mock Open-BandwidthTestPacketObserver { throw 'Stop before opening test sockets' }
+            Mock Test-DhcpPacketPrivileges { $false }
+            Mock Get-NpcapAccess { @{ available = $true } }
+            $options = @{ Peer = '127.0.0.1'; PacketRate = 50; Duration = 1; NoDisplay = $true; NoPlot = $true }
+            { Invoke-BandwidthTest @options } | Should -Throw '*Stop before opening test sockets*'
+            Should -Invoke Get-NpcapAccess -Times 0 -Exactly
+            Should -Invoke Open-BandwidthTestPacketObserver -Times 1 -Exactly -ParameterFilter { !$UseNpcap }
+            { Invoke-BandwidthTest @options -UseNpcap } | Should -Throw '*Stop before opening test sockets*'
+            Should -Invoke Get-NpcapAccess -Times 1 -Exactly
+            Should -Invoke Open-BandwidthTestPacketObserver -Times 1 -Exactly -ParameterFilter { $UseNpcap }
+        }
+    }
+
     It 'preserves v1 plots and logs when their timing columns are missing' {
         InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive } {
             . $fixture
@@ -7742,11 +7757,13 @@ namespace NetworkTools.Dhcp.Tests {
         $discover = $fixture.Step(0)[0]
         $discover.Message | Should -Be 'DHCPDISCOVER'
         $discover.Source | Should -Be '0.0.0.0'
+        $discover.EthernetSourceMac | Should -Be $discover.ClientMac
         $discover.Destination | Should -Be '255.255.255.255'
         ($discover.Options | Where-Object Code -eq 55).Value | Should -Match 'Domain Name Server \(6\)'
         $fixture.Reply(2, 1, 10)
         $first = $fixture.Step(1)
         $first.Message -join ',' | Should -Be 'DHCPOFFER,DHCPREQUEST'
+        $first[0].EthernetDestinationMac | Should -Be $discover.ClientMac
         $first[1].TransactionId | Should -Be $discover.TransactionId
         $fixture.Latest[51] | Should -Be 0
         $fixture.Latest[58..61] -join ',' | Should -Be '0,0,0,0'
@@ -8996,10 +9013,27 @@ Describe 'Discovery listener' -Tag 'Discovery' {
         $discoveryModule = Get-Module Network-Tools
         $namespace = & $discoveryModule { Initialize-DhcpClient }
         $wire = "$namespace.DiscoveryWire" -as [type]
+        $pktmon = "$namespace.PktmonDiscoveryLink" -as [type]
         $udpType = "$namespace.DiscoveryDatagramSocket" -as [type]
         $dns = & $discoveryModule { Initialize-DnsClient }
         function Read-DiscoveryTestBytes([string]$Hex) {
             [byte[]]($Hex -split '\s+' | Where-Object { $_ } | ForEach-Object { [Convert]::ToByte($_,16) })
+        }
+        function Send-DiscoveryPktmonFixture($Link, [byte[]]$Frame, [int16]$PacketType) {
+            $dataType = $pktmon.GetNestedType('StreamData', [Reflection.BindingFlags]::NonPublic)
+            $capture = $pktmon.GetMethod('Capture', [Reflection.BindingFlags]'Instance, NonPublic')
+            $metadataSize = 48
+            $memory = [Runtime.InteropServices.Marshal]::AllocHGlobal($metadataSize + $Frame.Length)
+            try {
+                [Runtime.InteropServices.Marshal]::WriteInt16($memory, 14, $PacketType)
+                [Runtime.InteropServices.Marshal]::Copy($Frame, 0, [IntPtr]::Add($memory, $metadataSize), $Frame.Length)
+                $data = [Activator]::CreateInstance($dataType)
+                $dataType.GetField('Data').SetValue($data, $memory)
+                $dataType.GetField('DataSize').SetValue($data, [uint32]($metadataSize + $Frame.Length))
+                $dataType.GetField('PacketOffset').SetValue($data, [uint32]$metadataSize)
+                $dataType.GetField('PacketLength').SetValue($data, [uint32]$Frame.Length)
+                $capture.Invoke($Link, @([IntPtr]::Zero, $data))
+            } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($memory) }
         }
         [byte[]]$lldpFrame = Read-DiscoveryTestBytes @'
 01 80 c2 00 00 0e 02 01 02 03 04 05 88 cc 02 07 04 02 01 02 03 04 05
@@ -9346,30 +9380,56 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
         $probe.Dispose()
     }
 
-    It 'correlates IPv4 and scoped IPv6 UDP datagrams with their Ethernet frames' {
-        $namespace = & $discoveryModule { Initialize-DhcpClient }
+    It 'correlates tagged IPv4 and scoped IPv6 Packet Monitor frames with UDP sockets' {
         $datagramType = "$namespace.DiscoveryDatagram" -as [type]
+        $constructor = $pktmon.GetConstructor([Reflection.BindingFlags]'Instance, NonPublic', $null, [type[]]@([bool],[bool],[int[]]), $null)
+        $link = $constructor.Invoke(@($false, $false, [int[]]@(49152,5353)))
         foreach ($fixture in @(
             @{
                 Source = '192.0.2.10'
+                Destination = '224.0.0.251'
+                Port = 5353
                 Frame = '01 00 5e 00 00 fb 00 50 56 11 22 33 81 00 00 18 08 00 45 00 00 20 00 00 00 00 01 11 00 00 c0 00 02 0a e0 00 00 fb 14 e9 14 e9 00 0c 00 00 01 02 03 04'
             }
             @{
                 Source = 'fe80::1234%17'
-                Frame = '33 33 00 00 00 fb 00 50 56 11 22 33 86 dd 60 00 00 00 00 0c 11 ff fe 80 00 00 00 00 00 00 00 00 00 00 00 00 12 34 ff 02 00 00 00 00 00 00 00 00 00 00 00 00 00 fb 14 e9 14 e9 00 0c 00 00 01 02 03 04'
+                Destination = 'fe80::abcd%17'
+                Port = 49152
+                Frame = '02 00 00 00 00 01 00 50 56 11 22 33 86 dd 60 00 00 00 00 0c 11 ff fe 80 00 00 00 00 00 00 00 00 00 00 00 00 12 34 fe 80 00 00 00 00 00 00 00 00 00 00 00 00 ab cd 14 e9 c0 00 00 0c 00 00 01 02 03 04'
             }
         )) {
             $frame = Read-DiscoveryTestBytes $fixture.Frame
             $packet = $datagramType::new()
             $packet.Source = [Net.IPEndPoint]::new([ipaddress]$fixture.Source,5353)
-            $packet.DestinationPort = 5353
+            $packet.Destination = [ipaddress]$fixture.Destination
+            $packet.DestinationPort = $fixture.Port
             $packet.Bytes = [byte[]](1,2,3,4)
-            $metadata = $wire::ReadUdpFrameSource($frame)
+            Send-DiscoveryPktmonFixture $link $frame 1
+            $link.Receive() | Should -BeNullOrEmpty
+            $metadata = $wire::ReadUdpFrameSource($link.ReceiveUdp())
             $metadata.Mac | Should -Be '00:50:56:11:22:33'
             $metadata.Key | Should -Be ($wire::DatagramKey($packet))
+            $packet.Destination = $packet.Source.Address
+            $metadata.Key | Should -Not -Be ($wire::DatagramKey($packet))
+            $packet.Destination = [ipaddress]$fixture.Destination
             $packet.DestinationPort = 5355
             $metadata.Key | Should -Not -Be ($wire::DatagramKey($packet))
             $wire::ReadUdpFrameSource($frame[0..($frame.Length-2)]) | Should -BeNullOrEmpty
+            $unmatched = $frame.Clone()
+            $unmatched[$unmatched.Length - 10] = 0
+            Send-DiscoveryPktmonFixture $link $unmatched 1
+            $link.ReceiveUdp() | Should -BeNullOrEmpty
+
+            $header = [byte[]]::new(24)
+            $header[0] = 8
+            $header[1] = 2
+            [Array]::Copy($frame, 0, $header, 4, 6)
+            [Array]::Copy($frame, 6, $header, 16, 6)
+            [byte[]]$wifi = $header + @(0xaa,0xaa,3,0,0,0) + $frame[12..($frame.Length-1)]
+            Send-DiscoveryPktmonFixture $link $wifi 2
+            $fromWifi = $wire::ReadUdpFrameSource($link.ReceiveUdp())
+            $fromWifi.Key | Should -Be $metadata.Key
+            $fromWifi.Mac | Should -Be $metadata.Mac
         }
     }
 
@@ -9382,9 +9442,18 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
         }
     }
 
+    It 'returns with a warning when the requested Windows Ethernet protocols are unavailable' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            Mock Get-DhcpAdapter { @{ Name = 'fixture' } }
+            Mock Test-DhcpPacketPrivileges { $false }
+            Invoke-DiscoveryListener -Protocol CDP,LLDP -Probe:$false -DurationSeconds 1 3>&1 |
+                Should -Match 'Packet Monitor'
+        }
+    }
+
     It 'decodes CDP and LLDP from Packet Monitor Wi-Fi data frames' {
-        $pktmon = "$namespace.PktmonDiscoveryLink" -as [type]
-        $read = $pktmon.GetMethod('ReadWifiFrame', [Reflection.BindingFlags]'NonPublic, Static')
+        $constructor = $pktmon.GetConstructor([Reflection.BindingFlags]'Instance, NonPublic', $null, [type[]]@([bool],[bool],[int[]]), $null)
+        $link = $constructor.Invoke(@($true, $false, [int[]]@()))
         foreach ($protocol in 'LLDP','CDP') {
             $ethernet = if ($protocol -eq 'LLDP') { $lldpFrame } else { $cdpFrames.even }
             $header = [byte[]]::new(24)
@@ -9395,15 +9464,13 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
             $body = $ethernet[14..($ethernet.Length-1)]
             if ($protocol -eq 'LLDP') { $body = @(0xaa,0xaa,3,0,0,0,0x88,0xcc) + $body }
             [byte[]]$wifi = $header + $body
-            $memory = [Runtime.InteropServices.Marshal]::AllocHGlobal($wifi.Length)
-            try {
-                [Runtime.InteropServices.Marshal]::Copy($wifi,0,$memory,$wifi.Length)
-                $decoded = $wire::ReadEthernet($read.Invoke($null,@($memory,$wifi.Length,$false)))
-                $decoded.Protocol | Should -Be $protocol
-                $decoded.SourceMac | Should -Be '02:01:02:03:04:05'
-                $decoded.Name | Should -Be $(if ($protocol -eq 'LLDP') { 'test-host' } else { 'even' })
-                $read.Invoke($null,@($memory,31,$false)) | Should -BeNullOrEmpty
-            } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($memory) }
+            Send-DiscoveryPktmonFixture $link $wifi 2
+            $decoded = $wire::ReadEthernet($link.Receive())
+            $decoded.Protocol | Should -Be $protocol
+            $decoded.SourceMac | Should -Be '02:01:02:03:04:05'
+            $decoded.Name | Should -Be $(if ($protocol -eq 'LLDP') { 'test-host' } else { 'even' })
+            Send-DiscoveryPktmonFixture $link $wifi[0..30] 2
+            $link.Receive() | Should -BeNullOrEmpty
         }
     }
 
@@ -9938,9 +10005,15 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $catalog.fields.InterfaceName.type | Should -Be 'select'
         $catalog.fields.InterfaceName.defaultLabel | Should -Be 'Automatic'
         $catalog.fields.UseNpcap.label | Should -Be 'Use Npcap for additional detail on Windows (Ethernet framing)'
-        $npcapAvailable = $IsWindows -and [IO.File]::Exists([IO.Path]::Combine([Environment]::SystemDirectory, 'Npcap', 'wpcap.dll'))
+        $npcapAvailable = $catalog.discoveryAccess.npcap.available
+        $bandwidth = $catalog.tools | Where-Object id -eq 'bandwidth'
+        $bandwidth.fields | Should -Contain 'UseNpcap'
         $catalog.fields.UseNpcap.disabled | Should -Be (!$npcapAvailable)
-        if (!$npcapAvailable) { $catalog.fields.UseNpcap.disabledReason | Should -Match 'Install Npcap|available on Windows' }
+        $bandwidth.overrides.UseNpcap.disabled | Should -Be (!$npcapAvailable)
+        if (!$npcapAvailable) {
+            $catalog.fields.UseNpcap.disabledReason | Should -Not -BeNullOrEmpty
+            $bandwidth.overrides.UseNpcap.disabledReason | Should -Be $catalog.fields.UseNpcap.disabledReason
+        }
         $local = @(& (Get-Module Network-Tools) { Get-DhcpAdapters | Sort-Object Name })
         $catalog.fields.InterfaceName.options -join ',' | Should -Be ($local.Name -join ',')
         $automatic = try { & (Get-Module Network-Tools) { Get-DhcpAdapter } } catch {}

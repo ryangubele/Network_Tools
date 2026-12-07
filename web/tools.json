@@ -328,6 +328,7 @@
         "Goodput",
         "Multicast",
         "MulticastTtl",
+        "UseNpcap",
         "InteropUsername",
         "InteropPassword"
       ],
@@ -355,6 +356,9 @@
         "RemoteSentBytes",
         "RemoteReceivedBytes"
       ],
+      "overrides": {
+        "UseNpcap": {"label": "Use Npcap for link-layer counts on Windows", "type": "switch"}
+      },
       "advanced": 5
     },
     {
