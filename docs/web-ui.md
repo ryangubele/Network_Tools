@@ -85,7 +85,7 @@ DHCP client and server tabs share a limit of 16 sessions across the web UI. Clos
 
 Open **Discovery listener** under **Discover** to watch an adapter. The inventory retains sightings across runs until you select **Reset inventory**. See the [discovery guide](tools/discovery.md) for protocol support and capture requirements.
 
-Open **Discovery sender** under **Servers** to advertise the host on one adapter. **Automatic** uses the available protocols. Choose protocols individually in the checkboxes. The status table shows each protocol's last and next send. Ubiquiti Discovery waits for a probe. On Windows, select **Install XDP** if needed, then enable XDP for LLDP and CDP. [Sender setup and CLI examples](tools/discovery.md#advertise-this-host)
+Open **Discovery sender** under **Servers** to advertise the host on one adapter. **Automatic** uses the available protocols, or you can choose them in the checkboxes. The status table shows each protocol's last and next send. Ubiquiti Discovery waits for a probe. On Windows, opt in to Ethernet announcements for LLDP and CDP. The inline **Install XDP** action appears when XDP is missing and the bundled installer can run. [Sender setup and CLI examples](tools/discovery.md#advertise-this-host)
 
 ## Security
 

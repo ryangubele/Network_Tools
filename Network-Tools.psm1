@@ -19495,13 +19495,17 @@ namespace __NAMESPACE__ {
         public PcapLink(string device, string adapter, byte[] ethernetMac) :
             this(device, adapter, ethernetMac, "arp or (ip and udp src port 67 and dst port 68)") { }
 
+        public static PcapLink OpenTransmitter(string device, string adapter) {
+            return new PcapLink(device, adapter, null, null);
+        }
+
         public PcapLink(string device, string adapter, byte[] ethernetMac, string captureFilter) {
             this.adapter = adapter;
             EthernetMac = ethernetMac;
             if (!IsAvailable)
                 throw new DhcpTransportException("The Npcap capture library is missing. Install or repair Npcap for Ethernet framing. " + Fallback);
             var error = new StringBuilder(256);
-            try { handle = pcap_open_live(device, 65535, 1, 10, error); }
+            try { handle = pcap_open_live(device, 65535, captureFilter == null ? 0 : 1, 10, error); }
             catch (DhcpTransportException ex) { throw new DhcpTransportException(ex.Message + " " + Fallback, ex); }
             catch (EntryPointNotFoundException ex) {
                 throw new DhcpTransportException("The Npcap capture library is incompatible. Update or reinstall Npcap. " + Fallback, ex);
@@ -19512,6 +19516,7 @@ namespace __NAMESPACE__ {
             try {
                 if (pcap_datalink(handle) != 1)
                     throw new DhcpTransportException("Npcap did not provide Ethernet frames on '" + adapter + "'. Select an Ethernet adapter. " + Fallback);
+                if (captureFilter == null) return;
                 if (pcap_setnonblock(handle, 1, error) != 0)
                     throw Error("set up capture", error.ToString());
                 var filter = new Filter();
@@ -23437,16 +23442,18 @@ function New-NetworkToolsEthernetTransmitter {
     throw 'Ethernet transmission is available on Windows and Linux.'
 }
 
+$script:NetworkToolsXdpRuntimePath = Join-Path $PSScriptRoot 'data/xdp/microsoft-xdp-runtime-x64-1.4.0.zip'
+
 function Get-NetworkToolsXdpStatus {
     param ([string]$Namespace = (Initialize-DhcpClient))
 
     $type = "$Namespace.WindowsXdpTransmitter" -as [type]
     $status = @{ supported = $type::IsSupported; installed = $false; usable = $false; canInstall = $false; reason = '' }
+    if ($IsWindows) { $status.installed = Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\xdp' }
     if (!$status.supported) {
         $status.reason = 'XDP requires native x64 or Arm64 PowerShell on Windows build 17763 or later.'
         return $status
     }
-    $status.installed = Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\xdp'
     try {
         $type::Probe()
         $status.installed = $status.usable = $true
@@ -23454,7 +23461,7 @@ function Get-NetworkToolsXdpStatus {
         if ($status.installed) {
             $status.reason = "XDP is installed. Check that the driver is running and try PowerShell as administrator if access is denied. $($_.Exception.GetBaseException().Message)"
         } else {
-            $status.reason = 'Install Microsoft XDP for Windows to enable LLDP and CDP.'
+            $status.reason = 'Microsoft XDP for Windows is missing.'
         }
     }
     if (!$status.installed) {
@@ -23462,12 +23469,51 @@ function Get-NetworkToolsXdpStatus {
         $status.canInstall = $x64 -and ([Environment]::UserInteractive -or (Test-DhcpPacketPrivileges))
         if (!$x64) { $status.reason = 'Install a Microsoft-signed Arm64 XDP runtime to enable LLDP and CDP.' }
         elseif (!$status.canInstall) { $status.reason = 'Run Install-NetworkToolsXdp in an interactive or elevated PowerShell session.' }
+        elseif (![IO.File]::Exists($script:NetworkToolsXdpRuntimePath)) {
+            $status.canInstall = $false
+            $status.reason = 'The bundled Microsoft XDP package is missing. Reinstall Network Tools.'
+        }
     }
     $status
 }
 
+function Get-DiscoverySenderXdpAccess {
+    param ([string]$Namespace = (Initialize-DhcpClient), [switch]$PendingRestart)
+
+    $status = Get-NetworkToolsXdpStatus $Namespace
+    if ($PendingRestart) {
+        $status.reason = 'Windows requires a restart to finish XDP setup.'
+        $status.canInstall = $status.usable = $false
+    }
+    $status
+}
+
+function New-DiscoveryNpcapTransmitter {
+    param ($Adapter, [string]$Namespace)
+
+    $type = "$Namespace.PcapLink" -as [type]
+    $type::OpenTransmitter(('\Device\NPF_' + $Adapter.Id), $Adapter.Name)
+}
+
+function Open-DiscoveryWindowsTransmitter {
+    param ($Adapter, [string]$Namespace, [hashtable]$Xdp, [hashtable]$Npcap)
+
+    $xdpReason = $Xdp.reason
+    if ($Xdp.usable) {
+        try { return @{ link = (New-NetworkToolsEthernetTransmitter $Adapter $Namespace); transport = 'XDP' } }
+        catch { $xdpReason = "XDP could not open '$($Adapter.Name)'. $($_.Exception.GetBaseException().Message)" }
+    }
+    $npcapReason = $Npcap.reason
+    if ($Npcap.available) {
+        try {
+            return @{ link = (New-DiscoveryNpcapTransmitter $Adapter $Namespace); transport = 'Npcap'; xdpReason = $xdpReason }
+        } catch { $npcapReason = "Npcap could not open '$($Adapter.Name)'. $($_.Exception.Message)" }
+    }
+    throw "LLDP and CDP require XDP or Npcap. $xdpReason $npcapReason".Trim()
+}
+
 function Get-DiscoverySenderAccess {
-    param ([string]$InterfaceName, [switch]$UseXdp, [switch]$PendingRestart)
+    param ([string]$InterfaceName, [switch]$UseEthernet, [switch]$PendingRestart)
 
     $adapter = $null
     try { $adapter = Get-DhcpAdapter $InterfaceName }
@@ -23477,19 +23523,32 @@ function Get-DiscoverySenderAccess {
         $udpReason = "MNDP and UBDP require an IPv4 address on '$($adapter.Name)'."
     }
     $ethernetReason = $adapterReason
-    $xdp = if ($IsWindows) { Get-NetworkToolsXdpStatus }
-    if ($PendingRestart -and $xdp) {
-        $xdp.reason = 'Windows requires a restart to complete the XDP installation.'
-        $xdp.canInstall = $xdp.usable = $false
-    }
-    if ($IsWindows -and $adapter) {
-        if (!$xdp.usable) { $ethernetReason = $xdp.reason }
-        elseif (!$UseXdp) { $ethernetReason = 'Enable XDP for LLDP and CDP on Windows.' }
+    $xdp = $npcap = $null
+    $transport = $xdpReason = ''
+    if ($IsWindows) {
+        $namespace = Initialize-DhcpClient
+        $xdp = Get-DiscoverySenderXdpAccess $namespace -PendingRestart:$PendingRestart
+        $npcap = Get-DiscoveryNpcapAccess $namespace (Test-DhcpPacketPrivileges)
+        $xdpReason = $xdp.reason
+        if ($adapter) {
+            if (!$xdp.usable -and !$npcap.available) {
+                $ethernetReason = "LLDP and CDP require XDP or Npcap. $($npcap.reason)"
+            } elseif (!$UseEthernet) {
+                $ethernetReason = 'Enable Ethernet announcements for LLDP and CDP.'
+            } else {
+                try {
+                    $opened = Open-DiscoveryWindowsTransmitter $adapter $namespace $xdp $npcap
+                    $opened.link.Dispose()
+                    $transport = $opened.transport
+                    $xdpReason = $opened.xdpReason
+                } catch { $ethernetReason = $_.Exception.Message }
+            }
+        }
     }
     if ($IsLinux -and $adapter -and !(Test-DhcpPacketPrivileges)) {
         $ethernetReason = 'LLDP and CDP require CAP_NET_RAW. Run PowerShell with that capability.'
     }
-    if ($adapter -and !$ethernetReason -and (!$IsWindows -or $UseXdp)) {
+    if ($adapter -and !$ethernetReason -and !$IsWindows) {
         try {
             $transmitter = New-NetworkToolsEthernetTransmitter $adapter
             $transmitter.Dispose()
@@ -23499,6 +23558,8 @@ function Get-DiscoverySenderAccess {
     }
     @{
         windows = $IsWindows; xdp = $xdp; pendingRestart = [bool]$PendingRestart
+        canEnableEthernet = [bool]($adapter -and ($xdp.usable -or $npcap.available))
+        ethernetTransport = $transport; xdpReason = $xdpReason
         ethernetReason = [string]$ethernetReason; udpReason = [string]$udpReason; adapterReason = [string]$adapterReason
     }
 }
@@ -23531,12 +23592,9 @@ function Get-NetworkToolsXdpInstallResult {
 function Save-NetworkToolsXdpDriver {
     param ([string]$Directory, [Collections.Generic.List[IO.Stream]]$Locks)
 
-    $version = '1.4.0'
-    $packageId = 'microsoft.xdp-for-windows.runtime.x64'
     $expectedHash = 'F78F091C3EDA1D17D2BF4F7E0DDC593FBEA1DAAC6A53CA69DE2F1854E8070D23'
-    $package = Join-Path $Directory 'xdp.nupkg'
-    $url = "https://api.nuget.org/v3-flatcontainer/$packageId/$version/$packageId.$version.nupkg"
-    Invoke-WebRequest -Uri $url -OutFile $package -TimeoutSec 60 -ErrorAction Stop
+    $package = $script:NetworkToolsXdpRuntimePath
+    if (![IO.File]::Exists($package)) { throw 'The bundled Microsoft XDP package is missing. Reinstall Network Tools.' }
     $stream = [IO.File]::Open($package, 'Open', 'Read', 'Read')
     try {
         if ((Get-FileHash -InputStream $stream).Hash -cne $expectedHash) { throw 'The Microsoft XDP package checksum did not match.' }
@@ -23564,7 +23622,7 @@ function Install-NetworkToolsXdp {
     .SYNOPSIS
     Installs Microsoft's signed XDP driver package for Ethernet transmission on x64 Windows.
     .DESCRIPTION
-    Downloads the pinned Microsoft runtime package, verifies its checksum and catalog,
+    Verifies the checksum and catalog of the bundled Microsoft runtime package,
     then uses Windows network configuration to install the driver. Windows requests
     administrator approval when needed. A required restart is reported in the result.
     .EXAMPLE
@@ -23620,7 +23678,7 @@ function Install-NetworkToolsXdp {
         foreach ($file in $files) { $file.Dispose() }
         if ($folder -and [IO.Directory]::Exists($folder)) {
             try {
-                foreach ($name in 'xdp.nupkg', 'xdp.inf', 'xdp.cat', 'xdp.sys', 'xdpapi.dll') {
+                foreach ($name in 'xdp.inf', 'xdp.cat', 'xdp.sys', 'xdpapi.dll') {
                     [IO.File]::Delete((Join-Path $folder $name))
                 }
                 [IO.Directory]::Delete($folder)
@@ -23647,8 +23705,9 @@ function Send-DiscoveryAdvertisement {
     Time between announcements. Defaults to 15 seconds. LLDP and CDP hold times are three intervals.
     .PARAMETER DurationSeconds
     Optional run time limit in seconds. Zero runs until Ctrl+C or Stop in the web UI.
-    .PARAMETER UseXdp
-    Opt in to Microsoft XDP for Windows for LLDP and CDP. Install the runtime with Install-NetworkToolsXdp.
+    .PARAMETER UseEthernet
+    Opt in to Windows LLDP and CDP transmission. The sender tries XDP first, then Npcap.
+    Install the bundled XDP runtime with Install-NetworkToolsXdp. UseXdp is an alias.
     .EXAMPLE
     Send-DiscoveryAdvertisement -InterfaceName eth0 -DurationSeconds 600
     #>
@@ -23658,7 +23717,8 @@ function Send-DiscoveryAdvertisement {
         [ValidateNotNullOrEmpty()][ValidateSet('LLDP','CDP','MNDP','UBNT')][string[]]$Protocol,
         [ValidateRange(1,85)][int]$IntervalSeconds = 15,
         [ValidateRange(0,86400)][int]$DurationSeconds = 0,
-        [switch]$UseXdp,
+        [Alias('UseXdp')][switch]$UseEthernet,
+        [Parameter(DontShow)][switch]$XdpPendingRestart,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken
     )
 
@@ -23683,23 +23743,25 @@ function Send-DiscoveryAdvertisement {
     $states = @{}
     try {
         $ethernetProtocols = @($requested.Where({ $_ -in 'LLDP','CDP' }))
-        if ($IsWindows -and !$UseXdp) {
+        if ($IsWindows -and !$UseEthernet) {
             if (!$automatic) {
-                foreach ($name in $ethernetProtocols) { $failures[$name] = 'Enable -UseXdp to send LLDP and CDP on Windows.' }
+                foreach ($name in $ethernetProtocols) { $failures[$name] = 'Enable -UseEthernet to send LLDP and CDP on Windows.' }
             }
         } elseif ($ethernetProtocols.Count) {
             try {
                 if ($IsWindows) {
-                    $xdp = Get-NetworkToolsXdpStatus $namespace
-                    if (!$xdp.usable) {
-                        $instruction = if ($xdp.canInstall) { ' Run Install-NetworkToolsXdp.' }
-                        throw ($xdp.reason + $instruction)
-                    }
+                    $xdp = Get-DiscoverySenderXdpAccess $namespace -PendingRestart:$XdpPendingRestart
+                    if ($xdp.canInstall) { $xdp.reason += ' Run Install-NetworkToolsXdp.' }
+                    $npcap = Get-DiscoveryNpcapAccess $namespace (Test-DhcpPacketPrivileges)
+                    $opened = Open-DiscoveryWindowsTransmitter $adapter $namespace $xdp $npcap
+                    $ethernet = $opened.link
+                    if ($opened.xdpReason) { Write-Verbose "$($opened.xdpReason) Using Npcap." }
+                } else {
+                    $ethernet = New-NetworkToolsEthernetTransmitter $adapter $namespace
                 }
-                $ethernet = New-NetworkToolsEthernetTransmitter $adapter $namespace
             } catch {
                 $reason = $_.Exception.GetBaseException().Message
-                if (!$automatic -or $UseXdp) {
+                if (!$automatic -or $UseEthernet) {
                     foreach ($name in $ethernetProtocols) { $failures[$name] = $reason }
                 } else { Write-Verbose $reason }
             }
@@ -25958,8 +26020,9 @@ function Start-NetworkToolsWebUI {
                 if ($request.HttpMethod -eq 'GET') {
                     if ($path -ceq '/tools/discovery-sender/capabilities') {
                         $adapterName = $request.QueryString['interface']
-                        $checkXdp = $request.QueryString['useXdp'] -ceq '1' -and $request.Headers['X-Network-Tools'] -ceq '1'
-                        $access = Get-DiscoverySenderAccess $adapterName -UseXdp:$checkXdp -PendingRestart:$xdpPendingRestart
+                        $checkEthernet = $request.Headers['X-Network-Tools'] -ceq '1' -and
+                            '1' -cin $request.QueryString['useEthernet'],$request.QueryString['useXdp']
+                        $access = Get-DiscoverySenderAccess $adapterName -UseEthernet:$checkEthernet -PendingRestart:$xdpPendingRestart
                         & $sendSenderJson $response $access
                         continue
                     }
@@ -26511,6 +26574,7 @@ function Start-NetworkToolsWebUI {
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
+                        if ($id -eq 'discovery-sender' -and $xdpPendingRestart) { $argsMap.XdpPendingRestart = $true }
                         $reuseBoard = $id -eq 'discovery' -and $null -ne $run.DiscoveryEvidence
                         $resultRows = if ($reuseBoard) { ,$run.View.rows } else { ,[Collections.Generic.Queue[object]]::new() }
                         $workerArgs = @($manifest, $tool.command, $argsMap)

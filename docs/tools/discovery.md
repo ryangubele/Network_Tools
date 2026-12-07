@@ -85,11 +85,13 @@ MNDP and Ubiquiti Discovery use .NET sockets and require an IPv4 address on the 
 
 ### Enable Ethernet announcements on Windows
 
-LLDP and CDP use [Microsoft XDP for Windows](https://github.com/microsoft/xdp-for-windows). Select **Install XDP** on x64 Windows and approve the Windows elevation prompt. The module checks the pinned Microsoft runtime package and its signed driver catalog before starting Windows network configuration. If Windows reports a required restart, restart at a time you choose. Select **Check availability** after installing elsewhere or changing adapter settings, then select **Enable XDP for Ethernet announcements**.
+Select **Enable Ethernet announcements** for LLDP and CDP. The sender tries Microsoft XDP for Windows first and falls back to an available Npcap installation if XDP cannot open the selected adapter.
+
+On eligible x64 Windows hosts without XDP, select the inline **Install XDP** link and approve the Windows elevation prompt. Network Tools checks the bundled Microsoft runtime and its signed driver catalog before starting Windows network configuration. If Windows requires a restart, the form shows when to restart. Select **Check availability** after installing elsewhere or changing adapter settings. [Bundled runtime and license](../../data/xdp/README.md)
 
 ```powershell
 Install-NetworkToolsXdp
-Send-DiscoveryAdvertisement -InterfaceName Ethernet -UseXdp -Protocol LLDP,CDP
+Send-DiscoveryAdvertisement -InterfaceName Ethernet -UseEthernet -Protocol LLDP,CDP
 ```
 
 The one-click and CLI installers use the official x64 runtime. To use an existing compatible Arm64 XDP installation, run native Arm64 PowerShell. If Windows denies access to the installed XDP socket, start PowerShell or the web UI as administrator. Adapter binding and switch policy determine whether announcements reach a neighbor. [Microsoft XDP installation and platform details](https://github.com/microsoft/xdp-for-windows/blob/main/docs/usage.md)

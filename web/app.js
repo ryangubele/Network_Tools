@@ -350,31 +350,30 @@ function configureDiscoveryAccess(form, picker) {
 }
 
 function configureDiscoverySender(form,picker) {
-    const {InterfaceName,UseXdp} = form.elements;
+    const {InterfaceName,UseEthernet} = form.elements;
     const windows = catalog.discoveryAccess.windows;
-    const label = UseXdp.closest('label');
+    const label = UseEthernet.closest('label');
     const note = el('p','Checking discovery capabilities…','field-note field-hint');
     note.id = 'discovery-sender-access';
     note.setAttribute('role','status');
     label.hidden = !windows;
     label.after(note);
-    UseXdp.setAttribute('aria-describedby',note.id);
+    UseEthernet.setAttribute('aria-describedby',note.id);
     picker.field.querySelector('summary').setAttribute('aria-describedby',note.id);
     const actions = el('div',undefined,'discovery-access-actions');
-    const install = el('button','Install XDP');
+    const install = el('button','Install XDP','inline-link');
     install.type = 'button';
-    install.hidden = true;
     const check = el('button','Check availability');
     check.type = 'button';
     const installStatus = el('span',undefined,'field-note');
     installStatus.setAttribute('role','status');
-    actions.append(install,check,installStatus);
+    actions.append(check,installStatus);
     note.after(actions);
     let revision = 0, checking = false, installing = false, access;
     const syncButtons = () => {
         const busy = !online || installing || checking || Boolean(running(runs['discovery-sender']));
         install.disabled = check.disabled = busy;
-        UseXdp.disabled = busy || !access?.xdp?.usable;
+        UseEthernet.disabled = busy || !access?.canEnableEthernet;
     };
     const refresh = async () => {
         const requestId = ++revision;
@@ -383,7 +382,7 @@ function configureDiscoverySender(form,picker) {
         if (form.isConnected) controls();
         else syncButtons();
         try {
-            const query = new URLSearchParams({interface:InterfaceName.value,useXdp:UseXdp.checked && windows ? '1' : '0'});
+            const query = new URLSearchParams({interface:InterfaceName.value,useEthernet:UseEthernet.checked && windows ? '1' : '0'});
             const response = await fetch('/tools/discovery-sender/capabilities?' + query,{
                 headers:{'X-Network-Tools':'1'},cache:'no-store'
             });
@@ -391,16 +390,23 @@ function configureDiscoverySender(form,picker) {
             const result = await response.json();
             if (requestId !== revision) return;
             access = result;
-            if (windows && !access.xdp?.usable) UseXdp.checked = false;
-            install.hidden = !access.xdp?.canInstall;
-            const {adapterReason,ethernetReason,udpReason,xdp} = access;
+            if (windows && !access.canEnableEthernet) UseEthernet.checked = false;
+            const {adapterReason,ethernetReason,udpReason,xdp,xdpReason,ethernetTransport,pendingRestart} = access;
             picker.setAvailability({LLDP:ethernetReason,CDP:ethernetReason,MNDP:udpReason,UBNT:udpReason});
             if (form.discoverySenderSelection) {
                 picker.select(form.discoverySenderSelection);
                 delete form.discoverySenderSelection;
             }
-            const reasons = adapterReason ? [adapterReason,xdp?.reason] : [ethernetReason,udpReason];
-            note.textContent = [...new Set(reasons.filter(Boolean))].join(' ');
+            const reasons = adapterReason ? [adapterReason] : [ethernetReason,udpReason];
+            if (ethernetTransport) reasons.push(ethernetTransport + ' selected for LLDP and CDP.');
+            else if (windows && access.canEnableEthernet && !xdp.usable) reasons.push('Npcap is available.');
+            const mayInstall = xdp?.supported && xdp.canInstall && !xdp.installed && !xdp.usable && !pendingRestart;
+            if (!mayInstall && xdpReason && !ethernetReason.includes(xdpReason)) reasons.push(xdpReason);
+            note.textContent = reasons.filter(Boolean).join(' ');
+            if (mayInstall) {
+                if (note.textContent) note.append(' ');
+                note.append(install,access.canEnableEthernet ? ' to use the preferred transport.' : ' to enable Ethernet transmission.');
+            }
             note.hidden = !note.textContent;
             form.discoverySenderReady = !ethernetReason || !udpReason;
         } catch (error) {
@@ -434,7 +440,7 @@ function configureDiscoverySender(form,picker) {
     };
     check.onclick = refresh;
     InterfaceName.addEventListener('change',refresh);
-    UseXdp.addEventListener('change',refresh);
+    UseEthernet.addEventListener('change',refresh);
     picker.field.addEventListener('change',() => { if (form.isConnected) controls(); });
     form.discoveryProtocols = picker;
     form.syncDiscoverySender = syncButtons;

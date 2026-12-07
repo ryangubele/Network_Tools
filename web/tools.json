@@ -598,13 +598,13 @@
       "hint": "Make this host discoverable to other devices on the selected network.",
       "group": "Servers",
       "action": "Start advertising",
-      "fields": ["InterfaceName", "Protocol", "UseXdp", "IntervalSeconds", "DurationSeconds"],
+      "fields": ["InterfaceName", "Protocol", "UseEthernet", "IntervalSeconds", "DurationSeconds"],
       "required": [],
       "advanced": 3,
       "columns": ["Protocol", "LastSend", "NextSend", "Summary", "InterfaceName", "Source", "Name"],
       "overrides": {
         "DurationSeconds": {"label": "Stop after (seconds)", "type": "number", "min": 0, "max": 86400, "placeholder": "Until stopped"},
-        "UseXdp": {"label": "Enable XDP for Ethernet announcements", "type": "switch"},
+        "UseEthernet": {"label": "Enable Ethernet announcements", "type": "switch"},
         "Protocol": {
           "label": "Protocols",
           "type": "list",

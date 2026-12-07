@@ -9522,6 +9522,7 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
         Mock Get-DiscoveryBroadcast { [ipaddress]::Loopback } -ModuleName Network-Tools
         Mock Get-NetworkToolsXdpStatus { @{ usable = $false; reason = 'Fixture has no XDP driver.' } } -ModuleName Network-Tools
+        Mock Get-DiscoveryNpcapAccess { @{ available = $false } } -ModuleName Network-Tools
         Mock New-NetworkToolsEthernetTransmitter { throw 'Unexpected Ethernet socket' } -ModuleName Network-Tools
         $rows = @(Send-DiscoveryAdvertisement -Protocol LLDP,MNDP -UseXdp -DurationSeconds 1 -WarningAction SilentlyContinue)
         $rows.Where({ $_.Protocol -eq 'LLDP' }).Summary | Should -Match 'Fixture has no XDP driver'
@@ -9530,6 +9531,73 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         $rows.Protocol | Should -Be 'MNDP'
         Should -Invoke Get-NetworkToolsXdpStatus -ModuleName Network-Tools -Times 1 -Exactly
         Should -Invoke New-NetworkToolsEthernetTransmitter -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
+    It 'prefers usable XDP and falls back to Npcap when XDP is missing or cannot open the adapter' {
+        InModuleScope Network-Tools {
+            $fixture = @{ Name = 'discovery-fixture' }
+            $xdp = @{ usable = $true }
+            $npcap = @{ available = $true }
+            Mock New-NetworkToolsEthernetTransmitter { 'XDP fixture' }
+            Mock New-DiscoveryNpcapTransmitter { 'Npcap fixture' }
+            (Open-DiscoveryWindowsTransmitter $fixture 'fixture' $xdp $npcap).transport | Should -Be 'XDP'
+            Should -Invoke New-DiscoveryNpcapTransmitter -Times 0 -Exactly
+
+            $xdp.usable = $false
+            (Open-DiscoveryWindowsTransmitter $fixture 'fixture' $xdp $npcap).transport | Should -Be 'Npcap'
+            Should -Invoke New-NetworkToolsEthernetTransmitter -Times 1 -Exactly
+
+            $xdp.usable = $true
+            Mock New-NetworkToolsEthernetTransmitter { throw 'XDP adapter fixture error' }
+            $opened = Open-DiscoveryWindowsTransmitter $fixture 'fixture' $xdp $npcap
+            $opened.link | Should -Be 'Npcap fixture'
+            $opened.xdpReason | Should -Match 'XDP adapter fixture error'
+        }
+    }
+
+    It 'exports the local XDP installer and ships the pinned runtime and MIT license' {
+        (Get-Command Install-NetworkToolsXdp -Module Network-Tools -ErrorAction Stop).Name | Should -Be 'Install-NetworkToolsXdp'
+        $moduleRoot = Split-Path (Get-Module Network-Tools).Path
+        (Import-PowerShellDataFile (Join-Path $moduleRoot 'Network-Tools.psd1')).FunctionsToExport |
+            Should -Contain 'Install-NetworkToolsXdp'
+        (Get-FileHash (Join-Path $moduleRoot 'data/xdp/microsoft-xdp-runtime-x64-1.4.0.zip')).Hash |
+            Should -Be 'F78F091C3EDA1D17D2BF4F7E0DDC593FBEA1DAAC6A53CA69DE2F1854E8070D23'
+        (Get-Content (Join-Path $moduleRoot 'data/xdp/LICENSE.txt') -Raw) | Should -Match 'Copyright \(c\) Microsoft Corporation'
+    }
+
+    It 'rejects missing and modified bundled XDP packages before requesting elevation' {
+        $fixture = Join-Path $TestDrive 'runtime.zip'
+        InModuleScope Network-Tools -Parameters @{ Fixture = $fixture } {
+            param($Fixture)
+            Mock Get-NetworkToolsXdpStatus { @{ canInstall = $true } }
+            Mock Start-NetworkToolsXdpInstall { throw 'Unexpected installer launch' }
+            Mock Invoke-WebRequest { throw 'Unexpected runtime download' }
+            $original = $script:NetworkToolsXdpRuntimePath
+            try {
+                $script:NetworkToolsXdpRuntimePath = $Fixture
+                (Install-NetworkToolsXdp -Confirm:$false).message | Should -Match 'package is missing'
+                [IO.File]::WriteAllText($Fixture,'modified runtime')
+                (Install-NetworkToolsXdp -Confirm:$false).message | Should -Match 'checksum did not match'
+            } finally { $script:NetworkToolsXdpRuntimePath = $original }
+            Should -Invoke Start-NetworkToolsXdpInstall -Times 0 -Exactly
+            Should -Invoke Invoke-WebRequest -Times 0 -Exactly
+        }
+    }
+
+    It 'stages the four signed driver files from the bundle without downloading' -Skip:(!$IsWindows) {
+        $fixture = Join-Path $TestDrive 'driver'
+        [void][IO.Directory]::CreateDirectory($fixture)
+        InModuleScope Network-Tools -Parameters @{ Fixture = $fixture } {
+            param($Fixture)
+            Mock Invoke-WebRequest { throw 'Unexpected runtime download' }
+            $files = [Collections.Generic.List[IO.Stream]]::new()
+            try {
+                Save-NetworkToolsXdpDriver $Fixture $files
+                $files.Count | Should -Be 4
+                (Get-ChildItem $Fixture -Name | Sort-Object) | Should -Be @('xdp.cat','xdp.inf','xdp.sys','xdpapi.dll')
+            } finally { foreach ($file in $files) { $file.Dispose() } }
+            Should -Invoke Invoke-WebRequest -Times 0 -Exactly
+        }
     }
 
     It 'waits for probes and replies from UDP port 10001 to both UBDP versions on loopback' {
@@ -9609,6 +9677,17 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         $result.state | Should -Be 'Failed'
         $result.message | Should -Match 'checksum'
         Should -Invoke Start-NetworkToolsXdpInstall -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
+    It 'keeps an installed but unavailable XDP driver out of the installer' {
+        Mock Get-NetworkToolsXdpStatus {
+            @{ installed = $true; usable = $false; reason = 'Run PowerShell as administrator to access XDP.' }
+        } -ModuleName Network-Tools
+        Mock Save-NetworkToolsXdpDriver { throw 'Unexpected driver staging' } -ModuleName Network-Tools
+        $result = Install-NetworkToolsXdp -Confirm:$false
+        $result.state | Should -Be 'Unavailable'
+        $result.message | Should -Match 'administrator'
+        Should -Invoke Save-NetworkToolsXdpDriver -ModuleName Network-Tools -Times 0 -Exactly
     }
 
     It 'checks the XDP socket after a successful install and reports a requested restart' {
@@ -9751,7 +9830,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         }
     }
 
-    It 'shuts down when the web UI requests it from the local origin' {
+    It 'shuts down when the web UI requests it from the local origin' -Tag 'WebShutdown' {
         $shutdownPort = Get-WebTestPort
         $shutdownBase = "http://127.0.0.1:$shutdownPort"
         $shutdownServer = Start-ThreadJob -ArgumentList $manifest,$shutdownPort,$TestDrive {
@@ -9814,6 +9893,12 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $capabilities.ethernetReason | Should -Match 'choose an active adapter'
         $reply = Invoke-WebRequest "$base/tools/discovery-sender/install-xdp" -Method Post -ContentType application/json `
             -Headers @{'X-Network-Tools'='1'; Origin='http://other.invalid'} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 403
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/install-xdp" -Method Post -ContentType application/json `
+            -Headers @{Origin=$base} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 403
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/install-xdp" -Method Post -ContentType application/json `
+            -Headers @{'X-Network-Tools'='1'} -Body '{}' -SkipHttpErrorCheck
         $reply.StatusCode | Should -Be 403
         $reply = Invoke-WebRequest "$base/tools/discovery-sender/start" -Method Post -ContentType application/json `
             -Headers @{'X-Network-Tools'='1'} -Body '{"Protocol":["invalid"]}' -SkipHttpErrorCheck
