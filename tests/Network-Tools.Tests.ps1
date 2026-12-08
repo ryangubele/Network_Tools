@@ -729,7 +729,7 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             $start.UseShellExecute = $false
             $start.RedirectStandardError = $true
             $start.RedirectStandardOutput = $true
-            foreach ($argument in @('s_server', '-accept', "127.0.0.1:$port", '-quiet', '-cert', $leafCert, '-key', $leafKey)) {
+            foreach ($argument in @('s_server', '-accept', "127.0.0.1:$port", '-quiet', '-www', '-cert', $leafCert, '-key', $leafKey)) {
                 $start.ArgumentList.Add($argument)
             }
             if ($Chain) { $start.ArgumentList.Add('-cert_chain'); $start.ArgumentList.Add($Chain) }
