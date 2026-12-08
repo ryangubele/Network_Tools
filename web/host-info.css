@@ -5,8 +5,9 @@
 #host-open{min-width:0;padding:0;border:0;text-align:left}
 #host-open::after{content:"";position:absolute;inset:0}
 #host-name{display:block}
-#host-name,#host-address,#host-interface{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#host-network{font:11px var(--mono);color:var(--sub)}
+#host-name,#host-address,#host-interface,#host-link-device,#host-link-port{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#host-network,#host-link{font:11px var(--mono);color:var(--sub)}
+#host-link-port{flex-shrink:0;max-width:60%;color:var(--accent)}
 #host-address{flex:none;max-width:calc(100% - 18px)}
 #host-interface{margin-inline-start:2px}
 .host-summary .copy-button{z-index:1;margin-block:-3px}

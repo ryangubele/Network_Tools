@@ -21354,6 +21354,7 @@ namespace __NAMESPACE__ {
     public sealed class DiscoveryFrameSource {
         public string Key { get; set; }
         public string Mac { get; set; }
+        public string VlanTags { get; set; }
     }
 
     public static partial class DiscoveryWire {
@@ -21438,8 +21439,10 @@ namespace __NAMESPACE__ {
         public static DiscoveryFrameSource ReadUdpFrameSource(byte[] frame) {
             if (frame.Length < 14) return null;
             int offset = 14, type = Wire.U16(frame, 12);
-            for (int tags = 0; type == 0x8100 || type == 0x88a8 || type == 0x9100; tags++) {
-                if (tags == 4 || frame.Length - offset < 4) return null;
+            var vlans = new List<int>();
+            while (VlanType(type)) {
+                if (vlans.Count == 4 || frame.Length - offset < 4) return null;
+                vlans.Add(Wire.U16(frame, offset) & 0xfff);
                 type = Wire.U16(frame, offset + 2);
                 offset += 4;
             }
@@ -21464,6 +21467,7 @@ namespace __NAMESPACE__ {
             if (length < 8 || length > end - udp) return null;
             return new DiscoveryFrameSource {
                 Mac = Mac(frame, 6),
+                VlanTags = vlans.Count > 0 ? string.Join(", ", vlans) : null,
                 Key = DatagramKey(Wire.Slice(frame, source, addressLength), Wire.Slice(frame, source + addressLength, addressLength),
                     Wire.U16(frame, udp), Wire.U16(frame, udp + 2), frame, udp + 8, length - 8)
             };
@@ -21532,8 +21536,10 @@ namespace __NAMESPACE__ {
                         if (required != type || length < 2 || length > 256 ||
                             bytes[offset] < 1 || bytes[offset] > 7) return null;
                         string id = LldpId(bytes, offset, length, type == 1);
-                        if (type == 1) entry.Details["ChassisId"] = id;
-                        else entry.PortId = id;
+                        if (type == 1) {
+                            entry.Details["ChassisId"] = id;
+                            entry.Details["ChassisIdSubtype"] = bytes[offset].ToString();
+                        } else entry.PortId = id;
                         required++;
                         break;
                     case 3:
@@ -23818,12 +23824,16 @@ function Get-DiscoveryMacVendor {
 }
 
 function ConvertTo-DiscoveryObservation {
-    param ($Message, [string]$InterfaceName, $Datagram, [string]$CachedMac, [string]$FrameMac, [hashtable]$VendorMemo, $LocalAdapter)
+    param ($Message, [string]$InterfaceName, $Datagram, [string]$CachedMac, [string]$FrameMac, [hashtable]$VendorMemo, $LocalAdapter,
+        [string]$VlanTags, [switch]$AmbiguousFrame)
 
+    if ($VlanTags) { $Message.Details['VlanTags'] = $VlanTags }
+    if ($AmbiguousFrame) { $Message.Details['VlanScopeAmbiguous'] = 'true' }
     $source = if ($Datagram) { $Datagram.Source.Address.ToString() }
         elseif ($Message.SourceAddress) { $Message.SourceAddress.ToString() } else { $Message.SourceMac }
     $isLocal = if ($LocalAdapter -and $Datagram) {
-        $LocalAdapter.Addresses.Contains(($source -replace '%\d+$','')) -and (!$FrameMac -or $FrameMac -eq $LocalAdapter.Mac)
+        !$AmbiguousFrame -and $LocalAdapter.Addresses.Contains(($source -replace '%\d+$','')) -and
+            (!$FrameMac -or $FrameMac -eq $LocalAdapter.Mac)
     } elseif ($LocalAdapter.Mac -and $Message.SourceMac) {
         $Message.SourceMac -eq $LocalAdapter.Mac
     } else { $false }
@@ -24345,9 +24355,13 @@ function Invoke-DiscoveryListener {
                         $frameSource = $wire::ReadUdpFrameSource($frame)
                         if (!$frameSource -or ($frameSources.Count -ge 2048 -and !$frameSources.ContainsKey($frameSource.Key))) { continue }
                         $prior = $frameSources[$frameSource.Key]
+                        $ambiguous = $prior -and $elapsed - $prior.At -le 2 -and
+                            ($prior.Ambiguous -or $prior.Mac -ne $frameSource.Mac -or $prior.VlanTags -ne $frameSource.VlanTags)
                         $frameSources[$frameSource.Key] = @{
                             At = $elapsed
-                            Mac = if (!$prior -or $elapsed - $prior.At -gt 2 -or $prior.Mac -eq $frameSource.Mac) { $frameSource.Mac }
+                            Ambiguous = $ambiguous
+                            Mac = if (!$ambiguous) { $frameSource.Mac }
+                            VlanTags = if (!$ambiguous) { $frameSource.VlanTags }
                         }
                     }
                 } catch {
@@ -24416,18 +24430,19 @@ function Invoke-DiscoveryListener {
                             $types.Add($Matches[1])) { $browse.Enqueue($Matches[1]) }
                     }
                 }
-                $frameMac = if ($frameSources.Count -and $message.Protocol -ne 'OSPF') {
+                $frameMatch = if ($frameSources.Count -and $message.Protocol -ne 'OSPF') {
                     $matched = $frameSources[($entry.Key ?? $wire::DatagramKey($datagram))]
-                    if ($matched -and $elapsed - $matched.At -le 2) { $matched.Mac }
+                    if ($matched -and $elapsed - $matched.At -le 2) { $matched }
                 }
-                $cachedMac = if (!$message.SourceMac -and !$frameMac) {
+                $cachedMac = if (!$message.SourceMac -and !$frameMatch) {
                     if ($elapsed -ge $nextArpRead) {
                         $arp = Get-ArpTable -InterfaceName $adapter.Name -IncludeIPv6
                         $nextArpRead = $elapsed + 30
                     }
                     $arp[($sourceAddress.ToString() -replace '%\d+$','')]
                 }
-                $observation = ConvertTo-DiscoveryObservation $message $adapter.Name $datagram $cachedMac $frameMac $ouiMemo $localAdapter
+                $observation = ConvertTo-DiscoveryObservation $message $adapter.Name $datagram $cachedMac $frameMatch.Mac $ouiMemo $localAdapter `
+                    -VlanTags $frameMatch.VlanTags -AmbiguousFrame:([bool]$frameMatch.Ambiguous)
                 if ($ssdpHttp -and $message.Protocol -eq 'SSDP' -and $message.Summary -match '^(Response|NOTIFY ssdp:alive)$' -and
                     $message.Details.ContainsKey('LOCATION')) {
                     $uri = Get-DiscoverySsdpLocation $message.Details['LOCATION'] $sourceAddress $ssdpLocal
@@ -25199,12 +25214,30 @@ function Send-DiscoveryAdvertisement {
     }
 }
 
+function Get-DiscoveryEvidenceSubject {
+    param ($Observation)
+    $details = $Observation.Details
+    $subject = switch ($Observation.Protocol) {
+        SSDP { if ($details.USN) { ($details.USN -split '::',2)[0] } }
+        WSD { $Observation.Name }
+        DHCPV4 { $details.ClientIdentifier }
+        DHCPV6 { $details.ClientDuid }
+        BACNET { $details.DeviceInstance; $details.BacnetSource }
+        OSPF { $details.RouterId; $details.Version; $details.AreaId; $details.InstanceId }
+        LLDP { $details.ChassisId; $details.Manufacturer; $details.SerialNumber }
+        GVCP { $details.Manufacturer; $details.SerialNumber }
+        ENIP { $details.VendorId; $details.SerialNumber }
+    }
+    if ($null -ne $subject) { (@($Observation.Protocol) + @($subject)) -join [char]0 }
+}
+
 function Add-DiscoveryEvidence {
     param ([Collections.Specialized.OrderedDictionary]$Evidence, $Observation)
 
     $kind = if ($Observation.Summary -match '^(Query\b|M-SEARCH\b|Probe$|Resolve$)') { 'query' }
         elseif ($Observation.Protocol -eq 'SSDP' -and $Observation.Summary -eq 'Device description') { 'description' }
         elseif ($Observation.Protocol -eq 'MDNS' -and $Observation.Details.Records -match '^\S+ (A|AAAA) ') { 'addresses' }
+        elseif ($Observation.Protocol -in 'DHCPV4','DHCPV6') { $Observation.Summary }
         else { 'announcement' }
     $hints = if ($Observation.Protocol -eq 'MDNS') {
         foreach ($line in $Observation.Details.Records) {
@@ -25215,8 +25248,8 @@ function Add-DiscoveryEvidence {
     }
     $signature = @($hints | Sort-Object -Unique | Select-Object -First 24) -join ','
     $identity = if ($Observation.ClaimId) { $Observation.ClaimId }
-        else { @($Observation.Source, $Observation.SourceMac) -join [char]0 }
-    $key = @($Observation.InterfaceName, $Observation.Protocol, $identity, $kind, $signature) -join [char]0
+        else { @($Observation.Source, $Observation.SourceMac, (Get-DiscoveryEvidenceSubject $Observation)) -join [char]0 }
+    $key = @($Observation.InterfaceName, $Observation.Details.VlanTags, $Observation.Protocol, $identity, $kind, $signature) -join [char]0
     if ($Evidence.Contains($key) -or $Evidence.Count -lt 2048) { $Evidence[$key] = $Observation }
 }
 
@@ -27232,11 +27265,12 @@ function Start-NetworkToolsWebUI {
                         $row.MACVendor = $record.MACVendor
                     } elseif ($null -ne $run.DiscoveryEvidence) {
                         if ($run.DiscoveryPackets.Count -ge $discoveryPacketLimit) { [void]$run.DiscoveryPackets.Dequeue() }
-                        $historyIdentity = if ($record.ClaimId) { $record.ClaimId } else { @($record.Source, $record.SourceMac) -join [char]0 }
+                        $historyIdentity = if ($record.ClaimId) { $record.ClaimId }
+                            else { @($record.Source, $record.SourceMac, (Get-DiscoveryEvidenceSubject $record)) -join [char]0 }
                         $record | Add-Member -NotePropertyMembers @{
                             PacketNumber = ++$run.View.packetNumber
                             HistorySource = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(
-                                (@($record.InterfaceName, $historyIdentity) -join [char]0)))
+                                (@($record.InterfaceName, $record.Details.VlanTags, $historyIdentity) -join [char]0)))
                         }
                         $run.DiscoveryPackets.Enqueue($record)
                         $run.View.packetCount = $run.DiscoveryPackets.Count

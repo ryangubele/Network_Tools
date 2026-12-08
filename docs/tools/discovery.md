@@ -57,11 +57,13 @@ Each observation includes its time, protocol, source, destination, and available
 
 CDP and LLDP port IDs appear in the inventory row with copy buttons. Expand the device for the advertised VLAN, platform, port description, management addresses, and hold time when present.
 
-The web listener correlates sightings using advertised device IDs, matching DNS-SD endpoints, and addresses. A DNS-SD reply can use a link-local source and advertise a different IPv6 address. The listener can join it to other sightings when its Ethernet source and service endpoint match a reply that identified the host. Sightings from the selected local adapter are grouped under **Local host**.
+The web listener correlates sightings using advertised device IDs, manufacturer-scoped hardware serials, DHCP client IDs, and DNS-SD endpoints. Fresh IP addresses and hostnames can also join sightings within the same adapter and observed VLAN. Conflicting device identities keep sightings apart. A DNS-SD reply can use a link-local source and advertise a different IPv6 address. The listener can join it to other sightings when its Ethernet source and service endpoint match a reply that identified the host. Sightings attributed to the computer running the listener are grouped under **Local host**.
 
 The listener can match UDP packets to their Ethernet source MAC when packet capture is available. It also checks the selected adapter's IPv4 and IPv6 neighbor cache. Raw protocol details distinguish the source of the MAC, and the bundled OUI database shows its registry organization when known. A frame's source MAC can belong to a forwarding neighbor.
 
 Redundancy group observations keep the virtual addresses separate from the packet sender and group updates across router failover. Relayed DHCP and BACnet traffic retains the relay or forwarding source in **Raw protocol details** and **Sightings**. ARP probes and IPv6 duplicate-address detection show tentative addresses in protocol details. A DHCP offer, DHCPv6 DUID, IPv6 router prefix, or PTP grandmaster ID does not establish ownership of the sender's interface.
+
+DHCP requests and replies with the same client ID or DUID can appear under one client. The details label advertised lease addresses separately. BACnet device instances, OSPF router IDs, and virtual gateway groups each have their own inventory entries. When the sender or forwarded origin matches a single known host on the same network, the entry also shows that host.
 
 Hosts with limited identity evidence stay in the same inventory, labeled by their addresses. WS-Discovery includes the Windows Network computer query. The filter searches device names, addresses, protocols, and services. Sort by name, numeric IP address, or most recent sighting. First seen keeps devices in their original order.
 
@@ -81,7 +83,7 @@ The [version 1 schema](../../data/discovery-signatures.schema.v1.json) defines t
 
 ## Find the switch port for a host
 
-Select the host's wired adapter and listen for LLDP or CDP. When the switch advertises on that port, the listener shows the switch name and port ID in the device row.
+Select the host's wired adapter in **Discovery listener** and listen for LLDP or CDP. The device row and the **Local host** box show the advertised port ID. Both can use a fuller name from a sighting with the same system MAC, hardware serial, or fresh management address in the same VLAN. Open **Local host** to see the interface and the protocol that advertised the port under **Link neighbors**. Host Info clears the port when its advertisement expires or you reset the inventory.
 
 ## Advertise this host
 

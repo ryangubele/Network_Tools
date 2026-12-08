@@ -2259,6 +2259,7 @@ async function init() {
     events.onmessage = e => {
         const change = JSON.parse(e.data);
         dhcpSlotsAvailable = change.dhcpSlotsAvailable;
+        const previousDiscovery = runs.discovery;
         if (change.reset) runs = {};
         const oldTftp = activeTftpTransfer();
         tftpClient.transfers = change.tftp || [];
@@ -2279,6 +2280,7 @@ async function init() {
                 }
             }
         }
+        if (previousDiscovery !== runs.discovery) updateHostLinks(runs.discovery);
         for (const [id,next] of [['monitor',change.monitors],['dns',change.dnsTabs],['dnsserver',change.dnsServers ?? []]]) {
             for (const slot of tabs[id].filter(slot => !next.includes(slot))) {
                 delete runs[slot]; forms.delete(slot); rowFilters.delete(slot);

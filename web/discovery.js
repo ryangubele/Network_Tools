@@ -56,7 +56,20 @@ const discoveryIppType = /^_ipps?\._tcp\.local\.$/;
 const discoveryNasType = /^urn:schemas-upnp-org:device:nas:\d+$/i;
 const discoveryPresenceType = '_nearbypresence._tcp.local.';
 const discoveryQuickShareType = '_fc9f5ed42c8a._tcp.local.';
+const discoveryLinkProtocols = ['LLDP','CDP'];
+const discoveryVendorProtocols = ['MNDP','UBNT'];
+const discoveryGatewayProtocols = ['VRRP','HSRP','GLBP','CARP'];
+const discoveryHostProtocols = ['LLDP','CDP','MNDP','UBNT','MDNS','DHCPV4','DHCPV6','LLTD'];
 
+function discoveryVlan(row) {
+    return String(row.Details?.VlanTags ?? '').replace(/\s/g,'');
+}
+
+function discoveryChassisMac(row) {
+    const subtype = row.Details?.ChassisIdSubtype;
+    return row.Protocol === 'LLDP' && !row.IsLocal && (subtype == null || Number(subtype) === 4)
+        ? discoveryMac(row.Details?.ChassisId) : '';
+}
 function dnsDiscoveryText(value) {
     return value.replace(/(?:\\[0-9]{3})+|\\(.)/g,(escaped,literal) => {
         if (literal !== undefined) return literal;
@@ -125,25 +138,79 @@ function discoveryDnsFacts(row) {
     return facts;
 }
 
-function discoveryIdentity(row, confirmedEndpoints = null) {
+function discoveryMacIdentity(row, chassisBySource) {
+    const identityMac = discoveryMac(row.IdentityMac);
+    const mac = row.ClaimId ? identityMac : identityMac || discoveryMac(row.SourceMac || row.Source);
+    const scope = row.InterfaceName ?? '';
+    const key = (type,value) => scope + '\0' + type + ':' + value;
+    const sourceIdentity = identityMac || discoveryMac(row.Source) || (row.IsLocal || row.SourceMacOrigin === 'Advertisement' ||
+        (!row.SourceMacOrigin && (discoveryLinkProtocols.includes(row.Protocol) || discoveryVendorProtocols.includes(row.Protocol))) ? mac : '');
+    const chassis = discoveryChassisMac(row);
+    const hardMac = row.ClaimId ? '' : chassis || (sourceIdentity && !row.IsLocal
+        ? chassisBySource.get(key('mac',sourceIdentity)) || sourceIdentity : sourceIdentity);
+    const macKey = hardMac ? key('mac',hardMac) : '';
+    return {mac,chassis,sourceIdentity,hardMac,macKey,key};
+}
+
+function discoveryIsQuery(row) {
+    return /^(Query\b|M-SEARCH\b|Probe$|Resolve$)/i.test(row.Summary ?? '') && row.Protocol !== 'UDLD';
+}
+
+function discoveryAdvertisedName(row) {
+    const name = ['SSDP','WSD'].includes(row.Protocol) ? '' : String(row.Name ?? '').trim();
+    return discoveryMac(name) || discoveryIp(name) ? '' : name;
+}
+
+function discoveryProtocolIds(row, key, networkKey) {
+    const details = row.Details ?? {};
+    const client = String(details.ClientIdentifier ?? '').toUpperCase();
+    const duid = String(details.ClientDuid ?? '').toUpperCase();
+    const clientKeys = [];
+    if (row.Protocol === 'DHCPV4' && /^(?:[0-9A-F]{2}){2,255}$/.test(client)) {
+        clientKeys.push(networkKey('dhcp','v4/' + client));
+        if (/^FF[0-9A-F]{8}(?:[0-9A-F]{2}){3,130}$/.test(client)) clientKeys.push(networkKey('dhcp','duid/' + client.slice(10)));
+    }
+    if (row.Protocol === 'DHCPV6' && /^(?:[0-9A-F]{2}){3,130}$/.test(duid)) clientKeys.push(networkKey('dhcp','duid/' + duid));
+
+    const textVendor = String(details.Manufacturer ?? '').trim().toLowerCase();
+    const vendor = row.Protocol === 'ENIP' && /^\d{1,5}$/.test(details.VendorId ?? '') ? 'cip/' + Number(details.VendorId)
+        : ['LLDP','GVCP'].includes(row.Protocol) && textVendor ? 'name/' + textVendor : '';
+    const serial = String(details.SerialNumber ?? '').trim();
+    const serialKey = vendor && serial && !/^(?:0+|f{8}|unknown|n\/?a|none|unspecified|default)$/i.test(serial)
+        ? key('serial',JSON.stringify([vendor,serial])) : '';
+
+    const routerId = discoveryIp(details.RouterId);
+    if (row.Protocol === 'OSPF' && routerId) {
+        return {entity:networkKey('entity',['ospf',details.Version,details.AreaId,details.InstanceId,routerId])};
+    }
+    if (row.Protocol === 'BACNET' && /^\d{1,7}$/.test(details.DeviceInstance ?? '')) {
+        const network = String(details.BacnetSource ?? '').split('/')[0];
+        return {entity:networkKey('entity',['bacnet',network,Number(details.DeviceInstance)])};
+    }
+    if (discoveryGatewayProtocols.includes(row.Protocol) && row.ClaimId) {
+        return {entity:networkKey('entity',[row.Protocol,row.ClaimId])};
+    }
+    return {clientKeys,serialKey};
+}
+
+function discoveryIdentity(row, chassisBySource, now, fallback, confirmedEndpoints = null) {
     const details = row.Details ?? {};
     const source = discoveryIp(row.Source);
     const claim = row.ClaimId;
-    const identityMac = discoveryMac(row.IdentityMac);
-    const mac = claim ? identityMac : identityMac || discoveryMac(row.SourceMac || row.Source);
     const frameMac = !claim && row.SourceMacOrigin === 'Frame' ? discoveryMac(row.SourceMac) : '';
-    const hardMac = claim ? '' : identityMac || discoveryMac(row.Source) || (row.IsLocal || row.SourceMacOrigin === 'Advertisement' ||
-        (!row.SourceMacOrigin && ['CDP','LLDP','MNDP','UBNT'].includes(row.Protocol)) ? mac : '');
-    const query = /^(Query\b|M-SEARCH\b|Probe$|Resolve$)/i.test(row.Summary ?? '') && row.Protocol !== 'UDLD';
+    const query = discoveryIsQuery(row);
     const dns = row.Protocol === 'MDNS' ? discoveryDnsFacts(row) : null;
-    const scope = row.InterfaceName ?? '';
-    const key = (type,value) => scope + '\0' + type + ':' + value;
+    const identity = discoveryMacIdentity(row,chassisBySource);
+    const {macKey,key} = identity;
+    const networkKey = (type,value) => key(type,JSON.stringify([discoveryVlan(row),value]));
+    const {entity,clientKeys = [],serialKey} = discoveryProtocolIds(row,key,networkKey);
+    const expires = Date.parse(row.Time) + discoveryHoldTime({row},fallback) * 1000;
+    const live = expires > now && details.VlanScopeAmbiguous !== 'true';
     const addresses = new Set((claim || row.IdentityAddresses != null)
         ? String(row.IdentityAddresses ?? '').split(',').map(discoveryIp).filter(Boolean)
         : source ? [source] : []);
     const frameEndpoints = new Map();
-    let name = !query && !['SSDP','WSD'].includes(row.Protocol) ? row.Name || '' : '';
-    if (discoveryMac(name) || discoveryIp(name)) name = '';
+    let name = query ? '' : discoveryAdvertisedName(row);
     if (row.Protocol === 'OSPF' && details.RouterId) name = 'OSPF router ' + details.RouterId;
 
     if (!query && !claim) {
@@ -158,7 +225,7 @@ function discoveryIdentity(row, confirmedEndpoints = null) {
                 for (const [instance,service] of dns.services) {
                     if (!service.host || !Number(service.port)) continue;
                     const owner = service.host.toLowerCase() + '.';
-                    frameEndpoints.set(key('frame-service',[frameMac,owner,instance,service.port].join('\0')), owner);
+                    frameEndpoints.set(networkKey('frame-service',[frameMac,owner,instance,service.port]), owner);
                 }
             }
             const owners = new Set(dns.addresses.filter(record => source && record.address === source).map(record => record.owner.toLowerCase()));
@@ -189,13 +256,12 @@ function discoveryIdentity(row, confirmedEndpoints = null) {
     }
     const uuid = !query && /^(?:urn:)?uuid:([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})(?=::|$)/i
         .exec(String(details.USN ?? (row.Protocol === 'WSD' ? row.Name : '') ?? ''))?.[1].toLowerCase();
-    const macKey = hardMac ? key('mac',hardMac) : '';
     const deviceIds = new Set();
     const endpoints = new Set();
     if (!query && dns && name) {
         for (const [instance,service] of dns.services) {
             if (service.host?.toLowerCase() !== name.toLowerCase()) continue;
-            endpoints.add(key('service',service.host.toLowerCase() + '/' + instance));
+            endpoints.add(networkKey('service',[service.host.toLowerCase(),instance]));
             if (service.type === '_airplay._tcp.local.') {
                 const deviceId = discoveryMac(service.fields.get('deviceid'));
                 if (deviceId) deviceIds.add(key('airplay',deviceId));
@@ -208,10 +274,102 @@ function discoveryIdentity(row, confirmedEndpoints = null) {
             }
         }
     }
-    const keys = claim ? [key('claim',claim)] :
-        [...(macKey ? [macKey] : []), ...(uuid ? [key('uuid',uuid)] : []), ...deviceIds,...endpoints,
-        ...Array.from(addresses,value => key('ip',value))];
-    return {row,keys,mac,hardMac,macKey,deviceIds,addresses,name,query,dns,source,key,frameEndpoints,claim};
+    if (serialKey) deviceIds.add(serialKey);
+    const management = new Set(discoveryLinkProtocols.includes(row.Protocol)
+        ? String(details.ManagementAddresses ?? details.Addresses ?? '').split(',').map(discoveryIp).filter(Boolean) : []);
+    const ipKeys = live && !claim && !entity ? Array.from(addresses,value => networkKey('ip',value)) : [];
+    const hostname = live && !claim && !entity && discoveryHostProtocols.includes(row.Protocol) && /^[\w.-]+$/.test(name)
+        ? [networkKey('hostname',name.toLowerCase().replace(/\.$/,''))] : [];
+    const keys = entity ? [entity] : claim ? [key('claim',claim),...clientKeys] :
+        [macKey, uuid && key('uuid',uuid), ...deviceIds,...clientKeys,...endpoints,...ipKeys,...hostname].filter(Boolean);
+    const subjectAddress = row.Protocol === 'BACNET' && claim
+        ? discoveryIp(row.IdentityAddresses) : source;
+    const observedHostKey = live && entity && subjectAddress && (!claim || row.Protocol === 'BACNET' || !addresses.has(subjectAddress))
+        ? networkKey('ip',subjectAddress) : '';
+    return {...identity,row,keys,deviceIds,addresses,name,query,dns,source,frameEndpoints,claim,
+        entity,clientKeys,serialKey,ipKeys,management,networkKey,observedHostKey};
+}
+
+function discoveryLinkChassis(rows) {
+    const chassisBySource = new Map();
+    for (const row of rows) {
+        if (row.Protocol !== 'LLDP' || row.IsLocal || row.ClaimId) continue;
+        const source = discoveryMac(row.SourceMac || row.Source);
+        const chassis = discoveryChassisMac(row);
+        if (!source || !chassis) continue;
+        const key = (row.InterfaceName ?? '') + '\0mac:' + source;
+        chassisBySource.set(key,chassisBySource.has(key) && chassisBySource.get(key) !== chassis ? '' : chassis);
+    }
+    return chassisBySource;
+}
+
+function discoveryIdConflict(ids, services = false) {
+    const values = new Map();
+    for (const key of ids) {
+        const remainder = key.slice(key.indexOf('\0') + 1);
+        const colon = remainder.indexOf(':');
+        const kind = remainder.slice(0,colon);
+        if (kind !== 'serial' && !(services && ['airplay','cast'].includes(kind))) continue;
+        const value = remainder.slice(colon + 1);
+        const namespace = kind === 'serial' ? JSON.parse(value)[0] : kind;
+        if (values.has(namespace) && values.get(namespace) !== value) return true;
+        values.set(namespace,value);
+    }
+    return false;
+}
+
+function discoveryNameIndex(observations) {
+    const byIdentity = new Map(), byAddress = new Map();
+    for (const observation of observations) {
+        const {row,macKey,serialKey,name,query,entity,ipKeys,deviceIds} = observation;
+        if (query || entity) continue;
+        const normalized = name.toLowerCase().replace(/\.$/,'');
+        for (const key of [macKey,serialKey]) {
+            if (!key) continue;
+            if (!byIdentity.has(key)) byIdentity.set(key,{names:new Map(),ids:new Set()});
+            const entry = byIdentity.get(key);
+            for (const id of deviceIds) entry.ids.add(id);
+            if (name) entry.names.set(normalized,name);
+        }
+        for (const key of ipKeys) {
+            if (!byAddress.has(key)) byAddress.set(key,{names:new Map(),macs:new Set(),ids:new Set()});
+            const entry = byAddress.get(key);
+            if (macKey) entry.macs.add(macKey);
+            for (const id of deviceIds) entry.ids.add(id);
+            if (name && discoveryHostProtocols.includes(row.Protocol)) entry.names.set(normalized,name);
+        }
+    }
+    return {byIdentity,byAddress};
+}
+
+function discoveryResolveLinkName(name, names, fallback = name) {
+    if (!names?.size) return fallback;
+    if (!name) return names.size === 1 ? names.values().next().value : fallback;
+    const prefix = name.toLowerCase().replace(/\.$/,'') + '-';
+    const fuller = [...names].filter(([candidate]) => candidate.startsWith(prefix));
+    if (!fuller.length) return fallback;
+    return fuller.length === 1 ? fuller[0][1] : name;
+}
+
+function discoveryPortName(observation, index, fallback = observation.name) {
+    const {macKey,serialKey,name,management,networkKey,ipKeys} = observation;
+    const identities = new Map();
+    for (const key of [macKey,serialKey]) {
+        const entry = index.byIdentity.get(key);
+        if (!entry || discoveryIdConflict(entry.ids)) continue;
+        for (const [normalized,candidate] of entry.names) identities.set(normalized,candidate);
+    }
+    const identified = discoveryResolveLinkName(name,identities,null);
+    if (identified !== null) return identified;
+    const names = new Map();
+    for (const address of management) {
+        const key = networkKey('ip',address);
+        if (!ipKeys.includes(key)) continue;
+        const entry = index.byAddress.get(key);
+        if (!entry || entry.macs.size > 1 || discoveryIdConflict(entry.ids,true)) continue;
+        for (const [normalized,candidate] of entry.names) names.set(normalized,candidate);
+    }
+    return discoveryResolveLinkName(name,names,fallback);
 }
 
 function discoveryHoldTime(observation, fallback) {
@@ -221,6 +379,28 @@ function discoveryHoldTime(observation, fallback) {
     const cache = /(?:^|,)\s*max-age\s*=\s*(\d+)/i.exec(row.Details?.['CACHE-CONTROL'] ?? '');
     if (cache) return Number(cache[1]);
     return fallback;
+}
+
+function discoveryLinkNeighbors(run) {
+    const evidence = run?.discovery ?? run?.rows ?? [];
+    const latest = new Map();
+    for (const row of evidence) {
+        if (!discoveryLinkProtocols.includes(row.Protocol) || row.IsLocal || row.ClaimId) continue;
+        const time = Date.parse(row.Time);
+        if (!Number.isFinite(time)) continue;
+        const key = JSON.stringify([row.InterfaceName,discoveryVlan(row),row.Protocol,row.SourceMac || row.Source || row.Name]);
+        if (!latest.has(key) || time >= latest.get(key).time) latest.set(key,{row,time});
+    }
+    if (!latest.size) return [];
+    const fallback = Math.max(180, 3 * (run?.settings?.ProbeIntervalSeconds ?? 60));
+    const observations = discoveryObservations(evidence,Date.now(),fallback);
+    const nameIndex = discoveryNameIndex(observations.values());
+    return [...latest.values()].filter(({row}) => row.PortId).map(({row,time}) => {
+        const name = discoveryPortName(observations.get(row),nameIndex);
+        return {adapter:row.InterfaceName, protocol:row.Protocol, port:row.PortId,
+            device:name || row.Name || row.Details?.ChassisId || row.SourceMac || row.Source,
+            time, expires:time + discoveryHoldTime({row},fallback) * 1000};
+    });
 }
 
 function classifyDiscoveryDevice(group, rules) {
@@ -245,19 +425,28 @@ function classifyDiscoveryDevice(group, rules) {
     return null;
 }
 
-function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60) {
+function discoveryObservations(allRows, now, fallback) {
     const byRow = new Map();
     const confirmedEndpoints = new Set();
-    for (const row of new Set([...evidence,...rows])) {
-        const observation = discoveryIdentity(row);
+    const chassisBySource = discoveryLinkChassis(allRows);
+    for (const row of allRows) {
+        const observation = discoveryIdentity(row,chassisBySource,now,fallback);
         byRow.set(row,observation);
         for (const [endpoint,owner] of observation.frameEndpoints) {
             if (dnsDiscoveryText(owner.slice(0,-1)).toLowerCase() === observation.name.toLowerCase()) confirmedEndpoints.add(endpoint);
         }
     }
     for (const [row,observation] of byRow) {
-        if (!observation.name && observation.frameEndpoints.size) byRow.set(row,discoveryIdentity(row,confirmedEndpoints));
+        if (!observation.name && observation.frameEndpoints.size) {
+            byRow.set(row,discoveryIdentity(row,chassisBySource,now,fallback,confirmedEndpoints));
+        }
     }
+    return byRow;
+}
+
+function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60, now = Date.now()) {
+    const fallback = Math.max(180, 3 * probeInterval);
+    const byRow = discoveryObservations(new Set([...evidence,...rows]),now,fallback);
     const observations = evidence.map(row => byRow.get(row));
     const anchors = new Map();
     const groups = [];
@@ -274,7 +463,9 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60) {
     // Link stable identifiers before addresses, and keep conflicting identities apart.
     for (const observation of observations) {
         if (observation.query || !observation.keys.length) continue;
-        const group = {mac:observation.hardMac,deviceIds:new Set(observation.deviceIds)};
+        const clientMac = observation.clientKeys.length && observation.row.Protocol === 'DHCPV4' ? observation.mac : '';
+        const group = {mac:observation.entity ? '' : observation.hardMac,
+            clientMacs:new Set(clientMac ? [clientMac] : []), deviceIds:new Set(observation.deviceIds)};
         group.parent = group;
         observation.group = group;
         for (const key of observation.keys) {
@@ -283,20 +474,21 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60) {
         }
     }
 
-    for (const type of ['claim','mac','uuid','airplay','cast','service','ip']) {
+    for (const type of ['claim','entity','mac','serial','dhcp','uuid','airplay','cast','service','ip','hostname']) {
         for (const [key,entries] of anchors) {
             if (!key.slice(key.indexOf('\0') + 1).startsWith(type + ':') || entries.length < 2) continue;
             const joined = [...new Set(entries.map(root))];
-            const macs = new Set(joined.map(entry => entry.mac).filter(Boolean));
+            if (joined.length < 2) continue;
+            const macs = new Set(joined.flatMap(entry => [entry.mac,...(type === 'dhcp' ? entry.clientMacs : [])]).filter(Boolean));
             const deviceIds = new Set(joined.flatMap(entry => [...entry.deviceIds]));
-            const conflictingIds = ['airplay','cast'].some(kind =>
-                [...deviceIds].filter(id => id.includes('\0' + kind + ':')).length > 1);
-            if (macs.size > 1 || (['service','ip'].includes(type) && conflictingIds)) {
-                if (type === 'ip' || type === 'service') anchors.delete(key);
+            const conflictingIds = discoveryIdConflict(deviceIds,['service','ip','hostname'].includes(type));
+            if ((macs.size > 1 && type !== 'serial') || conflictingIds) {
+                anchors.delete(key);
                 continue;
             }
             const first = joined[0];
             first.mac ||= joined.find(entry => entry.mac)?.mac ?? '';
+            first.clientMacs = new Set(joined.flatMap(entry => [...entry.clientMacs]));
             first.deviceIds = deviceIds;
             for (const group of joined.slice(1)) group.parent = first;
         }
@@ -304,22 +496,17 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60) {
 
     function attach(observation) {
         if (observation.group) return root(observation.group);
-        if (observation.macKey) {
-            const entries = anchors.get(observation.macKey);
-            if (entries?.length) return root(entries[0]);
-        }
-        const identityMatches = observation.keys.filter(key => !key.includes('\0ip:'))
+        const identityMatches = observation.keys.filter(key => !/\0(?:ip|hostname):/.test(key))
             .flatMap(key => (anchors.get(key) ?? []).map(root));
         const found = new Set(identityMatches.length ? identityMatches :
             observation.keys.flatMap(key => (anchors.get(key) ?? []).map(root)));
         const matched = found.size === 1 ? found.values().next().value : null;
         if (matched && (!observation.hardMac || !matched.mac || observation.hardMac === matched.mac)) return matched;
-        const key = observation.macKey || observation.key('source',observation.source || observation.mac || 'unknown');
-        if (!unknownSources.has(key)) unknownSources.set(key,{mac:observation.hardMac,fallbackId:key,ambiguous:found.size > 1});
+        const key = observation.macKey || observation.networkKey('source',observation.source || observation.mac || 'unknown');
+        if (!unknownSources.has(key)) unknownSources.set(key,{mac:observation.hardMac,fallbackId:key});
         return unknownSources.get(key);
     }
 
-    const fallback = Math.max(180, 3 * probeInterval);
     function add(group,observation) {
         if (!group.keys) {
             Object.assign(group,{keys:new Set(),addresses:new Set(),protocols:new Set(),
@@ -329,19 +516,29 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60) {
         }
         const {row,keys,addresses,name,query,dns} = observation;
         if (row.HistorySource) group.historySources.add(row.HistorySource);
+        if (observation.chassis && observation.chassis !== observation.mac && !group.macs.has(observation.chassis)) {
+            group.macs.set(observation.chassis,{origin:'Advertisement',rank:2,time:row.Time});
+        }
         if (observation.mac) {
-            const origin = observation.claim ? 'Advertisement' : row.SourceMacOrigin ||
+            const isPacketMac = observation.mac === discoveryMac(row.SourceMac || row.Source);
+            const advertised = observation.claim || (row.IdentityMac && !isPacketMac);
+            const origin = advertised ? 'Advertisement' : row.SourceMacOrigin ||
                 (observation.hardMac ? 'Advertisement' : 'NeighborCache');
             const current = group.macs.get(observation.mac);
             const rank = ({Frame:4,LocalAdapter:3,Advertisement:2,NeighborCache:1})[origin] ?? 0;
             if (!current || rank > current.rank || (rank === current.rank && row.Time >= current.time)) {
-                group.macs.set(observation.mac,{origin,rank,time:row.Time,vendor:observation.claim ? null : row.MacVendor ?? current?.vendor});
+                group.macs.set(observation.mac,{origin,rank,time:row.Time,vendor:(isPacketMac && !observation.claim ? row.MacVendor : null) ?? current?.vendor});
             }
         }
         for (const key of keys) group.keys.add(key);
+        if (observation.sourceIdentity && observation.hardMac && observation.sourceIdentity !== observation.hardMac) {
+            (group.macAliases ??= new Set()).add(observation.key('mac',observation.sourceIdentity));
+        }
         if (row.IsLocal && !observation.claim) group.isLocal = true;
-        if (observation.claim) group.claim = true;
-        for (const address of addresses) group.addresses.add(address);
+        group.claim = (group.claim ?? true) && Boolean(observation.claim);
+        const destination = observation.claim && observation.clientKeys.length
+            ? (group.leaseAddresses ??= new Set()) : group.addresses;
+        for (const address of addresses) destination.add(address);
         group.protocols.add(row.Protocol);
         if (!group.first || row.Time < group.first) group.first = row.Time;
         if (!group.last || row.Time > group.last) group.last = row.Time;
@@ -418,15 +615,17 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60) {
         group.history.push(row);
     }
 
+    const nameIndex = discoveryNameIndex(byRow.values());
     for (const group of groups) {
-        const keys = [...group.keys].sort((a,b) => {
+        const keys = [...group.keys].filter(key => anchors.has(key)).sort((a,b) => {
             const rank = key => {
                 const type = key.slice(key.indexOf('\0') + 1).split(':')[0];
-                return ({mac:0,uuid:1,airplay:2,cast:2,service:3,ip:4})[type] ?? 5;
+                return ({entity:0,mac:0,serial:1,dhcp:2,uuid:2,airplay:2,cast:2,service:3,ip:4,hostname:5})[type] ?? 6;
             };
             return rank(a) - rank(b) || a.localeCompare(b);
         });
-        group.id = group.ambiguous || !keys.length ? group.fallbackId : keys[0];
+        group.id = keys[0] ?? group.fallbackId ?? JSON.stringify([...group.keys,...group.historySources,group.first]);
+        for (const alias of group.macAliases ?? []) group.keys.add(alias);
         group.mac ||= [...group.macs].sort((a,b) => b[1].rank-a[1].rank || b[1].time.localeCompare(a[1].time))[0]?.[0] ?? '';
         group.macVendor = group.macs.get(group.mac)?.vendor;
         group.addresses = [...group.addresses].sort((a,b) => discoveryIpOrder(a).localeCompare(discoveryIpOrder(b)));
@@ -434,6 +633,8 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60) {
         group.title = ['MNDP','LLDP','CDP','UBNT','MDNS','DHCPV4','DHCPV6','LLTD','OSPF']
             .map(protocol => group.names.get(protocol)?.name).find(Boolean)
             || [...group.names.values()][0]?.name || '';
+        const link = discoveryLinkProtocols.map(protocol => byRow.get(group.latest.get(protocol))).find(Boolean);
+        if (link) group.title = discoveryPortName(link,nameIndex,group.title);
         const printServices = [...group.services.values()].filter(service => discoveryIppType.test(service.type));
         group.printDevice ||= printServices.length > 0;
         group.scanDevice ||= printServices.some(service => discoveryIppFeature(service,'scan'));
@@ -457,6 +658,13 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60) {
         group.expires = Math.max(0,...[...group.heard.values()]
             .map(observation => Date.parse(observation.row.Time) + discoveryHoldTime(observation,fallback) * 1000));
         for (const {expires} of group.mdnsLifetimes.values()) group.expires = Math.max(group.expires,expires);
+    }
+    for (const observation of observations) {
+        if (!observation.observedHostKey) continue;
+        const hosts = new Set((anchors.get(observation.observedHostKey) ?? []).map(root));
+        if (hosts.size !== 1) continue;
+        const host = hosts.values().next().value;
+        if (host.mac || host.deviceIds.size) (attach(observation).relatedHosts ??= new Set()).add(host);
     }
     groups.sort((a,b) => a.first.localeCompare(b.first) || a.id.localeCompare(b.id));
     return {groups};
@@ -494,8 +702,8 @@ function discoveryCopyValue(label,value,display = value) {
 function setDiscoveryCopyList(container,values) {
     const signature = JSON.stringify(values);
     if (container.valueSignature === signature) return;
-    container.replaceChildren(...values.map(([label,value]) =>
-        label ? discoveryCopyValue(label,value) : el('span',value)));
+    container.replaceChildren(...values.map(([label,value,display]) =>
+        label ? discoveryCopyValue(label,value,display) : el('span',value)));
     container.valueSignature = signature;
 }
 
@@ -828,7 +1036,7 @@ function updateDiscoveryDeviceDetails(view) {
         view.servicesSignature = serviceState;
         view.renderedCatalog = catalog;
     }
-    const neighbors = ['CDP','LLDP','OSPF'].map(protocol => group.latest.get(protocol)).filter(Boolean);
+    const neighbors = [...discoveryLinkProtocols,'OSPF'].map(protocol => group.latest.get(protocol)).filter(Boolean);
     const neighborState = JSON.stringify(neighbors.map(row => [row.Protocol,row.PortId,row.TtlSeconds,row.Details]));
     if (view.neighborState !== neighborState) {
         view.neighbors.replaceChildren(...neighbors.map(discoveryNeighborDetails));
@@ -838,12 +1046,15 @@ function updateDiscoveryDeviceDetails(view) {
     view.computer.hidden = !group.computerDiscovery;
     setText(view.requests,group.queries.size ? 'Looked for ' +
         [...group.queries].sort().map(type => discoveryServiceLabel(type,catalog)).join(', ') : '');
-    view.fullAddresses.hidden = !group.addresses.length && !group.macs.size && !group.host;
-    setDiscoveryCopyList(view.fullAddresses,[
+    const addresses = [
         ...(group.host ? [['hostname',group.host]] : []),
         ...group.addresses.map(address => [group.claim ? 'Advertised IP address' : 'IP address',address]),
-        ...Array.from(group.macs.keys(),mac => [group.claim ? 'Advertised MAC address' : 'MAC address',mac])
-    ]);
+        ...Array.from(group.macs.keys(),mac => [group.claim ? 'Advertised MAC address' : 'MAC address',mac]),
+        ...Array.from(group.leaseAddresses ?? [],address => ['DHCP advertised address',address,'DHCP advertised address · ' + address]),
+        ...Array.from(group.relatedHosts ?? [],host => ['Observed host',host.title,'Observed host · ' + host.title])
+    ];
+    view.fullAddresses.hidden = !addresses.length;
+    setDiscoveryCopyList(view.fullAddresses,addresses);
     view.vendor.hidden = !group.macVendor;
     setText(view.vendor,group.macVendor ? 'MAC registration · ' + group.macVendor : '');
     const entries = [...group.latest].sort(([a],[b]) => a.localeCompare(b));
@@ -1015,7 +1226,7 @@ function renderDiscoveryView(view) {
         const protocols = [...group.protocols].sort().map(protocol =>
             ({MDNS:'mDNS',MNDP:'MNDP',WSD:'WS-Discovery',UBNT:'Ubiquiti'})[protocol] ?? protocol);
         setText(device.protocols,[...capabilities.slice(0,2),...protocols].join(' · '));
-        const linkPorts = [...new Set(['CDP','LLDP'].map(protocol => group.latest.get(protocol)?.PortId).filter(Boolean))];
+        const linkPorts = [...new Set(discoveryLinkProtocols.map(protocol => group.latest.get(protocol)?.PortId).filter(Boolean))];
         device.linkPorts.hidden = !linkPorts.length;
         setDiscoveryCopyList(device.linkPorts,linkPorts.length ? [['','Port'],...linkPorts.map(port => ['port ID',port])] : []);
         discoveryTime(device.last,group.last);

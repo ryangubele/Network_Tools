@@ -9978,6 +9978,7 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
                 Source = '192.0.2.10'
                 Destination = '224.0.0.251'
                 Port = 5353
+                VlanTags = '24'
                 Frame = '01 00 5e 00 00 fb 00 50 56 11 22 33 81 00 00 18 08 00 45 00 00 20 00 00 00 00 01 11 00 00 c0 00 02 0a e0 00 00 fb 14 e9 14 e9 00 0c 00 00 01 02 03 04'
             }
             @{
@@ -9999,6 +10000,7 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
             $link.Receive() | Should -BeNullOrEmpty
             $metadata = $wire::ReadUdpFrameSource($link.ReceiveUdp())
             $metadata.Mac | Should -Be '00:50:56:11:22:33'
+            $metadata.VlanTags | Should -Be $fixture.VlanTags
             $metadata.Key | Should -Be ($wire::DatagramKey($packet))
             $packet.Destination = $packet.Source.Address
             $metadata.Key | Should -Not -Be ($wire::DatagramKey($packet))
@@ -10021,6 +10023,7 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
             $fromWifi = $wire::ReadUdpFrameSource($link.ReceiveUdp())
             $fromWifi.Key | Should -Be $metadata.Key
             $fromWifi.Mac | Should -Be $metadata.Mac
+            $fromWifi.VlanTags | Should -Be $metadata.VlanTags
         }
     }
 
@@ -10108,6 +10111,10 @@ Describe 'Expanded discovery receiver' -Tag 'Discovery' {
         $entry.Protocol | Should -BeExactly $protocol
         $entry.Details[$field] | Should -BeExactly $value
         [bool]$entry.ClaimId | Should -Be ([bool]$claim)
+        if ($protocol -eq 'GVCP') {
+            $entry.IdentityMac | Should -Be '02:01:02:03:04:05'
+            $entry.IdentityAddresses | Should -Be '192.0.2.42'
+        }
         if ($summary) { $entry.Summary | Should -BeExactly $summary }
         if ($protocol -eq 'DOIP') { $entry.Details.Keys | Should -Not -Contain 'VIN' }
         if ($path -eq 'Ethernet') {
@@ -10147,6 +10154,21 @@ Describe 'Expanded discovery receiver' -Tag 'Discovery' {
             Add-DiscoveryEvidence $history $differentVlan
             $history.Count | Should -Be 2
         } $frame
+    }
+
+    It 'retains discovery subjects from the same sender and separates tagged evidence' {
+        & $discoveryModule {
+            $evidence = [Collections.Specialized.OrderedDictionary]::new()
+            foreach ($subject in 'uuid:00112233-4455-6677-8899-aabbccddeeff','uuid:10112233-4455-6677-8899-aabbccddeeff') {
+                $message = [pscustomobject]@{ Protocol = 'SSDP'; Summary = 'Response'; Details = @{ USN = $subject } }
+                $observation = ConvertTo-DiscoveryObservation $message 'test' -FrameMac '02:01:02:03:04:05' -VlanTags 24
+                Add-DiscoveryEvidence $evidence $observation
+            }
+            $evidence.Count | Should -Be 2
+            $other = ConvertTo-DiscoveryObservation $message 'test' -FrameMac '02:01:02:03:04:05' -VlanTags 25
+            Add-DiscoveryEvidence $evidence $other
+            $evidence.Count | Should -Be 3
+        }
     }
 
     It 'reads LLDP-MED inventory TLVs through the existing LLDP parser' {

@@ -74,7 +74,7 @@ function createCopyValue(value, label, text = value, notice, tag = 'span') {
 window.addEventListener('scroll',hideCopyNotices,true);
 window.addEventListener('resize',hideCopyNotices);
 
-(() => {
+const updateHostLinks = (() => {
     const find = id => document.getElementById(id);
     const open = find('host-open');
     const nameCopy = find('host-copy-name');
@@ -84,7 +84,10 @@ window.addEventListener('resize',hideCopyNotices);
     const dialog = find('host-dialog');
     const refresh = find('host-refresh');
     const status = find('host-status');
+    const linkSummary = find('host-link');
+    const linkDetails = find('host-links');
     let snapshot, inFlight;
+    let links = [], linkTimer, renderedLinks;
 
     function node(tag, value, className) {
         const element = document.createElement(tag);
@@ -138,7 +141,7 @@ window.addEventListener('resize',hideCopyNotices);
         const scroll = node('div', undefined, 'host-table');
         scroll.tabIndex = 0;
         scroll.setAttribute('role', 'region');
-        scroll.setAttribute('aria-label', section.firstChild.textContent);
+        scroll.setAttribute('aria-label', section.firstElementChild.textContent);
         const grid = node('table'), head = grid.createTHead().insertRow();
         for (const label of columns) {
             const th = node('th', label);
@@ -156,6 +159,41 @@ window.addEventListener('resize',hideCopyNotices);
         }
         scroll.append(grid);
         section.append(scroll);
+    }
+
+    function renderLinks() {
+        clearTimeout(linkTimer);
+        const now = Date.now();
+        const adapters = new Set(snapshot?.Interfaces.filter(item => item.Status === 'Up').map(item => item.InterfaceName));
+        const primary = snapshot?.Primary?.InterfaceName;
+        const recent = links.filter(link => link.expires > now && adapters.has(link.adapter))
+            .sort((a,b) => Number(b.adapter === primary) - Number(a.adapter === primary) ||
+                Number(b.protocol === 'LLDP') - Number(a.protocol === 'LLDP') || b.time - a.time);
+        if (recent.length) {
+            linkTimer = setTimeout(renderLinks, Math.min(...recent.map(link => link.expires)) - now);
+        }
+        const fields = recent.map(({adapter,device,port,protocol}) => [adapter,device,port,protocol]);
+        const signature = JSON.stringify([primary,fields]);
+        if (signature === renderedLinks) return;
+        renderedLinks = signature;
+        linkSummary.hidden = !fields.length;
+        linkDetails.hidden = !fields.length;
+        if (fields.length) {
+            const [adapter,device,port,protocol] = fields[0];
+            find('host-link-device').textContent = [adapter !== primary && adapter,device || 'Port'].filter(Boolean).join(' · ');
+            find('host-link-port').textContent = ' · ' + port;
+            linkSummary.title = [device,port,adapter,protocol].filter(Boolean).join(' · ');
+        }
+        linkDetails.replaceChildren(linkDetails.firstElementChild);
+        if (!fields.length) return;
+        table(linkDetails, ['Interface', 'Device', 'Port', 'Protocol'], fields.map(([adapter,device,port,protocol]) => [
+            adapter, copyValue(device, 'neighbor name'), copyValue(port, 'port ID'), protocol
+        ]));
+    }
+
+    function updateLinks(run) {
+        links = discoveryLinkNeighbors(run);
+        renderLinks();
     }
 
     function render(data) {
@@ -265,8 +303,10 @@ window.addEventListener('resize',hideCopyNotices);
         status.textContent = snapshot ? 'Checking for updated host information…' : 'Loading host information…';
         refresh.setAttribute('aria-disabled', 'true');
         inFlight = load(force).then(data => {
-            if (!snapshot || data.CapturedAt !== snapshot.CapturedAt) render(data);
+            const changed = !snapshot || data.CapturedAt !== snapshot.CapturedAt;
+            if (changed) render(data);
             snapshot = data;
+            if (changed) renderLinks();
             status.textContent = '';
         }).catch(() => {
             if (!snapshot) {
@@ -293,4 +333,5 @@ window.addEventListener('resize',hideCopyNotices);
     refresh.addEventListener('click', () => update(true));
     dialog.addEventListener('close', hideCopyNotices);
     update();
+    return updateLinks;
 })();

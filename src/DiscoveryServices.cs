@@ -126,6 +126,8 @@ namespace __NAMESPACE__ {
             var entry = Discovery("GVCP", "Discovery reply", FixedText(bytes, 240, 16));
             entry.Details["AdvertisedMac"] = Mac(bytes, 18);
             entry.Details["AdvertisedIPv4"] = Ip(bytes, 44, 4);
+            if (Wire.IsUnicastMac(Wire.Slice(bytes, 18, 6))) entry.IdentityMac = entry.Details["AdvertisedMac"];
+            entry.IdentityAddresses = Wire.IsUnicast(Wire.U32(bytes, 44)) ? entry.Details["AdvertisedIPv4"] : "";
             entry.Details["Manufacturer"] = FixedText(bytes, 80, 32);
             entry.Details["Model"] = FixedText(bytes, 112, 32);
             entry.Details["DeviceVersion"] = FixedText(bytes, 144, 32);
