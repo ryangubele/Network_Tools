@@ -23135,7 +23135,6 @@ function Start-NetworkToolsWebUI {
     $runs = @{}
     $tabLists = @{ monitor = [Collections.Generic.List[string]]::new(); dns = [Collections.Generic.List[string]]::new()
         dnsserver = [Collections.Generic.List[string]]::new() }
-    $slotPrefixes = @{ monitor = 'm'; dns = 'd'; dnsserver = 's' }
     foreach ($key in $tabLists.Keys) { $tabLists[$key].Add($key) }
     $version = 0L
     $folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
@@ -23274,7 +23273,7 @@ function Start-NetworkToolsWebUI {
                     $now = [datetime]::UtcNow
                     if ($clients.Where({ $_.Owner -ceq $run.Owner }, 'First').Count) { $run.OwnerUntil = $now.AddSeconds(20) }
                     if (!$run.Closing -and $now -ge $run.OwnerUntil) {
-                        if (!$run.Job) { $runs.Remove($run.View.slot); $version++; continue }
+                        if (!$run.Job) { $runs.Remove($run.Key); $version++; continue }
                         $run.Closing = $true
                         $run.StopSource.Cancel()
                         $version++
@@ -23334,7 +23333,7 @@ function Start-NetworkToolsWebUI {
                     if ($run.StopSource) { $run.StopSource.Dispose(); $run.StopSource = $null }
                     $run.Job = $null
                     Remove-Job $job -Force
-                    if ($run.Closing) { $runs.Remove($run.View.slot) }
+                    if ($run.Closing) { $runs.Remove($run.Key) }
                     $version++
                 }
                 if ($version -ne $before) { $run.Version = $version }
@@ -23607,9 +23606,11 @@ function Start-NetworkToolsWebUI {
                     if ($elevation) { $response.StatusCode = 409; continue }
                     $elevation = @{ Process = Start-DhcpElevation -Manifest $manifest -OutputPath $folder; Response = $response }
                     $isStream = $true
-                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/([mdhsv]-[a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply)$') {
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/([a-z]+)(?:/([a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply)$') {
                     $id = $Matches[1]
                     $slot = if ($Matches[2]) { $Matches[2] } else { $id }
+                    # Tab ids are only unique within a tool, so runs are keyed by tool/tab.
+                    $runKey = if ($slot -ceq $id) { $id } else { "$id/$slot" }
                     $action = $Matches[3]
                     $elevateTftp = $action -eq 'elevate'
                     if ($elevateTftp) {
@@ -23644,17 +23645,14 @@ function Start-NetworkToolsWebUI {
                         if ($action -eq 'leave' -and $slot -eq $id) {
                             foreach ($owned in @($runs.Values.Where({ $_.Owner -ceq $owner }))) {
                                 if ($owned.Job) { $owned.Closing = $true; $owned.StopSource.Cancel() }
-                                else { $runs.Remove($owned.View.slot) }
+                                else { $runs.Remove($owned.Key) }
                             }
                             $version++
                             $response.StatusCode = 204
                             continue
                         }
-                        $prefix = if ($id -eq 'dhcpserver') { 'v-' } else { 'h-' }
-                        if (!$slot.StartsWith($prefix, [StringComparison]::Ordinal) -or $action -notin 'start','stop','close') {
-                            $response.StatusCode = 404; continue
-                        }
-                        if ($runs[$slot] -and $runs[$slot].Owner -cne $owner) { $response.StatusCode = 404; continue }
+                        if ($slot -ceq $id -or $action -notin 'start','stop','close') { $response.StatusCode = 404; continue }
+                        if ($runs[$runKey] -and $runs[$runKey].Owner -cne $owner) { $response.StatusCode = 404; continue }
                     } elseif ($action -eq 'leave' -or ($null -eq $tabs -and ($slot -ne $id -or $action -in 'add','close'))) {
                         $response.StatusCode = 404; continue
                     }
@@ -23662,7 +23660,7 @@ function Start-NetworkToolsWebUI {
                     if ($action -eq 'add') {
                         if ($slot -ne $id) { $response.StatusCode = 404; continue }
                         if ($tabs.Count -ge 9) { throw 'Nine tabs are already open for this tool.' }
-                        $newSlot = $slotPrefixes[$id] + '-' + [guid]::NewGuid().ToString('N')
+                        $newSlot = [guid]::NewGuid().ToString('N')
                         $tabs.Add($newSlot)
                         $version++
                         $response.ContentType = 'application/json'
@@ -23670,17 +23668,17 @@ function Start-NetworkToolsWebUI {
                         $response.OutputStream.Write($bytes,0,$bytes.Length)
                         continue
                     }
-                    $run = $runs[$slot]
+                    $run = $runs[$runKey]
                     if ($action -eq 'close') {
                         if ($run.DnsListener) { $run.DnsListener.Dispose() }
                         if ($run.Job) {
                             $run.Closing = $true
                             if ($run.StopSource) { $run.StopSource.Cancel() }
                             elseif ($run.Job.State -in 'Running','NotStarted') { $run.Job.StopJobAsync() }
-                        } else { $runs.Remove($slot) }
+                        } else { $runs.Remove($runKey) }
                         if ($null -ne $tabs) {
                             [void]$tabs.Remove($slot)
-                            if (!$tabs.Count) { $tabs.Add($slotPrefixes[$id] + '-' + [guid]::NewGuid().ToString('N')) }
+                            if (!$tabs.Count) { $tabs.Add([guid]::NewGuid().ToString('N')) }
                         }
                         $version++
                         $response.StatusCode = 204
@@ -23784,11 +23782,11 @@ function Start-NetworkToolsWebUI {
                                 $dnsListener = Start-DnsServerListener -ListenAddress $ip -Port $portValue -Settings $config
                                 $settings.ListenAddress = $ip.ToString()
                                 $settings.Port = $dnsListener.Endpoint.Port
-                                $run = @{ DnsListener = $dnsListener; View = @{
+                                $run = @{ Key = $runKey; DnsListener = $dnsListener; View = @{
                                     id = [guid]::NewGuid().ToString('N'); slot = $slot; tool = $id; settings = $settings
                                     endpoint = $dnsListener.Endpoint.ToString(); status = 'Running'; rows = @(); started = [datetime]::UtcNow.ToString('o')
                                 } }
-                                $runs[$slot] = $run
+                                $runs[$runKey] = $run
                             }
                             $run.Version = ++$version
                             $run.View.revision = $version
@@ -23865,15 +23863,15 @@ function Start-NetworkToolsWebUI {
                         if ($elevateTftp) { $workerArgs += $tftpBind.launcher }
                         try { $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $workerArgs -ThrottleLimit $capacity }
                         catch { if ($stopSource) { $stopSource.Dispose() }; throw }
-                        $runs[$slot] = @{
-                            Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($dir) { Join-Path $dir 'plot.svg' }
+                        $runs[$runKey] = @{
+                            Key = $runKey; Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($dir) { Join-Path $dir 'plot.svg' }
                             StopSource = $stopSource; Recording = @{}; MemoryCsv = $memoryCsv
                             Owner = $owner; OwnerUntil = [datetime]::UtcNow.AddSeconds(20)
                             RowLimit = if ($owner) { 200 } else { 2000 }
                             View = @{ id=$runId; tool=$id; slot=$slot; settings=$settings; status='Running'; started=[datetime]::UtcNow.ToString('o')
                                 rows=[Collections.Generic.Queue[object]]::new(); omitted=0; message=''; monitor=$null; plot=$null; files=@() }
                         }
-                        if ($elevateTftp) { $runs[$slot].View.elevatedBind = $true }
+                        if ($elevateTftp) { $runs[$runKey].View.elevatedBind = $true }
                         $version++
                     }
                     $response.StatusCode = 202

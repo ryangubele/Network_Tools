@@ -9400,7 +9400,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
     It 'runs independent DNS server tabs and applies valid edits without changing their sockets' -Tag 'DnsServer' {
         $dnsPort = Get-WebTestPort
         $slot = (Send-WebToolRequest 'dnsserver/add' @{}).slot
-        $slot | Should -Match '^s-[a-f0-9]{32}$'
+        $slot | Should -Match '^[a-f0-9]{32}$'
         try {
             $catalog.tools.Where({ $_.id -eq 'dnsserver' })[0].group | Should -Be 'Servers'
             $catalog.tools.Where({ $_.id -eq 'dnsserver' })[0].overrides.Port.placeholder | Should -Be '53'
@@ -9464,7 +9464,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $tool.hint | Should -Match 'Allow inbound UDP 67'
         }
         $catalog.dhcpTabLimit | Should -Be 16
-        $slot = 'v-' + [guid]::NewGuid().ToString('N')
+        $slot = [guid]::NewGuid().ToString('N')
         $headers = @{'X-Network-Tools' = '1'}
         $response = Invoke-WebRequest "$base/tools/dhcpserver/$slot/start" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
         $response.StatusCode | Should -Be 403
@@ -9473,6 +9473,8 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $response.StatusCode | Should -Be $(if ($catalog.dhcpServerAccess.available) { 400 } else { 403 })
         $response = Invoke-WebRequest "$base/tools/dhcpserver/$slot/close" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
         $response.StatusCode | Should -Be 204
+        $response = Invoke-WebRequest "$base/tools/dhcpserver/v-$slot/start" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
+        $response.StatusCode | Should -Be 404
         $owner = $headers['X-Network-Tools-Owner']
         $ownerEvents = [IO.StreamReader]::new($http.GetStreamAsync("$base/events?owner=$owner").GetAwaiter().GetResult())
         try {
@@ -9500,7 +9502,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $elevation = Invoke-WebRequest "$base/tools/dhcp/elevate" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
         $elevation.StatusCode | Should -Be 403
         if (!$catalog.dhcpAccess.available) {
-            $response = Invoke-WebRequest "$base/tools/dhcp/h-$owner/start" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
+            $response = Invoke-WebRequest "$base/tools/dhcp/$owner/start" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
             $response.StatusCode | Should -Be 403
             $response.Content | Should -Match 'requires (administrator access|CAP_NET_RAW)'
             $response.Content | Should -Match 'restart the web UI'
@@ -9514,7 +9516,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $withoutTtl = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 3, 0, 0, $false)
         $slot = (Send-WebToolRequest 'dns/add' @{}).slot
         try {
-            $slot | Should -Match '^d-[a-f0-9]{32}$'
+            $slot | Should -Match '^[a-f0-9]{32}$'
             $servers = @($first.Endpoint.ToString(), $second.Endpoint.ToString())
             Send-WebToolRequest 'dns/start' @{ Name='example.test'; Server=$servers }
             Send-WebToolRequest "dns/$slot/start" @{ Name='other.example.test'; Type='AAAA'; Server=($servers + $withoutTtl.Endpoint.ToString()) }
@@ -9633,7 +9635,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $down.InLogFraction | Should -Be 0
             $down.OutLogFraction | Should -Be 0
             $otherSlot = (Send-WebToolRequest 'monitor/add' @{}).slot
-            $otherSlot | Should -Match '^m-[a-f0-9]{32}$'
+            $otherSlot | Should -Match '^[a-f0-9]{32}$'
             Send-WebToolRequest "monitor/$otherSlot/start" @{ ComputerName='127.0.0.1'; Community='public'; Port=$agent.Port; IntervalSeconds=0.5 }
             $other = Wait-WebTool $otherSlot { param($r) $r.monitor }
             $other.id | Should -Not -Be $monitor.id

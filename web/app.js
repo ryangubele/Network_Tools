@@ -64,10 +64,9 @@ let elevating = false;
 let dhcpSlotsAvailable;
 const randomId = () => crypto.randomUUID().replaceAll('-','');
 const dhcpOwner = randomId();
-const dhcpPrefixes = {dhcp:'h-',dhcpserver:'v-'};
-const ownsDhcpTabs = id => Object.hasOwn(dhcpPrefixes,id);
-const newDhcpSlot = id => dhcpPrefixes[id] + randomId();
-const tabs = {monitor:[], dns:[], dnsserver:[], dhcp:[newDhcpSlot('dhcp')], dhcpserver:[newDhcpSlot('dhcpserver')]};
+const dhcpTabTools = ['dhcp','dhcpserver'];
+const ownsDhcpTabs = id => dhcpTabTools.includes(id);
+const tabs = {monitor:[], dns:[], dnsserver:[], dhcp:[randomId()], dhcpserver:[randomId()]};
 const selected = {monitor:sessionStorage.getItem('network-tools.monitor'), dns:sessionStorage.getItem('network-tools.dns'),
     dnsserver:sessionStorage.getItem('network-tools.dnsserver'), dhcp:tabs.dhcp[0], dhcpserver:tabs.dhcpserver[0]};
 const activeSlot = () => Object.hasOwn(tabs,tool.id) ? selected[tool.id] : tool.id;
@@ -773,7 +772,7 @@ function renderTabs() {
             if (!await send(t,slot,'close',{}) || !ownsDhcpTabs(t.id)) return;
             list.splice(list.indexOf(slot),1);
             delete runs[slot]; forms.delete(slot);
-            if (!list.length) list.push(newDhcpSlot(t.id));
+            if (!list.length) list.push(randomId());
             if (selected[t.id] === slot) selectTab(t.id,list[Math.min(i,list.length - 1)]);
             renderTabs(); renderNav();
         };
@@ -786,7 +785,7 @@ function renderTabs() {
     if (dhcpTabLimitReached) add.title = 'DHCP clients and servers share the tab limit.';
     add.disabled = !online || pending || list.length >= 9 || dhcpTabLimitReached;
     add.onclick = async () => {
-        const slot = ownsDhcpTabs(t.id) ? newDhcpSlot(t.id) : await send(t,t.id,'add',{});
+        const slot = ownsDhcpTabs(t.id) ? randomId() : await send(t,t.id,'add',{});
         if (slot) {
             if (!tabs[t.id].includes(slot)) tabs[t.id].push(slot);
             selectTab(t.id,slot);
