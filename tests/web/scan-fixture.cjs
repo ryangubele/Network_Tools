@@ -87,15 +87,15 @@ async function exerciseScan() {
                 })
             });
         };
-        const copyButtons = () => [...document.querySelectorAll('#results button.host-copy')];
+        const copyButtons = () => [...document.querySelectorAll('#results button.copy-button')];
         scanEvent('Running');
         const runningButtons = copyButtons().length;
         scanEvent('Completed');
         const completedButtons = copyButtons().length;
-        const addressButton = copyButtons().find(button => button.title === 'Copy ip address 192.0.2.10');
+        const addressButton = copyButtons().find(button => button.title === 'Copy IP address 192.0.2.10');
         addressButton.click();
         await flush();
-        const notice = document.querySelector('#results .host-copy-notice').textContent;
+        const notice = document.querySelector('#copy-status').textContent;
         scanEvent('Completed');
         const keptButton = addressButton === copyButtons()[0];
 
@@ -121,7 +121,7 @@ async function exerciseScan() {
             hostname: sortBy('Hostname'),
             vendor: sortBy('Vendor')
         };
-        const sortedAddress = document.querySelector('#results tbody .host-copy').title;
+        const sortedAddress = document.querySelector('#results tbody .copy-button').title;
         scanEvent('Running');
         results.copy = {
             runningButtons, completedButtons, clipboard: [...clipboard], notice, keptButton, sortedAddress,
@@ -140,7 +140,7 @@ async function exerciseScan() {
         const partialRows = [rows[0], { IPAddress: rows[1].IPAddress, LatencyMs: rows[1].LatencyMs }];
         const stoppingButtons = await stopScan(partialRows);
         const stoppedValues = copyButtons();
-        stoppedValues.find(button => button.title === 'Copy ip address 192.0.2.11').click();
+        stoppedValues.find(button => button.title === 'Copy IP address 192.0.2.11').click();
         await flush();
         results.stopped = { requests: [...stopRequests], stoppingButtons, buttons: stoppedValues.length, copied: clipboard.at(-1) };
 
@@ -170,7 +170,7 @@ async function exerciseScan() {
         results.limits = {
             explicit, both, prefixOnly, totalOnly, none: notes.textContent,
             headerHidden: document.querySelector('#tool-hint').hidden,
-            underTarget: notes.parentElement === Target.closest('label')
+            underTarget: notes.parentElement === Target.closest('.field')
         };
         return results;
     } finally {

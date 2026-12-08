@@ -12,7 +12,7 @@ UDP discovery uses .NET sockets on Windows and Linux. An existing service may re
 
 Ethernet discovery uses a Linux packet socket with `CAP_NET_RAW` or the built-in Windows Packet Monitor streaming API with administrator access. Select **Open as administrator** to open a separate elevated listener without interrupting the current web UI. Unavailable capture modes are disabled in the protocol picker. When you select them explicitly in the CLI, the listener warns and opens the other requested transports.
 
-Packet Monitor receives Ethernet discovery and correlates UDP datagrams delivered to the listener with the source MACs in captured frames. On Windows, **Allow Npcap capture fallback** (or `-UseNpcap`) lets the listener use an installed Npcap driver for both paths if Packet Monitor is unavailable or cannot open. The checkbox starts off and is disabled when the driver is unavailable. Npcap may require a license. You are responsible for complying with the terms for your use. [Npcap licensing requirements](https://npcap.com/oem/)
+Packet Monitor receives Ethernet discovery and correlates UDP datagrams delivered to the listener with the source MACs in captured frames. On Windows, **Use Npcap** (or `-UseNpcap`) lets the listener use an installed Npcap driver for both paths if Packet Monitor is unavailable or cannot open. The checkbox starts off and is disabled when the driver is unavailable. Npcap may require a license. You are responsible for complying with the terms for your use. [Npcap licensing requirements](https://npcap.com/oem/)
 
 ## Listen for discovery
 
@@ -105,7 +105,7 @@ MNDP and Ubiquiti Discovery use .NET sockets and require an IPv4 address on the 
 
 ### Enable Ethernet announcements on Windows
 
-The web sender enables LLDP and CDP when Microsoft XDP can open the selected wired adapter. If XDP cannot use that adapter and your Npcap installation can, select **Use my Npcap installation** to send LLDP and CDP. The **?** beside the option links to Npcap’s licensing terms so you can check whether your use requires a paid license. MNDP and Ubiquiti Discovery can also use Wi-Fi. In PowerShell, `-UseEthernet` tries XDP first and can use an existing Npcap installation as a fallback.
+The web sender enables LLDP and CDP when Microsoft XDP can open the selected wired adapter. If XDP cannot use that adapter and your Npcap installation can, select **Use Npcap** to send LLDP and CDP. The **?** beside the option links to Npcap’s licensing terms so you can check whether your use requires a paid license. MNDP and Ubiquiti Discovery can also use Wi-Fi. In PowerShell, `-UseEthernet` tries XDP first and can use an existing Npcap installation as a fallback.
 
 On eligible x64 Windows hosts without XDP, select the inline **Install XDP** action and approve the Windows elevation prompt. Network Tools checks the bundled runtime and signed driver catalog. Windows loads the driver as part of installation or startup. Select **Check availability** to see if the driver is ready. [Bundled runtime and license](../../data/xdp/README.md)
 

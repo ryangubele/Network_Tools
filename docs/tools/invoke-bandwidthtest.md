@@ -78,7 +78,7 @@ In the SVG, solid blue and orange lines show inbound and outbound traffic. The s
 
 **Throughput** counts traffic belonging to this test at the lowest layer the host can observe. With packet capture, that includes visible headers, retransmissions, control traffic, and UDP probes. Capture access can depend on privileges. With socket counters, the rate counts TCP data and UDP datagrams. The CSV records the source separately for each direction in `InLayer` and `OutLayer`.
 
-On Windows, select **Use Npcap for link-layer counts on Windows** under **More options**, or pass `-UseNpcap`, to use an installed Npcap driver for native peer or multicast tests. With the option off, the test uses built-in Windows capture when accessible and falls back to socket counters. Npcap may require a license. You are responsible for complying with the terms for your use. [Npcap licensing requirements](https://npcap.com/oem/)
+On Windows, select **Use Npcap** under **More options**, or pass `-UseNpcap`, to use an installed Npcap driver for native peer or multicast tests. With the option off, the test uses built-in Windows capture when accessible and falls back to socket counters. Npcap may require a license. You are responsible for complying with the terms for your use. [Npcap licensing requirements](https://npcap.com/oem/)
 
 **Goodput** counts test payload delivered to the destination. A retransmitted TCP segment contributes payload only once. Use `-Goodput` to add a second graph showing delivered payload in both directions alongside the throughput graph.
 

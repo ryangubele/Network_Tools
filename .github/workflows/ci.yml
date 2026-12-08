@@ -30,7 +30,7 @@ jobs:
         shell: pwsh
         run: |
           Import-Module Pester -RequiredVersion 5.9.1
-          Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/web/WebScan.Tests.ps1 -CI
+          Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/web -CI
 
       - name: Run HostInfo tests on PowerShell 7.0
         if: runner.os == 'Windows'

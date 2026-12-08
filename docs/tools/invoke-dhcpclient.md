@@ -48,11 +48,11 @@ The built-in Windows socket mode can acquire a lease and miss unicast replies du
 
 ## Web UI
 
-Open **DHCP** under **Discover**. Use **+** to open another client tab. Each tab keeps receiving replies, renews and rebinds according to the lease timers, and starts discovery again if its lease expires. Choose **Stop and release**, close the client or browser tab, or press Ctrl+C in the PowerShell session to end the DHCP session. If a browser disconnects without notifying the server, the server releases its lease after a reconnect window of about 20 seconds.
+Open **DHCP client** under **Discover**. Use **+** to open another client tab. Each tab keeps receiving replies, renews and rebinds according to the lease timers, and starts discovery again if its lease expires. Choose **Stop and release**, close the client or browser tab, or press Ctrl+C in the PowerShell session to end the DHCP session. If a browser disconnects without notifying the server, the server releases its lease after a reconnect window of about 20 seconds.
 
 The adapter list defaults to **Automatic**. On Windows, **Open as administrator** requests UAC and opens DHCP in a separate web UI. Offer details start expanded. The packet list shows local dates and times and expresses offered and granted lease durations in days, hours, minutes, and seconds as appropriate. Option 51 shows finite leases in seconds.
 
-Under **More options**, **Use XDP with Packet Monitor** selects the same transport as `-UseEthernet`. The alternate **Use Npcap for DHCP Ethernet** option corresponds to `-UseNpcap`. If **Automatic** finds no single adapter, select one explicitly. The options show their availability before you start a session.
+Under **More options**, **Use XDP with Packet Monitor** selects the same transport as `-UseEthernet`. The **Use Npcap** option corresponds to `-UseNpcap`. If **Automatic** finds no single adapter, select one explicitly. The options show their availability before you start a session.
 
 The packet details show the DHCP client MAC and any available Ethernet source and destination MACs.
 

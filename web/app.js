@@ -10,6 +10,9 @@ function setText(node,value) {
     const text = String(value ?? '');
     if (node.textContent !== text) node.textContent = text;
 }
+function countLabel(count,noun) {
+    return count.toLocaleString() + ' ' + noun + (count === 1 ? '' : 's');
+}
 const labels = {
     IPAddress:'IP address', Hostname:'Host', MACAddress:'MAC address', MACVendor:'Vendor', LatencyMs:'Latency (ms)',
     ResolvedAddress:'Address', InputMac:'Input', NormalizedMac:'MAC address', OuiPrefix:'OUI', PrefixLength:'Prefix',
@@ -94,11 +97,7 @@ function buildNav() {
     for (const group of new Set(catalog.tools.map(t => t.group))) {
         nav.append(el('h2',group));
         for (const t of catalog.tools.filter(t => t.group === group)) {
-            const link = el('a');
-            if (t.navTitle) {
-                link.append(el('span',t.navTitle,'nav-short'),el('span',t.title,'nav-full'));
-                link.setAttribute('aria-label',t.title);
-            } else link.textContent = t.title;
+            const link = el('a',t.title);
             link.href = '#' + t.id;
             navLinks.set(t.id,link);
             nav.append(link);
@@ -108,11 +107,11 @@ function buildNav() {
 function renderNav() {
     for (const t of catalog.tools) {
         const link = navLinks.get(t.id);
-        const isRunning = tabs[t.id] ? tabs[t.id].some(id => running(runs[id])) : Boolean(running(runs[t.id]));
+        const isRunning = t.id === 'tftpclient' ? activeTftp(activeTftpTransfer()) :
+            tabs[t.id] ? tabs[t.id].some(id => running(runs[id])) : running(runs[t.id]);
         if (isRunning) link.setAttribute('aria-label',t.title + ', running');
-        else if (t.navTitle) link.setAttribute('aria-label',t.title);
         else link.removeAttribute('aria-label');
-        link.toggleAttribute('data-running',isRunning);
+        link.toggleAttribute('data-running',Boolean(isRunning));
         if (t === tool) link.setAttribute('aria-current','page');
         else link.removeAttribute('aria-current');
     }
@@ -356,7 +355,9 @@ function configureDhcpTransport(form, slot) {
     refresh();
 }
 
-function npcapLicenseHelp() {
+function createNpcapOption(label,input,field,id) {
+    const option = el('div',undefined,'npcap-option');
+    const row = el('div',undefined,'npcap-row');
     const help = el('details',undefined,'npcap-license-help');
     const summary = el('summary','?');
     summary.setAttribute('aria-label','Npcap licensing help');
@@ -365,7 +366,7 @@ function npcapLicenseHelp() {
     terms.href = 'https://npcap.com/guide/#npcap-license';
     terms.target = '_blank';
     terms.rel = 'noopener noreferrer';
-    note.append(el('p','Npcap may require a paid license. You’re responsible for checking which terms apply to your use.'),terms);
+    note.append(el('p',field.help),el('p','Npcap may require a paid license. Review the terms for your use.'),terms);
     help.append(summary,note);
     help.addEventListener('keydown',event => {
         if (event.key !== 'Escape' || !help.open) return;
@@ -373,7 +374,28 @@ function npcapLicenseHelp() {
         help.open = false;
         summary.focus();
     });
-    return help;
+    const reason = el('p',field.disabledReason || '', 'field-note field-hint npcap-reason');
+    reason.id = id + '-UseNpcap-hint';
+    input.setAttribute('aria-describedby',reason.id);
+    row.append(label,help);
+    option.append(row,reason);
+    return option;
+}
+
+function setNpcapVisible(option,visible) {
+    option.hidden = !visible;
+    if (!visible) option.querySelector('.npcap-license-help').open = false;
+}
+
+const fieldCopyRefresh = new WeakMap();
+function fieldCopyButton(input,label) {
+    const button = createCopyButton(label,() => input.value);
+    const update = () => { button.hidden = !input.value.trim(); };
+    input.addEventListener('input',update);
+    input.addEventListener('change',update);
+    fieldCopyRefresh.set(input,update);
+    update();
+    return button;
 }
 
 function configureDiscoveryAccess(form, picker) {
@@ -383,7 +405,6 @@ function configureDiscoveryAccess(form, picker) {
     const option = label.closest('.npcap-option');
     const note = el('p',undefined,'field-note field-hint');
     note.id = 'discovery-access-hint';
-    UseNpcap.setAttribute('aria-describedby',note.id);
     picker.field.querySelector('summary').setAttribute('aria-describedby',note.id);
     option.after(note);
     let elevation, status;
@@ -403,7 +424,8 @@ function configureDiscoveryAccess(form, picker) {
         const npcapReason = access.npcap.reason || (!adapter ? 'Select a local adapter to use Npcap.' : '');
         UseNpcap.disabled = Boolean(npcapReason);
         if (UseNpcap.disabled) UseNpcap.checked = false;
-        option.hidden = !access.windows;
+        setNpcapVisible(option,access.windows);
+        option.querySelector('.npcap-reason').textContent = npcapReason;
         label.classList.toggle('unavailable',UseNpcap.disabled);
         const builtInCapture = access.pktmon;
         const pktmonNeedsAdmin = access.windows && builtInCapture && !access.raw && !UseNpcap.checked;
@@ -418,7 +440,6 @@ function configureDiscoveryAccess(form, picker) {
         const reasons = Object.fromEntries((access.captureProtocols ?? ['LLDP','CDP']).map(protocol => [protocol,ethernetReason]));
         picker.setAvailability({...reasons,OSPF:ospfReason});
         note.replaceChildren();
-        if (access.windows && npcapReason) note.append(npcapReason,' ');
         if (elevation && pktmonNeedsAdmin) note.append(elevation,' for Packet Monitor capture. ');
         else if (ethernetReason) note.append(ethernetReason,' ');
         if (ospfReason) note.append(ospfReason,' ');
@@ -439,28 +460,10 @@ function configureDiscoverySender(form,picker) {
     adapterNote.hidden = true;
     adapterNote.setAttribute('role','status');
     InterfaceName.setAttribute('aria-describedby',adapterNote.id);
-    InterfaceName.closest('label').after(adapterNote);
-    const npcapLabel = UseNpcap.closest('label');
-    const npcapOption = el('div',undefined,'discovery-npcap-option');
-    const licenseHelp = el('details',undefined,'npcap-license-help');
-    const licenseSummary = el('summary','?');
-    licenseSummary.setAttribute('aria-label','Npcap licensing help');
-    const licenseNote = el('div',undefined,'npcap-license-note');
-    const licenseLink = el('a','Npcap licensing terms');
-    licenseLink.href = 'https://npcap.com/guide/#npcap-license';
-    licenseLink.target = '_blank';
-    licenseLink.rel = 'noopener noreferrer';
-    licenseNote.append(el('p','Npcap may require a paid license. You’re responsible for checking which terms apply to your use.'),licenseLink);
-    licenseHelp.append(licenseSummary,licenseNote);
-    licenseHelp.addEventListener('keydown',event => {
-        if (event.key !== 'Escape' || !licenseHelp.open) return;
-        event.preventDefault();
-        licenseHelp.open = false;
-        licenseSummary.focus();
-    });
-    npcapLabel.replaceWith(npcapOption);
-    npcapOption.append(npcapLabel,licenseHelp);
-    npcapOption.hidden = UseNpcap.disabled = true;
+    InterfaceName.closest('.field').after(adapterNote);
+    const npcapOption = UseNpcap.closest('.npcap-option');
+    UseNpcap.disabled = true;
+    setNpcapVisible(npcapOption,false);
     const note = el('p','Checking discovery capabilities…','field-note field-hint');
     note.id = 'discovery-sender-access';
     note.setAttribute('role','status');
@@ -485,7 +488,7 @@ function configureDiscoverySender(form,picker) {
         const busy = !online || pending || installing || checking || elevating || Boolean(running(runs['discovery-sender']));
         install.disabled = grant.disabled = busy;
         UseNpcap.disabled = busy || npcapOption.hidden;
-        if (npcapOption.hidden) licenseHelp.open = false;
+        UseNpcap.closest('.check').classList.toggle('unavailable',UseNpcap.disabled);
         check.setAttribute('aria-disabled',String(busy));
         elevate.setAttribute('aria-disabled',String(busy));
         restart.setAttribute('aria-disabled',String(busy));
@@ -516,7 +519,7 @@ function configureDiscoverySender(form,picker) {
             adapterNote.textContent = adapterReason;
             adapterNote.hidden = !adapterReason;
             const xdpReady = Boolean(xdp?.usable && !ethernetReason);
-            npcapOption.hidden = !npcapAvailable || xdpReady;
+            setNpcapVisible(npcapOption,npcapAvailable && !xdpReady);
             if (npcapOption.hidden) UseNpcap.checked = false;
             updateProtocols();
             if (form.discoverySenderSelection) {
@@ -548,7 +551,7 @@ function configureDiscoverySender(form,picker) {
             if (xdpReady) actionStatus.textContent = '';
         } catch (error) {
             if (requestId !== revision) return;
-            npcapOption.hidden = true;
+            setNpcapVisible(npcapOption,false);
             adapterNote.hidden = true;
             note.hidden = false;
             note.textContent = error.message;
@@ -654,6 +657,11 @@ function buildForm(t,slot) {
     setHint(t.hint ?? '');
     const advanced = el('details');
     advanced.append(el('summary','More options'));
+    advanced.addEventListener('toggle',() => {
+        if (!advanced.open) {
+            for (const help of advanced.querySelectorAll('.npcap-license-help[open]')) help.open = false;
+        }
+    });
     const snmp = ['interfaces','monitor'].includes(t.id);
     const protocolPickers = new Map();
     for (const [index,key] of t.fields.entries()) {
@@ -667,7 +675,8 @@ function buildForm(t,slot) {
             section.append(picker.field);
             continue;
         }
-        const label = el('label',undefined,f.type === 'switch' ? 'check' : 'field');
+        const isSwitch = f.type === 'switch';
+        const field = isSwitch ? el('label',undefined,'check') : el('div',undefined,'field');
         const input = el(['select','textarea'].includes(f.type) ? f.type : 'input');
         input.name = key;
         if (f.type === 'select') {
@@ -685,45 +694,55 @@ function buildForm(t,slot) {
             if (f.defaultValue !== undefined) input.value = f.defaultValue;
         }
         input.required = t.required.includes(key);
-        const caption = el('span',f.label);
-        if (f.type === 'switch') label.append(input,caption);
-        else label.append(caption,input);
+        if (isSwitch) {
+            field.append(input,el('span',f.label));
+        } else {
+            input.id = `${slot || t.id}-${key}`;
+            const caption = el('label',f.label);
+            caption.htmlFor = input.id;
+            const heading = el('div',undefined,'field-heading');
+            heading.append(caption);
+            if (['text','list','number','string','textarea'].includes(f.type) || key === 'InterfaceName') {
+                heading.append(fieldCopyButton(input,f.label));
+            }
+            field.append(heading,input);
+        }
         if (f.disabled) {
             input.disabled = true;
-            label.classList.add('unavailable');
+            field.classList.add('unavailable');
         }
         if (input.type === 'number' && !input.placeholder) {
             const defaults = {Count:100,LocalPort:0,DelayMs:50,Port:t.id === 'bandwidth' ? 5301 : 161,IntervalSeconds:0.5,AverageSeconds:3,SampleSeconds:0};
             if (Object.hasOwn(defaults,key)) input.placeholder = String(defaults[key]);
         }
         if (f.browse) {
-            const field = el('div',undefined,'path-field');
+            const pathField = el('div',undefined,'path-field');
             const browse = el('button','Browse…');
             browse.type = 'button';
             browse.dataset.pathBrowse = '';
             browse.setAttribute('aria-label','Browse for ' + f.label.toLowerCase());
             browse.setAttribute('aria-haspopup','dialog');
             browse.onclick = () => browseLocalPath(input,f.browse);
-            field.append(label,browse);
-            section.append(field);
+            pathField.append(field,browse);
+            section.append(pathField);
         } else if (key === 'UseNpcap') {
-            const option = el('div',undefined,'npcap-option');
-            option.hidden = !catalog.dhcpAccess?.windows;
-            option.append(label,npcapLicenseHelp());
+            const option = createNpcapOption(field,input,f,slot || t.id);
+            setNpcapVisible(option,catalog.dhcpAccess?.windows);
+            if (option.hidden) input.disabled = true;
             section.append(option);
-        } else section.append(label);
+        } else section.append(field);
         if (f.suggestions?.length) {
             const list = el('datalist');
             list.id = `${slot || t.id}-${key}-choices`;
             for (const item of f.suggestions) list.append(new Option(item.label,item.value));
             input.setAttribute('list',list.id);
-            label.append(list);
+            field.append(list);
         }
-        if ((f.disabledReason || f.hint) && (key !== 'UseNpcap' || catalog.dhcpAccess?.windows)) {
+        if (key !== 'UseNpcap' && (f.disabledReason || f.hint)) {
             const hint = el('p',f.disabledReason || f.hint,'field-note field-hint');
             hint.id = `${slot || t.id}-${key}-hint`;
             input.setAttribute('aria-describedby',hint.id);
-            section.append(hint);
+            (isSwitch ? section : field).append(hint);
         }
     }
     if (advanced.children.length > 1) form.append(advanced);
@@ -767,7 +786,7 @@ function buildForm(t,slot) {
         limits.id = 'scan-limits';
         limits.setAttribute('role','status');
         target.setAttribute('aria-describedby',limits.id);
-        target.closest('label').append(limits);
+        target.closest('.field').append(limits);
         target.addEventListener('input',() => renderScanLimits(form));
     }
     if (t.id === 'dhcp') configureDhcpTransport(form,slot || t.id);
@@ -777,8 +796,6 @@ function buildForm(t,slot) {
         const protocol = form.elements.namedItem('Interop');
         const npcap = form.elements.namedItem('UseNpcap');
         const npcapOption = npcap.closest('.npcap-option');
-        const npcapHelp = npcapOption.querySelector('.npcap-license-help');
-        const npcapHint = npcap.getAttribute('aria-describedby');
         const updateMode = () => {
             const interop = protocol.value;
             for (const key of [...nativeFields, 'InteropArgs', 'InteropUsername', 'InteropPassword']) {
@@ -786,12 +803,10 @@ function buildForm(t,slot) {
                 if (key === 'InteropArgs') input.disabled = !interop;
                 else if (key === 'InteropUsername' || key === 'InteropPassword') input.disabled = interop !== 'btest';
                 else input.disabled = Boolean(interop);
-                input.closest('label').style.display = input.disabled ? 'none' : '';
+                input.closest('.field').hidden = input.disabled;
             }
-            npcap.disabled = Boolean(interop) || Boolean(fieldDef(t,'UseNpcap').disabled);
-            npcapOption.hidden = Boolean(interop) || !catalog.dhcpAccess?.windows;
-            if (npcapOption.hidden) npcapHelp.open = false;
-            if (npcapHint) form.querySelector(`#${npcapHint}`).hidden = Boolean(interop);
+            setNpcapVisible(npcapOption,!interop && catalog.dhcpAccess?.windows);
+            npcap.disabled = npcapOption.hidden || Boolean(fieldDef(t,'UseNpcap').disabled);
             form.elements.namedItem('InteropArgs').placeholder = interop === 'btest'
                 ? '-c 192.0.2.20 -r -d 10' : '-c 192.0.2.20 -R -t 10';
             setHint(interop === 'btest'
@@ -806,10 +821,10 @@ function buildForm(t,slot) {
         const fields = form.elements;
         const update = () => {
             const type = fields.Type.value;
-            fields.Selector.closest('label').hidden = type !== 'DKIM';
+            fields.Selector.closest('.field').hidden = type !== 'DKIM';
             fields.Selector.required = type === 'DKIM';
-            fields.Service.closest('label').hidden = type !== 'SRV';
-            fields.Protocol.closest('label').hidden = type !== 'SRV';
+            fields.Service.closest('.field').hidden = type !== 'SRV';
+            fields.Protocol.closest('.field').hidden = type !== 'SRV';
             const custom = Boolean(fields.Server.value.trim());
             fields.LocalOnly.disabled = fields.Trace.checked || custom;
             fields.Trace.disabled = fields.LocalOnly.checked || custom;
@@ -825,16 +840,16 @@ function buildForm(t,slot) {
     if (t.id === 'dnsserver') {
         const {ListenAddress,Port,Mode,Forwarder,ZoneText} = form.elements;
         const listenerFields = el('div',undefined,'dns-listener-fields');
-        listenerFields.append(...[ListenAddress,Port,Mode,Forwarder].map(input => input.closest('label')));
+        listenerFields.append(...[ListenAddress,Port,Mode,Forwarder].map(input => input.closest('.field')));
         form.prepend(listenerFields);
         const update = () => {
             Forwarder.disabled = Mode.value !== 'Forward';
-            Forwarder.closest('label').hidden = Forwarder.disabled;
+            Forwarder.closest('.field').hidden = Forwarder.disabled;
             setHint({Forward:'Queries without a local answer go to the forwarders. Leave them blank to use system DNS.',
                 Recursive:'Queries without a local answer are resolved from the public roots.',
                 Authoritative:'Only local records are served.'}[Mode.value]);
         };
-        const zoneField = ZoneText.closest('label');
+        const zoneField = ZoneText.closest('.field');
         const zoneEditor = el('div',undefined,'zone-editor');
         const zoneBar = el('div',undefined,'zone-bar');
         const zoneLabel = el('label',fieldDef(t,'ZoneText').label);
@@ -873,7 +888,7 @@ function buildForm(t,slot) {
             link('Download zone',url,'dns-server.zone').click();
             setTimeout(() => URL.revokeObjectURL(url),1000);
         };
-        zoneActions.append(open,save,file);
+        zoneActions.append(zoneField.querySelector('.copy-button'),open,save,file);
         zoneBar.append(zoneLabel,zoneActions);
         zoneEditor.append(zoneBar,ZoneText,zoneHint);
         zoneField.replaceWith(zoneEditor);
@@ -938,7 +953,7 @@ function buildForm(t,slot) {
                 continue;
             }
             const input = form.elements.namedItem(key), field = fieldDef(t,key), type = field.type;
-            if (input.disabled || input.closest('label')?.hidden) continue;
+            if (input.disabled || input.closest('[hidden]')) continue;
             if (type === 'switch') {
                 if (input.checked || (t.id !== 'scan' && field.defaultValue === true)) args[key] = input.checked;
             }
@@ -1077,13 +1092,14 @@ function controls() {
         !Object.values(run.sender || {}).some(row => row.NextSend);
     sendEarly.disabled = !online || pending;
     const locked = dhcpLocked(tool.id);
+    let state;
     if (tool.id === 'tftpclient') {
         const transfer = activeTftpTransfer();
         const busy = activeTftp(transfer);
         start.disabled = stop.disabled = !online || tftpClient.submitting || tftpClient.awaiting || Boolean(busy);
         extra.hidden = !busy;
         extra.disabled = !online || tftpClient.stopping || transfer?.status === 'Stopping';
-        byId('state').textContent = transfer?.status || (tftpClient.submitting || tftpClient.awaiting ? 'Starting' : tftpClient.error ? 'Failed' : 'Idle');
+        state = transfer?.status || (tftpClient.submitting || tftpClient.awaiting ? 'Starting' : tftpClient.error ? 'Failed' : 'Idle');
     } else {
         start.disabled = locked || !online || (tabs[tool.id] && !tabs[tool.id].includes(activeSlot())) || pending ||
             (tool.id !== 'dnsserver' && Boolean(running(run))) || dhcpCapacityReached(tool.id,activeSlot());
@@ -1099,7 +1115,7 @@ function controls() {
         stop.hidden = !running(run);
         stop.disabled = !online || pending || run?.status === 'Stopping';
         if (tool.id === 'discovery') extra.disabled = !online || pending || !(run?.packetCount || run?.discovery?.length || run?.rows?.length);
-        let state = tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status;
+        state = tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status;
         if (tool.id === 'tftpserver') {
             const needsElevation = tftpNeedsElevation(form);
             const notice = form.querySelector('[data-tftp-bind-notice]');
@@ -1113,8 +1129,12 @@ function controls() {
             start.disabled ||= needsElevation;
             if (run?.status === 'Running') state = run.rows.length ? 'Listening' : run.elevatedBind ? 'Waiting for approval' : state;
         }
-        byId('state').textContent = locked ? 'Locked' : state || 'Idle';
+        state = locked ? 'Locked' : state || 'Idle';
     }
+    const status = byId('state');
+    setText(status,state);
+    status.dataset.tone = ['Running','Watching','Listening','Downloading','Uploading','Completed'].includes(state) ? 'positive' :
+        ['Starting','Stopping','Waiting for approval','Locked'].includes(state) ? 'pending' : state === 'Failed' ? 'error' : '';
     byId('tool-content').inert = locked;
     byId('dhcp-access').hidden = !locked;
     if (locked && byId('dhcp-access-hint').dataset.dhcpTool !== tool.id) refreshDhcpAccess(tool.id);
@@ -1149,6 +1169,7 @@ function openTool() {
     showForm();
     renderTabs();
     byId('title').textContent = tool.title;
+    setText(byId('tool-description'),tool.description);
     document.title = tool.title + ' · Network Tools';
     byId('command').textContent = tool.command;
     byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices'})[tool.id] || 'Results';
@@ -1164,6 +1185,8 @@ function showForm() {
         forms.set(key,form);
     }
     const form = forms.get(key);
+    hideCopyNotices();
+    for (const help of byId('settings').querySelectorAll('.npcap-license-help[open]')) help.open = false;
     byId('settings').replaceWith(form);
     form.refreshTftpOverwrite?.();
     if (!form.discoverySenderReady && !running(runs[slot])) form.refreshDiscoverySender?.();
@@ -1185,6 +1208,7 @@ function fillForm(form,settings,monitor = false) {
         if (input.type === 'checkbox') input.checked = value;
         else if (name === 'Version' && value === '2') input.value = '2c';
         else input.value = Array.isArray(value) ? value.join(', ') : value;
+        fieldCopyRefresh.get(input)?.();
     }
     if (monitor && settings?.UserName && !settings.Version) form.elements.Version.value = '3';
     form.dispatchEvent(new Event('change'));
@@ -1284,17 +1308,24 @@ function dhcpReadings(run,box) {
         const summary = el('summary');
         const time = dhcpDate.format(new Date(packet.Time));
         summary.append(el('span',time + ' · ' + packet.Direction),el('strong',packet.Message));
-        if (packet.Address && packet.Address !== '0.0.0.0') summary.append(el('span',packet.Address));
+        if (packet.Address && packet.Address !== '0.0.0.0') summary.append(createCopyValue(packet.Address,'lease address'));
         if (['DHCPOFFER','DHCPACK'].includes(packet.Message)) {
             const lease = formatDhcpLease(packet.Options.find(option => option.Code === 51)?.Value);
             if (lease) summary.append(el('span',(packet.Message === 'DHCPOFFER' ? 'Offered lease ' : 'Lease ') + lease));
         }
         entry.append(summary);
         if (packet.TransactionId) {
-            entry.append(el('p',packet.Source + ' → ' + packet.Destination + ' · ' + packet.Phase + ' · XID ' + packet.TransactionId + ' · DHCP MAC ' + packet.ClientMac,'dhcp-meta'));
+            const meta = el('p',undefined,'dhcp-meta');
+            meta.append(createCopyValue(packet.Source,'source address'),' → ',createCopyValue(packet.Destination,'destination address'),
+                ' · ' + packet.Phase + ' · XID ',createCopyValue(packet.TransactionId,'transaction ID'),
+                ' · DHCP MAC ',createCopyValue(packet.ClientMac,'client MAC address'));
+            entry.append(meta);
         }
         if (packet.EthernetSourceMac) {
-            entry.append(el('p','Ethernet ' + packet.EthernetSourceMac + ' → ' + packet.EthernetDestinationMac,'dhcp-meta'));
+            const meta = el('p','Ethernet ','dhcp-meta');
+            meta.append(createCopyValue(packet.EthernetSourceMac,'Ethernet source MAC address'),' → ',
+                createCopyValue(packet.EthernetDestinationMac,'Ethernet destination MAC address'));
+            entry.append(meta);
         }
         if (packet.ExpiresAt) {
             const at = key => dhcpDate.format(new Date(packet[key]));
@@ -1311,7 +1342,7 @@ function dhcpReadings(run,box) {
                 row.insertCell().textContent = option.Code;
                 row.insertCell().textContent = option.Name;
                 const value = row.insertCell();
-                value.textContent = option.Value;
+                value.append(createCopyValue(option.Value,option.Name));
                 if (option.Hex !== option.Value) value.title = option.Hex;
             }
             scroller.append(list);
@@ -1348,25 +1379,56 @@ function createTable(columns,download = true) {
     section.append(container);
     return {section,body,button};
 }
+const resultCopyColumns = new Set([
+    'IPAddress','Hostname','MACAddress','MACVendor','ResolvedAddress','Port','InputMac','NormalizedMac','OuiPrefix',
+    'Vendor','SubnetMask','LocalAddress','LocalPort','RemoteAddress','RemotePort','ProcessId','ProcessName',
+    'InterfaceIP','InterfaceName','Target','Name','Alias','Index','Description','Peer','RemoteFile','Source','Summary','Error'
+]);
+
+function updateResultCell(cell,key,value,canCopy = true) {
+    const text = printable(key,value);
+    if (canCopy && resultCopyColumns.has(key) && value != null && value !== '' && value !== 'Unknown') {
+        if (cell.firstElementChild?.dataset.value !== String(value)) {
+            const content = createCopyValue(value,labels[key] || key,text);
+            content.dataset.value = String(value);
+            cell.replaceChildren(content);
+        }
+    } else if (key === 'Reachable' || key === 'OperStatus') {
+        if (!cell.firstElementChild || cell.textContent !== text) {
+            const state = el('span',text,'result-state');
+            if (key === 'Reachable' && typeof value === 'boolean') state.dataset.tone = value ? 'positive' : 'error';
+            if (key === 'OperStatus' && text === 'Up') state.dataset.tone = 'positive';
+            if (key === 'OperStatus' && text === 'Down') state.dataset.tone = 'error';
+            cell.replaceChildren(state);
+        }
+    } else if (cell.firstElementChild || cell.textContent !== text) {
+        cell.textContent = text;
+    }
+}
+
 function table(columns,rows,file = tool.id) {
     const {section,body,button} = createTable(columns,file !== null);
     for (const item of rows) {
         const tr = body.insertRow();
-        for (const key of columns) tr.insertCell().textContent = printable(key,item[key]);
+        for (const key of columns) updateResultCell(tr.insertCell(),key,item[key]);
     }
     if (file !== null) button.onclick = () => downloadTable(columns,rows,file);
     return section;
 }
 function tiles(items,strip = el('div',undefined,'tiles')) {
-    for (const [index,[name,value]] of items.entries()) {
-        const tile = strip.children[index];
-        if (tile) {
-            setText(tile.firstElementChild,name);
-            setText(tile.lastElementChild,value);
-        } else {
-            const added = el('div',undefined,'tile');
-            added.append(el('span',name),el('strong',value));
-            strip.append(added);
+    for (const [index,[name,value,copy]] of items.entries()) {
+        let tile = strip.children[index];
+        if (!tile) {
+            tile = el('div',undefined,'tile');
+            tile.append(el('span',undefined,'tile-label'),el('strong'));
+            strip.append(tile);
+        }
+        setText(tile.firstElementChild,name);
+        const reading = tile.lastElementChild;
+        if (reading.textContent !== String(value) || reading.copyValue !== copy) {
+            reading.copyValue = copy;
+            if (copy != null) reading.replaceChildren(createCopyValue(copy,name,value));
+            else reading.textContent = value;
         }
     }
     while (strip.children.length > items.length) strip.lastElementChild.remove();
@@ -1379,7 +1441,6 @@ function link(text,url,download) {
     else { a.target = '_blank'; a.rel = 'noopener'; }
     return a;
 }
-const scanCopyColumns = new Set(['IPAddress','Hostname','MACAddress','MACVendor']);
 const scanTextOrder = new Intl.Collator(undefined,{sensitivity:'accent'});
 const scanSort = {column:null,direction:1};
 let scanView;
@@ -1411,9 +1472,6 @@ function renderScan(box,run) {
     const {columns,id} = tool;
     if (!scanView || scanView.section.parentNode !== box) {
         const {section,body,button:download} = createTable(columns);
-        const notice = el('span',undefined,'host-copy-notice');
-        notice.setAttribute('role','status');
-        section.append(notice);
         section.classList.add('scan-results');
         const header = section.querySelector('thead').rows[0];
         for (const [index,key] of columns.entries()) {
@@ -1425,19 +1483,18 @@ function renderScan(box,run) {
             button.onclick = () => {
                 scanSort.direction = scanSort.column === key ? -scanSort.direction : 1;
                 scanSort.column = key;
-                notice.removeAttribute('data-copy-feedback');
+                hideCopyNotices();
                 render();
             };
             header.cells[index].replaceChildren(button);
         }
         const omitted = el('p',undefined,'details');
-        scanView = {section,header,body,download,omitted,notice};
+        scanView = {section,header,body,download,omitted};
         box.replaceChildren(section,omitted);
     }
 
-    const {header,body,download,omitted,notice} = scanView;
+    const {header,body,download,omitted} = scanView;
     const canCopy = run.status === 'Completed' || run.status === 'Stopped';
-    if (!canCopy) notice.removeAttribute('data-copy-feedback');
     const rows = sortedScanRows(run.rows);
     for (const [index,key] of columns.entries()) {
         const cell = header.cells[index];
@@ -1448,19 +1505,12 @@ function renderScan(box,run) {
         const row = body.rows[index] ?? body.insertRow();
         for (const [column,key] of columns.entries()) {
             const cell = row.cells[column] ?? row.insertCell();
-            const value = item[key], text = printable(key,value);
-            if (canCopy && scanCopyColumns.has(key) && value && value !== 'Unknown') {
-                if (!cell.firstElementChild || cell.textContent !== text) {
-                    cell.replaceChildren(createCopyValue(String(value),labels[key].toLowerCase(),text,notice));
-                }
-            } else if (cell.firstElementChild || cell.textContent !== text) {
-                cell.textContent = text;
-            }
+            updateResultCell(cell,key,item[key],canCopy);
         }
     }
     while (body.rows.length > rows.length) body.deleteRow(-1);
     download.onclick = () => downloadTable(columns,rows,id);
-    byId('updated').textContent = (rows.length + run.omitted).toLocaleString() + ' results';
+    byId('updated').textContent = countLabel(rows.length + run.omitted,'result');
     omitted.hidden = !run.omitted;
     omitted.textContent = run.omitted ? 'Showing the latest ' + rows.length + ' rows.' : '';
 }
@@ -1557,11 +1607,11 @@ function dnsRecords(records,receivedAt) {
     const body = table.createTBody();
     for (const r of [...records].sort(compareDnsData)) {
         const row = body.insertRow();
-        row.insertCell().textContent = r.Name;
+        row.insertCell().append(createCopyValue(r.Name,'record name'));
         row.insertCell().append(dnsTtl(r.Ttl,r.ExpiresAt ? Date.parse(r.ExpiresAt) : receivedAt + r.Ttl * 1000));
         row.insertCell().textContent = mx ? r.Preference : r.Type;
         const data = row.insertCell();
-        data.textContent = r.Exchange || r.Data;
+        data.append(createCopyValue(r.Exchange || r.Data,mx ? 'mail server' : 'record data'));
         if (!mx && r.Preference != null) data.append(el('span','Priority ' + r.Preference,'dns-record-note'));
         if (r.Different) {
             row.className = 'dns-different';
@@ -1588,7 +1638,8 @@ function dnsReply(r,snap,previous,key,groupedTxt = false) {
     heading.append(el('h3',r.Resolver),stats);
     source.append(heading);
     if (r.Server) {
-        const endpoint = el('div',r.Server,'dns-endpoint');
+        const endpoint = el('div',undefined,'dns-endpoint');
+        endpoint.append(createCopyValue(r.Server,'resolver address'));
         if (r.Flags) {
             endpoint.append(' ·');
             for (const name of r.Flags.split(' ')) {
@@ -1704,9 +1755,11 @@ function dnsTxtPanel(queries,snap,previous,openByDefault) {
         for (const {record,sources} of records) {
             const entry = el('div',undefined,'dns-txt-record');
             const head = el('div',undefined,'dns-txt-head');
-            head.append(el('code',record.Name));
+            head.append(createCopyValue(record.Name,'record name',record.Name,undefined,'code'));
             if (record.TxtLabel) head.append(el('strong',record.TxtLabel));
-            entry.append(head,el('code',record.Data,'dns-txt-data'));
+            const data = createCopyValue(record.Data,'TXT record',record.Data,undefined,'code');
+            data.classList.add('dns-txt-data');
+            entry.append(head,data);
             const replies = el('ul',undefined,'dns-txt-sources');
             for (const [resolver,reading] of sources) {
                 const item = el('li');
@@ -1850,7 +1903,7 @@ function updateMonitorRows(view,rows,logScale) {
         for (const [index,key] of view.columns.entries()) {
             const cell = element.cells[index];
             if (key === 'InBps' || key === 'OutBps') updateMonitorRate(cell,key,row,logScale);
-            else setText(cell,printable(key,row[key]));
+            else updateResultCell(cell,key,row[key]);
         }
     }
     view.visible = rows;
@@ -1867,7 +1920,8 @@ function renderMonitor(box,snap) {
 
     setText(byId('updated'),new Date(snap.Time).toLocaleTimeString());
     const rows = snap.Rows || [];
-    const stats = [['Device',snap.Device || snap.Address],['Ports up',rows.filter(r => Number(r.OperStatus) === 1).length + ' / ' + rows.length],['Poll time',snap.PollMs + ' ms']];
+    const device = snap.Device || snap.Address;
+    const stats = [['Device',device,device],['Ports up',rows.filter(r => Number(r.OperStatus) === 1).length + ' / ' + rows.length],['Poll time',snap.PollMs + ' ms']];
     if (snap.CpuLoads?.length) stats.push(['CPU',Math.round(snap.CpuLoads.reduce((a,b) => a + b,0) / snap.CpuLoads.length) + '%']);
     if (snap.MemoryTotal && snap.MemoryUsed != null) stats.push(['Memory',Math.round(100 * snap.MemoryUsed / snap.MemoryTotal) + '%']);
     tiles(stats,monitorView.stats);
@@ -1887,8 +1941,6 @@ function renderMonitor(box,snap) {
 }
 const socketOptions = {query:'',column:null,direction:1};
 const socketTextOrder = new Intl.Collator(undefined,{numeric:true,sensitivity:'accent'});
-const socketCopyColumns = new Set(['LocalAddress','LocalPort','RemoteAddress','RemotePort','ProcessId','ProcessName']);
-const socketCopyTimers = new WeakMap();
 let socketView;
 
 function socketAddressKey(value) {
@@ -1923,53 +1975,9 @@ function sortedSocketEntries(entries,column,direction) {
     });
 }
 
-function flashSocketCopy(element) {
-    clearTimeout(socketCopyTimers.get(element));
-    element.setAttribute('data-copy-feedback','');
-    socketCopyTimers.set(element,setTimeout(() => {
-        element.removeAttribute('data-copy-feedback');
-        socketCopyTimers.delete(element);
-    },1000));
-}
-
-async function copySocketValue(button,value,notice) {
-    let message = 'Copied!';
-    try {
-        await navigator.clipboard.writeText(String(value));
-        flashSocketCopy(button);
-    } catch {
-        button.removeAttribute('data-copy-feedback');
-        message = 'Clipboard unavailable';
-    }
-    if (!button.isConnected) return;
-    notice.textContent = message;
-    const anchor = button.getBoundingClientRect();
-    const {clientWidth,clientHeight} = document.documentElement;
-    const right = anchor.right + 5;
-    const left = right + notice.offsetWidth <= clientWidth - 4 ? right : anchor.left - notice.offsetWidth - 5;
-    const top = anchor.top + (anchor.height - notice.offsetHeight) / 2;
-    notice.style.left = Math.max(4,left) + 'px';
-    notice.style.top = Math.max(4,Math.min(top,clientHeight - notice.offsetHeight - 4)) + 'px';
-    flashSocketCopy(notice);
-}
-
-function socketRow(row,columns,notice) {
+function socketRow(row,columns) {
     const tr = el('tr');
-    for (const key of columns) {
-        const cell = tr.insertCell(), value = row[key], text = printable(key,value);
-        if (!socketCopyColumns.has(key) || value == null || value === '') {
-            cell.textContent = text;
-            continue;
-        }
-        const pair = el('span',undefined,'socket-value');
-        const button = el('button',undefined,'socket-copy');
-        button.type = 'button';
-        button.title = 'Copy ' + labels[key] + ' ' + value;
-        button.setAttribute('aria-label',button.title);
-        button.onclick = () => copySocketValue(button,value,notice);
-        pair.append(el('span',text),button);
-        cell.append(pair);
-    }
+    for (const key of columns) updateResultCell(tr.insertCell(),key,row[key]);
     return tr;
 }
 
@@ -1978,8 +1986,8 @@ function updateSocketResults(view) {
     const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const entries = sortedSocketEntries(view.entries.filter(entry => terms.every(term => entry.search.includes(term))),column,direction);
     view.visible = entries.map(entry => entry.row);
-    view.notice.removeAttribute('data-copy-feedback');
-    view.body.replaceChildren(...entries.map(entry => entry.element ??= socketRow(entry.row,view.columns,view.notice)));
+    hideCopyNotices();
+    view.body.replaceChildren(...entries.map(entry => entry.element ??= socketRow(entry.row,view.columns)));
     for (const [index,key] of view.columns.entries()) {
         const cell = view.header.cells[index];
         if (key === column) cell.setAttribute('aria-sort',direction === 1 ? 'ascending' : 'descending');
@@ -1988,8 +1996,8 @@ function updateSocketResults(view) {
 
     const count = entries.length, total = view.entries.length;
     const omitted = view.run?.omitted ?? 0;
-    byId('updated').textContent = total ? (count === total ? (total + omitted).toLocaleString() :
-        count.toLocaleString() + ' of ' + total.toLocaleString()) + ' results' : '';
+    byId('updated').textContent = total ? (count === total ? countLabel(total + omitted,'result') :
+        count.toLocaleString() + ' of ' + countLabel(total,'result')) : '';
     view.download.disabled = !count;
     view.scroller.hidden = !total;
     view.empty.hidden = Boolean(count);
@@ -2006,12 +2014,10 @@ function createSocketView(columns) {
     const tableSection = table(columns,[],'sockets');
     const scroller = tableSection.querySelector('.scroll');
     const header = tableSection.querySelector('thead').rows[0];
-    const notice = el('span',undefined,'socket-copy-notice');
-    notice.setAttribute('role','status');
     const empty = el('div',undefined,'empty');
     const omitted = el('p',undefined,'details');
     const download = tableSection.firstElementChild;
-    const view = {panel,scroller,header,notice,empty,omitted,download,columns,body:tableSection.querySelector('tbody'),entries:[],visible:[]};
+    const view = {panel,scroller,header,empty,omitted,download,columns,body:tableSection.querySelector('tbody'),entries:[],visible:[]};
     for (const [index,key] of columns.entries()) {
         const button = el('button',labels[key] || key,'socket-sort');
         button.type = 'button';
@@ -2038,8 +2044,7 @@ function createSocketView(columns) {
     toolbar.append(label,download);
     tableSection.prepend(toolbar);
     download.onclick = () => downloadTable(columns,view.visible,'sockets');
-    scroller.addEventListener('scroll',() => notice.removeAttribute('data-copy-feedback'));
-    panel.append(tableSection,empty,omitted,notice);
+    panel.append(tableSection,empty,omitted);
     return view;
 }
 
@@ -2099,11 +2104,13 @@ function render() {
         if (activeTftp(transfer)) message = status + '…';
         if (status === 'Stopped') message = transfer.message;
         if (status === 'Completed') {
-            const size = transfer.bytes.toLocaleString() + ' bytes';
-            message = transfer.operation === 'put' ? size + ' uploaded to ' + transfer.remoteFile + '.' :
-                'Downloaded to ' + transfer.localFile + ' (' + size + ' transferred).';
-        }
-        box.replaceChildren(el('div',message,'empty'));
+            const upload = transfer.operation === 'put';
+            const path = upload ? transfer.remoteFile : transfer.localFile;
+            box.replaceChildren(tiles([
+                [upload ? 'Uploaded to' : 'Downloaded to',path,path],
+                ['Bytes transferred',transfer.bytes.toLocaleString(),transfer.bytes]
+            ]));
+        } else box.replaceChildren(el('div',message,'empty'));
         return;
     }
     if (tool.id === 'sockets') {
@@ -2123,7 +2130,7 @@ function render() {
         }));
         nodes.push(table(tool.columns,rows,null));
     } else if (ownsDhcpTabs(tool.id) && run?.rows?.length) {
-        byId('updated').textContent = (run.rows.length + run.omitted).toLocaleString() + ' events';
+        byId('updated').textContent = countLabel(run.rows.length + run.omitted,'event');
         if (tool.id === 'dhcpserver' && running(run) && run.leases) {
             nodes.push(el('h3','Active leases (' + run.leases.length + ')','subheading'));
             if (run.leases.length) {
@@ -2150,10 +2157,10 @@ function render() {
             nodes.push(img);
         }
         if (run?.rows?.length) {
-            byId('updated').textContent = (run.rows.length + run.omitted).toLocaleString() + ' results';
+            byId('updated').textContent = countLabel(run.rows.length + run.omitted,'result');
             if (tool.id === 'cidr') {
                 const row = run.rows[0];
-                nodes.push(tiles(tool.columns.map(c => [labels[c] || c, printable(c,row[c])])));
+                nodes.push(tiles(tool.columns.map(c => [labels[c] || c,printable(c,row[c]),row[c]])));
             } else {
                 if (tool.id === 'tcp') nodes.push(tiles([['Open',run.rows.filter(r => r.Reachable).length],['Unreachable',run.rows.filter(r => !r.Reachable).length]]));
                 if (tool.id === 'bandwidth') nodes.push(el('h3','Run summary','subheading'));
@@ -2197,6 +2204,12 @@ async function init() {
     if (!response.ok) throw Error('Could not load tool definitions.');
     catalog = await response.json();
     catalog.dhcpAccess ??= {available:false};
+    byId('command').after(createCopyButton('PowerShell command',() => tool?.command));
+    document.addEventListener('pointerdown',event => {
+        for (const help of document.querySelectorAll('.npcap-license-help[open]')) {
+            if (!help.contains(event.target)) help.open = false;
+        }
+    });
     byId('dhcp-elevate').onclick = () => elevateWebTool('dhcp',byId('dhcp-elevation-status'));
     byId('discovery-send-early').onclick = () => send(tool,'discovery-sender','send-early',{});
     buildNav();

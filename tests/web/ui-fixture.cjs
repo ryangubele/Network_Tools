@@ -1,0 +1,133 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { JSDOM } = require('jsdom');
+
+const readAsset = name => readFileSync(join(__dirname,'../../web',name),'utf8');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+async function exerciseUi() {
+    const {window} = new JSDOM(readAsset('index.html'),{
+        url:'http://127.0.0.1/#bandwidth',
+        runScripts:'outside-only'
+    });
+    try {
+        const catalog = JSON.parse(readAsset('tools.json'));
+        catalog.dhcpAccess = {available:true,windows:true,xdp:{available:true}};
+        catalog.dhcpServerAccess = {available:true};
+        catalog.discoveryAccess = {windows:true,raw:true,pktmon:true,npcap:{},automaticAdapter:'Fallback adapter'};
+        catalog.fields.InterfaceName.options = ['Fallback adapter','XDP adapter'];
+
+        let events, copied, clipboardAvailable = true;
+        Object.defineProperty(window.navigator,'clipboard',{
+            value:{writeText:async value => {
+                if (!clipboardAvailable) throw Error('Clipboard denied');
+                copied = value;
+            }}
+        });
+        window.fetch = async path => {
+            if (path === '/tools.json') return {ok:true,json:async () => catalog};
+            if (path === '/host-info') return {ok:false,status:503};
+            if (path.startsWith('/tools/discovery-sender/capabilities?')) {
+                const usable = path.includes('XDP+adapter');
+                return {ok:true,json:async () => ({
+                    adapterReason:'',udpReason:'',ethernetReason:usable ? '' : 'XDP unavailable.',
+                    npcapAvailable:true,xdp:{usable}
+                })};
+            }
+            throw Error('Unexpected request to ' + path);
+        };
+        window.EventSource = class {
+            constructor() { events = this; }
+        };
+        window.eval(['host-info.js','discovery.js','app.js'].map(readAsset).join('\n'));
+        await flush();
+        events.onopen();
+
+        const find = selector => window.document.querySelector(selector);
+        const navigate = async id => {
+            window.history.replaceState(null,'','#' + id);
+            window.dispatchEvent(new window.Event('hashchange'));
+            await flush();
+        };
+        for (const tool of catalog.tools) {
+            await navigate(tool.id);
+            assert.equal(find('main h1').textContent,tool.title);
+            assert.equal(find('nav a[href="#' + tool.id + '"]').textContent,tool.title);
+            assert.equal(find('#tool-description').textContent,tool.description ?? '');
+            assert.equal(find('#command').textContent,tool.command);
+        }
+
+        await navigate('dnsserver');
+        assert.equal(find('.workspace').classList.contains('dns-server-workspace'),true);
+        await navigate('bandwidth');
+        const bandwidth = find('#settings');
+        const bandwidthOption = bandwidth.querySelector('.npcap-option');
+        const bandwidthHelp = bandwidthOption.querySelector('details');
+        bandwidthHelp.open = true;
+        bandwidth.elements.Interop.value = 'iperf3';
+        bandwidth.elements.Interop.dispatchEvent(new window.Event('change',{bubbles:true}));
+        assert.ok(bandwidthOption.hidden);
+        assert.equal(bandwidthHelp.open,false);
+
+        for (const id of ['dhcp','discovery','discovery-sender']) {
+            await navigate(id);
+            const form = find('#settings');
+            const options = form.querySelectorAll('.npcap-option');
+            assert.equal(options.length,1,id);
+            assert.equal(form.querySelectorAll('.npcap-license-help').length,1,id);
+            assert.equal(form.elements.UseNpcap.labels[0].textContent,'Use Npcap');
+            assert.equal(options[0].hidden,false,id);
+        }
+
+        const option = find('.npcap-option');
+        const help = option.querySelector('details');
+        const summary = help.querySelector('summary');
+        const adapter = find('#settings').elements.InterfaceName;
+        const selectAdapter = async name => {
+            adapter.value = name;
+            adapter.dispatchEvent(new window.Event('change',{bubbles:true}));
+            await flush();
+        };
+        summary.click();
+        assert.equal(help.open,true);
+        summary.dispatchEvent(new window.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+        assert.equal(help.open,false);
+        summary.click();
+        await selectAdapter('XDP adapter');
+        assert.equal(option.hidden,true);
+        assert.equal(help.open,false);
+        assert.equal(find('#settings').elements.UseNpcap.disabled,true);
+        await selectAdapter('Fallback adapter');
+        assert.equal(option.hidden,false);
+        assert.equal(help.open,false);
+
+        await navigate('monitor');
+        assert.equal(find('input[name=Community]').closest('.field').querySelector('.copy-button'),null);
+        await navigate('cidr');
+        const field = find('input[name=Cidr]');
+        const button = field.closest('.field').querySelector('.copy-button');
+        assert.equal(button.hidden,true);
+        field.value = '192.0.2.0/24';
+        field.dispatchEvent(new window.Event('input',{bubbles:true}));
+        assert.equal(button.hidden,false);
+        button.click();
+        await flush();
+        assert.equal(copied,'192.0.2.0/24');
+        assert.equal(find('#copy-status').textContent,'Copied!');
+        clipboardAvailable = false;
+        button.click();
+        await flush();
+        assert.equal(find('#copy-status').textContent,'Clipboard unavailable');
+        assert.equal(button.hasAttribute('data-copy-feedback'),false);
+    } finally {
+        window.close();
+    }
+}
+
+exerciseUi().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+});

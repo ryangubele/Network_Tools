@@ -21,6 +21,8 @@ Press Ctrl+C in the PowerShell session, or select **Shut down** at the bottom of
 
 The tool menu groups the tools as **Measure**, **Discover**, **Utilities**, and **Servers**. The form fields and available result columns are defined in `web/tools.json`.
 
+The header explains the selected tool and shows its PowerShell command and run status. Use the copy icon beside a command, filled-in field, or result value to copy it to the clipboard.
+
 Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is running and the SNMP monitor is polling. Switching tools keeps runs alive. Refreshing the browser ends the DHCP sessions on that page. Closing the PowerShell server stops all runs.
 
 ### Local host information
@@ -61,11 +63,11 @@ See [DNS client](tools/invoke-dnsquery.md#watch-queries-in-the-web-ui) for using
 
 ### TFTP
 
-Open **TFTP** under **Servers** and enter a file or folder on the computer running PowerShell or select it with **Browse**. Start the server to see its listening address and recent transfer activity. Use **Stop** to close the UDP listener and cancel active transfers. To serve more than one interface, start a separate server on each address from PowerShell.
+Open **TFTP server** under **Servers** and enter a file or folder on the computer running PowerShell or select it with **Browse**. Start the server to see its listening address and recent transfer activity. Use **Stop** to close the UDP listener and cancel active transfers. To serve more than one interface, start a separate server on each address from PowerShell.
 
 On a Linux desktop with polkit, a protected UDP port offers **Start as administrator**. Approve the prompt to bind the port. The server then handles files with your original user permissions. You can also select an unprivileged port or choose port 0. On a headless Linux host, use one of those ports or start PowerShell with `sudo` and open the web UI again.
 
-Open **TFTP** under **Discover** and enter the server address, UDP port, and remote file path. For **Download**, enter an existing folder or choose one with **Browse** to keep the remote filename. To save under a different name, enter the full destination path including the new filename. If that file already exists, check **Overwrite** to replace it. For **Upload**, use **Browse** to pick the local file on the PowerShell host, then select **Upload**.
+Open **TFTP client** under **Discover** and enter the server address, UDP port, and remote file path. For **Download**, enter an existing folder or choose one with **Browse** to keep the remote filename. To save under a different name, enter the full destination path including the new filename. If that file already exists, check **Overwrite** to replace it. For **Upload**, use **Browse** to pick the local file on the PowerShell host, then select **Upload**.
 
 **Transfer mode** defaults to `octet` for byte-for-byte transfers. Select `netascii` to save text with the receiving computer's line endings.
 
