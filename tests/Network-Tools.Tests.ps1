@@ -10331,33 +10331,73 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         $failure.Invoke($null, @('Opening the XDP socket', 0xC0000034)) | Should -BeOfType [InvalidOperationException]
     }
 
-    It 'leaves a failed XDP transmitter undisposed so its socket does not close on the sender' -Skip:(!$IsWindows) {
+    It 'releases the original XDP socket off the sender thread after a queued-frame failure' -Skip:(!$IsWindows) {
+        if (!('NetworkTools.Tests.XdpCleanupGate' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace NetworkTools.Tests {
+    public sealed class XdpCleanupGate : IDisposable {
+        private readonly TaskCompletionSource<bool> release = new TaskCompletionSource<bool>();
+        private readonly AsyncLocal<bool> hold;
+
+        public XdpCleanupGate() {
+            int sender = Environment.CurrentManagedThreadId;
+            hold = new AsyncLocal<bool>(change => {
+                if (change.ThreadContextChanged && change.CurrentValue && Environment.CurrentManagedThreadId != sender)
+                    release.Task.GetAwaiter().GetResult();
+            });
+            hold.Value = true;
+        }
+
+        public void Dispose() {
+            hold.Value = false;
+            release.TrySetResult(true);
+        }
+    }
+}
+'@ -ErrorAction Stop
+        }
         $type = "$namespace.WindowsXdpTransmitter" -as [type]
         $flags = [Reflection.BindingFlags]'Instance, NonPublic'
-        # The constructor opens a real XDP socket, so skip it and supply rings that report a queued frame instead.
-        # Handle 42 is never a real handle, so closing it cannot touch a device.
-        $watch = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]42, $true)
+        # An invalid handle can report disposal without closing a native handle.
+        $socket = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]::Zero, $true)
         $transmitter = [Runtime.Serialization.FormatterServices]::GetUninitializedObject($type)
-        $ring = [Runtime.InteropServices.Marshal]::AllocHGlobal(64)
+        $type.GetField('gate', $flags).SetValue($transmitter, [object]::new())
+        $ring = [Runtime.InteropServices.Marshal]::AllocHGlobal(16)
         try {
-            $type.GetField('gate', $flags).SetValue($transmitter, [object]::new())
-            foreach ($name in 'socket','tx','completion') {
-                $field = $type.GetField($name, $flags)
-                if ($name -eq 'socket') { $field.SetValue($transmitter, [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]42, $true)); continue }
-                $value = $field.GetValue($transmitter)
-                $value.Ring = $ring
-                if ($name -eq 'tx') { $value.Consumer = 4 }
-                $field.SetValue($transmitter, $value)
+            # TX producer, TX consumer, TX flags, and completion flags.
+            [Runtime.InteropServices.Marshal]::Copy([int[]]@(0, 1, 0, 0), 0, $ring, 4)
+            $txField = $type.GetField('tx', $flags)
+            $tx = $txField.GetValue($transmitter)
+            $tx.Ring = $ring
+            $tx.Consumer = 4
+            $tx.Flags = 8
+            $txField.SetValue($transmitter, $tx)
+            $completionField = $type.GetField('completion', $flags)
+            $completion = $completionField.GetValue($transmitter)
+            $completion.Ring = [IntPtr]::Add($ring, 12)
+            $completionField.SetValue($transmitter, $completion)
+            $socketField = $type.GetField('socket', $flags)
+            $socketField.SetValue($transmitter, $socket)
+
+            # QueueUserWorkItem flows the execution context to the cleanup worker.
+            $cleanupGate = [NetworkTools.Tests.XdpCleanupGate]::new()
+            try {
+                { $transmitter.Send([byte[]]::new(60)) } | Should -Throw -ExpectedMessage '*The previous XDP frame is still queued.*'
+                $socket.IsClosed | Should -BeFalse -Because 'Send must return control while the cleanup worker is blocked'
+                $socketField.GetValue($transmitter) | Should -BeNullOrEmpty
+            } finally {
+                $cleanupGate.Dispose()
             }
-            [Runtime.InteropServices.Marshal]::WriteInt32($ring, 4, 1)
-            { $transmitter.Send([byte[]]::new(60)) } | Should -Throw -ExpectedMessage '*The previous XDP frame is still queued.*'
-            # Disposing on the sender thread would suppress the finalizer. Give it a socket and collect the transmitter.
-            $type.GetField('socket', $flags).SetValue($transmitter, $watch)
-            $transmitter = $null
-            [GC]::Collect()
-            [GC]::WaitForPendingFinalizers()
-            $watch.IsClosed | Should -BeTrue -Because 'A failed send must release the socket away from the sender'
-        } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($ring) }
+            [Threading.SpinWait]::SpinUntil([Func[bool]]{ $socket.IsClosed }, 3000) | Should -BeTrue
+        } finally {
+            $transmitter.Dispose()
+            $socket.Dispose()
+            [Runtime.InteropServices.Marshal]::FreeHGlobal($ring)
+        }
     }
 
     It 'keeps Windows UDP available with XDP disabled or unavailable' -Skip:(!$IsWindows) {
