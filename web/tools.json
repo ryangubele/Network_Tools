@@ -51,8 +51,9 @@
       "options": []
     },
     "UseNpcap": {
-      "label": "Use Npcap for DHCP Ethernet",
-      "type": "switch"
+      "label": "Use Npcap",
+      "type": "switch",
+      "help": "Send DHCP packets and capture replies as Ethernet frames on Windows."
     },
     "UseEthernet": {
       "label": "Use XDP with Packet Monitor",
@@ -311,6 +312,7 @@
       "id": "bandwidth",
       "title": "Bandwidth test",
       "command": "Invoke-BandwidthTest",
+      "description": "Measure throughput, packet loss, latency, and jitter between network endpoints.",
       "group": "Measure",
       "action": "Start test",
       "fields": [
@@ -361,7 +363,7 @@
         "RemoteReceivedBytes"
       ],
       "overrides": {
-        "UseNpcap": {"label": "Use Npcap for link-layer counts on Windows", "type": "switch"}
+        "UseNpcap": {"label": "Use Npcap", "type": "switch", "help": "Capture packets on Windows to measure link-layer traffic."}
       },
       "advanced": 5
     },
@@ -369,6 +371,7 @@
       "id": "monitor",
       "title": "Bandwidth monitor",
       "command": "Invoke-BandwidthMonitor",
+      "description": "Poll a device over SNMP to watch interface traffic, errors, and discards as they change.",
       "group": "Measure",
       "action": "Start monitor",
       "fields": [
@@ -408,6 +411,7 @@
       "id": "interfaces",
       "title": "SNMP interfaces",
       "command": "Get-SnmpInterface",
+      "description": "Read a device’s interface names, link speeds, status, and counters over SNMP.",
       "group": "Measure",
       "action": "Read interfaces",
       "fields": [
@@ -447,7 +451,7 @@
       "id": "sockets",
       "title": "Local sockets",
       "command": "Get-LocalSocket",
-      "hint": "Reads TCP and UDP sockets on this computer. Process details appear when available.",
+      "description": "List local TCP connections, listeners, and UDP sockets with their owning processes when available.",
       "group": "Measure",
       "action": "Refresh sockets",
       "fields": ["Protocol", "AddressFamily", "State", "LocalPort", "ProcessId", "ProcessName"],
@@ -463,6 +467,7 @@
       "title": "DNS client",
       "navTitle": "DNS",
       "command": "Invoke-DnsQuery",
+      "description": "Compare answers across DNS resolvers and watch for changes as records expire.",
       "group": "Discover",
       "action": "Watch query",
       "fields": ["Name", "Type", "Selector", "Service", "Protocol", "LocalOnly", "Trace", "Dnssec", "Server", "Tcp", "TimeoutMs"],
@@ -475,7 +480,7 @@
       "title": "DHCP client",
       "navTitle": "DHCP",
       "command": "Invoke-DhcpClient",
-      "hint": "Requests a temporary lease without applying it to this computer.",
+      "description": "Inspect DHCP offers, lease timing, and network options without applying the lease to this computer.",
       "group": "Discover",
       "action": "Start client",
       "fields": ["InterfaceName", "UseEthernet", "UseNpcap"],
@@ -487,6 +492,7 @@
       "id": "scan",
       "title": "Network scan",
       "command": "Invoke-NetworkScan",
+      "description": "Find responding IPv4 hosts on attached networks or a specified subnet.",
       "group": "Discover",
       "action": "Scan network",
       "fields": [
@@ -516,6 +522,7 @@
       "id": "dhcpserver",
       "title": "DHCP server",
       "command": "Invoke-DhcpServer",
+      "description": "Assign IPv4 leases and send DHCP options to clients on a selected adapter.",
       "group": "Servers",
       "action": "Start server",
       "hint": "Select an adapter on the provisioning link and a dedicated address pool.",
@@ -551,6 +558,7 @@
       "id": "tcp",
       "title": "TCP ports",
       "command": "Test-TcpPort",
+      "description": "Check whether a host accepts TCP connections on the specified ports and measure connection time.",
       "group": "Discover",
       "action": "Test ports",
       "fields": [
@@ -582,7 +590,7 @@
       "id": "discovery",
       "title": "Discovery listener",
       "command": "Invoke-DiscoveryListener",
-      "hint": "Discover devices and services on the selected adapter.",
+      "description": "Listen for device and service announcements on a local adapter and inspect the packets behind each sighting.",
       "group": "Discover",
       "action": "Start discovery",
       "fields": ["InterfaceName", "Protocol", "Probe", "UseNpcap", "ProbeIntervalSeconds", "DurationSeconds"],
@@ -617,7 +625,7 @@
           {"label": "SOME/IP-SD", "value": "SOMEIP"}, {"label": "DoIP", "value": "DOIP"},
           {"label": "SLP", "value": "SLP"}, {"label": "AllJoyn Name Service", "value": "ALLJOYN"}
         ]},
-        "UseNpcap": {"label": "Allow Npcap capture fallback", "type": "switch"},
+        "UseNpcap": {"label": "Use Npcap", "type": "switch", "help": "Use Npcap on Windows when a discovery protocol needs packet capture."},
         "Probe": {"label": "Send discovery probes", "type": "switch", "defaultValue": true},
         "ProbeIntervalSeconds": {"label": "Probe interval (seconds)", "type": "number", "min": 10, "max": 3600, "placeholder": "60"}
       }
@@ -626,7 +634,7 @@
       "id": "discovery-sender",
       "title": "Discovery sender",
       "command": "Send-DiscoveryAdvertisement",
-      "hint": "Make this host discoverable to other devices on the selected network.",
+      "description": "Advertise this host on a local adapter using the available discovery protocols.",
       "group": "Servers",
       "action": "Start advertising",
       "fields": ["InterfaceName", "Protocol", "UseNpcap", "IntervalSeconds", "DurationSeconds"],
@@ -635,7 +643,7 @@
       "columns": ["Protocol", "LastSend", "NextSend", "Summary", "InterfaceName", "Source", "Name"],
       "overrides": {
         "DurationSeconds": {"label": "Stop after (seconds)", "type": "number", "min": 0, "max": 86400, "placeholder": "Until stopped"},
-        "UseNpcap": {"label": "Use my Npcap installation", "type": "switch"},
+        "UseNpcap": {"label": "Use Npcap", "type": "switch", "help": "Send LLDP and CDP frames with an existing Npcap installation when XDP is unavailable."},
         "Protocol": {
           "label": "Protocols",
           "type": "list",
@@ -653,6 +661,7 @@
       "id": "vendor",
       "title": "MAC lookup",
       "command": "Resolve-MacVendor",
+      "description": "Look up the vendors registered for one or more MAC addresses.",
       "group": "Utilities",
       "action": "Find vendor",
       "fields": [
@@ -674,6 +683,7 @@
       "id": "cidr",
       "title": "CIDR calculator",
       "command": "Convert-FromCidr",
+      "description": "Read the IPv4 address, prefix length, and dotted-decimal subnet mask from CIDR notation.",
       "group": "Utilities",
       "action": "Calculate",
       "fields": [
@@ -692,7 +702,7 @@
       "id": "stimulus",
       "title": "UDP stimulus",
       "command": "Send-Stimulus",
-      "hint": "Sends UDP broadcasts to port 9 from the selected local interface.",
+      "description": "Send UDP broadcasts to port 9 from a local IPv4 address.",
       "group": "Utilities",
       "action": "Send packets",
       "fields": [
@@ -718,6 +728,7 @@
       "title": "TFTP server",
       "navTitle": "TFTP",
       "command": "Start-TftpServer",
+      "description": "Serve a file or folder over TFTP and track transfers from connected clients.",
       "group": "Servers",
       "action": "Start server",
       "hint": "For a folder share, use paths relative to that folder. Select one LAN address to serve other devices.",
@@ -737,6 +748,7 @@
       "title": "TFTP client",
       "navTitle": "TFTP",
       "command": "Invoke-TftpClient",
+      "description": "Download or upload a file on a TFTP server using binary or netascii mode.",
       "group": "Discover",
       "hint": "Downloads are saved in the local folder. Browser uploads are staged there for the transfer.",
       "fields": ["TftpHost", "Port", "TftpRemoteFile", "TftpMode", "TftpFolder", "TftpUpload"],
@@ -749,6 +761,7 @@
       "id": "dnsserver",
       "title": "DNS server",
       "command": "Invoke-DnsServer",
+      "description": "Serve local DNS records and choose whether to forward other queries or resolve them recursively.",
       "group": "Servers",
       "action": "Start server",
       "fields": ["ListenAddress", "Port", "Mode", "Forwarder", "ZoneText"],

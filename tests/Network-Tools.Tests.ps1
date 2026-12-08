@@ -11365,7 +11365,8 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
     It 'offers Automatic and active DHCP adapters and rejects unelevated starts before launching a job' {
         $catalog.fields.InterfaceName.type | Should -Be 'select'
         $catalog.fields.InterfaceName.defaultLabel | Should -Be 'Automatic'
-        $catalog.fields.UseNpcap.label | Should -Be 'Use Npcap for DHCP Ethernet'
+        $catalog.fields.UseNpcap.label | Should -BeExactly 'Use Npcap'
+        $catalog.fields.UseNpcap.help | Should -Match 'DHCP'
         $npcapAvailable = $catalog.discoveryAccess.npcap.available
         $bandwidth = $catalog.tools | Where-Object id -eq 'bandwidth'
         $bandwidth.fields | Should -Contain 'UseNpcap'

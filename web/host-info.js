@@ -1,5 +1,80 @@
 'use strict';
-const createCopyValue = (() => {
+const copyTimers = new WeakMap();
+
+function flashCopyFeedback(element) {
+    clearTimeout(copyTimers.get(element));
+    element.setAttribute('data-copy-feedback','');
+    copyTimers.set(element,setTimeout(() => {
+        element.removeAttribute('data-copy-feedback');
+        copyTimers.delete(element);
+    },1300));
+}
+
+function hideCopyNotices() {
+    for (const notice of document.querySelectorAll('.copy-notice[data-copy-feedback]')) {
+        notice.removeAttribute('data-copy-feedback');
+    }
+}
+
+async function copyToClipboard(button, value, notice = document.getElementById('copy-status')) {
+    let message = 'Copied!';
+    try {
+        await navigator.clipboard.writeText(String(value));
+        flashCopyFeedback(button);
+    } catch {
+        button.removeAttribute('data-copy-feedback');
+        message = 'Clipboard unavailable';
+    }
+    if (!button.isConnected) return;
+    hideCopyNotices();
+    notice.textContent = message;
+    const anchor = button.getBoundingClientRect();
+    const {clientWidth,clientHeight} = document.documentElement;
+    const right = anchor.right + 5;
+    const left = right + notice.offsetWidth <= clientWidth - 4 ? right : anchor.left - notice.offsetWidth - 5;
+    const top = anchor.top + (anchor.height - notice.offsetHeight) / 2;
+    notice.style.left = Math.max(4,left) + 'px';
+    notice.style.top = Math.max(4,Math.min(top,clientHeight - notice.offsetHeight - 4)) + 'px';
+    flashCopyFeedback(notice);
+}
+
+function labelCopyButton(button, label) {
+    button.title = 'Copy ' + label;
+    button.setAttribute('aria-label',button.title);
+}
+
+function createCopyButton(label, readValue, notice) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'copy-button';
+    labelCopyButton(button,label);
+    button.onclick = event => {
+        event.preventDefault();
+        event.stopPropagation();
+        const value = readValue();
+        if (value != null && value !== '') copyToClipboard(button,value,notice);
+    };
+    return button;
+}
+
+function createCopyValue(value, label, text = value, notice, tag = 'span') {
+    const item = document.createElement('span');
+    const content = document.createElement(tag);
+    content.textContent = text;
+    item.className = 'copy-value';
+    item.append(content);
+    if (value != null && value !== '') {
+        const description = String(value);
+        const name = description.length <= 64 && !/\s{2}|[\r\n]/.test(description) ? label + ' ' + description : label;
+        item.append(createCopyButton(name,() => value,notice));
+    }
+    return item;
+}
+
+window.addEventListener('scroll',hideCopyNotices,true);
+window.addEventListener('resize',hideCopyNotices);
+
+(() => {
     const find = id => document.getElementById(id);
     const open = find('host-open');
     const nameCopy = find('host-copy-name');
@@ -9,7 +84,6 @@ const createCopyValue = (() => {
     const dialog = find('host-dialog');
     const refresh = find('host-refresh');
     const status = find('host-status');
-    const copyTimers = new WeakMap();
     let snapshot, inFlight;
 
     function node(tag, value, className) {
@@ -37,53 +111,8 @@ const createCopyValue = (() => {
         return value ? new Date(value).toLocaleString() : null;
     }
 
-    function flashCopyFeedback(element) {
-        clearTimeout(copyTimers.get(element));
-        element.setAttribute('data-copy-feedback', '');
-        copyTimers.set(element, setTimeout(() => {
-            element.removeAttribute('data-copy-feedback');
-            copyTimers.delete(element);
-        }, 1000));
-    }
-
-    function showCopyNotice(button, notice, message) {
-        const anchor = button.getBoundingClientRect();
-        const { clientWidth, clientHeight } = document.documentElement;
-        notice.textContent = message;
-        const right = anchor.right + 5;
-        const left = right + notice.offsetWidth <= clientWidth - 4 ? right : anchor.left - notice.offsetWidth - 5;
-        const top = anchor.top + (anchor.height - notice.offsetHeight) / 2;
-        notice.style.left = Math.max(4, left) + 'px';
-        notice.style.top = Math.max(4, Math.min(top, clientHeight - notice.offsetHeight - 4)) + 'px';
-        flashCopyFeedback(notice);
-    }
-
-    async function copy(button, value, notice) {
-        try {
-            await navigator.clipboard.writeText(value);
-        } catch {
-            button.removeAttribute('data-copy-feedback');
-            showCopyNotice(button, notice, 'Clipboard unavailable');
-            return;
-        }
-        flashCopyFeedback(button);
-        showCopyNotice(button, notice, 'Copied!');
-    }
-
-    function labelCopyButton(button, label) {
-        button.setAttribute('aria-label', label);
-        button.title = label;
-    }
-
-    function copyValue(value, label, text = value, notice = dialogStatus) {
-        if (!value) return node('span', display(value));
-        const item = node('span', undefined, 'host-value');
-        const button = node('button', undefined, 'host-copy');
-        button.type = 'button';
-        labelCopyButton(button, 'Copy ' + label + ' ' + value);
-        button.addEventListener('click', () => copy(button, value, notice));
-        item.append(node('code', text), button);
-        return item;
+    function copyValue(value, label, text = value) {
+        return createCopyValue(value,label,value == null || value === '' ? display(value) : text,dialogStatus,'code');
     }
 
     function list(entries) {
@@ -134,7 +163,7 @@ const createCopyValue = (() => {
         find('host-name').textContent = Hostname;
         find('host-name').title = Hostname;
         nameCopy.hidden = !Hostname;
-        if (Hostname) labelCopyButton(nameCopy, 'Copy hostname ' + Hostname);
+        if (Hostname) labelCopyButton(nameCopy,'hostname ' + Hostname);
         const address = Primary?.IPAddress;
         const adapter = Primary?.InterfaceName || Primary?.MACAddress;
         find('host-network').hidden = false;
@@ -145,7 +174,7 @@ const createCopyValue = (() => {
         adapterLabel.title = adapter || '';
         adapterLabel.hidden = !adapter;
         addressCopy.hidden = !address;
-        if (address) labelCopyButton(addressCopy, 'Copy host IP ' + address);
+        if (address) labelCopyButton(addressCopy,'host IP ' + address);
         find('host-title').textContent = Hostname;
         find('host-captured').textContent = 'Updated ' + localTime(CapturedAt);
         const details = document.createDocumentFragment();
@@ -256,20 +285,12 @@ const createCopyValue = (() => {
         update();
     });
     nameCopy.addEventListener('click', () => {
-        if (snapshot?.Hostname) copy(nameCopy, snapshot.Hostname, headerStatus);
+        if (snapshot?.Hostname) copyToClipboard(nameCopy,snapshot.Hostname,headerStatus);
     });
     addressCopy.addEventListener('click', () => {
-        if (snapshot?.Primary?.IPAddress) copy(addressCopy, snapshot.Primary.IPAddress, headerStatus);
+        if (snapshot?.Primary?.IPAddress) copyToClipboard(addressCopy,snapshot.Primary.IPAddress,headerStatus);
     });
     refresh.addEventListener('click', () => update(true));
-    const hideCopyNotices = () => {
-        for (const notice of document.querySelectorAll('.host-copy-notice[data-copy-feedback]')) {
-            notice.removeAttribute('data-copy-feedback');
-        }
-    };
-    window.addEventListener('scroll', hideCopyNotices, true);
-    window.addEventListener('resize', hideCopyNotices);
     dialog.addEventListener('close', hideCopyNotices);
     update();
-    return copyValue;
 })();

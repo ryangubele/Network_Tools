@@ -76,7 +76,7 @@ Describe 'Web network scan' -Tag 'WebScan' {
         $scan.copy.clipboard -join ' ' | Should -Be '192.0.2.10'
         $scan.copy.notice | Should -Be 'Copied!'
         $scan.copy.keptButton | Should -BeTrue
-        $scan.copy.sortedAddress | Should -Be 'Copy ip address 192.0.2.10'
+        $scan.copy.sortedAddress | Should -BeExactly 'Copy IP address 192.0.2.10'
         $scan.copy.restartedButtons | Should -Be 0
     }
 

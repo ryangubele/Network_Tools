@@ -473,34 +473,16 @@ function discoveryEventSearch(row) {
 }
 
 function discoveryCopyButton(label, value = '') {
-    const button = el('button',undefined,'host-copy discovery-copy');
-    button.type = 'button';
+    const button = createCopyButton(label,() => button.copyValue);
+    button.classList.add('discovery-copy');
     setDiscoveryCopy(button,label,value);
-    button.onclick = async event => {
-        event.preventDefault();
-        event.stopPropagation();
-        const status = button.closest('.discovery-results')?.querySelector('.discovery-copy-status');
-        try {
-            await navigator.clipboard.writeText(button.copyValue);
-            button.setAttribute('data-copy-feedback','');
-            if (status) setText(status,'Copied ' + button.copyLabel + '.');
-            clearTimeout(button.copyTimer);
-            button.copyTimer = setTimeout(() => button.removeAttribute('data-copy-feedback'),1300);
-        } catch {
-            if (status) setText(status,'Could not copy ' + button.copyLabel + '.');
-        }
-    };
     return button;
 }
 
 function setDiscoveryCopy(button,label,value) {
     button.copyValue = value;
-    button.copyLabel = label;
     button.hidden = !value;
-    if (button.title !== 'Copy ' + label) {
-        button.title = 'Copy ' + label;
-        button.setAttribute('aria-label',button.title);
-    }
+    if (button.title !== 'Copy ' + label) labelCopyButton(button,label);
 }
 
 function discoveryCopyValue(label,value,display = value) {
@@ -916,9 +898,7 @@ function createDiscoveryView() {
     toolbar.append(label,sortLabel,exportGroup);
     const devices = el('div',undefined,'discovery-devices');
     const empty = el('div',undefined,'empty');
-    const copyStatus = el('span',undefined,'discovery-copy-status');
-    copyStatus.setAttribute('role','status');
-    panel.append(toolbar,devices,empty,copyStatus);
+    panel.append(toolbar,devices,empty);
     const view = {panel,search,sort,exportButton,exportKind,devices,empty,
         cards:new Map(),order:new Map(),nextOrder:0,model:null,run:null,catalog:{},nextCatalog:0};
     search.oninput = () => renderDiscoveryView(view);

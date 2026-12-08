@@ -3,17 +3,13 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Network Tools</title>
-<link rel="stylesheet" href="/app.css"><script src="/discovery.js" defer></script>
+<link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/host-info.css"><script src="/host-info.js" defer></script>
-<script src="/app.js" defer></script>
+<script src="/discovery.js" defer></script><script src="/app.js" defer></script>
 </head>
 <body>
 <header>
 <a href="#bandwidth" class="brand"><span class="brandmark" aria-hidden="true">⇄</span>Network Tools</a>
-<div class="heading">
-<div><h1 id="title"></h1><code id="command"></code></div><span id="state"></span>
-<p id="tool-hint" hidden></p>
-</div>
 <div class="header-status">
 <span id="connection" role="status">Connecting…</span>
 <div class="host-summary">
@@ -21,15 +17,15 @@
 <button id="host-open" type="button" aria-haspopup="dialog" aria-controls="host-dialog" title="Show local host details">
 <strong id="host-name">Local host</strong>
 </button>
-<button id="host-copy-name" class="host-copy" type="button" aria-label="Copy hostname" title="Copy hostname" hidden></button>
+<button id="host-copy-name" class="copy-button" type="button" aria-label="Copy hostname" title="Copy hostname" hidden></button>
 </div>
 <div id="host-network" class="host-summary-line" hidden>
 <span id="host-address"></span>
-<button id="host-copy-ip" class="host-copy" type="button" aria-label="Copy host IP" title="Copy host IP" hidden></button>
+<button id="host-copy-ip" class="copy-button" type="button" aria-label="Copy host IP" title="Copy host IP" hidden></button>
 <span id="host-interface" hidden></span>
 </div>
 </div>
-<span id="host-copy-status" class="host-copy-notice" role="status"></span>
+<span id="host-copy-status" class="copy-notice" role="status"></span>
 </div>
 </header>
 <dialog id="host-dialog" aria-labelledby="host-title">
@@ -39,17 +35,25 @@
 <form method="dialog"><button type="submit" autofocus>Close</button></form>
 </div>
 <p id="host-status" role="status"></p>
-<span id="host-dialog-copy-status" class="host-copy-notice" role="status"></span>
+<span id="host-dialog-copy-status" class="copy-notice" role="status"></span>
 <div id="host-details"></div>
 </dialog>
 <div class="layout"><aside><nav id="nav" aria-label="Tools"></nav><button id="shutdown" type="button" title="Stop the web UI server and all running tools">Shut down</button></aside>
 <main>
+<section class="heading" aria-labelledby="title">
+<div class="heading-top"><h1 id="title"></h1><span id="state" role="status"></span></div>
+<p id="tool-description"></p>
+<div class="tool-command"><code id="command"></code></div>
+</section>
 <div class="tool-panel">
 <div id="tool-content">
+<p id="tool-hint" class="tool-hint" hidden></p>
 <div id="tool-tabs" role="group" hidden></div>
 <div class="workspace">
-<section class="card settings"><h2>Configuration</h2><form id="settings"></form></section>
-<section class="card output"><div class="section-head"><h2 id="result-title">Results</h2>
+<section class="card settings" aria-labelledby="settings-title">
+<div class="section-head"><h2 id="settings-title">Configuration</h2></div><form id="settings"></form>
+</section>
+<section class="card output" aria-labelledby="result-title"><div class="section-head"><h2 id="result-title">Results</h2>
 <div class="result-meta"><span id="scan-progress" role="status"></span><span id="updated"></span></div>
 <button id="discovery-send-early" type="button" hidden>Send early</button></div>
 <div id="problem" role="status"></div><div id="results"></div></section>
@@ -64,6 +68,7 @@
 </div>
 </section>
 </div></main></div>
+<span id="copy-status" class="copy-notice" role="status"></span>
 <dialog id="path-chooser" aria-labelledby="path-chooser-title">
 <h2 id="path-chooser-title"></h2>
 <div class="path-nav">
