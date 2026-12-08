@@ -163,11 +163,18 @@ button,.downloads a{cursor:pointer;border-radius:5px;padding:8px 14px;border:1px
 .field-hint a[aria-disabled=true]{opacity:.55;cursor:default}
 .npcap-option{position:relative;display:flex;align-items:center;gap:6px}
 .npcap-option[hidden]{display:none}
+.adapter-note{margin:-6px 0 12px}
+.discovery-access-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:8px}
+.discovery-npcap-option{position:relative;display:flex;align-items:center;gap:6px}
+.discovery-access-actions[hidden],.discovery-npcap-option[hidden]{display:none}
 .npcap-license-help>summary{display:grid;place-items:center;width:20px;height:20px;margin:0;border:1px solid var(--line);border-radius:50%;list-style:none;font-size:12px}
 .npcap-license-help>summary::-webkit-details-marker{display:none}
 .npcap-license-note{position:absolute;inset-inline:0;top:100%;z-index:2;padding:10px 12px;border:1px solid var(--line);border-radius:6px;background:#202b35;font-size:12px;line-height:1.5}
 .npcap-license-note p{margin:0 0 6px}
 .npcap-license-note a{color:var(--accent);text-underline-offset:2px}
+.field-hint .inline-link{padding:0;border:0;background:none;color:var(--accent);font:inherit;text-decoration:underline;text-underline-offset:2px}
+#xdp-setup{max-width:min(28rem,calc(100% - 32px))}
+#xdp-setup .path-nav{justify-content:flex-end;margin-top:16px}
 #tool-hint{margin-inline-start:6px;color:var(--sub);font-size:13px;line-height:1.4}
 @media(max-width:680px){.heading{flex-wrap:wrap;row-gap:6px}#tool-hint{flex:0 0 100%;margin-inline-start:0}}
 .dns-results{padding:0 clamp(10px,2vw,18px) 15px;min-width:0}

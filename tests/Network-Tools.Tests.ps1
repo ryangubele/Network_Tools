@@ -9808,6 +9808,548 @@ Describe 'Expanded discovery receiver' -Tag 'Discovery' {
     }
 }
 
+Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
+    BeforeAll {
+        $module = Get-Module Network-Tools
+        $namespace = & $module { Initialize-DhcpClient }
+        $wire = "$namespace.DiscoveryWire" -as [type]
+        $mac = [byte[]](2,1,2,3,4,5)
+    }
+
+    It 'encodes LLDP identity and a padded, zero-TTL shutdown' {
+        $frame = $wire::BuildAdvertisement('LLDP', $mac, 'test-host', 'eth0', 45, 0, $null)
+        $frame[0..5] | Should -Be @(1,128,194,0,0,14)
+        $frame[6..11] | Should -Be $mac
+        $frame[12..13] | Should -Be @(0x88,0xcc)
+        $entry = $wire::ReadEthernet($frame)
+        $entry.Name | Should -Be 'test-host'
+        $entry.PortId | Should -Be 'NetworkTools:eth0'
+        $entry.TtlSeconds | Should -Be 45
+        $shutdown = $wire::BuildAdvertisement('LLDP', $mac, 'test-host', 'eth0', 0, 0, $null)
+        $shutdown.Length | Should -Be 60
+        $decoded = $wire::ReadEthernet($shutdown)
+        $decoded.Summary | Should -Be 'Shutdown'
+        $decoded.PortId | Should -Be $entry.PortId
+        $decoded.Details['ChassisId'] | Should -Be $entry.Details['ChassisId']
+    }
+
+    It 'encodes CDP SNAP frames with valid checksums for both payload parities' {
+        foreach ($name in 'even','odd') {
+            $frame = $wire::BuildAdvertisement('CDP', $mac, $name, 'eth0', 45, 0, $null)
+            $frame[0..5] | Should -Be @(1,0,12,204,204,204)
+            $frame[14..21] | Should -Be @(170,170,3,0,0,12,32,0)
+            $end = 14 + $frame[12] * 256 + $frame[13]
+            $sum = 0
+            for ($i = 22; $i -lt $end - 1; $i += 2) { $sum += $frame[$i] * 256 + $frame[$i+1] }
+            if (($end - 22) % 2) { $sum += $frame[$end-1] }
+            $sum % 65535 | Should -Be 0
+            $entry = $wire::ReadEthernet($frame)
+            $entry.Name | Should -Be $name
+            $entry.TtlSeconds | Should -Be 45
+        }
+    }
+
+    It 'encodes an MNDP advertisement and both UBDP reply versions' {
+        $ip = [ipaddress]'192.0.2.10'
+        $packet = $wire::BuildAdvertisement('MNDP', $mac, 'test-host', 'eth0', 45, 258, $ip)
+        $packet[0..3] | Should -Be @(0,0,1,2)
+        $entry = $wire::ReadVendorUdp('MNDP', $packet)
+        $entry.Name | Should -Be 'test-host'
+        $entry.PortId | Should -Be 'eth0'
+        $entry.Details['IPv4Address'] | Should -Be "$ip"
+        foreach ($version in 1,2) {
+            $reply = $wire::BuildUbdpReply($version, $mac, 'test-host', $ip)
+            $reply[0] | Should -Be $version
+            $reply[1] | Should -Be $(if ($version -eq 1) { 0 } else { 9 })
+            ($reply[2] * 256 + $reply[3]) | Should -Be ($reply.Length - 4)
+            $entry = $wire::ReadVendorUdp('UBNT', $reply)
+            $entry.Name | Should -Be 'test-host'
+            $entry.SourceMac | Should -Be '02:01:02:03:04:05'
+            $entry.Details['IPv4Addresses'] | Should -Be "$ip"
+        }
+    }
+
+    It 'reports the host identity and sends LLDP shutdown when cancellation stops the sender' {
+        $adapter = [pscustomobject]@{ Name = 'discovery-fixture'; Mac = $mac }
+        $adapter | Add-Member -MemberType ScriptMethod -Name GetPhysicalAddress -Value {
+            [Net.NetworkInformation.PhysicalAddress]::new($this.Mac)
+        }
+        $link = [pscustomobject]@{ Frames = [Collections.Generic.List[byte[]]]::new(); Closed = $false }
+        $link | Add-Member -MemberType ScriptMethod -Name Send -Value { param($frame) $this.Frames.Add($frame) }
+        $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Closed = $true }
+        Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
+        Mock Get-NetworkToolsXdpStatus { @{ usable = $true } } -ModuleName Network-Tools
+        Mock New-NetworkToolsEthernetTransmitter { $link } -ModuleName Network-Tools
+        $stop = [Threading.CancellationTokenSource]::new()
+        try {
+            $sent = Send-DiscoveryAdvertisement -Protocol LLDP -UseXdp:$IsWindows -StopToken $stop.Token |
+                ForEach-Object { $stop.Cancel(); $_ }
+            $sent.Name | Should -Be ([Environment]::MachineName)
+            [Math]::Abs(($sent.NextSend - $sent.Time).TotalSeconds - 30) | Should -BeLessThan 1
+            $link.Frames.Count | Should -Be 2
+            $wire::ReadEthernet($link.Frames[0]).TtlSeconds | Should -Be 90
+            $wire::ReadEthernet($link.Frames[1]).Summary | Should -Be 'Shutdown'
+            $link.Closed | Should -BeTrue
+        } finally { $stop.Dispose() }
+    }
+
+    It 'reports an Ethernet send failure before cleaning up the transmitter' {
+        $adapter = [pscustomobject]@{ Name = 'discovery-fixture'; Mac = $mac }
+        $adapter | Add-Member -MemberType ScriptMethod -Name GetPhysicalAddress -Value {
+            [Net.NetworkInformation.PhysicalAddress]::new($this.Mac)
+        }
+        $link = [pscustomobject]@{ Disposed = $false }
+        $link | Add-Member -MemberType ScriptMethod -Name Send -Value { param($frame) throw 'Adapter disconnected' }
+        $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed = $true }
+        Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
+        Mock Get-NetworkToolsXdpStatus { @{ usable = $true } } -ModuleName Network-Tools
+        Mock New-NetworkToolsEthernetTransmitter { $link } -ModuleName Network-Tools
+        $rows = @(Send-DiscoveryAdvertisement -Protocol LLDP -AutomaticXdp:$IsWindows -DurationSeconds 2 -WarningAction SilentlyContinue |
+            ForEach-Object {
+                $link.Disposed | Should -BeFalse
+                $_
+            })
+        $rows.Count | Should -Be 1
+        $rows[0].Summary | Should -Match 'Sending stopped.*Adapter disconnected'
+        $rows[0].NextSend | Should -BeNullOrEmpty
+        $link.Disposed | Should -BeTrue
+    }
+
+    It 'reports an access-denied XDP socket as unauthorized so setup can offer elevation' -Skip:(!$IsWindows) {
+        $failure = ("$namespace.WindowsXdpTransmitter" -as [type]).GetMethod('Error', [Reflection.BindingFlags]'Static, NonPublic')
+        $failure | Should -Not -BeNullOrEmpty
+        # Native status codes: STATUS_ACCESS_DENIED and STATUS_OBJECT_NAME_NOT_FOUND.
+        $failure.Invoke($null, @('Opening the XDP socket', 0xC0000022)) | Should -BeOfType [UnauthorizedAccessException]
+        $failure.Invoke($null, @('Opening the XDP socket', 0xC0000034)) | Should -BeOfType [InvalidOperationException]
+    }
+
+    It 'leaves a failed XDP transmitter undisposed so its socket does not close on the sender' -Skip:(!$IsWindows) {
+        $type = "$namespace.WindowsXdpTransmitter" -as [type]
+        $flags = [Reflection.BindingFlags]'Instance, NonPublic'
+        # The constructor opens a real XDP socket, so skip it and supply rings that report a queued frame instead.
+        # Handle 42 is never a real handle, so closing it cannot touch a device.
+        $watch = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]42, $true)
+        $transmitter = [Runtime.Serialization.FormatterServices]::GetUninitializedObject($type)
+        $ring = [Runtime.InteropServices.Marshal]::AllocHGlobal(64)
+        try {
+            $type.GetField('gate', $flags).SetValue($transmitter, [object]::new())
+            foreach ($name in 'socket','tx','completion') {
+                $field = $type.GetField($name, $flags)
+                if ($name -eq 'socket') { $field.SetValue($transmitter, [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]42, $true)); continue }
+                $value = $field.GetValue($transmitter)
+                $value.Ring = $ring
+                if ($name -eq 'tx') { $value.Consumer = 4 }
+                $field.SetValue($transmitter, $value)
+            }
+            [Runtime.InteropServices.Marshal]::WriteInt32($ring, 4, 1)
+            { $transmitter.Send([byte[]]::new(60)) } | Should -Throw -ExpectedMessage '*The previous XDP frame is still queued.*'
+            # Disposing on the sender thread would suppress the finalizer. Give it a socket and collect the transmitter.
+            $type.GetField('socket', $flags).SetValue($transmitter, $watch)
+            $transmitter = $null
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+            $watch.IsClosed | Should -BeTrue -Because 'A failed send must release the socket away from the sender'
+        } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($ring) }
+    }
+
+    It 'keeps Windows UDP available with XDP disabled or unavailable' -Skip:(!$IsWindows) {
+        $adapter = [pscustomobject]@{ Name = 'discovery-loopback'; Mac = $mac }
+        $adapter | Add-Member -MemberType ScriptMethod -Name GetPhysicalAddress -Value {
+            [Net.NetworkInformation.PhysicalAddress]::new($this.Mac)
+        }
+        $adapter | Add-Member -MemberType ScriptMethod -Name GetIPProperties -Value {
+            [pscustomobject]@{ UnicastAddresses = @([pscustomobject]@{ Address = [ipaddress]::Loopback; PrefixLength = 32 }) }
+        }
+        Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
+        Mock Get-DiscoveryBroadcast { [ipaddress]::Loopback } -ModuleName Network-Tools
+        Mock Get-NetworkToolsXdpStatus { @{ usable = $false; reason = 'Fixture has no XDP driver.' } } -ModuleName Network-Tools
+        Mock Get-NpcapAccess { @{ available = $false } } -ModuleName Network-Tools
+        Mock New-NetworkToolsEthernetTransmitter { throw 'Unexpected Ethernet socket' } -ModuleName Network-Tools
+        $rows = @(Send-DiscoveryAdvertisement -Protocol LLDP,MNDP -UseXdp -DurationSeconds 1 -WarningAction SilentlyContinue)
+        $rows.Where({ $_.Protocol -eq 'LLDP' }).Summary | Should -Match 'Fixture has no XDP driver'
+        $rows.Where({ $_.Protocol -eq 'MNDP' }).Source | Should -Be '127.0.0.1'
+        $rows = @(Send-DiscoveryAdvertisement -Protocol MNDP -DurationSeconds 1)
+        $rows.Protocol | Should -Be 'MNDP'
+        Should -Invoke Get-NetworkToolsXdpStatus -ModuleName Network-Tools -Times 1 -Exactly
+        Should -Invoke New-NetworkToolsEthernetTransmitter -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
+    It 'prefers usable XDP and falls back to Npcap when XDP is missing or cannot open the adapter' {
+        InModuleScope Network-Tools {
+            $fixture = @{ Name = 'discovery-fixture' }
+            $xdp = @{ usable = $true }
+            $npcap = @{ available = $true }
+            Mock New-NetworkToolsEthernetTransmitter { 'XDP fixture' }
+            Mock New-DiscoveryNpcapTransmitter { 'Npcap fixture' }
+            (Open-DiscoveryWindowsTransmitter $fixture 'fixture' $xdp $npcap).transport | Should -Be 'XDP'
+            Should -Invoke New-DiscoveryNpcapTransmitter -Times 0 -Exactly
+
+            $xdp.usable = $false
+            (Open-DiscoveryWindowsTransmitter $fixture 'fixture' $xdp $npcap).transport | Should -Be 'Npcap'
+            Should -Invoke New-NetworkToolsEthernetTransmitter -Times 1 -Exactly
+
+            $xdp.usable = $true
+            Mock New-NetworkToolsEthernetTransmitter { throw 'XDP adapter fixture error' }
+            $opened = Open-DiscoveryWindowsTransmitter $fixture 'fixture' $xdp $npcap
+            $opened.link | Should -Be 'Npcap fixture'
+            $opened.xdpReason | Should -Match 'XDP adapter fixture error'
+        }
+    }
+
+    It 'lists visible Windows adapters and asks for a choice when two have gateways' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            $gateway = [ipaddress]'192.0.2.1'
+            $adapters = @(
+                foreach ($name in 'Ethernet 2','Wi-Fi','vEthernet (VM)','Ethernet 2-XDP Lightweight Filter-0000') {
+                    $adapter = [pscustomobject]@{ Name = $name; Id = [guid]::NewGuid().ToString('B')
+                        Gateway = if ($name -in 'Ethernet 2','Wi-Fi') { $gateway } else { [ipaddress]::Any } }
+                    $adapter | Add-Member -MemberType ScriptMethod -Name GetIpProperties -Value {
+                        @{ GatewayAddresses = @([pscustomobject]@{ Address = $this.Gateway }) }
+                    }
+                    $adapter | Add-Member -MemberType ScriptMethod -Name Supports -Value {
+                        param($family)
+                        $this.Name -notlike '*Lightweight Filter*'
+                    }
+                    $adapter
+                }
+            )
+            Mock Get-DhcpAdapters { $adapters }
+            Mock Get-NetAdapter {
+                $adapters[0..2] | ForEach-Object { [pscustomobject]@{ InterfaceGuid = [guid]$_.Id } }
+            }
+            Mock Get-DiscoverySenderXdpAccess { throw 'Unexpected XDP probe' }
+
+            (Get-DiscoverySenderAdapters).Name | Should -Be @('Ethernet 2','Wi-Fi','vEthernet (VM)')
+            (Get-DhcpAdapter 'Wi-Fi' -ForDiscoverySender).Name | Should -Be 'Wi-Fi'
+            { Get-DhcpAdapter $adapters[3].Name -ForDiscoverySender } | Should -Throw '*choose an active adapter*'
+            $access = Get-DiscoverySenderAccess -ProbeTransports
+            $access.adapterReason | Should -Be 'Choose the adapter connected to the network you want to advertise on.'
+            $access.xdp | Should -BeNullOrEmpty
+            Should -Invoke Get-DiscoverySenderXdpAccess -Times 0 -Exactly
+
+            Mock Get-NetAdapter { throw 'Windows adapter inventory unavailable' }
+            (Get-DiscoverySenderAdapters).Name | Should -Be @('Ethernet 2','Wi-Fi','vEthernet (VM)')
+        }
+    }
+
+    It 'offers Npcap on Wi-Fi only when it can open the selected adapter' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            $wireless = [pscustomobject]@{ Name = 'Wi-Fi'; NetworkInterfaceType = 'Wireless80211' }
+            $wireless | Add-Member -MemberType ScriptMethod -Name GetIpProperties -Value {
+                @{ UnicastAddresses = @([pscustomobject]@{ Address = [ipaddress]::Loopback }) }
+            }
+            Mock Get-DhcpAdapter { $wireless }
+            Mock Get-NetworkToolsXdpStatus { @{ installed = $true; usable = $true } }
+            Mock New-NetworkToolsEthernetTransmitter { throw 'Unexpected XDP socket' }
+            Mock Get-NpcapAccess { @{ available = $true } }
+            $link = [pscustomobject]@{}
+            $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+            Mock New-DiscoveryNpcapTransmitter { $link }
+            $access = Get-DiscoverySenderAccess 'Wi-Fi' -ProbeTransports
+            $access.ethernetReason | Should -Match 'select the wired adapter'
+            $access.udpReason | Should -BeNullOrEmpty
+            $access.npcapAvailable | Should -BeTrue
+            Should -Invoke New-NetworkToolsEthernetTransmitter -Times 0 -Exactly
+            Should -Invoke New-DiscoveryNpcapTransmitter -Times 1 -Exactly
+            Mock New-DiscoveryNpcapTransmitter { throw 'Npcap could not open this adapter' }
+            (Get-DiscoverySenderAccess 'Wi-Fi' -ProbeTransports).npcapAvailable | Should -BeFalse
+        }
+    }
+
+    It 'skips Npcap when XDP can open the selected wired adapter' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            $wired = [pscustomobject]@{ Name = 'Ethernet'; NetworkInterfaceType = 'Ethernet' }
+            $wired | Add-Member -MemberType ScriptMethod -Name GetIpProperties -Value {
+                @{ UnicastAddresses = @([pscustomobject]@{ Address = [ipaddress]::Loopback }) }
+            }
+            $link = [pscustomobject]@{}
+            $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+            Mock Get-DhcpAdapter { $wired }
+            Mock Get-NetworkToolsXdpStatus { @{ installed = $true; usable = $true } }
+            Mock New-NetworkToolsEthernetTransmitter { $link }
+            Mock Get-NpcapAccess { throw 'Unexpected Npcap probe' }
+            $access = Get-DiscoverySenderAccess 'Ethernet' -ProbeTransports
+            $access.ethernetReason | Should -BeNullOrEmpty
+            $access.npcapAvailable | Should -BeFalse
+            Should -Invoke Get-NpcapAccess -Times 0 -Exactly
+        }
+    }
+
+    It 'sends via Npcap from the Windows web path only when explicitly chosen' -Skip:(!$IsWindows) {
+        $adapter = [pscustomobject]@{ Name = 'discovery-fixture'; Mac = $mac }
+        $adapter | Add-Member -MemberType ScriptMethod -Name GetPhysicalAddress -Value {
+            [Net.NetworkInformation.PhysicalAddress]::new($this.Mac)
+        }
+        $link = [pscustomobject]@{}
+        $link | Add-Member -MemberType ScriptMethod -Name Send -Value { param($frame) }
+        $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+        Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
+        Mock Get-NetworkToolsXdpStatus { @{ usable = $false; reason = 'XDP is unavailable' } } -ModuleName Network-Tools
+        Mock Get-NpcapAccess { @{ available = $true } } -ModuleName Network-Tools
+        Mock New-DiscoveryNpcapTransmitter { $link } -ModuleName Network-Tools
+        { Send-DiscoveryAdvertisement -AutomaticXdp -Protocol CDP -DurationSeconds 1 -WarningAction SilentlyContinue } |
+            Should -Throw '*No requested discovery sender protocol is available*'
+        Should -Invoke New-DiscoveryNpcapTransmitter -ModuleName Network-Tools -Times 0 -Exactly
+
+        $rows = @(Send-DiscoveryAdvertisement -AutomaticXdp -UseNpcap -Protocol CDP -DurationSeconds 1)
+        $rows.Protocol | Should -Be 'CDP'
+        Should -Invoke New-DiscoveryNpcapTransmitter -ModuleName Network-Tools -Times 1 -Exactly
+    }
+
+    It 'sends an early announcement and schedules the next send from that round' {
+        $adapter = [pscustomobject]@{ Name = 'discovery-fixture'; Mac = $mac }
+        $adapter | Add-Member -MemberType ScriptMethod -Name GetPhysicalAddress -Value {
+            [Net.NetworkInformation.PhysicalAddress]::new($this.Mac)
+        }
+        $link = [pscustomobject]@{ Frames = [Collections.Generic.List[byte[]]]::new() }
+        $link | Add-Member -MemberType ScriptMethod -Name Send -Value { param($frame) $this.Frames.Add($frame) }
+        $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+        Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
+        Mock Get-NetworkToolsXdpStatus { @{ usable = $true } } -ModuleName Network-Tools
+        Mock New-NetworkToolsEthernetTransmitter { $link } -ModuleName Network-Tools
+        Mock Get-NpcapAccess { throw 'Unexpected Npcap fallback' } -ModuleName Network-Tools
+        $stop = [Threading.CancellationTokenSource]::new()
+        $signal = [Threading.AutoResetEvent]::new($false)
+        try {
+            $sent = @(Send-DiscoveryAdvertisement -Protocol CDP -AutomaticXdp:$IsWindows -SendEarly $signal `
+                    -IntervalSeconds 10 -DurationSeconds 15 -StopToken $stop.Token |
+                ForEach-Object {
+                    if ($link.Frames.Count -eq 1) { [void]$signal.Set() }
+                    else { $stop.Cancel() }
+                    $_
+                })
+            $sent.Count | Should -Be 2
+            $sent[1].Time | Should -BeLessThan $sent[0].NextSend
+            [Math]::Abs(($sent[1].NextSend - $sent[1].Time).TotalSeconds - 10) | Should -BeLessThan 1
+            $link.Frames.Count | Should -Be 2
+            Should -Invoke Get-NpcapAccess -ModuleName Network-Tools -Times 0 -Exactly
+        } finally { $signal.Dispose(); $stop.Dispose() }
+    }
+
+    It 'exports the local XDP installer and ships the pinned runtime and MIT license' {
+        $installer = Get-Command Install-NetworkToolsXdp -Module Network-Tools -ErrorAction Stop
+        $installer.Parameters.Keys | Should -Contain 'EnableForCurrentUser'
+        $moduleRoot = Split-Path (Get-Module Network-Tools).Path
+        (Import-PowerShellDataFile (Join-Path $moduleRoot 'Network-Tools.psd1')).FunctionsToExport |
+            Should -Contain 'Install-NetworkToolsXdp'
+        (Get-FileHash (Join-Path $moduleRoot 'data/xdp/microsoft-xdp-runtime-x64-1.4.0.zip')).Hash |
+            Should -Be 'F78F091C3EDA1D17D2BF4F7E0DDC593FBEA1DAAC6A53CA69DE2F1854E8070D23'
+        (Get-Content (Join-Path $moduleRoot 'data/xdp/LICENSE.txt') -Raw) | Should -Match 'Copyright \(c\) Microsoft Corporation'
+    }
+
+    It 'adds only the requesting account to the socket ACL and preserves existing entries' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            if (!('NetworkToolsXdpSocketAccess' -as [type])) { Add-Type -TypeDefinition $script:XdpSocketAccessSource }
+            $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new('D:P(D;;GW;;;BG)(A;;GA;;;SY)(A;;GA;;;BA)')
+            $user = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1001')
+            [NetworkToolsXdpSocketAccess]::HasSocketAccess($descriptor.DiscretionaryAcl,$user) | Should -BeFalse
+            [NetworkToolsXdpSocketAccess]::AddSocketAccess($descriptor,$user) | Should -BeTrue
+            [NetworkToolsXdpSocketAccess]::HasSocketAccess($descriptor.DiscretionaryAcl,$user) | Should -BeTrue
+            $descriptor.GetSddlForm('All') | Should -Be 'D:P(D;;GW;;;BG)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0xc0100000;;;S-1-5-21-1-2-3-1001)'
+            [NetworkToolsXdpSocketAccess]::AddSocketAccess($descriptor,$user) | Should -BeFalse
+            $descriptor.DiscretionaryAcl.Count | Should -Be 4
+        }
+    }
+
+    It 'builds one elevated setup command with the original user SID' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            Mock Test-DhcpPacketPrivileges { $false }
+            $sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1001')
+            $launch = New-NetworkToolsXdpInstallStartInfo "C:\Setup\user's runtime\xdp.inf" $sid
+            $launch.Verb | Should -Be 'runas'
+            $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($launch.ArgumentList[2]))
+            $tokens = $parseErrors = $null
+            $null = [Management.Automation.Language.Parser]::ParseInput($command,[ref]$tokens,[ref]$parseErrors)
+            $parseErrors | Should -BeNullOrEmpty
+            $command | Should -Match ([regex]::Escape("C:\Setup\user''s runtime\xdp.inf"))
+            $command | Should -Match ([regex]::Escape("Grant('S-1-5-21-1-2-3-1001')"))
+            $launch = New-NetworkToolsXdpInstallStartInfo $null $sid
+            $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($launch.ArgumentList[2]))
+            $command | Should -Not -Match 'netcfg'
+        }
+    }
+
+    It 'configures current-user access on an installed XDP driver without staging another driver' -Skip:(!$IsWindows) {
+        $fixtureProcess = [pscustomobject]@{ ExitCode = 0x20000001 }
+        $fixtureProcess | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
+        $fixtureProcess | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+        Mock Get-NetworkToolsXdpStatus { @{ installed = $true; canEnableForCurrentUser = $true } } -ModuleName Network-Tools
+        Mock Save-NetworkToolsXdpDriver { throw 'Unexpected driver staging' } -ModuleName Network-Tools
+        Mock Start-NetworkToolsXdpInstall { $fixtureProcess } -ModuleName Network-Tools
+        (Install-NetworkToolsXdp -EnableForCurrentUser -Confirm:$false).state | Should -Be 'PendingDriverRestart'
+        Should -Invoke Start-NetworkToolsXdpInstall -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter { !$InfPath -and $UserSid }
+        Should -Invoke Save-NetworkToolsXdpDriver -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
+    It 'requests elevation for XDP restart and restarts only the xdp service' {
+        InModuleScope Network-Tools {
+            Mock Test-DhcpPacketPrivileges { $false }
+            $launch = New-NetworkToolsXdpRestartStartInfo
+            $launch.Verb | Should -Be 'runas'
+            $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($launch.ArgumentList[2]))
+            $tokens = $parseErrors = $null
+            $null = [Management.Automation.Language.Parser]::ParseInput($command,[ref]$tokens,[ref]$parseErrors)
+            $parseErrors | Should -BeNullOrEmpty
+            $command | Should -Match 'stop xdp'
+            $command | Should -Match 'start xdp'
+            $command | Should -Not -Match 'Restart-Computer|shutdown|Force'
+        }
+    }
+
+    It 'rechecks the requesting session after an XDP restart and reports driver start failure' {
+        InModuleScope Network-Tools {
+            $fixture = [pscustomobject]@{ ExitCode = 0 }
+            $fixture | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
+            $fixture | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+            Mock Start-NetworkToolsXdpRestart { $fixture }
+            Mock Get-NetworkToolsXdpStatus { @{ usable = $true } }
+            (Restart-NetworkToolsXdpDriver).state | Should -Be 'Ready'
+            $fixture.ExitCode = 11
+            (Restart-NetworkToolsXdpDriver).message | Should -Match 'did not start'
+            Should -Invoke Get-NetworkToolsXdpStatus -Times 1 -Exactly
+        }
+    }
+
+    It 'rejects missing and modified bundled XDP packages before requesting elevation' {
+        $fixture = Join-Path $TestDrive 'runtime.zip'
+        InModuleScope Network-Tools -Parameters @{ Fixture = $fixture } {
+            param($Fixture)
+            Mock Get-NetworkToolsXdpStatus { @{ canInstall = $true } }
+            Mock Start-NetworkToolsXdpInstall { throw 'Unexpected installer launch' }
+            Mock Invoke-WebRequest { throw 'Unexpected runtime download' }
+            $original = $script:NetworkToolsXdpRuntimePath
+            try {
+                $script:NetworkToolsXdpRuntimePath = $Fixture
+                (Install-NetworkToolsXdp -Confirm:$false).message | Should -Match 'package is missing'
+                [IO.File]::WriteAllText($Fixture,'modified runtime')
+                (Install-NetworkToolsXdp -Confirm:$false).message | Should -Match 'checksum did not match'
+            } finally { $script:NetworkToolsXdpRuntimePath = $original }
+            Should -Invoke Start-NetworkToolsXdpInstall -Times 0 -Exactly
+            Should -Invoke Invoke-WebRequest -Times 0 -Exactly
+        }
+    }
+
+    It 'stages the four signed driver files from the bundle without downloading' -Skip:(!$IsWindows) {
+        $fixture = Join-Path $TestDrive 'driver'
+        [void][IO.Directory]::CreateDirectory($fixture)
+        InModuleScope Network-Tools -Parameters @{ Fixture = $fixture } {
+            param($Fixture)
+            Mock Invoke-WebRequest { throw 'Unexpected runtime download' }
+            $files = [Collections.Generic.List[IO.Stream]]::new()
+            try {
+                Save-NetworkToolsXdpDriver $Fixture $files
+                $files.Count | Should -Be 4
+                (Get-ChildItem $Fixture -Name | Sort-Object) | Should -Be @('xdp.cat','xdp.inf','xdp.sys','xdpapi.dll')
+            } finally { foreach ($file in $files) { $file.Dispose() } }
+            Should -Invoke Invoke-WebRequest -Times 0 -Exactly
+        }
+    }
+
+    It 'waits for probes and replies from UDP port 10001 to both UBDP versions on loopback' {
+        $adapter = [pscustomobject]@{ Name = 'discovery-loopback'; Mac = $mac }
+        $adapter | Add-Member -MemberType ScriptMethod -Name GetPhysicalAddress -Value {
+            [Net.NetworkInformation.PhysicalAddress]::new($this.Mac)
+        }
+        $adapter | Add-Member -MemberType ScriptMethod -Name GetIPProperties -Value {
+            $properties = [pscustomobject]@{ UnicastAddresses = @([pscustomobject]@{
+                Address = [ipaddress]::Loopback; PrefixLength = 8; IPv4Mask = [ipaddress]'255.0.0.0'
+            }) }
+            $properties | Add-Member -MemberType ScriptMethod -Name GetIPv4Properties -Value {
+                @{ Index = [Net.NetworkInformation.NetworkInterface]::LoopbackInterfaceIndex }
+            }
+            $properties
+        }
+        Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
+        Mock New-NetworkToolsEthernetTransmitter { throw 'Unexpected Ethernet socket' } -ModuleName Network-Tools
+        $peer = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback,0))
+        $stop = [Threading.CancellationTokenSource]::new()
+        $destination = [Net.IPEndPoint]::new([ipaddress]::Loopback,10001)
+        try {
+            $peer.Client.ReceiveTimeout = 1000
+            $rows = @(Send-DiscoveryAdvertisement -Protocol UBNT -StopToken $stop.Token -DurationSeconds 5 |
+                ForEach-Object {
+                    switch ($_.Summary) {
+                        'Waiting for probe' { [void]$peer.Send([byte[]](1,0,0,0),4,$destination) }
+                        'Discovery v1 reply sent' { [void]$peer.Send([byte[]](2,8,0,0),4,$destination) }
+                        'Discovery v2 reply sent' { $stop.Cancel() }
+                    }
+                    $_
+                })
+            $rows.Summary | Should -Be @('Waiting for probe','Discovery v1 reply sent','Discovery v2 reply sent')
+            $rows[0].Time | Should -BeNullOrEmpty
+            $rows[1].Time | Should -BeLessThan $rows[2].Time
+            $rows.Where({ !$_.AwaitingProbe }) | Should -BeNullOrEmpty
+            foreach ($expected in 1,2) {
+                $source = [Net.IPEndPoint]::new([ipaddress]::Any,0)
+                $reply = $peer.Receive([ref]$source)
+                $source.Port | Should -Be 10001
+                $source.Address | Should -Be ([ipaddress]::Loopback)
+                $reply[0] | Should -Be $expected
+                $wire::ReadVendorUdp('UBNT', $reply).SourceMac | Should -Be '02:01:02:03:04:05'
+            }
+        } finally {
+            $stop.Dispose()
+            $peer.Dispose()
+        }
+        Should -Invoke New-NetworkToolsEthernetTransmitter -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
+    It 'distinguishes network setup restart, cancellation, and failure codes' {
+        InModuleScope Network-Tools {
+            (Get-NetworkToolsXdpInstallResult 0).state | Should -Be 'Installed'
+            (Get-NetworkToolsXdpInstallResult 0x0004a020).state | Should -Be 'PendingRestart'
+            (Get-NetworkToolsXdpInstallResult 0x8004a025).message | Should -Match 'then retry'
+            (Get-NetworkToolsXdpInstallResult 1223).state | Should -Be 'Canceled'
+            (Get-NetworkToolsXdpInstallResult 0x8004a029).message | Should -Match '0x8004A029'
+        }
+    }
+
+    It 'handles declined elevation after staging the signed driver' {
+        Mock Get-NetworkToolsXdpStatus { @{ canInstall = $true } } -ModuleName Network-Tools
+        Mock Save-NetworkToolsXdpDriver {} -ModuleName Network-Tools
+        Mock Start-NetworkToolsXdpInstall { throw [ComponentModel.Win32Exception]::new(1223) } -ModuleName Network-Tools
+        $result = Install-NetworkToolsXdp -Confirm:$false
+        $result.state | Should -Be 'Canceled'
+        Should -Invoke Save-NetworkToolsXdpDriver -ModuleName Network-Tools -Times 1 -Exactly
+        Should -Invoke Start-NetworkToolsXdpInstall -ModuleName Network-Tools -Times 1 -Exactly
+    }
+
+    It 'never requests elevation if package verification fails' {
+        Mock Get-NetworkToolsXdpStatus { @{ canInstall = $true } } -ModuleName Network-Tools
+        Mock Save-NetworkToolsXdpDriver { throw 'The Microsoft XDP package checksum did not match.' } -ModuleName Network-Tools
+        Mock Start-NetworkToolsXdpInstall { throw 'Unexpected installer launch' } -ModuleName Network-Tools
+        $result = Install-NetworkToolsXdp -Confirm:$false
+        $result.state | Should -Be 'Failed'
+        $result.message | Should -Match 'checksum'
+        Should -Invoke Start-NetworkToolsXdpInstall -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
+    It 'keeps an installed but unavailable XDP driver out of the installer' {
+        Mock Get-NetworkToolsXdpStatus {
+            @{ installed = $true; usable = $false; reason = 'Run PowerShell as administrator to access XDP.' }
+        } -ModuleName Network-Tools
+        Mock Save-NetworkToolsXdpDriver { throw 'Unexpected driver staging' } -ModuleName Network-Tools
+        $result = Install-NetworkToolsXdp -Confirm:$false
+        $result.state | Should -Be 'Unavailable'
+        $result.message | Should -Match 'administrator'
+        Should -Invoke Save-NetworkToolsXdpDriver -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
+    It 'checks the XDP socket after a successful install and reports a requested restart' {
+        $process = [pscustomobject]@{ ExitCode = 0; Waited = $false; Closed = $false }
+        $process | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $this.Waited = $true }
+        $process | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Closed = $true }
+        Mock Get-NetworkToolsXdpStatus { @{ canInstall = $true; usable = $process.Waited } } -ModuleName Network-Tools
+        Mock Save-NetworkToolsXdpDriver {} -ModuleName Network-Tools
+        Mock Start-NetworkToolsXdpInstall { $process } -ModuleName Network-Tools
+        (Install-NetworkToolsXdp -Confirm:$false).state | Should -Be 'Ready'
+        $process.Closed | Should -BeTrue
+        $process.ExitCode = 0x0004a020
+        (Install-NetworkToolsXdp -Confirm:$false).state | Should -Be 'PendingRestart'
+        Should -Invoke Get-NetworkToolsXdpStatus -ModuleName Network-Tools -Times 3 -Exactly
+    }
+}
+
 Describe 'Network Tools web UI' -Tag 'WebUI' {
     BeforeAll {
         function Get-WebTestPort {
@@ -9933,7 +10475,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         }
     }
 
-    It 'shuts down when the web UI requests it from the local origin' {
+    It 'shuts down when the web UI requests it from the local origin' -Tag 'WebShutdown' {
         $shutdownPort = Get-WebTestPort
         $shutdownBase = "http://127.0.0.1:$shutdownPort"
         $shutdownServer = Start-ThreadJob -ArgumentList $manifest,$shutdownPort,$TestDrive {
@@ -9991,12 +10533,54 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $catalog.discoveryAccess.captureProtocols | Should -Not -Contain 'SLP'
         $options | Should -Not -Contain 'TIVO'
         $options | Should -Not -Contain 'BITTORRENT'
-        $catalog.tools.id | Should -Not -Contain 'discovery-sender'
         (Invoke-WebRequest "$base/discovery.js" -TimeoutSec 5).StatusCode | Should -Be 200
         (Invoke-RestMethod "$base/discovery-signatures.json" -TimeoutSec 5).schemaVersion | Should -Be 1
+    }
+
+    It 'puts the sender under Servers and reports capability and route errors without sending' -Tag 'DiscoverySender' {
+        $sender = $catalog.tools.Where({ $_.id -eq 'discovery-sender' })[0]
+        $sender.group | Should -Be 'Servers'
+        $localAdapters = @(& (Get-Module Network-Tools) { Get-DiscoverySenderAdapters | Sort-Object Name })
+        $sender.overrides.InterfaceName.options -join ',' | Should -Be ($localAdapters.Name -join ',')
+        $sender.overrides.Protocol.options.value | Should -Be @('LLDP','CDP','MNDP','UBNT')
+        $sender.overrides.IntervalSeconds.placeholder | Should -Be '30'
+        $sender.columns | Should -Contain 'LastSend'
+        $sender.columns | Should -Contain 'NextSend'
+        $sender.fields | Should -Not -Contain 'UseEthernet'
+        $sender.fields | Should -Contain 'UseNpcap'
+        $capabilities = Invoke-RestMethod "$base/tools/discovery-sender/capabilities?interface=discovery-nonexistent-fixture" -TimeoutSec 5
+        $capabilities.udpReason | Should -Match 'choose an active adapter'
+        $capabilities.ethernetReason | Should -Match 'choose an active adapter'
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/install-xdp" -Method Post -ContentType application/json `
+            -Headers @{'X-Network-Tools'='1'; Origin='http://other.invalid'} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 403
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/send-early" -Method Post -ContentType application/json `
+            -Headers @{'X-Network-Tools'='1'; Origin=$base} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 409
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/install-xdp" -Method Post -ContentType application/json `
+            -Headers @{Origin=$base} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 403
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/install-xdp" -Method Post -ContentType application/json `
+            -Headers @{'X-Network-Tools'='1'} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 403
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/elevate" -Method Post -ContentType application/json `
+            -Headers @{'X-Network-Tools'='1'} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 403
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/elevate" -Method Post -ContentType application/json `
+            -Headers @{Origin=$base} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 403
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/restart-xdp" -Method Post -ContentType application/json `
+            -Headers @{'X-Network-Tools'='1'} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 403
+        $reply = Invoke-WebRequest "$base/tools/discovery-sender/restart-xdp" -Method Post -ContentType application/json `
+            -Headers @{Origin=$base} -Body '{}' -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 403
         $reply = Invoke-WebRequest "$base/tools/discovery-sender/start" -Method Post -ContentType application/json `
             -Headers @{'X-Network-Tools'='1'} -Body '{"Protocol":["invalid"]}' -SkipHttpErrorCheck
-        $reply.StatusCode | Should -Be 404
+        $reply.StatusCode | Should -Be 202
+        $failed = Wait-WebTool 'discovery-sender' { param($run) $run.status -eq 'Failed' }
+        $failed.message | Should -Match 'LLDP'
+        (Invoke-WebRequest "$base/tools/discovery-sender/packets.csv" -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode | Should -Be 404
     }
 
     It 'serves read-only host information for the header through the local origin' -Tag 'HostInfo' {

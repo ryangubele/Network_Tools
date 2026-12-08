@@ -17,7 +17,7 @@ const labels = {
     TotalInDiscards:'In discards', TotalOutDiscards:'Out discards', InBps:'Inbound', OutBps:'Outbound',
     InRate:'Inbound', OutRate:'Outbound', SpeedMbps:'Speed (Mbps)', InAvgBps:'Average in', OutAvgBps:'Average out',
     InLossPct:'In loss (%)', OutLossPct:'Out loss (%)', RttMsAvg:'RTT (ms)', PayloadSize:'Payload (bytes)',
-    RemoteFile:'File', Time:'Time',
+    RemoteFile:'File', Time:'Time', LastSend:'Last send', NextSend:'Next send', InterfaceName:'Adapter',
     AddressFamily:'Family', LocalAddress:'Local address', LocalPort:'Local port', RemoteAddress:'Remote address',
     RemotePort:'Remote port', ProcessId:'PID', ProcessName:'Process'
 };
@@ -29,6 +29,7 @@ const emptyMessages = {
     dhcpserver:'Start a server to see assigned leases and DHCP packets.',
     scan:'Discovered hosts appear here as they reply.',
     discovery:'Start listening to see local discovery traffic.',
+    'discovery-sender':'Start advertising to see protocol status.',
     interfaces:'Read a device to see its interfaces and counters.',
     sockets:'Refresh sockets to read the local socket table.',
     tcp:'Run a port test to see reachability and connection times.',
@@ -275,6 +276,11 @@ function createProtocolPicker(config) {
     return {
         field,
         read:() => automatic.checked ? null : selected(),
+        select(values) {
+            automatic.checked = false;
+            for (const input of protocols) input.checked = !input.disabled && values.includes(input.value);
+            refresh();
+        },
         setAvailability(reasons) {
             for (const input of protocols) {
                 const reason = reasons[input.value] || '';
@@ -426,6 +432,218 @@ function configureDiscoveryAccess(form, picker) {
     refresh();
 }
 
+function configureDiscoverySender(form,picker) {
+    const {InterfaceName,UseNpcap} = form.elements;
+    const adapterNote = el('p',undefined,'field-note adapter-note');
+    adapterNote.id = 'discovery-sender-adapter';
+    adapterNote.hidden = true;
+    adapterNote.setAttribute('role','status');
+    InterfaceName.setAttribute('aria-describedby',adapterNote.id);
+    InterfaceName.closest('label').after(adapterNote);
+    const npcapLabel = UseNpcap.closest('label');
+    const npcapOption = el('div',undefined,'discovery-npcap-option');
+    const licenseHelp = el('details',undefined,'npcap-license-help');
+    const licenseSummary = el('summary','?');
+    licenseSummary.setAttribute('aria-label','Npcap licensing help');
+    const licenseNote = el('div',undefined,'npcap-license-note');
+    const licenseLink = el('a','Npcap licensing terms');
+    licenseLink.href = 'https://npcap.com/guide/#npcap-license';
+    licenseLink.target = '_blank';
+    licenseLink.rel = 'noopener noreferrer';
+    licenseNote.append(el('p','Npcap may require a paid license. You’re responsible for checking which terms apply to your use.'),licenseLink);
+    licenseHelp.append(licenseSummary,licenseNote);
+    licenseHelp.addEventListener('keydown',event => {
+        if (event.key !== 'Escape' || !licenseHelp.open) return;
+        event.preventDefault();
+        licenseHelp.open = false;
+        licenseSummary.focus();
+    });
+    npcapLabel.replaceWith(npcapOption);
+    npcapOption.append(npcapLabel,licenseHelp);
+    npcapOption.hidden = UseNpcap.disabled = true;
+    const note = el('p','Checking discovery capabilities…','field-note field-hint');
+    note.id = 'discovery-sender-access';
+    note.setAttribute('role','status');
+    picker.field.after(note);
+    picker.field.querySelector('summary').setAttribute('aria-describedby',note.id);
+    const actions = el('div',undefined,'discovery-access-actions field-note field-hint');
+    const install = el('button','Install XDP','inline-link');
+    install.type = 'button';
+    const grant = el('button','enable XDP for your account','inline-link');
+    grant.type = 'button';
+    const check = el('a','Check availability');
+    const elevate = el('a','open as administrator');
+    const restart = el('a','Restart the driver');
+    check.href = elevate.href = restart.href = '#discovery-sender';
+    const actionStatus = el('span',undefined,'field-note');
+    actionStatus.setAttribute('role','status');
+    actions.append(check,actionStatus);
+    note.after(actions);
+    let revision = 0, checking = false, installing = false, access;
+    let restartAttempted = false;
+    const syncButtons = () => {
+        const busy = !online || pending || installing || checking || elevating || Boolean(running(runs['discovery-sender']));
+        install.disabled = grant.disabled = busy;
+        UseNpcap.disabled = busy || npcapOption.hidden;
+        if (npcapOption.hidden) licenseHelp.open = false;
+        check.setAttribute('aria-disabled',String(busy));
+        elevate.setAttribute('aria-disabled',String(busy));
+        restart.setAttribute('aria-disabled',String(busy));
+        actions.hidden = check.hidden && !actionStatus.textContent;
+    };
+    const updateProtocols = () => {
+        const {ethernetReason,udpReason} = access;
+        const reason = UseNpcap.checked && !npcapOption.hidden ? '' : ethernetReason;
+        picker.setAvailability({LLDP:reason,CDP:reason,MNDP:udpReason,UBNT:udpReason});
+        form.discoverySenderReady = !reason || !udpReason;
+    };
+    const refresh = async () => {
+        const requestId = ++revision;
+        checking = true;
+        form.discoverySenderReady = false;
+        if (form.isConnected) controls();
+        else syncButtons();
+        try {
+            const query = new URLSearchParams({interface:InterfaceName.value});
+            const response = await fetch('/tools/discovery-sender/capabilities?' + query,{
+                headers:{'X-Network-Tools':'1'},cache:'no-store'
+            });
+            if (!response.ok) throw Error(await response.text() || 'Could not check discovery capabilities.');
+            const result = await response.json();
+            if (requestId !== revision) return;
+            access = result;
+            const {adapterReason,ethernetReason,udpReason,xdp,npcapAvailable,pendingRestart} = access;
+            adapterNote.textContent = adapterReason;
+            adapterNote.hidden = !adapterReason;
+            const xdpReady = Boolean(xdp?.usable && !ethernetReason);
+            npcapOption.hidden = !npcapAvailable || xdpReady;
+            if (npcapOption.hidden) UseNpcap.checked = false;
+            updateProtocols();
+            if (form.discoverySenderSelection) {
+                picker.select(form.discoverySenderSelection);
+                delete form.discoverySenderSelection;
+            }
+            const mayInstall = xdp?.supported && xdp.canInstall && !xdp.installed && !xdp.usable && !pendingRestart;
+            const mayRestart = !xdp?.usable && xdp?.canRestartDriver && !pendingRestart && !restartAttempted;
+            const reasons = adapterReason ? [] : [udpReason];
+            if (!mayInstall && !mayRestart && !xdp?.canElevate) {
+                if (xdp && !xdp.usable) reasons.push(xdp.reason);
+                else if (!adapterReason) reasons.push(ethernetReason);
+            }
+            note.textContent = reasons.filter(Boolean).join(' ');
+            if ((mayInstall || mayRestart || xdp?.canElevate) && note.textContent) note.append(' ');
+            if (mayInstall) {
+                note.append(install,' for wired LLDP and CDP.');
+            } else if (mayRestart) {
+                note.append('Your XDP access is saved. ',restart,' to apply it.');
+                if (xdp.canElevate) note.append(' You can also ',elevate,'.');
+            } else if (xdp?.canElevate && !pendingRestart) {
+                note.append('To use XDP, ');
+                if (xdp.canEnableForCurrentUser && !xdp.canRestartDriver) note.append(grant,' or ');
+                note.append(elevate);
+                note.append('.');
+            }
+            note.hidden = !note.textContent;
+            check.hidden = note.hidden || Boolean(xdp?.usable && !mayRestart);
+            if (xdpReady) actionStatus.textContent = '';
+        } catch (error) {
+            if (requestId !== revision) return;
+            npcapOption.hidden = true;
+            adapterNote.hidden = true;
+            note.hidden = false;
+            note.textContent = error.message;
+            check.hidden = false;
+        } finally {
+            if (requestId === revision) {
+                checking = false;
+                if (form.isConnected) controls();
+                else syncButtons();
+            }
+        }
+    };
+    const setupXdp = async (configureOnly,enableForCurrentUser) => {
+        installing = true;
+        syncButtons();
+        actionStatus.textContent = configureOnly ? 'Waiting for Windows approval to grant XDP access…' :
+            'Preparing Microsoft XDP. Approve the Windows prompt if it appears.';
+        actions.hidden = false;
+        try {
+            const path = '/tools/discovery-sender/install-xdp' + (enableForCurrentUser ? '?enableForCurrentUser=1' : '');
+            const response = await fetch(path,toolRequest('discovery-sender',{}));
+            const result = await response.json().catch(() => ({}));
+            if (!response.ok) throw Error(result.message || 'Could not start the XDP installer.');
+            const restartAfterSetup = result.state === 'PendingDriverRestart' || result.state === 'AccessUnchanged';
+            if (restartAfterSetup) restartAttempted = false;
+            actionStatus.textContent = restartAfterSetup || result.state === 'Ready' ? '' : result.message;
+        } catch (error) {
+            actionStatus.textContent = error.message;
+        } finally {
+            installing = false;
+            await refresh();
+        }
+    };
+    const openXdpSetup = configureOnly => {
+        const dialog = byId('xdp-setup');
+        const currentUser = byId('xdp-current-user');
+        const apply = byId('xdp-setup-apply');
+        byId('xdp-setup-title').textContent = configureOnly ? 'Enable XDP access' : 'Install XDP';
+        apply.textContent = configureOnly ? 'Apply' : 'Install';
+        currentUser.checked = configureOnly;
+        apply.disabled = false;
+        currentUser.onchange = () => { apply.disabled = configureOnly && !currentUser.checked; };
+        dialog.returnValue = '';
+        dialog.onclose = () => {
+            if (dialog.returnValue === 'apply' && !install.disabled && (!configureOnly || currentUser.checked)) {
+                setupXdp(configureOnly,currentUser.checked);
+            }
+        };
+        dialog.showModal();
+    };
+    install.onclick = () => { if (!install.disabled) openXdpSetup(false); };
+    grant.onclick = () => { if (!grant.disabled) openXdpSetup(true); };
+    check.onclick = event => {
+        event.preventDefault();
+        if (check.getAttribute('aria-disabled') === 'false') return refresh();
+    };
+    elevate.onclick = event => {
+        event.preventDefault();
+        if (elevate.getAttribute('aria-disabled') === 'false') return elevateWebTool('discovery-sender',actionStatus);
+    };
+    restart.onclick = async event => {
+        event.preventDefault();
+        if (restart.getAttribute('aria-disabled') !== 'false') return;
+        installing = true;
+        form.discoverySenderReady = false;
+        controls();
+        actionStatus.textContent = 'Restarting XDP. Approve the Windows prompt if it appears.';
+        try {
+            const response = await fetch('/tools/discovery-sender/restart-xdp',toolRequest('discovery-sender',{}));
+            const result = await response.json().catch(() => ({}));
+            if (!response.ok) throw Error(result.message || 'Could not restart XDP.');
+            restartAttempted = result.state === 'Ready' || result.state === 'Unavailable';
+            actionStatus.textContent = result.state === 'Ready' ? '' : result.message;
+        } catch (error) {
+            actionStatus.textContent = error.message;
+        } finally {
+            installing = false;
+            await refresh();
+        }
+    };
+    InterfaceName.addEventListener('change',() => {
+        adapterNote.hidden = true;
+        UseNpcap.checked = false;
+        refresh();
+    });
+    UseNpcap.addEventListener('change',() => {
+        if (access) updateProtocols();
+        if (form.isConnected) controls();
+    });
+    picker.field.addEventListener('change',() => { if (form.isConnected) controls(); });
+    form.discoveryProtocols = picker;
+    form.syncDiscoverySender = syncButtons;
+    form.refreshDiscoverySender = refresh;
+}
+
 function buildForm(t,slot) {
     const form = el('form');
     form.id = 'settings';
@@ -512,6 +730,7 @@ function buildForm(t,slot) {
     if (catalog.discoveryAccess && t.id === 'discovery') {
         configureDiscoveryAccess(form,protocolPickers.get('Protocol'));
     }
+    if (t.id === 'discovery-sender') configureDiscoverySender(form,protocolPickers.get('Protocol'));
     if (t.id === 'tftpclient') {
         if (fieldDef(t,'TftpFolder').confirmOverwrite) configureTftpOverwrite(form);
         const actions = el('div',undefined,'actions tftp-actions');
@@ -855,6 +1074,10 @@ function controls() {
     const [start,stop,extra] = form.querySelectorAll('.actions > button');
     form.querySelectorAll('[data-path-browse]').forEach(button => { button.disabled = !online; });
     const run = runs[activeSlot()];
+    const sendEarly = byId('discovery-send-early');
+    sendEarly.hidden = tool.id !== 'discovery-sender' || run?.status !== 'Running' ||
+        !Object.values(run.sender || {}).some(row => row.NextSend);
+    sendEarly.disabled = !online || pending;
     const locked = dhcpLocked(tool.id);
     if (tool.id === 'tftpclient') {
         const transfer = activeTftpTransfer();
@@ -871,6 +1094,10 @@ function controls() {
             start.textContent = running(run) ? 'Apply changes' : tool.action;
         }
         if (form.discoveryProtocols) start.disabled ||= form.discoveryProtocols.read()?.length === 0;
+        if (tool.id === 'discovery-sender') {
+            start.disabled ||= !form.discoverySenderReady;
+            form.syncDiscoverySender();
+        }
         stop.hidden = !running(run);
         stop.disabled = !online || pending || run?.status === 'Stopping';
         if (tool.id === 'discovery') extra.disabled = !online || pending || !(run?.packetCount || run?.discovery?.length || run?.rows?.length);
@@ -941,11 +1168,22 @@ function showForm() {
     const form = forms.get(key);
     byId('settings').replaceWith(form);
     form.refreshTftpOverwrite?.();
+    if (!form.discoverySenderReady && !running(runs[slot])) form.refreshDiscoverySender?.();
     renderToolHint(form);
 }
 function fillForm(form,settings,monitor = false) {
     for (const [name,value] of Object.entries(settings || {})) {
         const input = form.elements.namedItem(name);
+        if (!input && name === 'Protocol' && form.refreshDiscoverySender) {
+            form.discoverySenderSelection = value;
+            continue;
+        }
+        if (form.refreshDiscoverySender && name === 'InterfaceName' && value &&
+            !Array.from(input.options).some(option => option.value === value)) {
+            const previous = new Option(value + ' (unavailable)',value);
+            previous.disabled = true;
+            input.add(previous);
+        }
         if (input.type === 'checkbox') input.checked = value;
         else if (name === 'Version' && value === '2') input.value = '2c';
         else input.value = Array.isArray(value) ? value.join(', ') : value;
@@ -1099,7 +1337,7 @@ function downloadTable(columns,rows,file) {
     a.href = url; a.download = file + '.csv'; a.click();
     setTimeout(() => URL.revokeObjectURL(url),1000);
 }
-function createTable(columns) {
+function createTable(columns,download = true) {
     const container = el('div',undefined,'scroll');
     const grid = el('table'), head = grid.createTHead().insertRow();
     for (const key of columns) head.append(el('th',labels[key] || key));
@@ -1108,16 +1346,17 @@ function createTable(columns) {
     const section = el('div',undefined,'table-result');
     const button = el('button','Download table CSV');
     button.type = 'button';
-    section.append(button,container);
+    if (download) section.append(button);
+    section.append(container);
     return {section,body,button};
 }
 function table(columns,rows,file = tool.id) {
-    const {section,body,button} = createTable(columns);
+    const {section,body,button} = createTable(columns,file !== null);
     for (const item of rows) {
         const tr = body.insertRow();
         for (const key of columns) tr.insertCell().textContent = printable(key,item[key]);
     }
-    button.onclick = () => downloadTable(columns,rows,file);
+    if (file !== null) button.onclick = () => downloadTable(columns,rows,file);
     return section;
 }
 function tiles(items,strip = el('div',undefined,'tiles')) {
@@ -1783,6 +2022,15 @@ function render() {
     socketView = null;
     if (run?.dns) {
         nodes.push(dnsReadings(run,box));
+    } else if (tool.id === 'discovery-sender' && run?.sender && Object.keys(run.sender).length) {
+        const rows = Object.values(run.sender).map(row => ({
+            ...row,
+            Protocol:row.Protocol === 'UBNT' ? 'UBDP' : row.Protocol,
+            LastSend:row.Time ? printable('Time',row.Time) : null,
+            NextSend:run.status !== 'Running' ? null :
+                row.AwaitingProbe ? 'On probe' : row.NextSend ? printable('Time',row.NextSend) : null
+        }));
+        nodes.push(table(tool.columns,rows,null));
     } else if (ownsDhcpTabs(tool.id) && run?.rows?.length) {
         byId('updated').textContent = (run.rows.length + run.omitted).toLocaleString() + ' events';
         if (tool.id === 'dhcpserver' && running(run) && run.leases) {
@@ -1859,6 +2107,7 @@ async function init() {
     catalog = await response.json();
     catalog.dhcpAccess ??= {available:false};
     byId('dhcp-elevate').onclick = () => elevateWebTool('dhcp',byId('dhcp-elevation-status'));
+    byId('discovery-send-early').onclick = () => send(tool,'discovery-sender','send-early',{});
     buildNav();
     openTool();
     window.addEventListener('hashchange',openTool);
@@ -1918,6 +2167,13 @@ async function init() {
         for (const run of change.runs) {
             if (!ownsDhcpTabs(run.tool) || tabs[run.tool].includes(run.slot)) runs[run.slot || run.tool] = run;
             if (run.tool === 'dnsserver') syncDnsServer(forms.get(run.slot),run);
+            if (change.reset && run.tool === 'discovery-sender' && running(run)) {
+                const form = forms.get(run.slot);
+                if (form) {
+                    fillForm(form,run.settings);
+                    form.refreshDiscoverySender();
+                }
+            }
         }
         for (const [id,next] of [['monitor',change.monitors],['dns',change.dnsTabs],['dnsserver',change.dnsServers ?? []]]) {
             for (const slot of tabs[id].filter(slot => !next.includes(slot))) {
