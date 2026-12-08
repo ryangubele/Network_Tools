@@ -21664,7 +21664,9 @@ function Get-NetworkHostSystem {
         if ($memory -match '(?m)^MemTotal:\s+(\d+)\s+kB') { $total = [long]$Matches[1] * 1KB }
         if ($memory -match '(?m)^MemAvailable:\s+(\d+)\s+kB') { $available = [long]$Matches[1] * 1KB }
     } elseif ($IsWindows) {
-        $cpu = (Get-ItemProperty -LiteralPath 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -ErrorAction SilentlyContinue).ProcessorNameString
+        try {
+            $cpu = Get-ItemPropertyValue -LiteralPath 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -Name ProcessorNameString -ErrorAction Stop
+        } catch { Write-Verbose "Could not read the Windows processor name: $_" }
         if (!('NetworkTools.HostMemory' -as [type])) {
             try {
                 Add-Type -ErrorAction Stop -TypeDefinition @'

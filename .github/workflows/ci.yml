@@ -24,3 +24,25 @@ jobs:
         run: |
           Import-Module Pester -RequiredVersion 5.9.1
           Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1 -CI
+
+      - name: Run HostInfo tests on PowerShell 7.0
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'PowerShell-7.0.0-win-x64.zip'
+          $destination = Join-Path $env:RUNNER_TEMP 'PowerShell-7.0.0'
+          Invoke-WebRequest 'https://github.com/PowerShell/PowerShell/releases/download/v7.0.0/PowerShell-7.0.0-win-x64.zip' -OutFile $archive
+          $sha256 = 'CDA2CA2227FBEC2C753AA760859667B02007D14646A831BD908B8F749CBCC687'
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne $sha256) {
+            throw 'The PowerShell 7.0.0 archive checksum does not match the release.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination
+          & (Join-Path $destination 'pwsh.exe') -NoLogo -NoProfile -Command {
+            Import-Module Pester -RequiredVersion 5.9.1 -ErrorAction Stop
+            $config = New-PesterConfiguration
+            $config.Run.Path = './tests/Network-Tools.Tests.ps1'
+            $config.Run.Exit = $true
+            $config.Filter.Tag = 'HostInfo'
+            Invoke-Pester -Configuration $config
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
