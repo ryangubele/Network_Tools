@@ -49,7 +49,7 @@
 <div id="tool-tabs" role="group" hidden></div>
 <div class="workspace">
 <section class="card settings"><h2>Configuration</h2><form id="settings"></form></section>
-<section class="card output"><div class="section-head"><h2 id="result-title">Results</h2><span id="updated"></span></div>
+<section class="card output"><div class="section-head"><h2 id="result-title">Results</h2><span id="updated"></span><button id="discovery-send-early" type="button" hidden>Send early</button></div>
 <div id="problem" role="status"></div><div id="results"></div></section>
 </div>
 </div>
@@ -78,6 +78,17 @@
 <button id="path-cancel" type="button">Cancel</button>
 <button id="path-select" class="primary" type="button">Choose folder</button>
 </div>
+</dialog>
+<dialog id="xdp-setup" aria-labelledby="xdp-setup-title">
+<form method="dialog">
+<h2 id="xdp-setup-title">Install XDP</h2>
+<label class="check"><input id="xdp-current-user" type="checkbox" aria-describedby="xdp-current-user-help"><span>Enable XDP for this Windows account</span></label>
+<p id="xdp-current-user-help" class="field-note">Lets apps under this account use XDP without running as administrator. Windows asks for administrator approval to make the change.</p>
+<div class="path-nav">
+<button value="cancel" autofocus>Cancel</button>
+<button id="xdp-setup-apply" value="apply" class="primary">Install</button>
+</div>
+</form>
 </dialog>
 <noscript>Enable JavaScript to use the web UI.</noscript>
 </body></html>

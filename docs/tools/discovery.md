@@ -62,3 +62,40 @@ The [version 1 schema](../../data/discovery-signatures.schema.v1.json) defines t
 ## Find the switch port for a host
 
 Select the host's wired adapter and listen for LLDP or CDP. When the switch advertises on that port, the listener shows the switch name and port ID in the device row.
+
+## Advertise this host
+
+Open **Discovery sender** under **Servers** and select an adapter. **Automatic** uses the available protocols, or you can choose them individually. The sender uses the computer's hostname and the selected adapter's addresses.
+
+| CLI protocol | What the sender does |
+|---|---|
+| `LLDP` | Sends an Ethernet announcement and sends a zero-TTL shutdown frame when stopped. |
+| `CDP` | Sends an Ethernet announcement. |
+| `MNDP` | Broadcasts MikroTik Neighbor Discovery on IPv4 UDP port 5678. |
+| `UBNT` | Waits on IPv4 UDP port 10001 and replies to Ubiquiti Discovery v1 and v2 probes from the adapter's subnet. |
+
+Announcements run every 30 seconds by default. LLDP and CDP advertise a hold time of three intervals (90 seconds by default). Select **Send early** while announcements are scheduled to send them immediately and begin a fresh interval. Ubiquiti Discovery still waits for probes. Set `-DurationSeconds` to stop automatically, or use **Stop** in the web UI or Ctrl+C in PowerShell. The status table shows each protocol's last send and next scheduled send.
+
+```powershell
+Send-DiscoveryAdvertisement -InterfaceName Ethernet -Protocol MNDP,UBNT -DurationSeconds 60
+Send-DiscoveryAdvertisement -InterfaceName eth0 -Protocol LLDP,CDP -IntervalSeconds 60
+```
+
+MNDP and Ubiquiti Discovery use .NET sockets and require an IPv4 address on the adapter. On Linux, Ethernet transmission uses native packet sockets with `CAP_NET_RAW`.
+
+### Enable Ethernet announcements on Windows
+
+The web sender enables LLDP and CDP when Microsoft XDP can open the selected wired adapter. If XDP cannot use that adapter and your Npcap installation can, select **Use my Npcap installation** to send LLDP and CDP. The **?** beside the option links to Npcap’s licensing terms so you can check whether your use requires a paid license. MNDP and Ubiquiti Discovery can also use Wi-Fi. In PowerShell, `-UseEthernet` tries XDP first and can use an existing Npcap installation as a fallback.
+
+On eligible x64 Windows hosts without XDP, select the inline **Install XDP** action and approve the Windows elevation prompt. Network Tools checks the bundled runtime and signed driver catalog. Windows loads the driver as part of installation or startup. Select **Check availability** to see if the driver is ready. [Bundled runtime and license](../../data/xdp/README.md)
+
+Select **Enable XDP for this Windows account** in the setup dialog to let apps under your account use XDP without running as administrator. For an existing XDP 1.4 or later installation that denies access, select **enable XDP for your account**. When prompted, select **Restart the driver** and approve the Windows prompt. Run `Install-NetworkToolsXdp` without the switch to use the default permissions.
+
+```powershell
+Install-NetworkToolsXdp -EnableForCurrentUser
+Send-DiscoveryAdvertisement -InterfaceName Ethernet -UseEthernet -Protocol LLDP,CDP
+```
+
+The one-click and CLI installers use the official x64 runtime. To use an existing compatible Arm64 XDP installation, run native Arm64 PowerShell. If Windows denies a standard session access to XDP, select **Open as administrator** to open a separate Discovery sender session. Adapter binding and switch policy determine whether announcements reach a neighbor. [Microsoft XDP installation and platform details](https://github.com/microsoft/xdp-for-windows/blob/main/docs/usage.md)
+
+To remove the bundled XDP installation, stop tools using it and run `netcfg.exe /u ms_xdp` from administrator PowerShell. Follow any Windows restart prompt. [Microsoft netcfg reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netcfg)
