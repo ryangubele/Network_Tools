@@ -18,6 +18,7 @@ The module provides network tools, local host information, and a browser UI.
 | `Invoke-DhcpClient` | | Discover | Runs a DHCPv4 exchange with a temporary client identity and shows each packet and its options. | [DHCP client](tools/invoke-dhcpclient.md) |
 | `Invoke-DhcpServer` | | Servers | Assigns DHCPv4 leases and advertises network and boot settings on a selected adapter. | [DHCP server](tools/invoke-dhcpserver.md) |
 | `Test-TcpPort` | | Discover | Tests TCP connectivity to one or more ports with timeout and latency details. | [TCP ports](tools/test-tcpport.md) |
+| `Get-TlsCertificate` | | Discover | Inspects a server's TLS certificates and compares local and optional public handshakes. | [TLS certificate inspector](tools/get-tlscertificate.md) |
 | `Resolve-MacVendor` | | Utilities | Normalizes MAC addresses and maps OUI prefixes to likely vendors. | [MAC lookup](tools/resolve-macvendor.md) |
 | `Convert-FromCidr` | | Utilities | Converts CIDR notation into a dotted subnet mask. | [CIDR calculator](tools/convert-fromcidr.md) |
 | `Send-Stimulus` | `Send-InterfaceStimulus` | Utilities | Sends UDP broadcast traffic from a chosen local interface and source port. | [UDP stimulus](tools/send-stimulus.md) |

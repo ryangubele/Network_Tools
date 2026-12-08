@@ -24,6 +24,7 @@ Inspect DHCPv4 exchanges with Invoke-DhcpClient. Run Invoke-DhcpServer on a loca
     PowerShellVersion = '7.0'
 
     FunctionsToExport = @(
+        'Get-TlsCertificate',
         'Get-NetworkHostInfo',
         'Send-Stimulus',
         'Test-TcpPort',

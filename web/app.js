@@ -33,6 +33,7 @@ const emptyMessages = {
     interfaces:'Read a device to see its interfaces and counters.',
     sockets:'Refresh sockets to read the local socket table.',
     tcp:'Run a port test to see reachability and connection times.',
+    tls:'Enter a host and port to inspect its TLS certificates.',
     cidr:'Enter an IPv4 prefix to see its subnet mask.',
     vendor:'Enter MAC addresses to look up their vendors.',
     stimulus:'Send packets to see the broadcast summary.',
@@ -1151,7 +1152,7 @@ function openTool() {
     byId('title').textContent = tool.title;
     document.title = tool.title + ' · Network Tools';
     byId('command').textContent = tool.command;
-    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices'})[tool.id] || 'Results';
+    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices'})[tool.id] || 'Results';
     renderNav(); render(); controls();
 }
 function showForm() {
@@ -2058,6 +2059,182 @@ function renderSockets(box,run) {
     updateSocketResults(socketView);
 }
 
+function tlsFingerprint(value) {
+    return value?.match(/.{2}/g)?.join(':');
+}
+
+function tlsDate(value) {
+    const date = new Date(value);
+    return value && !Number.isNaN(date.getTime()) ? date.toISOString().replace('T',' ').replace(/\.\d{3}Z$/,' UTC') : value;
+}
+
+function tlsFields(entries) {
+    const list = el('dl',undefined,'tls-fields');
+    for (const [label,value] of entries) {
+        if (value == null || value === '') continue;
+        list.append(el('dt',label),el('dd',value));
+    }
+    return list;
+}
+
+function tlsHandshakeFields(handshake,leaf) {
+    const fields = [
+        ['Negotiated TLS',[handshake.Protocol,handshake.CipherSuite].filter(Boolean).join(' · ')],
+        ['Leaf subject name',leaf.Name],
+        ['Leaf issuer',leaf.IssuerName],
+        ['Leaf expires',tlsDate(leaf.ValidTo)],
+        ['Leaf SHA-256',tlsFingerprint(leaf.Fingerprint)]
+    ];
+    return tlsFields(fields.map(([label,value]) => [label,value || 'Unavailable']));
+}
+
+function tlsBadge(text,tone) {
+    const badge = el('span',text,'tls-badge');
+    badge.dataset.tone = tone;
+    return badge;
+}
+
+function appendTlsAltNames(view,names,source) {
+    if (!names) return;
+    const details = el('details',undefined,'tls-raw tls-alt-names');
+    details.dataset.detail = source + '-alt-names';
+    details.append(el('summary','Subject alternative names'),el('pre',names));
+    view.append(details);
+}
+
+function tlsFindings(findings) {
+    const list = el('ul',undefined,'tls-findings');
+    for (const finding of findings) {
+        const item = el('li',finding.Message);
+        item.dataset.tone = finding.Severity;
+        list.append(item);
+    }
+    return list;
+}
+
+function tlsCertificate(cert,open) {
+    const card = el('details',undefined,'tls-cert');
+    card.dataset.detail = 'cert-' + cert.Fingerprint;
+    card.open = open;
+    const title = el('summary');
+    const heading = el('span',undefined,'tls-cert-name');
+    heading.append(el('small',cert.Role),el('strong',cert.Name || cert.Subject));
+    const tone = cert.Source === 'Missing from handshake' ? 'Warning' : 'Neutral';
+    title.append(heading,tlsBadge(cert.Source,tone));
+    if (cert.Issues?.length || cert.ChainStatus?.length) {
+        const error = cert.ChainStatus?.length || cert.Issues.some(issue => issue.Severity === 'Error');
+        title.append(tlsBadge(error ? 'Check failed' : 'Warning',error ? 'Error' : 'Warning'));
+    }
+    card.append(title);
+    const details = el('div',undefined,'tls-cert-body');
+    if (cert.Issues?.length) details.append(tlsFindings(cert.Issues));
+    const positions = cert.PresentedPosition?.join(', ');
+    details.append(tlsFields([
+        ['Subject',cert.Subject], ['Issuer',cert.Issuer], ['Sent position',positions], ['Trust path position',cert.PathPosition],
+        ['Valid from',tlsDate(cert.ValidFrom)], ['Valid until',tlsDate(cert.ValidTo)],
+        ['Subject alternative names',cert.SubjectAltNames], ['Public key',[cert.KeyAlgorithm,cert.KeySize && cert.KeySize + ' bits'].filter(Boolean).join(' · ')],
+        ['Signature',cert.SignatureAlgorithm], ['Basic constraints',cert.BasicConstraints], ['Key usage',cert.KeyUsage],
+        ['Extended key usage',cert.ExtendedKeyUsage], ['Issuer and OCSP URLs',cert.AuthorityInformationAccess],
+        ['Serial number',cert.SerialNumber], ['SHA-256 fingerprint',tlsFingerprint(cert.Fingerprint)],
+        ['Path checks',cert.ChainStatus?.join(', ')]
+    ]));
+    for (const [key,label,value] of [
+        ['openssl','OpenSSL x509 text',cert.OpenSslText], ['pem','PEM certificate',cert.Pem]
+    ]) {
+        if (!value) continue;
+        const raw = el('details',undefined,'tls-raw');
+        raw.dataset.detail = key + '-' + cert.Fingerprint;
+        raw.append(el('summary',label),el('pre',value));
+        details.append(raw);
+    }
+    card.append(details);
+    return card;
+}
+
+function renderTls(box,run) {
+    const report = run.tls;
+    const local = report.Local;
+    const external = report.External;
+    const previous = box.querySelector('.tls-results');
+    const priorDetails = previous?.dataset.run === run.id
+        ? new Map(Array.from(previous.querySelectorAll('details[data-detail]'),node => [node.dataset.detail,node.open])) : null;
+    const panel = el('div',undefined,'tls-results');
+    panel.dataset.run = run.id;
+    if (report.Comparison) {
+        const same = report.Comparison === 'Match';
+        const comparison = el('div',undefined,'tls-comparison');
+        comparison.append(tlsBadge(same ? 'Same leaf certificate' : 'Different leaf certificates',same ? 'Good' : 'Warning'));
+        if (!same) comparison.append(el('p','TLS interception, different backends, or certificate rotation can explain the difference.'));
+        panel.append(comparison);
+    }
+    const views = el('div',undefined,'tls-views');
+    const localSummary = el('section',undefined,'tls-view');
+    localSummary.append(el('h3','Local handshake'));
+    const target = local?.Endpoint || [report.ComputerName,'port ' + report.Port].join(' · ');
+    localSummary.append(el('p',target,'tls-endpoint'));
+    if (local) {
+        const badges = el('div',undefined,'tls-badges');
+        badges.append(
+            tlsBadge(local.NameMatches ? 'Name matches' : 'Name mismatch',local.NameMatches ? 'Good' : 'Error'),
+            local.Trusted == null ? tlsBadge('Trust unavailable','Neutral') :
+                tlsBadge(local.Trusted ? 'Trusted path' : 'Path validation failed',local.Trusted ? 'Good' : 'Error')
+        );
+        localSummary.append(badges,tlsHandshakeFields(local,local.Leaf));
+        appendTlsAltNames(localSummary,local.Leaf.SubjectAltNames,'local');
+        const connection = [local.ServerName && 'Server name ' + local.ServerName,
+            local.Address && 'Connected IP ' + local.Address].filter(Boolean).join(' · ');
+        if (connection) localSummary.append(el('p',connection,'tls-endpoint'));
+    } else {
+        localSummary.append(tlsFindings([{Severity:'Error',Message:report.LocalError}]));
+    }
+    views.append(localSummary);
+    if (external || report.ExternalError) {
+        const remoteSummary = el('section',undefined,'tls-view');
+        remoteSummary.append(el('h3','External handshake'),el('p',external ? external.Endpoint + ' · Domainee' : 'Domainee','tls-endpoint'));
+        if (external) {
+            const badges = el('div',undefined,'tls-badges');
+            if (external.Authorized != null) badges.append(tlsBadge(
+                external.Authorized ? 'Trusted by Domainee' : 'Provider validation failed',external.Authorized ? 'Good' : 'Error'));
+            if (external.DaysUntilExpiry < 0) badges.append(tlsBadge('Expired','Error'));
+            else if (external.DaysUntilExpiry != null && external.DaysUntilExpiry < 30) badges.append(tlsBadge('Expires soon','Warning'));
+            remoteSummary.append(badges,tlsHandshakeFields(external,external));
+            appendTlsAltNames(remoteSummary,external.SubjectAltNames?.join('\n'),'external');
+            if (external.AuthorizationError) remoteSummary.append(tlsFindings([{Severity:'Error',Message:external.AuthorizationError}]));
+        } else {
+            remoteSummary.append(tlsFindings([{Severity:'Warning',Message:report.ExternalError}]));
+        }
+        views.append(remoteSummary);
+    }
+    panel.append(views);
+    if (local) {
+        const chain = el('section',undefined,'tls-chain');
+        chain.append(el('h3','Local certificate chain'),
+            el('p',`${local.PresentedCount} sent by the server. Trust uses this machine’s certificate store. Revocation checks are off.`,'tls-endpoint'));
+        if (local.ChainStatus?.length) chain.append(tlsFields([['Path checks',local.ChainStatus.join(', ')]]));
+        if (local.Findings?.length) chain.append(tlsFindings(local.Findings));
+        for (const [index,cert] of local.Certificates.entries()) chain.append(tlsCertificate(cert,index === 0));
+        panel.append(chain);
+    }
+    if (external?.Certificates?.length) {
+        const chain = el('details',undefined,'tls-external-chain');
+        chain.dataset.detail = 'external-chain';
+        chain.append(el('summary','Certificate chain reported by Domainee'));
+        for (const cert of external.Certificates) {
+            chain.append(tlsFields([
+                ['Subject',cert.Name], ['Issuer',cert.IssuerName], ['Valid from',tlsDate(cert.ValidFrom)],
+                ['Valid until',tlsDate(cert.ValidTo)], ['Serial number',cert.SerialNumber], ['SHA-256 fingerprint',tlsFingerprint(cert.Fingerprint)]
+            ]));
+        }
+        panel.append(chain);
+    }
+    if (priorDetails) {
+        for (const node of panel.querySelectorAll('details[data-detail]')) {
+            if (priorDetails.has(node.dataset.detail)) node.open = priorDetails.get(node.dataset.detail);
+        }
+    }
+    box.replaceChildren(panel);
+}
+
 function render() {
     const box = byId('results'), run = runs[activeSlot()];
     const scanProgress = byId('scan-progress');
@@ -2108,6 +2285,10 @@ function render() {
     }
     if (tool.id === 'sockets') {
         renderSockets(box,run);
+        return;
+    }
+    if (tool.id === 'tls' && run?.tls) {
+        renderTls(box,run);
         return;
     }
     socketView = null;
