@@ -111,3 +111,10 @@ Describe 'Web network scan' -Tag 'WebScan' {
         $scan.hostname.descending.addresses[2..3] -join ' ' | Should -Be '192.0.2.10 192.0.2.2'
     }
 }
+
+Describe 'Web discovery' -Tag 'WebDiscovery' {
+    It 'passes the discovery browser fixtures' {
+        $output = & node --test (Join-Path $PSScriptRoot 'discovery.test.cjs')
+        $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
+    }
+}

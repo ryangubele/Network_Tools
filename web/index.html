@@ -24,6 +24,10 @@
 <button id="host-copy-ip" class="copy-button" type="button" aria-label="Copy host IP" title="Copy host IP" hidden></button>
 <span id="host-interface" hidden></span>
 </div>
+<div id="host-link" class="host-summary-line" hidden>
+<span id="host-link-device"></span>
+<span id="host-link-port"></span>
+</div>
 </div>
 <span id="host-copy-status" class="copy-notice" role="status"></span>
 </div>
@@ -36,6 +40,7 @@
 </div>
 <p id="host-status" role="status"></p>
 <span id="host-dialog-copy-status" class="copy-notice" role="status"></span>
+<section id="host-links" class="host-section" hidden><h3>Link neighbors</h3></section>
 <div id="host-details"></div>
 </dialog>
 <div class="layout"><aside><nav id="nav" aria-label="Tools"></nav><button id="shutdown" type="button" title="Stop the web UI server and all running tools">Shut down</button></aside>
