@@ -51,7 +51,11 @@
       "options": []
     },
     "UseNpcap": {
-      "label": "Use Npcap for additional detail on Windows (Ethernet framing)",
+      "label": "Use Npcap for DHCP Ethernet",
+      "type": "switch"
+    },
+    "UseEthernet": {
+      "label": "Use XDP with Packet Monitor",
       "type": "switch"
     },
     "InterfaceIP": {
@@ -86,6 +90,13 @@
       "type": "number",
       "min": 1
     },
+    "DurationSeconds": {
+      "label": "Stop after (seconds)",
+      "type": "number",
+      "min": 0,
+      "max": 86400,
+      "placeholder": "Until stopped"
+    },
     "ResolveDns": {
       "label": "Resolve hostnames",
       "type": "switch"
@@ -102,7 +113,7 @@
       "label": "Parallel probes",
       "type": "number",
       "min": 1,
-      "max": 256
+      "max": 1024
     },
     "DnsTimeout": {
       "label": "DNS timeout (s)",
@@ -321,6 +332,7 @@
         "Goodput",
         "Multicast",
         "MulticastTtl",
+        "UseNpcap",
         "InteropUsername",
         "InteropPassword"
       ],
@@ -348,6 +360,9 @@
         "RemoteSentBytes",
         "RemoteReceivedBytes"
       ],
+      "overrides": {
+        "UseNpcap": {"label": "Use Npcap for link-layer counts on Windows", "type": "switch"}
+      },
       "advanced": 5
     },
     {
@@ -463,7 +478,7 @@
       "hint": "Requests a temporary lease without applying it to this computer.",
       "group": "Discover",
       "action": "Start client",
-      "fields": ["InterfaceName", "UseNpcap"],
+      "fields": ["InterfaceName", "UseEthernet", "UseNpcap"],
       "advanced": 1,
       "required": [],
       "columns": []
@@ -482,9 +497,7 @@
         "ThrottleLimit",
         "DnsTimeout"
       ],
-      "required": [
-        "Target"
-      ],
+      "required": [],
       "columns": [
         "IPAddress",
         "Hostname",
@@ -492,7 +505,12 @@
         "MACAddress",
         "MACVendor"
       ],
-      "advanced": 3
+      "advanced": 3,
+      "overrides": {
+        "ResolveDns": {"label": "Resolve hostnames", "type": "switch", "defaultValue": true},
+        "ResolveMacVendor": {"label": "Identify MAC vendors", "type": "switch", "defaultValue": true},
+        "TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 1, "defaultValue": 5000}
+      }
     },
     {
       "id": "dhcpserver",
@@ -558,6 +576,77 @@
           "type": "list",
           "placeholder": "80, 443"
         }
+      }
+    },
+    {
+      "id": "discovery",
+      "title": "Discovery listener",
+      "command": "Invoke-DiscoveryListener",
+      "hint": "Discover devices and services on the selected adapter.",
+      "group": "Discover",
+      "action": "Start discovery",
+      "fields": ["InterfaceName", "Protocol", "Probe", "UseNpcap", "ProbeIntervalSeconds", "DurationSeconds"],
+      "advanced": 4,
+      "required": [],
+      "columns": ["Time", "Protocol", "Source", "Name", "PortId", "TtlSeconds", "Summary", "Details"],
+      "overrides": {
+        "Protocol": {"label": "Protocols", "type": "list", "options": [
+          {"label": "LLDP", "value": "LLDP"}, {"label": "CDP", "value": "CDP"},
+          {"label": "mDNS / DNS-SD", "value": "MDNS"}, {"label": "SSDP", "value": "SSDP"},
+          {"label": "WS-Discovery", "value": "WSD"}, {"label": "MikroTik (MNDP)", "value": "MNDP"},
+          {"label": "Ubiquiti", "value": "UBNT"}, {"label": "LLMNR", "value": "LLMNR"},
+          {"label": "NetBIOS Name Service", "value": "NBNS"}, {"label": "ARP", "value": "ARP"},
+          {"label": "IPv6 Neighbor Discovery", "value": "NDP"}, {"label": "DHCPv4", "value": "DHCPV4"},
+          {"label": "DHCPv6", "value": "DHCPV6"}, {"label": "OSPF Hellos", "value": "OSPF"},
+          {"label": "HSRP", "value": "HSRP"}, {"label": "VRRP", "value": "VRRP"},
+          {"label": "GLBP", "value": "GLBP"}, {"label": "CARP", "value": "CARP"},
+          {"label": "Spanning Tree", "value": "STP"}, {"label": "LACP", "value": "LACP"},
+          {"label": "UDLD", "value": "UDLD"}, {"label": "PIM Hellos", "value": "PIM"},
+          {"label": "EIGRP Hellos", "value": "EIGRP"}, {"label": "IS-IS Hellos", "value": "ISIS"},
+          {"label": "PPPoE discovery", "value": "PPPOE"}, {"label": "PROFINET DCP", "value": "DCP"},
+          {"label": "IEEE 1905.1 / EasyMesh", "value": "IEEE1905"}, {"label": "Meraki discovery", "value": "MERAKI"},
+          {"label": "Extreme EDP", "value": "EDP"}, {"label": "Foundry FDP", "value": "FDP"},
+          {"label": "Nortel SONMP", "value": "SONMP"}, {"label": "Microsoft LLTD", "value": "LLTD"},
+          {"label": "BACnet/IP", "value": "BACNET"}, {"label": "EtherNet/IP", "value": "ENIP"},
+          {"label": "GigE Vision (GVCP)", "value": "GVCP"}, {"label": "Aruba ADP", "value": "ADP"},
+          {"label": "Art-Net", "value": "ARTNET"}, {"label": "sACN Universe Discovery", "value": "SACN"},
+          {"label": "SAP session announcements", "value": "SAP"}, {"label": "PTP Announce", "value": "PTP"},
+          {"label": "BluOS (LSDP)", "value": "BLUOS"}, {"label": "Roon (SOOD)", "value": "ROON"},
+          {"label": "Steam Remote Play", "value": "STEAM"}, {"label": "CoAP discovery / Shelly CoIoT", "value": "COAP"},
+          {"label": "TP-Link Kasa / Tapo", "value": "KASA"}, {"label": "DDS / RTPS", "value": "RTPS"},
+          {"label": "SOME/IP-SD", "value": "SOMEIP"}, {"label": "DoIP", "value": "DOIP"},
+          {"label": "SLP", "value": "SLP"}, {"label": "AllJoyn Name Service", "value": "ALLJOYN"}
+        ]},
+        "UseNpcap": {"label": "Allow Npcap capture fallback", "type": "switch"},
+        "Probe": {"label": "Send discovery probes", "type": "switch", "defaultValue": true},
+        "ProbeIntervalSeconds": {"label": "Probe interval (seconds)", "type": "number", "min": 10, "max": 3600, "placeholder": "60"}
+      }
+    },
+    {
+      "id": "discovery-sender",
+      "title": "Discovery sender",
+      "command": "Send-DiscoveryAdvertisement",
+      "hint": "Make this host discoverable to other devices on the selected network.",
+      "group": "Servers",
+      "action": "Start advertising",
+      "fields": ["InterfaceName", "Protocol", "UseNpcap", "IntervalSeconds", "DurationSeconds"],
+      "required": [],
+      "advanced": 3,
+      "columns": ["Protocol", "LastSend", "NextSend", "Summary", "InterfaceName", "Source", "Name"],
+      "overrides": {
+        "DurationSeconds": {"label": "Stop after (seconds)", "type": "number", "min": 0, "max": 86400, "placeholder": "Until stopped"},
+        "UseNpcap": {"label": "Use my Npcap installation", "type": "switch"},
+        "Protocol": {
+          "label": "Protocols",
+          "type": "list",
+          "options": [
+            {"value": "LLDP", "label": "LLDP"},
+            {"value": "CDP", "label": "CDP"},
+            {"value": "MNDP", "label": "MikroTik (MNDP)"},
+            {"value": "UBNT", "label": "Ubiquiti (UBDP)"}
+          ]
+        },
+        "IntervalSeconds": {"label": "Announcement interval (seconds)", "type": "number", "min": 1, "max": 85, "placeholder": "30"}
       }
     },
     {

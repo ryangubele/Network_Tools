@@ -1,5 +1,5 @@
 'use strict';
-(() => {
+const createCopyValue = (() => {
     const find = id => document.getElementById(id);
     const open = find('host-open');
     const nameCopy = find('host-copy-name');
@@ -75,13 +75,13 @@
         button.title = label;
     }
 
-    function copyValue(value, label, text = value) {
+    function copyValue(value, label, text = value, notice = dialogStatus) {
         if (!value) return node('span', display(value));
         const item = node('span', undefined, 'host-value');
         const button = node('button', undefined, 'host-copy');
         button.type = 'button';
         labelCopyButton(button, 'Copy ' + label + ' ' + value);
-        button.addEventListener('click', () => copy(button, value, dialogStatus));
+        button.addEventListener('click', () => copy(button, value, notice));
         item.append(node('code', text), button);
         return item;
     }
@@ -263,11 +263,13 @@
     });
     refresh.addEventListener('click', () => update(true));
     const hideCopyNotices = () => {
-        headerStatus.removeAttribute('data-copy-feedback');
-        dialogStatus.removeAttribute('data-copy-feedback');
+        for (const notice of document.querySelectorAll('.host-copy-notice[data-copy-feedback]')) {
+            notice.removeAttribute('data-copy-feedback');
+        }
     };
     window.addEventListener('scroll', hideCopyNotices, true);
     window.addEventListener('resize', hideCopyNotices);
     dialog.addEventListener('close', hideCopyNotices);
     update();
+    return copyValue;
 })();

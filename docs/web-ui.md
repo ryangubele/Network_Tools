@@ -47,6 +47,14 @@ See [Bandwidth test](tools/invoke-bandwidthtest.md) for how the test works and h
 
 For iperf3, iperf2, and MikroTik btest peers, select a protocol and enter its arguments as described in the [interoperability guide](bandwidth-test-interoperability.md).
 
+### Network scan
+
+Use **Network scan** under **Discover** to find hosts that respond to a ping on an IPv4 subnet. Enter a subnet such as `192.168.1.0/24` and select **Scan network**.
+
+Results appear as hosts reply, with their IP addresses and round-trip times. The scan shows MAC addresses from the local neighbor cache when available and looks up hostnames and MAC vendors by default.
+
+Select a column header to sort by that field. Use **Download table CSV** to save the host list in the displayed order. See the [Network scan reference](tools/invoke-networkscan.md) for scan targets and lookup options.
+
 ### DNS client
 
 See [DNS client](tools/invoke-dnsquery.md#watch-queries-in-the-web-ui) for using and refreshing query watches.
@@ -80,6 +88,12 @@ Use **Filter sockets** to find an address, port, or process in the snapshot. Sor
 Open **Servers → DHCP server**. Each tab has its own local interface, address pool, and network and boot options. Use **+** for another interface, and open a packet to inspect the options the server sent. See [DHCP server](tools/invoke-dhcpserver.md) for setup and custom option syntax.
 
 DHCP client and server tabs share a limit of 16 sessions across the web UI. Closing a tab frees its session slot after the session stops.
+
+### Discovery
+
+Open **Discovery listener** under **Discover** to watch an adapter. The inventory retains sightings across runs until you select **Reset inventory**. See the [discovery guide](tools/discovery.md) for protocol support and capture requirements.
+
+Open **Discovery sender** under **Servers** to advertise the host on one adapter. **Automatic** uses the available protocols, or you can choose them in the checkboxes. **Send early** sends scheduled announcements immediately. Ubiquiti Discovery waits for a probe. On Windows, LLDP and CDP use XDP when it can open the selected adapter. The form offers XDP setup or access help when needed and lets you choose an existing, usable Npcap installation. [Sender setup and CLI examples](tools/discovery.md#advertise-this-host)
 
 ## Security
 
