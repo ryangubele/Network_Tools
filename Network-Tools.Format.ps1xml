@@ -2,6 +2,27 @@
 <Configuration>
   <ViewDefinitions>
     <View>
+      <Name>NetworkToolsTlsCertificateReport</Name>
+      <ViewSelectedBy><TypeName>NetworkTools.TlsCertificateReport</TypeName></ViewSelectedBy>
+      <ListControl>
+        <ListEntries>
+          <ListEntry>
+            <ListItems>
+              <ListItem><Label>Target</Label><ScriptBlock>"$($_.ComputerName) port $($_.Port)"</ScriptBlock></ListItem>
+              <ListItem><Label>TLS</Label><ScriptBlock>if ($_.Local) { "$($_.Local.Protocol) / $($_.Local.CipherSuite)" } else { $_.LocalError }</ScriptBlock></ListItem>
+              <ListItem><Label>Name match</Label><ScriptBlock>$_.Local.NameMatches</ScriptBlock></ListItem>
+              <ListItem><Label>Trusted path</Label><ScriptBlock>if ($null -ne $_.Local.Trusted) { "$($_.Local.Trusted) $(($_.Local.ChainStatus -join ', '))".TrimEnd() }</ScriptBlock></ListItem>
+              <ListItem><Label>Expires</Label><ScriptBlock>$_.Local.Leaf.ValidTo</ScriptBlock></ListItem>
+              <ListItem><Label>Certificates</Label><ScriptBlock>($_.Local.Certificates | ForEach-Object { "$($_.Role)  $($_.Name)  [$($_.Source)]" }) -join [Environment]::NewLine</ScriptBlock></ListItem>
+              <ListItem><Label>Findings</Label><ScriptBlock>(@($_.Local.Findings | ForEach-Object { $_.Message }) + @($_.Local.Certificates | ForEach-Object { $name = $_.Name; $_.Issues | ForEach-Object { "$name - $($_.Message)" } })) -join [Environment]::NewLine</ScriptBlock></ListItem>
+              <ListItem><Label>External</Label><ScriptBlock>if ($_.External) { "$($_.External.IssuerName) (Domainee)" } else { $_.ExternalError }</ScriptBlock></ListItem>
+              <ListItem><Label>Leaf comparison</Label><PropertyName>Comparison</PropertyName></ListItem>
+            </ListItems>
+          </ListEntry>
+        </ListEntries>
+      </ListControl>
+    </View>
+    <View>
       <Name>NetworkToolsDiscoveryAdvertisement</Name>
       <ViewSelectedBy><TypeName>NetworkTools.DiscoveryAdvertisement</TypeName></ViewSelectedBy>
       <TableControl>

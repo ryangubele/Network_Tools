@@ -32,6 +32,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [TFTP](docs/tools/tftp.md) | `Start-TftpServer` and `Invoke-TftpClient` |
 | [DHCP server](docs/tools/invoke-dhcpserver.md) | `Invoke-DhcpServer` |
 | [TCP ports](docs/tools/test-tcpport.md) | `Test-TcpPort` |
+| [TLS certificate inspector](docs/tools/get-tlscertificate.md) | `Get-TlsCertificate` |
 | [MAC lookup](docs/tools/resolve-macvendor.md) | `Resolve-MacVendor` |
 | [CIDR calculator](docs/tools/convert-fromcidr.md) | `Convert-FromCidr` |
 | [UDP stimulus](docs/tools/send-stimulus.md) | `Send-Stimulus` (`Send-InterfaceStimulus`) |

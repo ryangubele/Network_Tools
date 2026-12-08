@@ -710,6 +710,170 @@ Describe 'Test-TcpPort' {
     }
 }
 
+Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
+    BeforeAll {
+        $openssl = InModuleScope Network-Tools { Get-TlsInspectorOpenSsl }
+        function Invoke-TestOpenSsl {
+            & $openssl @args 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "OpenSSL fixture command failed: $($args[0])" }
+        }
+
+        function Start-TestTlsPeer {
+            param ([string]$Chain)
+
+            $reservation = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+            $reservation.Start()
+            $port = $reservation.LocalEndpoint.Port
+            $reservation.Stop()
+            $start = [Diagnostics.ProcessStartInfo]::new($openssl)
+            $start.UseShellExecute = $false
+            $start.RedirectStandardError = $true
+            $start.RedirectStandardOutput = $true
+            foreach ($argument in @('s_server', '-accept', "127.0.0.1:$port", '-quiet', '-www', '-cert', $leafCert, '-key', $leafKey)) {
+                $start.ArgumentList.Add($argument)
+            }
+            if ($Chain) { $start.ArgumentList.Add('-cert_chain'); $start.ArgumentList.Add($Chain) }
+            $peer = [Diagnostics.Process]::Start($start)
+            $peers.Add($peer)
+            [void]$peer.StandardError.ReadToEndAsync()
+            [void]$peer.StandardOutput.ReadToEndAsync()
+            foreach ($attempt in 1..50) {
+                $probe = [Net.Sockets.TcpClient]::new()
+                try { $probe.Connect('127.0.0.1', $port); return $port }
+                catch { if ($peer.HasExited) { throw 'OpenSSL fixture server stopped.' }; Start-Sleep -Milliseconds 20 }
+                finally { $probe.Dispose() }
+            }
+            throw 'OpenSSL fixture server failed to start.'
+        }
+
+        $peers = [Collections.Generic.List[Diagnostics.Process]]::new()
+        $http = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $http.Start()
+        $issuerPort = $http.LocalEndpoint.Port
+        $fixtureId = [guid]::NewGuid().ToString('N')
+        $leafKey = Join-Path $TestDrive leaf.key
+        $leafCert = Join-Path $TestDrive leaf.pem
+        $rootKey = Join-Path $TestDrive root.key
+        $rootCert = Join-Path $TestDrive root.pem
+        $issuerKey = Join-Path $TestDrive issuer.key
+        $issuerRequest = Join-Path $TestDrive issuer.csr
+        $issuerCert = Join-Path $TestDrive issuer.pem
+        $issuerDer = Join-Path $TestDrive issuer.der
+        $leafRequest = Join-Path $TestDrive leaf.csr
+        $leafExtensions = Join-Path $TestDrive leaf.ext
+        $issuerExtensions = Join-Path $TestDrive issuer.ext
+        $chain = Join-Path $TestDrive chain.pem
+        [IO.File]::WriteAllLines($leafExtensions, @(
+            'subjectAltName=DNS:tls-fixture.test', 'basicConstraints=critical,CA:FALSE', 'extendedKeyUsage=serverAuth',
+            "authorityInfoAccess=caIssuers;URI:http://127.0.0.1:$issuerPort/issuer.cer"
+        ))
+        [IO.File]::WriteAllLines($issuerExtensions, @('basicConstraints=critical,CA:TRUE', 'keyUsage=critical,keyCertSign,cRLSign'))
+        Invoke-TestOpenSsl req -x509 -newkey rsa:2048 -nodes -subj "/CN=TLS test root $fixtureId" -days 30 -keyout $rootKey -out $rootCert -addext 'basicConstraints=critical,CA:TRUE'
+        Invoke-TestOpenSsl req -new -newkey rsa:2048 -nodes -subj "/CN=TLS test issuer $fixtureId" -keyout $issuerKey -out $issuerRequest
+        Invoke-TestOpenSsl x509 -req -in $issuerRequest -CA $rootCert -CAkey $rootKey -set_serial 1 -days 20 -extfile $issuerExtensions -out $issuerCert
+        Invoke-TestOpenSsl x509 -in $issuerCert -outform der -out $issuerDer
+        Invoke-TestOpenSsl req -new -newkey rsa:2048 -nodes -subj /CN=tls-fixture.test -keyout $leafKey -out $leafRequest
+        Invoke-TestOpenSsl x509 -req -in $leafRequest -CA $issuerCert -CAkey $issuerKey -set_serial 2 -days 5 -extfile $leafExtensions -out $leafCert
+        [IO.File]::WriteAllText($chain, [IO.File]::ReadAllText($issuerCert) + [IO.File]::ReadAllText($rootCert))
+        $incompletePort = Start-TestTlsPeer
+        $completePort = Start-TestTlsPeer $chain
+    }
+
+    AfterAll {
+        if ($http) { $http.Stop() }
+        foreach ($peer in $peers) {
+            if (!$peer.HasExited) { $peer.Kill(); [void]$peer.WaitForExit(2000) }
+            $peer.Dispose()
+        }
+    }
+
+    It 'reports a missing issuer without contacting its URL by default' {
+        $report = Get-TlsCertificate 127.0.0.1 -Port $incompletePort -ServerName tls-fixture.test
+        $report.LocalError | Should -BeNullOrEmpty
+        $report.Local.NameMatches | Should -BeTrue
+        $report.Local.PresentedCount | Should -Be 1
+        $report.Local.ChainStatus | Should -Contain 'PartialChain'
+        $report.Local.Findings.Message -join ' ' | Should -Match 'Could not find the issuer'
+        $http.Pending() | Should -BeFalse
+    }
+
+    It 'marks a recovered intermediate as omitted without trusting an incomplete path' {
+        $httpJob = Start-ThreadJob -ArgumentList $http, $issuerDer -ScriptBlock {
+            param ($listener, $path)
+            $client = $listener.AcceptTcpClient()
+            try {
+                $client.ReceiveTimeout = 5000
+                $stream = $client.GetStream()
+                $reader = [IO.StreamReader]::new($stream)
+                while ($reader.ReadLine()) { }
+                $payload = [IO.File]::ReadAllBytes($path)
+                $header = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: application/pkix-cert`r`nContent-Length: $($payload.Length)`r`nConnection: close`r`n`r`n")
+                $stream.Write($header, 0, $header.Length)
+                $stream.Write($payload, 0, $payload.Length)
+            } finally { $client.Dispose() }
+        }
+        try {
+            $report = Get-TlsCertificate 127.0.0.1 -Port $incompletePort -ServerName tls-fixture.test -FetchIssuers
+            $report.LocalError | Should -BeNullOrEmpty
+            $report.Local.PresentedCount | Should -Be 1
+            $report.Local.Certificates[1].Name | Should -Be "TLS test issuer $fixtureId"
+            $report.Local.Certificates[1].Source | Should -Be 'Missing from handshake'
+            $report.Local.Certificates[1].PresentedPosition | Should -BeNullOrEmpty
+            $report.Local.Trusted | Should -BeFalse
+        } finally {
+            $http.Stop()
+            Remove-Job $httpJob -Force
+        }
+    }
+
+    It 'preserves presentation order, parses a chain, and retains OpenSSL text for every certificate' {
+        $report = Get-TlsCertificate 127.0.0.1 -Port $completePort -ServerName tls-fixture.test
+        $report.LocalError | Should -BeNullOrEmpty
+        $report.Local.NameMatches | Should -BeTrue
+        $report.Local.Protocol | Should -Match '^TLSv1\.[23]$'
+        $report.Local.PresentedCount | Should -Be 3
+        $report.Local.Trusted | Should -BeFalse
+        $report.Local.ChainStatus | Should -Contain 'UntrustedRoot'
+        ($report.Local.Certificates.PresentedPosition -join ',') | Should -Be '1,2,3'
+        $report.Local.Leaf.SubjectAltNames | Should -Match 'tls-fixture\.test'
+        $report.Local.Leaf.Issues.Message | Should -Match 'expires in'
+        foreach ($certificate in $report.Local.Certificates) {
+            $certificate.Source | Should -Be 'Presented'
+            $certificate.OpenSslText | Should -Match 'Certificate:'
+            $certificate.Fingerprint | Should -Match '^[0-9A-F]{64}$'
+        }
+    }
+
+    It 'returns an inspectable certificate when the expected name differs' {
+        $report = Get-TlsCertificate 127.0.0.1 -Port $completePort -ServerName mismatch.test
+        $report.Local.NameMatches | Should -BeFalse
+        $report.Local.Leaf.Name | Should -Be 'tls-fixture.test'
+        $report.Local.Findings.Message | Should -Contain 'The leaf certificate does not cover mismatch.test.'
+    }
+
+    It 'reports the external leaf separately and compares fingerprints' {
+        Mock Invoke-RestMethod -ModuleName Network-Tools {
+            $port = [int]([uri]::UnescapeDataString($Uri.Query) -split ':')[-1]
+            @{ ok = $true; data = @{ host = 'public.example.org'; port = $port; authorized = $true
+                fingerprint256 = 'AB' * 32; protocol = 'TLSv1.3'; subject = @{ CN = 'public.example.org' }
+                issuer = @{ CN = 'Public issuer' }; chain = @() } }
+        }
+        $report = Get-TlsCertificate 127.0.0.1 -Port $completePort -ServerName public.example.org -External
+        $report.Local.Leaf.Name | Should -Be 'tls-fixture.test'
+        $report.External.IssuerName | Should -Be 'Public issuer'
+        $report.Comparison | Should -Be 'Different'
+        Should -Invoke Invoke-RestMethod -ModuleName Network-Tools -Exactly 1 -ParameterFilter { $Uri -match 'host=public\.example\.org%3A\d+$' }
+    }
+
+    It 'keeps the local result when the external hostname is private' {
+        Mock Invoke-RestMethod -ModuleName Network-Tools { throw 'unexpected request' }
+        $report = Get-TlsCertificate 127.0.0.1 -Port $completePort -ServerName tls-fixture.test -External
+        $report.Local.Leaf.Name | Should -Be 'tls-fixture.test'
+        $report.ExternalError | Should -Match 'requires a public DNS hostname'
+        Should -Invoke Invoke-RestMethod -ModuleName Network-Tools -Exactly 0
+    }
+}
+
 Describe 'Resolve-MacVendor' {
     It 'resolves known vendor from local OUI map file' {
         $result = Resolve-MacVendor -MacAddress '00-50-56-11-22-33'

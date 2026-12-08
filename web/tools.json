@@ -587,6 +587,25 @@
       }
     },
     {
+      "id": "tls",
+      "title": "TLS certificate inspector",
+      "navTitle": "TLS certificates",
+      "command": "Get-TlsCertificate",
+      "group": "Discover",
+      "action": "Inspect certificates",
+      "fields": ["ComputerName", "Port", "External", "ServerName", "FetchIssuers", "TimeoutMs"],
+      "required": ["ComputerName"],
+      "advanced": 3,
+      "overrides": {
+        "ComputerName": {"label": "Hostname or IP address", "type": "text", "placeholder": "example.org"},
+        "Port": {"label": "TLS port", "type": "number", "min": 1, "max": 65535, "defaultValue": 443},
+        "External": {"label": "Compare with an external handshake", "type": "switch", "hint": "Sends the public DNS name and port to Domainee."},
+        "ServerName": {"label": "TLS server name (SNI)", "type": "text", "placeholder": "Defaults to the hostname"},
+        "FetchIssuers": {"label": "Download missing issuer certificates", "type": "switch", "hint": "Lets the operating system contact issuer URLs listed in the certificates."},
+        "TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 100, "max": 60000, "placeholder": "10000"}
+      }
+    },
+    {
       "id": "discovery",
       "title": "Discovery listener",
       "command": "Invoke-DiscoveryListener",
