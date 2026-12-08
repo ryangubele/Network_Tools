@@ -680,7 +680,6 @@ function buildForm(t,slot) {
             if (f.type === 'textarea') input.rows = 4;
             else input.type = {switch:'checkbox',number:'number',password:'password',file:'file'}[f.type] || 'text';
             if (f.type === 'switch') input.checked = f.defaultValue === true;
-            else if (f.type === 'number') input.value = f.defaultValue ?? '';
             if (f.type === 'password') input.autocomplete = 'off';
             for (const attr of ['min','max','step','placeholder']) if (f[attr] !== undefined) input[attr] = f[attr];
             if (f.defaultValue !== undefined) input.value = f.defaultValue;
@@ -940,7 +939,9 @@ function buildForm(t,slot) {
             }
             const input = form.elements.namedItem(key), field = fieldDef(t,key), type = field.type;
             if (input.disabled || input.closest('label')?.hidden) continue;
-            if (type === 'switch') { if (input.checked || field.defaultValue === true) args[key] = input.checked; }
+            if (type === 'switch') {
+                if (input.checked || (t.id !== 'scan' && field.defaultValue === true)) args[key] = input.checked;
+            }
             else if (key === 'InteropPassword' && form.elements.namedItem('InteropUsername').value.trim()) args[key] = input.value;
             else if (type === 'textarea') args[key] = input.value;
             else if (input.value.trim()) {

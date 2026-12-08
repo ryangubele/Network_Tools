@@ -11409,6 +11409,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         foreach ($file in 'Network-Tools.psd1','Network-Tools.psm1','Network-Tools.Format.ps1xml','web/tools.json') {
             [IO.File]::Copy((Join-Path $source $file), (Join-Path $fixtureRoot $file))
         }
+        Copy-Item -LiteralPath (Join-Path $source 'src') -Destination $fixtureRoot -Recurse
         $fixture = @"
 function Invoke-NetworkScanProbe {
     param(`$Addresses,`$TimeoutMs,`$ThrottleLimit,`$Worker,`$OnIdle,[Threading.CancellationToken]`$StopToken)
