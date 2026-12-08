@@ -19741,7 +19741,7 @@ namespace __NAMESPACE__ {
         }
     }
 
-    public enum EthernetCapture { Dhcp, Discovery, DiscoveryUdp }
+    public enum EthernetCapture { Dhcp, Discovery, DiscoveryUdp, TransmitOnly }
 
     // AF_XDP v3 user-mode ABI from Microsoft's afxdp.h and xdp/details/afxdp.h.
     public sealed class WindowsXdpTransmitter : IDisposable {
@@ -19840,7 +19840,9 @@ namespace __NAMESPACE__ {
 
         private static Exception Error(string operation, int status) {
             var detail = new Win32Exception(RtlNtStatusToDosError(status));
-            return new InvalidOperationException(operation + " failed (0x" + status.ToString("X8") + "). " + detail.Message);
+            string message = operation + " failed (0x" + status.ToString("X8") + "). " + detail.Message;
+            if (status == unchecked((int)0xC0000022)) return new UnauthorizedAccessException(message);
+            return new InvalidOperationException(message);
         }
 
         private static byte[] OpenPacket() {
@@ -20002,8 +20004,13 @@ namespace __NAMESPACE__ {
                     }
                     throw new TimeoutException("XDP did not complete the Ethernet transmission.");
                 } catch {
-                    // The driver may still own the UMEM chunk after a failed send.
-                    Dispose();
+                    // Windows can block closing an XDP socket after a send fails.
+                    // Keep the UMEM alive until the driver releases the socket.
+                    var failedSocket = socket;
+                    var failedUmem = umem;
+                    socket = null;
+                    umem = IntPtr.Zero;
+                    ThreadPool.QueueUserWorkItem(_ => Release(failedSocket, failedUmem));
                     throw;
                 }
             }
@@ -20016,14 +20023,16 @@ namespace __NAMESPACE__ {
 
         public void Dispose() {
             lock (gate) {
-                socket?.Dispose();
+                Release(socket, umem);
                 socket = null;
-                if (umem != IntPtr.Zero) {
-                    VirtualFree(umem, UIntPtr.Zero, 0x8000);
-                    umem = IntPtr.Zero;
-                }
+                umem = IntPtr.Zero;
             }
             GC.SuppressFinalize(this);
+        }
+
+        private static void Release(Microsoft.Win32.SafeHandles.SafeFileHandle file, IntPtr memory) {
+            file?.Dispose();
+            if (memory != IntPtr.Zero) VirtualFree(memory, UIntPtr.Zero, 0x8000);
         }
 
         ~WindowsXdpTransmitter() { Dispose(); }
@@ -22451,7 +22460,7 @@ function Get-NetworkToolsXdpStatus {
     param ([string]$Namespace = (Initialize-DhcpClient))
 
     $type = "$Namespace.WindowsXdpTransmitter" -as [type]
-    $status = @{ supported = $type::IsSupported; installed = $false; usable = $false; canInstall = $false; reason = '' }
+    $status = @{ supported = $type::IsSupported; installed = $false; usable = $false; canInstall = $false; canElevate = $false; reason = '' }
     if ($IsWindows) { $status.installed = Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\xdp' -ErrorAction Stop }
     if (!$status.supported) {
         $status.reason = 'XDP requires native x64 or Arm64 PowerShell on Windows build 17763 or later.'
@@ -22461,8 +22470,12 @@ function Get-NetworkToolsXdpStatus {
         $type::Probe()
         $status.installed = $status.usable = $true
     } catch {
+        $errorDetail = $_.Exception.GetBaseException()
         if ($status.installed) {
-            $status.reason = "XDP is installed. Check that the driver is running and try PowerShell as administrator if access is denied. $($_.Exception.GetBaseException().Message)"
+            $status.canElevate = $errorDetail -is [UnauthorizedAccessException] -and
+                [Environment]::UserInteractive -and !(Test-DhcpPacketPrivileges)
+            $status.reason = if ($status.canElevate) { 'Windows denied this session access to XDP.' }
+                else { "XDP is installed. Check that the driver is running and try PowerShell as administrator if access is denied. $($errorDetail.Message)" }
         } else {
             $status.reason = 'Microsoft XDP for Windows is missing.'
         }
