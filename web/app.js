@@ -38,6 +38,7 @@ const emptyMessages = {
     tcp:'Run a port test to see reachability and connection times.',
     tls:'Enter a host and port to inspect its TLS certificates.',
     cidr:'Enter an IPv4 prefix to see its subnet mask.',
+    subnetcalc:'Enter an IP address to calculate subnet information.',
     vendor:'Enter MAC addresses to look up their vendors.',
     stimulus:'Send packets to see the broadcast summary.',
     tftpserver:'Start the server to see its listening address and transfers.',
@@ -1416,6 +1417,19 @@ function table(columns,rows,file = tool.id) {
     if (file !== null) button.onclick = () => downloadTable(columns,rows,file);
     return section;
 }
+function subnetResults(columns,row) {
+    const container = el('dl',undefined,'subnet-results');
+    for (const col of columns) {
+        const label = labels[col] || col;
+        const value = printable(col,row[col]);
+        const copy = row[col];
+        container.append(el('dt',label));
+        const dd = el('dd',value);
+        if (copy != null) dd.replaceChildren(createCopyValue(copy,label,value));
+        container.append(dd);
+    }
+    return container;
+}
 function tiles(items,strip = el('div',undefined,'tiles')) {
     for (const [index,[name,value,copy]] of items.entries()) {
         let tile = strip.children[index];
@@ -2342,6 +2356,21 @@ function render() {
             if (tool.id === 'cidr') {
                 const row = run.rows[0];
                 nodes.push(tiles(tool.columns.map(c => [labels[c] || c,printable(c,row[c]),row[c]])));
+            } else if (tool.id === 'subnetcalc') {
+                const row = run.rows[0];
+                // Show main result as definition list
+                nodes.push(subnetResults(tool.columns,row));
+                // Show all subnets in range if present
+                if (row.AllNetworks && row.AllNetworks.length) {
+                    nodes.push(el('h3','All ' + row.AllNetworks.length + ' Possible Subnets','subheading'));
+                    nodes.push(table(['Network Address','Usable Host Range','Broadcast Address'],row.AllNetworks));
+                }
+                // Show all usable hosts if present
+                if (row.UsableHosts && row.UsableHosts.length) {
+                    nodes.push(el('h3','All ' + row.UsableHosts.length + ' Usable Host Addresses','subheading'));
+                    const hostRows = row.UsableHosts.map(host => ({IPAddress:host}));
+                    nodes.push(table(['IPAddress'],hostRows));
+                }
             } else {
                 if (tool.id === 'tcp') nodes.push(tiles([['Open',run.rows.filter(r => r.Reachable).length],['Unreachable',run.rows.filter(r => !r.Reachable).length]]));
                 if (tool.id === 'bandwidth') nodes.push(el('h3','Run summary','subheading'));

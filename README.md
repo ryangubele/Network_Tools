@@ -35,6 +35,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [TLS certificate inspector](docs/tools/get-tlscertificate.md) | `Get-TlsCertificate` |
 | [MAC lookup](docs/tools/resolve-macvendor.md) | `Resolve-MacVendor` |
 | [CIDR calculator](docs/tools/convert-fromcidr.md) | `Convert-FromCidr` |
+| [Subnet calculator](docs/tools/invoke-subnetcalculator.md) | `Invoke-SubnetCalculator` |
 | [UDP stimulus](docs/tools/send-stimulus.md) | `Send-Stimulus` (`Send-InterfaceStimulus`) |
 | [CI and testing](docs/ci-and-testing.md) | Pester suite, test helpers, and GitHub Actions workflows |
 | [Contributing](docs/contributing.md) | Development workflow, pull requests, maintenance scripts |

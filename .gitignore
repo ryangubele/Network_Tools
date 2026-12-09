@@ -7,3 +7,14 @@ AGENTS.md
 
 # Web tests
 /tests/web/node_modules/
+
+# Local development documentation (testing and debugging only)
+CURRENT_BUILD_STATUS.md
+TESTING_COMPLETE.md
+BROWSER_TESTING_QUICK_START.md
+FINAL_VERIFICATION_REPORT.md
+FIXES_SUMMARY.md
+WEB_UI_TESTING_GUIDE.md
+WEB_UI_SETUP.md
+TEST_RESULTS.md
+SUBNET_CALCULATOR_IMPLEMENTATION.md

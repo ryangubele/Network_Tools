@@ -39,6 +39,31 @@
       "type": "text",
       "placeholder": "192.0.2.0/24"
     },
+    "SubnetAddress": {
+      "label": "IP address",
+      "type": "text",
+      "placeholder": "192.0.2.1"
+    },
+    "SubnetPrefix": {
+      "label": "Prefix length",
+      "type": "number",
+      "min": 0,
+      "max": 32,
+      "placeholder": "24"
+    },
+    "SubnetMaskInput": {
+      "label": "Subnet mask",
+      "type": "text",
+      "placeholder": "255.255.255.0"
+    },
+    "ShowAllNetworks": {
+      "label": "Show all subnets in range",
+      "type": "switch"
+    },
+    "ShowAllHosts": {
+      "label": "Show all usable hosts",
+      "type": "switch"
+    },
     "MacAddress": {
       "label": "MAC addresses",
       "type": "list",
@@ -715,6 +740,44 @@
         "IPAddress",
         "PrefixLength",
         "SubnetMask"
+      ]
+    },
+    {
+      "id": "subnetcalc",
+      "title": "Subnet calculator",
+      "command": "Invoke-SubnetCalculator",
+      "description": "Calculate comprehensive subnet information including network/broadcast addresses, usable hosts, binary representations, and IPv6 mappings.",
+      "group": "Utilities",
+      "action": "Calculate",
+      "fields": [
+        "SubnetAddress",
+        "SubnetPrefix",
+        "ShowAllNetworks",
+        "ShowAllHosts"
+      ],
+      "required": [
+        "SubnetAddress"
+      ],
+      "columns": [
+        "IP Address",
+        "Network Address",
+        "Usable Host IP Range",
+        "Broadcast Address",
+        "Total Number of Hosts",
+        "Number of Usable Hosts",
+        "Subnet Mask",
+        "Wildcard Mask",
+        "Binary Subnet Mask",
+        "IP Class",
+        "CIDR Notation",
+        "IP Type",
+        "Short",
+        "Binary ID",
+        "Integer ID",
+        "Hex ID",
+        "in-addr.arpa",
+        "IPv4 Mapped Address",
+        "6to4 Prefix"
       ]
     },
     {
