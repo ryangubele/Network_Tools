@@ -21,6 +21,7 @@ The module provides network tools, local host information, and a browser UI.
 | `Get-TlsCertificate` | | Discover | Inspects a server's TLS certificates and compares local and optional public handshakes. | [TLS certificate inspector](tools/get-tlscertificate.md) |
 | `Resolve-MacVendor` | | Utilities | Normalizes MAC addresses and maps OUI prefixes to likely vendors. | [MAC lookup](tools/resolve-macvendor.md) |
 | `Convert-FromCidr` | | Utilities | Converts CIDR notation into a dotted subnet mask. | [CIDR calculator](tools/convert-fromcidr.md) |
+| `Invoke-SubnetCalculator` | | Utilities | Calculates network, broadcast, and usable host addresses, masks, and other notations for an IPv4 address and prefix. | [Subnet calculator](tools/invoke-subnetcalculator.md) |
 | `Send-Stimulus` | `Send-InterfaceStimulus` | Utilities | Sends UDP broadcast traffic from a chosen local interface and source port. | [UDP stimulus](tools/send-stimulus.md) |
 | `Start-TftpServer` | | Servers | Shares a file or folder over TFTP, with optional uploads to folders. | [TFTP](tools/tftp.md) |
 | `Invoke-TftpClient` | | Discover | Downloads and uploads files by remote path, with a one-shot command or an interactive prompt. | [TFTP](tools/tftp.md) |

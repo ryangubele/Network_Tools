@@ -437,6 +437,240 @@ function Convert-FromCidr {
     }
 }
 
+$script:SubnetHostListLimit = 65536
+
+# IPv4 special-purpose blocks (RFC 6890 and the IANA registry), most specific first.
+$script:SubnetSpecialRanges = @(
+    @('255.255.255.255/32', 'Limited broadcast'),
+    @('0.0.0.0/8', 'This network'),
+    @('10.0.0.0/8', 'Private'),
+    @('100.64.0.0/10', 'Shared address space'),
+    @('127.0.0.0/8', 'Loopback'),
+    @('169.254.0.0/16', 'Link-local'),
+    @('172.16.0.0/12', 'Private'),
+    @('192.0.0.0/24', 'IETF protocol assignments'),
+    @('192.0.2.0/24', 'Documentation'),
+    @('192.88.99.0/24', '6to4 relay anycast'),
+    @('192.168.0.0/16', 'Private'),
+    @('198.18.0.0/15', 'Benchmarking'),
+    @('198.51.100.0/24', 'Documentation'),
+    @('203.0.113.0/24', 'Documentation'),
+    @('224.0.0.0/4', 'Multicast'),
+    @('240.0.0.0/4', 'Reserved')
+)
+
+function Invoke-SubnetCalculator {
+    <#
+    .SYNOPSIS
+    Calculates IPv4 subnet details for an address and prefix length.
+
+    .DESCRIPTION
+    Accepts an IPv4 address with a prefix length (192.168.1.10/24 or -PrefixLength 24) or a subnet mask
+    (-SubnetMask 255.255.255.0). Returns the network, broadcast, and usable host addresses, the subnet and
+    wildcard masks, the address class and special-purpose type, and binary, integer, hexadecimal, reverse DNS,
+    and IPv6 notations of the address.
+
+    A /31 network has two usable addresses (RFC 3021) and a /32 network has one. Neither has a broadcast address.
+
+    .PARAMETER Address
+    IPv4 address in dotted-decimal notation, optionally followed by /prefix. Accepts pipeline input.
+
+    .PARAMETER PrefixLength
+    Prefix length from 0 to 32.
+
+    .PARAMETER SubnetMask
+    Subnet mask in dotted-decimal notation, such as 255.255.255.0.
+
+    .PARAMETER ShowAllNetworks
+    Adds Subnets, every network of the same size within the enclosing /24, /16, /8, or /0 block, and
+    SubnetParent, that block. The list has at most 256 networks.
+
+    .PARAMETER ShowAllHosts
+    Adds Hosts, every usable address in the network. Networks with more than 65,536 addresses are refused.
+
+    .EXAMPLE
+    Invoke-SubnetCalculator 192.168.1.10/24
+
+    .EXAMPLE
+    Invoke-SubnetCalculator -Address 172.16.5.130 -SubnetMask 255.255.255.128 -ShowAllHosts
+
+    .EXAMPLE
+    (Invoke-SubnetCalculator 192.0.2.5/30 -ShowAllNetworks).Subnets
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true, Position = 0, ValueFromPipeline = $true)]
+        [Alias('SubnetAddress')]
+        [string]$Address,
+
+        [Parameter(Position = 1)]
+        [Alias('Prefix', 'SubnetPrefix')]
+        [ValidateRange(0, 32)]
+        [int]$PrefixLength,
+
+        [Alias('Mask', 'SubnetMaskInput')]
+        [string]$SubnetMask,
+
+        [switch]$ShowAllNetworks,
+        [switch]$ShowAllHosts
+    )
+
+    process {
+        $addressText = $Address.Trim()
+        $prefixSources = [ordered]@{}
+        if ($addressText.Contains('/')) {
+            $addressText, $prefixText = $addressText.Split('/', 2)
+            if ($prefixText -notmatch '^\d{1,2}$' -or [int]$prefixText -gt 32) {
+                throw "Invalid prefix length in '$Address'. Use a value from 0 to 32, such as 192.168.1.10/24."
+            }
+            $prefixSources["the prefix in '$Address'"] = [int]$prefixText
+        }
+        $addressNumber = ConvertTo-SubnetIPv4Number $addressText 'IPv4 address'
+        if ($PSBoundParameters.ContainsKey('PrefixLength')) { $prefixSources['-PrefixLength'] = $PrefixLength }
+        if ($SubnetMask) { $prefixSources['-SubnetMask'] = Get-SubnetMaskPrefixLength $SubnetMask }
+        if (!$prefixSources.Count) {
+            throw 'Specify a prefix length with CIDR notation such as 192.168.1.10/24, -PrefixLength, or -SubnetMask.'
+        }
+        $prefixes = @($prefixSources.Values | Sort-Object -Unique)
+        if ($prefixes.Count -gt 1) {
+            $detail = @($prefixSources.GetEnumerator() | ForEach-Object { "$($_.Key) gives /$($_.Value)" }) -join ', '
+            throw "The prefix lengths conflict: $detail."
+        }
+        $prefix = [int]$prefixes[0]
+
+        $range = Get-SubnetRange $addressNumber $prefix
+        $dotted = ConvertFrom-SubnetIPv4Number $addressNumber
+        $ip = [ipaddress]::Parse($dotted)
+        $sixToFour = [byte[]]::new(16)
+        $sixToFour[0] = 0x20
+        $sixToFour[1] = 0x02
+        [Array]::Copy($ip.GetAddressBytes(), 0, $sixToFour, 2, 4)
+        $firstOctet = $addressNumber -shr 24
+        $class = if ($firstOctet -lt 128) { 'A' } elseif ($firstOctet -lt 192) { 'B' } elseif ($firstOctet -lt 224) { 'C' }
+            elseif ($firstOctet -lt 240) { 'D' } else { 'E' }
+
+        $result = [ordered]@{
+            IPAddress          = $dotted
+            Cidr               = '{0}/{1}' -f (ConvertFrom-SubnetIPv4Number $range.Network), $prefix
+            NetworkAddress     = ConvertFrom-SubnetIPv4Number $range.Network
+            FirstUsableAddress = ConvertFrom-SubnetIPv4Number $range.FirstUsable
+            LastUsableAddress  = ConvertFrom-SubnetIPv4Number $range.LastUsable
+            BroadcastAddress   = if ($null -ne $range.Broadcast) { ConvertFrom-SubnetIPv4Number $range.Broadcast }
+            TotalAddresses     = $range.Size
+            UsableHostCount    = $range.UsableCount
+            SubnetMask         = ConvertFrom-SubnetIPv4Number $range.Mask
+            WildcardMask       = ConvertFrom-SubnetIPv4Number (0xFFFFFFFFL -bxor $range.Mask)
+            PrefixLength       = $prefix
+            BinarySubnetMask   = ConvertTo-SubnetBinaryText $range.Mask
+            AddressClass       = $class
+            AddressType        = Get-SubnetAddressType $addressNumber
+            BinaryAddress      = ConvertTo-SubnetBinaryText $addressNumber
+            IntegerAddress     = [uint32]$addressNumber
+            HexAddress         = '0x{0:x8}' -f [uint32]$addressNumber
+            ReverseDnsName     = '{3}.{2}.{1}.{0}.in-addr.arpa' -f $dotted.Split('.')
+            IPv4MappedAddress  = $ip.MapToIPv6().ToString()
+            SixToFourPrefix    = ([ipaddress]::new($sixToFour)).ToString() + '/48'
+        }
+
+        if ($ShowAllNetworks) {
+            $parentPrefix = if ($prefix -eq 0) { 0 } else { [int](8 * [Math]::Floor(($prefix - 1) / 8)) }
+            $parent = Get-SubnetRange $addressNumber $parentPrefix
+            $subnets = [Collections.Generic.List[object]]::new()
+            for ($network = $parent.Network; $network -le $parent.Last; $network += $range.Size) {
+                $subnet = Get-SubnetRange $network $prefix
+                $networkText = ConvertFrom-SubnetIPv4Number $network
+                $subnets.Add([pscustomobject]@{
+                    Cidr               = "$networkText/$prefix"
+                    NetworkAddress     = $networkText
+                    FirstUsableAddress = ConvertFrom-SubnetIPv4Number $subnet.FirstUsable
+                    LastUsableAddress  = ConvertFrom-SubnetIPv4Number $subnet.LastUsable
+                    BroadcastAddress   = if ($null -ne $subnet.Broadcast) { ConvertFrom-SubnetIPv4Number $subnet.Broadcast }
+                })
+            }
+            $result.SubnetParent = '{0}/{1}' -f (ConvertFrom-SubnetIPv4Number $parent.Network), $parentPrefix
+            $result.Subnets = $subnets.ToArray()
+        }
+
+        if ($ShowAllHosts) {
+            if ($range.UsableCount -gt $script:SubnetHostListLimit) {
+                throw ('-ShowAllHosts lists networks of up to {0:N0} addresses (a /16 or longer prefix). {1} has {2:N0} usable hosts.' -f
+                    $script:SubnetHostListLimit, $result.Cidr, $range.UsableCount)
+            }
+            $result.Hosts = [string[]]@(for ($n = $range.FirstUsable; $n -le $range.LastUsable; $n++) {
+                '{0}.{1}.{2}.{3}' -f ($n -shr 24), (($n -shr 16) -band 255), (($n -shr 8) -band 255), ($n -band 255)
+            })
+        }
+
+        [pscustomobject]$result
+    }
+}
+
+function ConvertTo-SubnetIPv4Number {
+    param ([string]$Text, [string]$Name)
+
+    $octet = '(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)'
+    if ($Text -notmatch "^$octet\.$octet\.$octet\.$octet$") {
+        throw "'$Text' is not a valid $Name. Use dotted-decimal notation such as 192.0.2.10."
+    }
+    $number = 0L
+    foreach ($part in $Text.Split('.')) { $number = $number * 256 + [int]$part }
+    $number
+}
+
+function ConvertFrom-SubnetIPv4Number {
+    param ([long]$Number)
+
+    '{0}.{1}.{2}.{3}' -f ($Number -shr 24), (($Number -shr 16) -band 255), (($Number -shr 8) -band 255), ($Number -band 255)
+}
+
+function Get-SubnetMaskPrefixLength {
+    param ([string]$Text)
+
+    $wildcard = 0xFFFFFFFFL -bxor (ConvertTo-SubnetIPv4Number $Text.Trim() 'subnet mask')
+    if (($wildcard -band ($wildcard + 1)) -ne 0) {
+        throw "'$Text' is not a valid subnet mask. Its one bits must be contiguous from the left, as in 255.255.255.0."
+    }
+    32 - [Numerics.BitOperations]::PopCount([uint64]$wildcard)
+}
+
+function Get-SubnetRange {
+    param ([long]$Number, [int]$PrefixLength)
+
+    $mask = if ($PrefixLength -eq 0) { 0L } else { (0xFFFFFFFFL -shl (32 - $PrefixLength)) -band 0xFFFFFFFFL }
+    $network = $Number -band $mask
+    $last = $network -bor (0xFFFFFFFFL -bxor $mask)
+    $pointToPoint = $PrefixLength -ge 31
+    [pscustomobject]@{
+        Mask        = $mask
+        Network     = $network
+        Last        = $last
+        Size        = $last - $network + 1
+        Broadcast   = if ($pointToPoint) { $null } else { $last }
+        FirstUsable = if ($pointToPoint) { $network } else { $network + 1 }
+        LastUsable  = if ($pointToPoint) { $last } else { $last - 1 }
+        UsableCount = if ($pointToPoint) { $last - $network + 1 } else { $last - $network - 1 }
+    }
+}
+
+function Get-SubnetAddressType {
+    param ([long]$Number)
+
+    foreach ($entry in $script:SubnetSpecialRanges) {
+        $block, $blockPrefix = $entry[0].Split('/')
+        if ((Get-SubnetRange $Number ([int]$blockPrefix)).Network -eq (ConvertTo-SubnetIPv4Number $block 'address')) {
+            return '{0} ({1})' -f $entry[1], $entry[0]
+        }
+    }
+    'Public'
+}
+
+function ConvertTo-SubnetBinaryText {
+    param ([long]$Number)
+
+    $bits = [Convert]::ToString($Number, 2).PadLeft(32, '0')
+    ($bits.Substring(0, 8), $bits.Substring(8, 8), $bits.Substring(16, 8), $bits.Substring(24, 8)) -join '.'
+}
+
 function ConvertTo-NetworkScanIPv4Number {
     param ([System.Net.IPAddress]$Address)
 
@@ -28408,512 +28642,6 @@ function Start-NetworkToolsWebUI {
             Remove-Job $download.Job -Force -ErrorAction SilentlyContinue
         }
     }
-}
-
-function Invoke-SubnetCalculator {
-    <#
-    .SYNOPSIS
-    Performs comprehensive IPv4 subnet calculations including network address, host ranges, CIDR notation, and binary representations.
-
-    .DESCRIPTION
-    Accepts an IPv4 address with CIDR prefix (e.g., 192.168.1.10/24) or subnet mask (e.g., 192.168.1.10 255.255.255.0)
-    and returns detailed subnet information including:
-    - Network and broadcast addresses
-    - Usable host ranges
-    - Subnet mask in multiple formats (decimal, binary, wildcard)
-    - CIDR notation and IP class
-    - Binary, integer, and hex representations
-    - Reverse DNS (in-addr.arpa) notation
-    - IPv4-mapped IPv6 addresses and 6to4 prefix
-    - IP type classification (Public/Private/Reserved)
-
-    Can optionally show all possible subnets of the same size within the third octet range,
-    or list all usable hosts within the calculated network.
-
-    .PARAMETER Address
-    IPv4 address. Accepts pipeline input.
-
-    .PARAMETER Prefix
-    CIDR prefix length (0-32).
-
-    .PARAMETER Mask
-    Subnet mask in dotted-decimal notation (alternative to Prefix).
-
-    .PARAMETER ShowAllNetworks
-    Show all possible networks of the same size in the third octet range (e.g., all /30 networks in X.X.X.0-255).
-
-    .PARAMETER ShowAllHosts
-    Show all usable host addresses within the calculated network.
-
-    .EXAMPLE
-    Invoke-SubnetCalculator -Address 192.168.1.10 -Prefix 24
-
-    .EXAMPLE
-    '10.0.0.5/8' | Invoke-SubnetCalculator -ShowAllNetworks
-
-    .EXAMPLE
-    Invoke-SubnetCalculator -Address 172.16.5.130 -Mask 255.255.255.128 -ShowAllHosts
-
-    .EXAMPLE
-    # Using CIDR notation as input
-    Invoke-SubnetCalculator 192.0.2.5/30 -ShowAllNetworks
-    #>
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory = $true, Position = 0, ValueFromPipeline = $true)]
-        [Alias('SubnetAddress')]
-        [ValidatePattern('^(?:\d{1,3}\.){3}\d{1,3}(?:/(?:[0-9]|[12][0-9]|3[0-2]))?$')]
-        [string]$Address,
-
-        [Parameter(Position = 1)]
-        [Alias('SubnetPrefix')]
-        [ValidateRange(0, 32)]
-        [int]$Prefix,
-
-        [Parameter()]
-        [Alias('SubnetMaskInput')]
-        [ValidatePattern('^(?:\d{1,3}\.){3}\d{1,3}$')]
-        [string]$Mask,
-
-        [switch]$ShowAllNetworks,
-        [switch]$ShowAllHosts
-    )
-
-    process {
-        try {
-            # Parse input - accept any combination and use what's provided
-            $ipStr = $Address
-            $prefixLength = $null
-
-            # Check for CIDR notation in address
-            if ($Address -match '^(.+)/(\d+)$') {
-                $ipStr = $Matches[1]
-                $prefixLength = [int]$Matches[2]
-            }
-            
-            # Prefix parameter takes precedence if provided
-            if ($PSBoundParameters.ContainsKey('Prefix')) {
-                $prefixLength = $Prefix
-            }
-            
-            # Mask parameter takes precedence over CIDR if both provided
-            if ($PSBoundParameters.ContainsKey('Mask')) {
-                $maskObj = ConvertTo-SubnetMask -MaskString $Mask
-                $prefixLength = $maskObj.Prefix
-            }
-            
-            # Validate we have a prefix
-            if ($null -eq $prefixLength) {
-                throw "Must specify either -Prefix, -Mask, or use CIDR notation (e.g., 192.168.1.1/24)"
-            }
-
-            # Parse and validate IP address
-            $ipAddr = [System.Net.IPAddress]::new(0)
-            if (-not [System.Net.IPAddress]::TryParse($ipStr, [ref]$ipAddr)) {
-                throw "Invalid IP address: $ipStr"
-            }
-            if ($ipAddr.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
-                throw "Only IPv4 addresses are supported"
-            }
-
-            # Calculate subnet information
-            Write-Debug "Calling Get-SubnetCalculation with IP=$ipStr and Prefix=$prefixLength"
-            $result = Get-SubnetCalculation -IPAddress $ipAddr -PrefixLength $prefixLength
-
-            # Format and return
-            $output = Format-SubnetResult -CalculationResult $result
-
-            if ($ShowAllNetworks) {
-                $output | Add-Member -NotePropertyName 'AllNetworks' -NotePropertyValue (
-                    Get-AllSubnetsInRange -NetworkAddress $result.NetworkAddress -PrefixLength $prefixLength -HostOctet 3
-                )
-            }
-
-            if ($ShowAllHosts) {
-                $output | Add-Member -NotePropertyName 'UsableHosts' -NotePropertyValue (
-                    Get-AllUsableHosts -NetworkAddress $result.NetworkAddress -BroadcastAddress $result.BroadcastAddress
-                )
-            }
-
-            return $output
-        }
-        catch {
-            Write-Error "Subnet calculation failed: $_"
-        }
-    }
-}
-
-function ConvertTo-SubnetMask {
-    param ([string]$MaskString)
-
-    $maskAddr = [System.Net.IPAddress]::new(0)
-    if (-not [System.Net.IPAddress]::TryParse($MaskString, [ref]$maskAddr)) {
-        throw "Invalid subnet mask: $MaskString"
-    }
-
-    $maskBytes = $maskAddr.GetAddressBytes()
-    $maskInt = [uint32]($maskBytes[0] * 256 * 256 * 256 + $maskBytes[1] * 256 * 256 + $maskBytes[2] * 256 + $maskBytes[3])
-
-    # Count continuous set bits from MSB
-    $prefixLength = 0
-    for ($i = 31; $i -ge 0; $i--) {
-        if (($maskInt -band ([uint32]1 -shl $i)) -ne 0) {
-            $prefixLength++
-        } else {
-            break
-        }
-    }
-
-    # Validate it's a valid subnet mask (continuous 1s followed by 0s)
-    $expectedMask = [uint32]0
-    for ($i = 0; $i -lt $prefixLength; $i++) {
-        $expectedMask = $expectedMask -bor ([uint32]1 -shl (31 - $i))
-    }
-
-    if ($maskInt -ne $expectedMask) {
-        throw "Invalid subnet mask: not a valid CIDR mask"
-    }
-
-    return [PSCustomObject]@{ Mask = $maskAddr.IPAddressToString; Prefix = $prefixLength }
-}
-
-function Get-SubnetCalculation {
-    param (
-        [System.Net.IPAddress]$IPAddress,
-        [int]$PrefixLength
-    )
-
-    $ipBytes = $IPAddress.GetAddressBytes()
-    
-    # Convert IP address bytes to uint32 in network byte order (big-endian)
-    $ipInt = [uint32]($ipBytes[0] * 256 * 256 * 256 + $ipBytes[1] * 256 * 256 + $ipBytes[2] * 256 + $ipBytes[3])
-
-    # Calculate mask by setting bits from MSB
-    $maskInt = [uint32]0
-    for ($i = 0; $i -lt $PrefixLength; $i++) {
-        $maskInt = $maskInt -bor ([uint32]1 -shl (31 - $i))
-    }
-    
-    $wildcardInt = $maskInt -bxor [uint32]::MaxValue
-
-    # Calculate network and broadcast addresses
-    $networkInt = $ipInt -band $maskInt
-    $broadcastInt = $networkInt -bor $wildcardInt
-
-    # Convert back to IP addresses
-    $maskBytes = @(
-        [byte](($maskInt -shr 24) -band 0xFF)
-        [byte](($maskInt -shr 16) -band 0xFF)
-        [byte](($maskInt -shr 8) -band 0xFF)
-        [byte]($maskInt -band 0xFF)
-    )
-    
-    $networkBytes = @(
-        [byte](($networkInt -shr 24) -band 0xFF)
-        [byte](($networkInt -shr 16) -band 0xFF)
-        [byte](($networkInt -shr 8) -band 0xFF)
-        [byte]($networkInt -band 0xFF)
-    )
-    
-    $broadcastBytes = @(
-        [byte](($broadcastInt -shr 24) -band 0xFF)
-        [byte](($broadcastInt -shr 16) -band 0xFF)
-        [byte](($broadcastInt -shr 8) -band 0xFF)
-        [byte]($broadcastInt -band 0xFF)
-    )
-    
-    $wildcardBytes = @(
-        [byte](($wildcardInt -shr 24) -band 0xFF)
-        [byte](($wildcardInt -shr 16) -band 0xFF)
-        [byte](($wildcardInt -shr 8) -band 0xFF)
-        [byte]($wildcardInt -band 0xFF)
-    )
-
-    $maskAddr = [System.Net.IPAddress]::new($maskBytes)
-    $networkAddr = [System.Net.IPAddress]::new($networkBytes)
-    $broadcastAddr = [System.Net.IPAddress]::new($broadcastBytes)
-    $wildcardAddr = [System.Net.IPAddress]::new($wildcardBytes)
-
-    # Calculate usable host range
-    $totalHosts = [Math]::Pow(2, (32 - $PrefixLength))
-    $usableHosts = if ($totalHosts -le 2) { 0 } else { $totalHosts - 2 }
-
-    # For /0, we need to handle the special case where total hosts exceeds uint32 max
-    # Cast to uint64 for large values, uint32 for smaller ones
-    if ($totalHosts -gt [uint32]::MaxValue) {
-        $totalHostsTyped = [uint64]$totalHosts
-        $usableHostsTyped = [uint64]$usableHosts
-    } else {
-        $totalHostsTyped = [uint32]$totalHosts
-        $usableHostsTyped = [uint32]$usableHosts
-    }
-
-    # First and last usable IPs
-    $firstUsableInt = $networkInt + 1
-    $lastUsableInt = $broadcastInt - 1
-
-    $firstUsableBytes = @(
-        [byte](($firstUsableInt -shr 24) -band 0xFF)
-        [byte](($firstUsableInt -shr 16) -band 0xFF)
-        [byte](($firstUsableInt -shr 8) -band 0xFF)
-        [byte]($firstUsableInt -band 0xFF)
-    )
-    
-    $lastUsableBytes = @(
-        [byte](($lastUsableInt -shr 24) -band 0xFF)
-        [byte](($lastUsableInt -shr 16) -band 0xFF)
-        [byte](($lastUsableInt -shr 8) -band 0xFF)
-        [byte]($lastUsableInt -band 0xFF)
-    )
-
-    $firstUsableAddr = [System.Net.IPAddress]::new($firstUsableBytes)
-    $lastUsableAddr = [System.Net.IPAddress]::new($lastUsableBytes)
-
-    # Determine IP class
-    $firstOctet = $ipBytes[0]
-    $ipClass = switch ($firstOctet) {
-        { $_ -lt 128 } { 'A'; break }
-        { $_ -lt 192 } { 'B'; break }
-        { $_ -lt 224 } { 'C'; break }
-        { $_ -lt 240 } { 'D'; break }
-        default { 'E' }
-    }
-
-    # Determine IP type (Public, Private, Reserved)
-    $ipType = Get-IPType -IPAddress $IPAddress
-
-    # Binary representations
-    $binaryIP = Convert-ToBinary -UInt32 $ipInt
-    $binaryMask = Convert-ToBinary -UInt32 $maskInt
-
-    # IPv6 representations
-    $ipv4MappedIPv6 = "::ffff:" + ($ipBytes[0..1] | ForEach-Object { $_.ToString('x2') } | Join-String -Separator '') + "." +
-                      ($ipBytes[2..3] | ForEach-Object { $_.ToString('x2') } | Join-String -Separator '')
-    $sixToFourPrefix = "2002:" + ($ipBytes[0..1] | ForEach-Object { $_.ToString('x2') } | Join-String -Separator '') + "." +
-                       ($ipBytes[2..3] | ForEach-Object { $_.ToString('x2') } | Join-String -Separator '') + "::/48"
-
-    # Reverse DNS
-    $reverseIP = "$($ipBytes[3]).$($ipBytes[2]).$($ipBytes[1]).$($ipBytes[0]).in-addr.arpa"
-
-    return @{
-        InputAddress      = $IPAddress
-        NetworkAddress    = $networkAddr
-        BroadcastAddress  = $broadcastAddr
-        SubnetMask        = $maskAddr
-        WildcardMask      = $wildcardAddr
-        PrefixLength      = [int]$PrefixLength
-        FirstUsableIP     = $firstUsableAddr
-        LastUsableIP      = $lastUsableAddr
-        TotalHosts        = $totalHostsTyped
-        UsableHosts       = $usableHostsTyped
-        IPClass           = [string]$ipClass
-        IPType            = [string]$ipType
-        BinaryIP          = [string]$binaryIP
-        BinaryMask        = [string]$binaryMask
-        IntegerIP         = [uint32]$ipInt
-        HexIP             = [string]"0x$($ipInt.ToString('x8'))"
-        IPv4MappedIPv6    = [string]$ipv4MappedIPv6
-        SixToFourPrefix   = [string]$sixToFourPrefix
-        ReverseIP         = [string]$reverseIP
-        CidrNotation      = [string]"$($networkAddr.IPAddressToString)/$PrefixLength"
-        ShortNotation     = [string]"$($IPAddress.IPAddressToString)/$PrefixLength"
-    }
-}
-
-function Format-SubnetResult {
-    param ($CalculationResult)
-
-    $result = [PSCustomObject]@{
-        'IP Address'            = $CalculationResult.InputAddress.IPAddressToString
-        'Network Address'       = $CalculationResult.NetworkAddress.IPAddressToString
-        'Usable Host IP Range'  = if ($CalculationResult.UsableHosts -gt 0) {
-            "$($CalculationResult.FirstUsableIP.IPAddressToString) - $($CalculationResult.LastUsableIP.IPAddressToString)"
-        } else {
-            'N/A'
-        }
-        'Broadcast Address'     = $CalculationResult.BroadcastAddress.IPAddressToString
-        'Total Number of Hosts' = $CalculationResult.TotalHosts
-        'Number of Usable Hosts' = $CalculationResult.UsableHosts
-        'Subnet Mask'           = $CalculationResult.SubnetMask.IPAddressToString
-        'Wildcard Mask'         = $CalculationResult.WildcardMask.IPAddressToString
-        'Binary Subnet Mask'    = $CalculationResult.BinaryMask
-        'IP Class'              = $CalculationResult.IPClass
-        'CIDR Notation'         = $CalculationResult.CidrNotation
-        'IP Type'               = $CalculationResult.IPType
-        'Short'                 = $CalculationResult.ShortNotation
-        'Binary ID'             = $CalculationResult.BinaryIP
-        'Integer ID'            = $CalculationResult.IntegerIP
-        'Hex ID'                = $CalculationResult.HexIP
-        'in-addr.arpa'          = $CalculationResult.ReverseIP
-        'IPv4 Mapped Address'   = $CalculationResult.IPv4MappedIPv6
-        '6to4 Prefix'           = $CalculationResult.SixToFourPrefix
-    }
-
-    return $result
-}
-
-function Get-AllSubnetsInRange {
-    param (
-        [System.Net.IPAddress]$NetworkAddress,
-        [int]$PrefixLength,
-        [int]$HostOctet = 3
-    )
-
-    # Determine the range to generate subnets for
-    # Get subnets of the same prefix length within the /24 containing this network
-    
-    # Get the base /24 by zeroing out the last octet
-    $networkBytes = $NetworkAddress.GetAddressBytes()
-    $networkBytes[3] = 0  # Zero out the last octet for /24
-    $baseAddress = [System.Net.IPAddress]::new($networkBytes)
-    
-    # Calculate how many subnets of this prefix length fit in a /24
-    $subnetSize = [uint32][Math]::Pow(2, (32 - $PrefixLength))
-    $subnetsInRange = [int](256 / $subnetSize)
-
-    $subnets = @()
-
-    # Get base network address as uint32
-    $networkInt = [uint32]($networkBytes[0] * 256 * 256 * 256 + $networkBytes[1] * 256 * 256 + $networkBytes[2] * 256)
-
-    # Generate all subnets
-    for ($i = 0; $i -lt $subnetsInRange; $i++) {
-        # Calculate this subnet's network address
-        $subnetNetworkInt = $networkInt + ($i * $subnetSize)
-        $subnetBroadcastInt = $subnetNetworkInt + $subnetSize - 1
-
-        # Convert to IP addresses
-        $subnetNetworkBytes = @(
-            [byte](($subnetNetworkInt -shr 24) -band 0xFF)
-            [byte](($subnetNetworkInt -shr 16) -band 0xFF)
-            [byte](($subnetNetworkInt -shr 8) -band 0xFF)
-            [byte]($subnetNetworkInt -band 0xFF)
-        )
-        
-        $subnetBroadcastBytes = @(
-            [byte](($subnetBroadcastInt -shr 24) -band 0xFF)
-            [byte](($subnetBroadcastInt -shr 16) -band 0xFF)
-            [byte](($subnetBroadcastInt -shr 8) -band 0xFF)
-            [byte]($subnetBroadcastInt -band 0xFF)
-        )
-
-        $networkAddr = [System.Net.IPAddress]::new($subnetNetworkBytes)
-        $broadcastAddr = [System.Net.IPAddress]::new($subnetBroadcastBytes)
-
-        # Calculate usable hosts
-        $usableHosts = if ($subnetSize -le 2) { 0 } else { $subnetSize - 2 }
-        
-        if ($usableHosts -gt 0) {
-            $firstUsableInt = $subnetNetworkInt + 1
-            $lastUsableInt = $subnetBroadcastInt - 1
-            
-            $firstUsableBytes = @(
-                [byte](($firstUsableInt -shr 24) -band 0xFF)
-                [byte](($firstUsableInt -shr 16) -band 0xFF)
-                [byte](($firstUsableInt -shr 8) -band 0xFF)
-                [byte]($firstUsableInt -band 0xFF)
-            )
-            
-            $lastUsableBytes = @(
-                [byte](($lastUsableInt -shr 24) -band 0xFF)
-                [byte](($lastUsableInt -shr 16) -band 0xFF)
-                [byte](($lastUsableInt -shr 8) -band 0xFF)
-                [byte]($lastUsableInt -band 0xFF)
-            )
-            
-            $firstUsable = [System.Net.IPAddress]::new($firstUsableBytes).IPAddressToString
-            $lastUsable = [System.Net.IPAddress]::new($lastUsableBytes).IPAddressToString
-            $usableRange = "$firstUsable - $lastUsable"
-        } else {
-            $usableRange = 'N/A'
-        }
-
-        $subnets += [PSCustomObject]@{
-            'Network Address'      = $networkAddr.IPAddressToString
-            'Usable Host Range'    = $usableRange
-            'Broadcast Address'    = $broadcastAddr.IPAddressToString
-        }
-    }
-
-    return $subnets
-}
-
-function Get-AllUsableHosts {
-    param (
-        [System.Net.IPAddress]$NetworkAddress,
-        [System.Net.IPAddress]$BroadcastAddress
-    )
-
-    $networkBytes = $NetworkAddress.GetAddressBytes()
-    $networkInt = [uint32]($networkBytes[0] * 256 * 256 * 256 + $networkBytes[1] * 256 * 256 + $networkBytes[2] * 256 + $networkBytes[3])
-
-    $broadcastBytes = $BroadcastAddress.GetAddressBytes()
-    $broadcastInt = [uint32]($broadcastBytes[0] * 256 * 256 * 256 + $broadcastBytes[1] * 256 * 256 + $broadcastBytes[2] * 256 + $broadcastBytes[3])
-
-    $hosts = @()
-    for ($hostInt = $networkInt + 1; $hostInt -lt $broadcastInt; $hostInt++) {
-        $hostBytes = @(
-            [byte](($hostInt -shr 24) -band 0xFF)
-            [byte](($hostInt -shr 16) -band 0xFF)
-            [byte](($hostInt -shr 8) -band 0xFF)
-            [byte]($hostInt -band 0xFF)
-        )
-        $hosts += [System.Net.IPAddress]::new($hostBytes).IPAddressToString
-    }
-
-    return $hosts
-}
-
-function Get-IPType {
-    param ([System.Net.IPAddress]$IPAddress)
-
-    $bytes = $IPAddress.GetAddressBytes()
-    $firstOctet = $bytes[0]
-    $secondOctet = $bytes[1]
-
-    if ($firstOctet -eq 10) {
-        return 'Private (10.0.0.0/8)'
-    }
-    if ($firstOctet -eq 127) {
-        return 'Reserved (Loopback)'
-    }
-    if ($firstOctet -eq 172 -and $secondOctet -ge 16 -and $secondOctet -le 31) {
-        return 'Private (172.16.0.0/12)'
-    }
-    if ($firstOctet -eq 192 -and $secondOctet -eq 168) {
-        return 'Private (192.168.0.0/16)'
-    }
-    if ($firstOctet -ge 224) {
-        return 'Reserved (Multicast/Reserved)'
-    }
-    if ($bytes[0] -eq 0) {
-        return 'Reserved (This Network)'
-    }
-    if ($bytes[0] -eq 255 -and $bytes[1] -eq 255 -and $bytes[2] -eq 255 -and $bytes[3] -eq 255) {
-        return 'Reserved (Broadcast)'
-    }
-    if ($firstOctet -eq 169 -and $secondOctet -eq 254) {
-        return 'Reserved (Link Local)'
-    }
-
-    return 'Public'
-}
-
-function Convert-ToBinary {
-    param ([uint32]$UInt32)
-
-    $binary = ""
-    for ($i = 31; $i -ge 0; $i--) {
-        if ($UInt32 -band ([uint32]1 -shl $i)) {
-            $binary += "1"
-        } else {
-            $binary += "0"
-        }
-        if (($i % 8 -eq 0) -and ($i -ne 0)) {
-            $binary += "."
-        }
-    }
-    return $binary
 }
 
 Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Invoke-DnsServer, Update-DnsTxtProviderList, Invoke-DhcpClient, Start-TftpServer, Invoke-TftpClient, Get-LocalSocket, Invoke-DhcpServer -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
