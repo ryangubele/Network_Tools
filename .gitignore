@@ -1,0 +1,12 @@
+# Local publish helpers and secrets
+publish-local.ps1
+scripts/publish-local.ps1
+
+# Agent instructions
+AGENTS.md
+
+# Web tests
+/tests/web/node_modules/
+
+# Pester output
+testResults.xml

@@ -1,0 +1,44 @@
+# Network Tools
+
+A PowerShell 7 module for everyday network checks and lab tasks on Windows and Linux. It includes SNMP bandwidth and error monitoring, bandwidth testing, local socket snapshots, DNS queries, a DNS server, DHCPv4 diagnostics and provisioning, TFTP transfers, local discovery, network scanning, TCP port tests, MAC vendor lookup, CIDR conversion, UDP stimulus traffic, and a browser UI.
+
+## Quick start
+
+```powershell
+Import-Module ./Network-Tools.psd1
+Start-NetworkToolsWebUI   # or run any command, e.g. Invoke-BwMon 10.0.0.1 -Community public
+```
+
+See [Setup](docs/setup.md) for requirements and details.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [Overview](docs/overview.md) | What the module does, its commands, and the repository layout |
+| [Setup](docs/setup.md) | Requirements, installation, importing the module, launching the web UI |
+| [Web UI](docs/web-ui.md) | `Start-NetworkToolsWebUI` |
+| [Local host information](docs/tools/get-networkhostinfo.md) | `Get-NetworkHostInfo` and the web header |
+| [Bandwidth test](docs/tools/invoke-bandwidthtest.md) | `Invoke-BandwidthTest` (`Invoke-BWTest`) |
+| [Bandwidth test interoperability](docs/bandwidth-test-interoperability.md) | iperf3, iperf2, and MikroTik btest |
+| [Bandwidth monitor](docs/tools/invoke-bandwidthmonitor.md) | `Invoke-BandwidthMonitor` (`Invoke-BwMon`) |
+| [SNMP interfaces](docs/tools/get-snmpinterface.md) | `Get-SnmpInterface` |
+| [Local sockets](docs/tools/get-localsocket.md) | `Get-LocalSocket` |
+| [Network scan](docs/tools/invoke-networkscan.md) | `Invoke-NetworkScan` |
+| [Discovery](docs/tools/discovery.md) | `Invoke-DiscoveryListener`, `Send-DiscoveryAdvertisement` |
+| [DNS client](docs/tools/invoke-dnsquery.md) | `Invoke-DnsQuery` |
+| [DNS server](docs/tools/invoke-dnsserver.md) | `Invoke-DnsServer` |
+| [DHCP client](docs/tools/invoke-dhcpclient.md) | `Invoke-DhcpClient` |
+| [TFTP](docs/tools/tftp.md) | `Start-TftpServer` and `Invoke-TftpClient` |
+| [DHCP server](docs/tools/invoke-dhcpserver.md) | `Invoke-DhcpServer` |
+| [TCP ports](docs/tools/test-tcpport.md) | `Test-TcpPort` |
+| [TLS certificate inspector](docs/tools/get-tlscertificate.md) | `Get-TlsCertificate` |
+| [MAC lookup](docs/tools/resolve-macvendor.md) | `Resolve-MacVendor` |
+| [CIDR calculator](docs/tools/convert-fromcidr.md) | `Convert-FromCidr` |
+| [UDP stimulus](docs/tools/send-stimulus.md) | `Send-Stimulus` (`Send-InterfaceStimulus`) |
+| [CI and testing](docs/ci-and-testing.md) | Pester suite, test helpers, and GitHub Actions workflows |
+| [Contributing](docs/contributing.md) | Development workflow, pull requests, maintenance scripts |
+
+## Credits
+
+Thank you to [Ryan Gubele](https://github.com/ryangubele) for writing the network bandwidth test, `Invoke-BandwidthTest`.
