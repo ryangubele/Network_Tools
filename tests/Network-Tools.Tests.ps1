@@ -105,6 +105,128 @@ Describe 'Convert-FromCidr' {
     }
 }
 
+Describe 'Invoke-SubnetCalculator' {
+    It 'calculates addresses, masks, and notations for a /30' {
+        $result = Invoke-SubnetCalculator '192.0.2.5/30'
+
+        $result.IPAddress | Should -Be '192.0.2.5'
+        $result.Cidr | Should -Be '192.0.2.4/30'
+        $result.NetworkAddress | Should -Be '192.0.2.4'
+        $result.FirstUsableAddress | Should -Be '192.0.2.5'
+        $result.LastUsableAddress | Should -Be '192.0.2.6'
+        $result.BroadcastAddress | Should -Be '192.0.2.7'
+        $result.TotalAddresses | Should -Be 4
+        $result.UsableHostCount | Should -Be 2
+        $result.SubnetMask | Should -Be '255.255.255.252'
+        $result.WildcardMask | Should -Be '0.0.0.3'
+        $result.PrefixLength | Should -Be 30
+        $result.BinarySubnetMask | Should -Be '11111111.11111111.11111111.11111100'
+        $result.AddressClass | Should -Be 'C'
+        $result.AddressType | Should -Be 'Documentation (192.0.2.0/24)'
+        $result.BinaryAddress | Should -Be '11000000.00000000.00000010.00000101'
+        $result.IntegerAddress | Should -Be 3221225989
+        $result.HexAddress | Should -Be '0xc0000205'
+        $result.ReverseDnsName | Should -Be '5.2.0.192.in-addr.arpa'
+        $result.PSObject.Properties.Name | Should -Not -Contain 'Subnets'
+        $result.PSObject.Properties.Name | Should -Not -Contain 'Hosts'
+    }
+
+    It 'formats valid IPv4-mapped and 6to4 addresses' {
+        $result = Invoke-SubnetCalculator '192.0.2.5/30'
+
+        $result.IPv4MappedAddress | Should -Be '::ffff:192.0.2.5'
+        $result.SixToFourPrefix | Should -Be '2002:c000:205::/48'
+        [ipaddress]::Parse($result.IPv4MappedAddress).AddressFamily | Should -Be 'InterNetworkV6'
+        [ipaddress]::Parse($result.SixToFourPrefix.Split('/')[0]).AddressFamily | Should -Be 'InterNetworkV6'
+    }
+
+    It 'accepts the prefix as CIDR notation, -PrefixLength, or -SubnetMask' {
+        (Invoke-SubnetCalculator '10.1.2.3' -PrefixLength 20).Cidr | Should -Be '10.1.0.0/20'
+        (Invoke-SubnetCalculator '10.1.2.3' -SubnetMask '255.255.240.0').Cidr | Should -Be '10.1.0.0/20'
+        (Invoke-SubnetCalculator '10.1.2.3/20' -PrefixLength 20 -SubnetMask '255.255.240.0').Cidr | Should -Be '10.1.0.0/20'
+        @('10.0.0.5/8', '172.16.5.130/25' | Invoke-SubnetCalculator).Cidr | Should -Be @('10.0.0.0/8', '172.16.5.128/25')
+    }
+
+    It 'rejects a missing, conflicting, or invalid prefix' {
+        { Invoke-SubnetCalculator '10.1.2.3' } | Should -Throw '*Specify a prefix length*'
+        { Invoke-SubnetCalculator '10.1.2.3/24' -PrefixLength 16 } | Should -Throw '*conflict*/24*/16*'
+        { Invoke-SubnetCalculator '10.1.2.3' -PrefixLength 24 -SubnetMask '255.255.0.0' } | Should -Throw '*conflict*'
+        { Invoke-SubnetCalculator '10.1.2.3' -SubnetMask '255.0.255.0' } | Should -Throw '*not a valid subnet mask*'
+        { Invoke-SubnetCalculator '10.1.2.3/33' } | Should -Throw '*Invalid prefix length*'
+        { Invoke-SubnetCalculator '256.1.1.1/24' } | Should -Throw '*not a valid IPv4 address*'
+        { Invoke-SubnetCalculator '10.1.2/24' } | Should -Throw '*not a valid IPv4 address*'
+    }
+
+    It 'treats /31 as a point-to-point link and /32 as one host' {
+        $link = Invoke-SubnetCalculator '10.0.0.1/31' -ShowAllHosts
+        $link.BroadcastAddress | Should -BeNullOrEmpty
+        $link.UsableHostCount | Should -Be 2
+        $link.Hosts | Should -Be @('10.0.0.0', '10.0.0.1')
+
+        $single = Invoke-SubnetCalculator '10.0.0.9/32' -ShowAllHosts
+        $single.BroadcastAddress | Should -BeNullOrEmpty
+        $single.UsableHostCount | Should -Be 1
+        $single.FirstUsableAddress | Should -Be '10.0.0.9'
+        @($single.Hosts) | Should -Be @('10.0.0.9')
+    }
+
+    It 'covers the whole address space at /0' {
+        $result = Invoke-SubnetCalculator '198.51.100.1/0' -ShowAllNetworks
+
+        $result.Cidr | Should -Be '0.0.0.0/0'
+        $result.TotalAddresses | Should -Be 4294967296
+        $result.UsableHostCount | Should -Be 4294967294
+        $result.WildcardMask | Should -Be '255.255.255.255'
+        $result.SubnetParent | Should -Be '0.0.0.0/0'
+        @($result.Subnets).Count | Should -Be 1
+    }
+
+    It 'classifies special-purpose addresses' -ForEach @(
+        @{ Address = '10.9.8.7'; Type = 'Private (10.0.0.0/8)' }
+        @{ Address = '172.31.0.1'; Type = 'Private (172.16.0.0/12)' }
+        @{ Address = '172.32.0.1'; Type = 'Public' }
+        @{ Address = '100.64.0.1'; Type = 'Shared address space (100.64.0.0/10)' }
+        @{ Address = '169.254.1.1'; Type = 'Link-local (169.254.0.0/16)' }
+        @{ Address = '127.0.0.1'; Type = 'Loopback (127.0.0.0/8)' }
+        @{ Address = '203.0.113.9'; Type = 'Documentation (203.0.113.0/24)' }
+        @{ Address = '198.19.0.1'; Type = 'Benchmarking (198.18.0.0/15)' }
+        @{ Address = '239.1.1.1'; Type = 'Multicast (224.0.0.0/4)' }
+        @{ Address = '250.0.0.1'; Type = 'Reserved (240.0.0.0/4)' }
+        @{ Address = '255.255.255.255'; Type = 'Limited broadcast (255.255.255.255/32)' }
+        @{ Address = '8.8.8.8'; Type = 'Public' }
+    ) {
+        (Invoke-SubnetCalculator $Address -PrefixLength 32).AddressType | Should -Be $Type
+    }
+
+    It 'lists networks of the same size within the enclosing octet block' -ForEach @(
+        @{ Address = '192.0.2.5/30'; Parent = '192.0.2.0/24'; Count = 64; Second = '192.0.2.4/30' }
+        @{ Address = '192.0.2.5/24'; Parent = '192.0.0.0/16'; Count = 256; Second = '192.0.1.0/24' }
+        @{ Address = '10.1.2.3/23'; Parent = '10.1.0.0/16'; Count = 128; Second = '10.1.2.0/23' }
+        @{ Address = '10.1.2.3/16'; Parent = '10.0.0.0/8'; Count = 256; Second = '10.1.0.0/16' }
+        @{ Address = '10.1.2.3/1'; Parent = '0.0.0.0/0'; Count = 2; Second = '128.0.0.0/1' }
+    ) {
+        $result = Invoke-SubnetCalculator $Address -ShowAllNetworks
+
+        $result.SubnetParent | Should -Be $Parent
+        $result.Subnets.Count | Should -Be $Count
+        $result.Subnets[1].Cidr | Should -Be $Second
+        $result.Subnets.Cidr | Should -Contain $result.Cidr
+    }
+
+    It 'lists usable hosts up to a /16 and refuses larger networks' {
+        $small = Invoke-SubnetCalculator '172.16.5.130' -SubnetMask '255.255.255.128' -ShowAllHosts
+        $small.Hosts.Count | Should -Be 126
+        $small.Hosts[0] | Should -Be '172.16.5.129'
+        $small.Hosts[-1] | Should -Be '172.16.5.254'
+
+        $largest = Invoke-SubnetCalculator '10.9.0.1/16' -ShowAllHosts
+        $largest.Hosts.Count | Should -Be 65534
+        $largest.Hosts[-1] | Should -Be '10.9.255.254'
+
+        { Invoke-SubnetCalculator '10.0.0.1/15' -ShowAllHosts } | Should -Throw '*65,536*10.0.0.0/15*131,070*'
+    }
+}
+
 Describe 'Send-Stimulus' {
     It 'supports selecting a local source port' {
         $result = Send-Stimulus -InterfaceIP '127.0.0.1' -LocalPort 45000 -Count 1 -DelayMs 0
@@ -11741,6 +11863,23 @@ function Get-OuiLookupData {
             Send-WebToolRequest "dns/$slot/close" @{}
             $fixture.Dispose()
         }
+    }
+
+    It 'runs the subnet calculator with list switches and reports refused host lists' {
+        Send-WebToolRequest 'subnetcalc/start' @{ SubnetAddress='10.2.3.4'; SubnetMaskInput='255.255.255.252'; ShowAllNetworks=$true; ShowAllHosts=$true }
+        $subnet = Wait-WebTool subnetcalc { param($r) $r.status -eq 'Completed' }
+        $row = $subnet.rows[0]
+        $row.Cidr | Should -Be '10.2.3.4/30'
+        $row.SixToFourPrefix | Should -Be '2002:a02:304::/48'
+        $row.SubnetParent | Should -Be '10.2.3.0/24'
+        $row.Subnets.Count | Should -Be 64
+        $row.Subnets[1].FirstUsableAddress | Should -Be '10.2.3.5'
+        $row.Hosts | Should -Be @('10.2.3.5', '10.2.3.6')
+        $catalog.tools.Where({ $_.id -eq 'subnetcalc' }).columns | ForEach-Object { $row.PSObject.Properties.Name | Should -Contain $_ }
+
+        Send-WebToolRequest 'subnetcalc/start' @{ SubnetAddress='10.2.3.4/8'; ShowAllHosts=$true }
+        $refused = Wait-WebTool subnetcalc { param($r) $r.status -eq 'Failed' }
+        $refused.message | Should -BeLike '*65,536*10.0.0.0/8*'
     }
 
     It 'pushes scaled interface rates while another command completes and stops only the selected tool' {

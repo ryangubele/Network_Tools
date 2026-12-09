@@ -39,6 +39,31 @@
       "type": "text",
       "placeholder": "192.0.2.0/24"
     },
+    "SubnetAddress": {
+      "label": "IPv4 address",
+      "type": "text",
+      "placeholder": "192.0.2.10/24"
+    },
+    "SubnetPrefix": {
+      "label": "Prefix length",
+      "type": "number",
+      "min": 0,
+      "max": 32,
+      "placeholder": "24"
+    },
+    "SubnetMaskInput": {
+      "label": "Subnet mask",
+      "type": "text",
+      "placeholder": "255.255.255.0"
+    },
+    "ShowAllNetworks": {
+      "label": "List networks of this size",
+      "type": "switch"
+    },
+    "ShowAllHosts": {
+      "label": "List usable hosts",
+      "type": "switch"
+    },
     "MacAddress": {
       "label": "MAC addresses",
       "type": "list",
@@ -591,6 +616,7 @@
       "title": "TLS certificate inspector",
       "navTitle": "TLS certificates",
       "command": "Get-TlsCertificate",
+      "description": "Inspect a server’s TLS certificates, trust path, and expiry, and optionally compare them with a public handshake.",
       "group": "Discover",
       "action": "Inspect certificates",
       "fields": ["ComputerName", "Port", "External", "ServerName", "FetchIssuers", "TimeoutMs"],
@@ -715,6 +741,46 @@
         "IPAddress",
         "PrefixLength",
         "SubnetMask"
+      ]
+    },
+    {
+      "id": "subnetcalc",
+      "title": "Subnet calculator",
+      "command": "Invoke-SubnetCalculator",
+      "description": "Calculate the network, broadcast, and usable host addresses, masks, and other notations for an IPv4 address and prefix length or subnet mask.",
+      "group": "Utilities",
+      "action": "Calculate",
+      "fields": [
+        "SubnetAddress",
+        "SubnetPrefix",
+        "SubnetMaskInput",
+        "ShowAllNetworks",
+        "ShowAllHosts"
+      ],
+      "required": [
+        "SubnetAddress"
+      ],
+      "columns": [
+        "IPAddress",
+        "Cidr",
+        "NetworkAddress",
+        "FirstUsableAddress",
+        "LastUsableAddress",
+        "BroadcastAddress",
+        "TotalAddresses",
+        "UsableHostCount",
+        "SubnetMask",
+        "WildcardMask",
+        "PrefixLength",
+        "BinarySubnetMask",
+        "AddressClass",
+        "AddressType",
+        "BinaryAddress",
+        "IntegerAddress",
+        "HexAddress",
+        "ReverseDnsName",
+        "IPv4MappedAddress",
+        "SixToFourPrefix"
       ]
     },
     {

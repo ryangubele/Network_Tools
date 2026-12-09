@@ -38,6 +38,7 @@ const emptyMessages = {
     tcp:'Run a port test to see reachability and connection times.',
     tls:'Enter a host and port to inspect its TLS certificates.',
     cidr:'Enter an IPv4 prefix to see its subnet mask.',
+    subnetcalc:'Enter an IPv4 address and prefix to see its subnet details.',
     vendor:'Enter MAC addresses to look up their vendors.',
     stimulus:'Send packets to see the broadcast summary.',
     tftpserver:'Start the server to see its listening address and transfers.',
@@ -48,6 +49,13 @@ Object.assign(labels, {
     InJitterMs:'In jitter (ms)', OutJitterMs:'Out jitter (ms)', InLayer:'In layer', OutLayer:'Out layer',
     StreamState:'Stream state', InPackets:'In packets', OutPackets:'Out packets', InLost:'In lost', OutLost:'Out lost',
     RemoteSentBytes:'Peer sent (bytes)', RemoteReceivedBytes:'Peer received (bytes)'
+});
+Object.assign(labels, {
+    Cidr:'Network', NetworkAddress:'Network address', FirstUsableAddress:'First usable', LastUsableAddress:'Last usable',
+    BroadcastAddress:'Broadcast', TotalAddresses:'Total addresses', UsableHostCount:'Usable hosts', WildcardMask:'Wildcard mask',
+    BinarySubnetMask:'Binary subnet mask', AddressClass:'Class', AddressType:'Address type', BinaryAddress:'Binary address',
+    IntegerAddress:'Integer', HexAddress:'Hexadecimal', ReverseDnsName:'Reverse DNS name', IPv4MappedAddress:'IPv4-mapped IPv6',
+    SixToFourPrefix:'6to4 prefix'
 });
 const rates = new Set(['InBps','OutBps','InAvgBps','OutAvgBps','InPeakBps','OutPeakBps']);
 function rate(value) {
@@ -60,7 +68,7 @@ function printable(key, value) {
     if (value == null || value === '') return '—';
     if (rates.has(key)) return rate(value);
     if (key === 'Time' && typeof value === 'string') return new Date(value).toLocaleTimeString();
-    if (['LocalPort','RemotePort','ProcessId'].includes(key)) return String(value);
+    if (['LocalPort','RemotePort','ProcessId','IntegerAddress'].includes(key)) return String(value);
     if (key === 'Reachable') return value ? 'Open' : 'Unreachable';
     if (key === 'Details') return Object.entries(value).map(([name,detail]) =>
         name + ': ' + (Array.isArray(detail) ? detail.join(' · ') : detail)).join(' · ');
@@ -1416,6 +1424,16 @@ function table(columns,rows,file = tool.id) {
     if (file !== null) button.onclick = () => downloadTable(columns,rows,file);
     return section;
 }
+function subnetResults(columns,row) {
+    const list = el('dl',undefined,'subnet-results');
+    for (const key of columns) {
+        const label = labels[key] || key, text = printable(key,row[key]);
+        const value = el('dd',text);
+        if (row[key] != null && row[key] !== '') value.replaceChildren(createCopyValue(row[key],label,text));
+        list.append(el('dt',label),value);
+    }
+    return list;
+}
 function tiles(items,strip = el('div',undefined,'tiles')) {
     for (const [index,[name,value,copy]] of items.entries()) {
         let tile = strip.children[index];
@@ -2342,6 +2360,17 @@ function render() {
             if (tool.id === 'cidr') {
                 const row = run.rows[0];
                 nodes.push(tiles(tool.columns.map(c => [labels[c] || c,printable(c,row[c]),row[c]])));
+            } else if (tool.id === 'subnetcalc') {
+                const row = run.rows[0];
+                nodes.push(subnetResults(tool.columns,row));
+                if (row.Subnets?.length) {
+                    nodes.push(el('h3',countLabel(row.Subnets.length,'/' + row.PrefixLength + ' network') + ' in ' + row.SubnetParent,'subheading'));
+                    nodes.push(table(['Cidr','FirstUsableAddress','LastUsableAddress','BroadcastAddress'],row.Subnets,'subnetcalc-networks'));
+                }
+                if (row.Hosts?.length) {
+                    nodes.push(el('h3',countLabel(row.Hosts.length,'usable host') + ' in ' + row.Cidr,'subheading'));
+                    nodes.push(table(['IPAddress'],row.Hosts.map(address => ({IPAddress:address})),'subnetcalc-hosts'));
+                }
             } else {
                 if (tool.id === 'tcp') nodes.push(tiles([['Open',run.rows.filter(r => r.Reachable).length],['Unreachable',run.rows.filter(r => !r.Reachable).length]]));
                 if (tool.id === 'bandwidth') nodes.push(el('h3','Run summary','subheading'));
