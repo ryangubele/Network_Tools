@@ -1,6 +1,6 @@
 # Network Tools
 
-A PowerShell 7 module for everyday network checks and lab tasks on Windows and Linux. It includes SNMP bandwidth and error monitoring, bandwidth testing, local socket snapshots, DNS queries, a DNS server, DHCPv4 diagnostics and provisioning, TFTP transfers, local discovery, network scanning, TCP port tests, MAC vendor lookup, CIDR conversion, UDP stimulus traffic, and a browser UI.
+A PowerShell 7 module for everyday network checks and lab tasks on Windows and Linux. It includes SNMP bandwidth and error monitoring, bandwidth testing, local socket snapshots, DNS queries, a DNS server, DHCPv4 diagnostics and provisioning, TFTP transfers, local discovery, network scanning, TCP port tests, MAC vendor lookup, CIDR conversion, subnet calculation, UDP stimulus traffic, and a browser UI.
 
 ## Quick start
 
@@ -35,6 +35,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [TLS certificate inspector](docs/tools/get-tlscertificate.md) | `Get-TlsCertificate` |
 | [MAC lookup](docs/tools/resolve-macvendor.md) | `Resolve-MacVendor` |
 | [CIDR calculator](docs/tools/convert-fromcidr.md) | `Convert-FromCidr` |
+| [Subnet calculator](docs/tools/invoke-subnetcalculator.md) | `Invoke-SubnetCalculator` |
 | [UDP stimulus](docs/tools/send-stimulus.md) | `Send-Stimulus` (`Send-InterfaceStimulus`) |
 | [CI and testing](docs/ci-and-testing.md) | Pester suite, test helpers, and GitHub Actions workflows |
 | [Contributing](docs/contributing.md) | Development workflow, pull requests, maintenance scripts |

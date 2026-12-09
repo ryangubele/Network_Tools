@@ -45,7 +45,8 @@ Inspect DHCPv4 exchanges with Invoke-DhcpClient. Run Invoke-DhcpServer on a loca
         'Invoke-DhcpServer',
         'Invoke-DiscoveryListener',
         'Send-DiscoveryAdvertisement',
-        'Install-NetworkToolsXdp'
+        'Install-NetworkToolsXdp',
+        'Invoke-SubnetCalculator'
     )
 
     AliasesToExport = @(
