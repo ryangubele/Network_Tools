@@ -616,6 +616,7 @@
       "title": "TLS certificate inspector",
       "navTitle": "TLS certificates",
       "command": "Get-TlsCertificate",
+      "description": "Inspect a server’s TLS certificates, trust path, and expiry, and optionally compare them with a public handshake.",
       "group": "Discover",
       "action": "Inspect certificates",
       "fields": ["ComputerName", "Port", "External", "ServerName", "FetchIssuers", "TimeoutMs"],
