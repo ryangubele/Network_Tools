@@ -40,9 +40,10 @@
       "placeholder": "192.0.2.0/24"
     },
     "SubnetAddress": {
-      "label": "IPv4 address",
+      "label": "IPv4 address and prefix or subnet mask",
       "type": "text",
-      "placeholder": "192.0.2.10/24"
+      "placeholder": "192.168.1.1/24",
+      "hint": "Enter an address with a prefix or mask, for example 192.168.1.1/24 or 192.168.1.1/255.255.255.0."
     },
     "SubnetPrefix": {
       "label": "Prefix length",
@@ -752,10 +753,12 @@
       "action": "Calculate",
       "fields": [
         "SubnetAddress",
-        "SubnetPrefix",
-        "SubnetMaskInput",
         "ShowAllNetworks",
         "ShowAllHosts"
+      ],
+      "legacyFields": [
+        "SubnetPrefix",
+        "SubnetMaskInput"
       ],
       "required": [
         "SubnetAddress"

@@ -38,7 +38,7 @@ const emptyMessages = {
     tcp:'Run a port test to see reachability and connection times.',
     tls:'Enter a host and port to inspect its TLS certificates.',
     cidr:'Enter an IPv4 prefix to see its subnet mask.',
-    subnetcalc:'Enter an IPv4 address and prefix to see its subnet details.',
+    subnetcalc:'Enter an IPv4 address and prefix or subnet mask to see its subnet details.',
     vendor:'Enter MAC addresses to look up their vendors.',
     stimulus:'Send packets to see the broadcast summary.',
     tftpserver:'Start the server to see its listening address and transfers.',

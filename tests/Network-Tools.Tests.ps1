@@ -147,6 +147,15 @@ Describe 'Invoke-SubnetCalculator' {
         @('10.0.0.5/8', '172.16.5.130/25' | Invoke-SubnetCalculator).Cidr | Should -Be @('10.0.0.0/8', '172.16.5.128/25')
     }
 
+    It 'accepts an address and dotted mask in one value' {
+        (Invoke-SubnetCalculator '10.1.2.3/255.255.240.0').Cidr | Should -Be '10.1.0.0/20'
+        (Invoke-SubnetCalculator '10.1.2.3 255.255.240.0').Cidr | Should -Be '10.1.0.0/20'
+        (Invoke-SubnetCalculator '10.1.2.3/0.0.0.0').Cidr | Should -Be '0.0.0.0/0'
+        (Invoke-SubnetCalculator '10.1.2.3/255.255.255.255').Cidr | Should -Be '10.1.2.3/32'
+        { Invoke-SubnetCalculator '10.1.2.3/255.0.255.0' } | Should -Throw '*not a valid subnet mask*'
+        { Invoke-SubnetCalculator '10.1.2.3/255.255.240.0' -PrefixLength 24 } | Should -Throw '*conflict*/20*/24*'
+    }
+
     It 'rejects a missing, conflicting, or invalid prefix' {
         { Invoke-SubnetCalculator '10.1.2.3' } | Should -Throw '*Specify a prefix length*'
         { Invoke-SubnetCalculator '10.1.2.3/24' -PrefixLength 16 } | Should -Throw '*conflict*/24*/16*'
@@ -11866,7 +11875,7 @@ function Get-OuiLookupData {
     }
 
     It 'runs the subnet calculator with list switches and reports refused host lists' {
-        Send-WebToolRequest 'subnetcalc/start' @{ SubnetAddress='10.2.3.4'; SubnetMaskInput='255.255.255.252'; ShowAllNetworks=$true; ShowAllHosts=$true }
+        Send-WebToolRequest 'subnetcalc/start' @{ SubnetAddress='10.2.3.4/255.255.255.252'; ShowAllNetworks=$true; ShowAllHosts=$true }
         $subnet = Wait-WebTool subnetcalc { param($r) $r.status -eq 'Completed' }
         $row = $subnet.rows[0]
         $row.Cidr | Should -Be '10.2.3.4/30'
@@ -11877,8 +11886,20 @@ function Get-OuiLookupData {
         $row.Hosts | Should -Be @('10.2.3.5', '10.2.3.6')
         $catalog.tools.Where({ $_.id -eq 'subnetcalc' }).columns | ForEach-Object { $row.PSObject.Properties.Name | Should -Contain $_ }
 
+        Send-WebToolRequest 'subnetcalc/start' @{ SubnetAddress='10.2.3.4'; SubnetMaskInput='255.255.255.252' }
+        $legacy = Wait-WebTool subnetcalc { param($r) $r.status -eq 'Completed' -and $r.id -ne $subnet.id }
+        $legacy.rows[0].Cidr | Should -Be '10.2.3.4/30'
+
+        Send-WebToolRequest 'subnetcalc/start' @{ SubnetAddress='10.2.3.4/30' }
+        $cidr = Wait-WebTool subnetcalc { param($r) $r.status -eq 'Completed' -and $r.id -ne $legacy.id }
+        $cidr.rows[0].SubnetMask | Should -Be '255.255.255.252'
+
+        Send-WebToolRequest 'subnetcalc/start' @{ SubnetAddress='10.2.3.4/255.0.255.0' }
+        $invalid = Wait-WebTool subnetcalc { param($r) $r.status -eq 'Failed' -and $r.id -ne $cidr.id }
+        $invalid.message | Should -BeLike '*not a valid subnet mask*'
+
         Send-WebToolRequest 'subnetcalc/start' @{ SubnetAddress='10.2.3.4/8'; ShowAllHosts=$true }
-        $refused = Wait-WebTool subnetcalc { param($r) $r.status -eq 'Failed' }
+        $refused = Wait-WebTool subnetcalc { param($r) $r.status -eq 'Failed' -and $r.id -ne $invalid.id }
         $refused.message | Should -BeLike '*65,536*10.0.0.0/8*'
     }
 

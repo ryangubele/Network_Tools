@@ -106,6 +106,10 @@ async function exerciseUi() {
 
         await navigate('monitor');
         assert.equal(find('input[name=Community]').closest('.field').querySelector('.copy-button'),null);
+        await navigate('subnetcalc');
+        const subnet = find('#settings');
+        assert.deepEqual(Array.from(subnet.querySelectorAll('input:not([type=checkbox])'),input => input.name),['SubnetAddress']);
+        assert.match(subnet.textContent,/192\.168\.1\.1\/24.*192\.168\.1\.1\/255\.255\.255\.0/);
         await navigate('cidr');
         const field = find('input[name=Cidr]');
         const button = field.closest('.field').querySelector('.copy-button');

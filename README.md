@@ -1,6 +1,6 @@
 # Network Tools
 
-A PowerShell 7 module for everyday network checks and lab tasks on Windows and Linux. It includes SNMP bandwidth and error monitoring, bandwidth testing, local socket snapshots, DNS queries, a DNS server, DHCPv4 diagnostics and provisioning, TFTP transfers, local discovery, network scanning, TCP port tests, MAC vendor lookup, CIDR conversion, subnet calculation, UDP stimulus traffic, and a browser UI.
+A PowerShell 7 module for everyday network checks and lab tasks on Windows and Linux. It includes SNMP bandwidth and error monitoring, bandwidth testing, local socket snapshots, DNS queries, a DNS server, DHCPv4 diagnostics and provisioning, TFTP transfers, local discovery, network scanning, TCP port tests, TLS certificate inspection, MAC vendor lookup, CIDR conversion, subnet calculation, UDP stimulus traffic, and a browser UI.
 
 ## Quick start
 

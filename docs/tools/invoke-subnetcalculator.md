@@ -6,13 +6,13 @@ Calculates IPv4 subnet details for an address and prefix length: the network, br
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `-Address` | string | required, position 0 | IPv4 address in dotted-decimal notation, optionally with a prefix, such as `192.168.1.10/24`. Accepts pipeline input. |
+| `-Address` | string | required, position 0 | IPv4 address, optionally with a prefix or mask, such as `192.168.1.10/24` or `192.168.1.10/255.255.255.0`. Accepts pipeline input. |
 | `-PrefixLength` (alias `Prefix`) | int | | Prefix length, 0–32. Position 1. |
 | `-SubnetMask` (alias `Mask`) | string | | Subnet mask, such as `255.255.255.0`. The one bits must be contiguous. |
 | `-ShowAllNetworks` | switch | off | Adds `Subnets` and `SubnetParent`. See [Listing networks and hosts](#listing-networks-and-hosts). |
 | `-ShowAllHosts` | switch | off | Adds `Hosts`, every usable address in the network. |
 
-Give the prefix in at least one of three ways: on the address, with `-PrefixLength`, or with `-SubnetMask`. If you give more than one, they must agree, or the command stops with an error that names each value.
+Give the prefix or mask on the address, with `-PrefixLength`, or with `-SubnetMask`. A space may separate the address and dotted mask instead of `/` (quote the whole value in PowerShell). If you give more than one, they must agree, or the command stops with an error that names each value.
 
 ## Output
 
@@ -68,6 +68,6 @@ Invoke-SubnetCalculator -Address 172.16.5.130 -SubnetMask 255.255.255.128 -ShowA
 
 ## Web UI
 
-The **Subnet calculator** tool under **Utilities** takes the address, an optional prefix length or subnet mask, and the two list switches. The results show each property with a copy button, followed by tables of the listed networks and hosts. Each table can be downloaded as CSV.
+The **Subnet calculator** tool under **Utilities** takes one address field, such as `192.168.1.1/24` or `192.168.1.1/255.255.255.0`, and the two list switches. You can also separate the address and mask with a space. The results show each property with a copy button, followed by tables of the listed networks and hosts. Each table can be downloaded as CSV.
 
 Back to [Overview](../overview.md#commands).

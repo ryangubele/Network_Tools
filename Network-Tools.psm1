@@ -466,14 +466,14 @@ function Invoke-SubnetCalculator {
 
     .DESCRIPTION
     Accepts an IPv4 address with a prefix length (192.168.1.10/24 or -PrefixLength 24) or a subnet mask
-    (-SubnetMask 255.255.255.0). Returns the network, broadcast, and usable host addresses, the subnet and
+    (192.168.1.10/255.255.255.0 or -SubnetMask 255.255.255.0). Returns the network, broadcast, and usable host addresses, the subnet and
     wildcard masks, the address class and special-purpose type, and binary, integer, hexadecimal, reverse DNS,
     and IPv6 notations of the address.
 
     A /31 network has two usable addresses (RFC 3021) and a /32 network has one. Neither has a broadcast address.
 
     .PARAMETER Address
-    IPv4 address in dotted-decimal notation, optionally followed by /prefix. Accepts pipeline input.
+    IPv4 address, optionally followed by /prefix, /subnet mask, or a space and subnet mask. Accepts pipeline input.
 
     .PARAMETER PrefixLength
     Prefix length from 0 to 32.
@@ -520,16 +520,24 @@ function Invoke-SubnetCalculator {
         $prefixSources = [ordered]@{}
         if ($addressText.Contains('/')) {
             $addressText, $prefixText = $addressText.Split('/', 2)
-            if ($prefixText -notmatch '^\d{1,2}$' -or [int]$prefixText -gt 32) {
+            $addressText = $addressText.Trim()
+            $prefixText = $prefixText.Trim()
+            if ($prefixText.Contains('.')) {
+                $prefixSources["the subnet mask in '$Address'"] = Get-SubnetMaskPrefixLength $prefixText
+            } elseif ($prefixText -notmatch '^\d{1,2}$' -or [int]$prefixText -gt 32) {
                 throw "Invalid prefix length in '$Address'. Use a value from 0 to 32, such as 192.168.1.10/24."
+            } else {
+                $prefixSources["the prefix in '$Address'"] = [int]$prefixText
             }
-            $prefixSources["the prefix in '$Address'"] = [int]$prefixText
+        } elseif ($addressText -match '^(\S+)\s+(\S+)$') {
+            $addressText = $Matches[1]
+            $prefixSources["the subnet mask in '$Address'"] = Get-SubnetMaskPrefixLength $Matches[2]
         }
         $addressNumber = ConvertTo-SubnetIPv4Number $addressText 'IPv4 address'
         if ($PSBoundParameters.ContainsKey('PrefixLength')) { $prefixSources['-PrefixLength'] = $PrefixLength }
         if ($SubnetMask) { $prefixSources['-SubnetMask'] = Get-SubnetMaskPrefixLength $SubnetMask }
         if (!$prefixSources.Count) {
-            throw 'Specify a prefix length with CIDR notation such as 192.168.1.10/24, -PrefixLength, or -SubnetMask.'
+            throw 'Specify a prefix length or subnet mask, such as 192.168.1.10/24 or 192.168.1.10/255.255.255.0, -PrefixLength, or -SubnetMask.'
         }
         $prefixes = @($prefixSources.Values | Sort-Object -Unique)
         if ($prefixes.Count -gt 1) {
@@ -28395,7 +28403,7 @@ function Start-NetworkToolsWebUI {
                             [void]$argsMap.Remove('BaseRevision')
                         }
                         foreach ($key in $argsMap.Keys) {
-                            if ($key -cnotin $tool.fields) { throw "Unknown field: $key" }
+                            if ($key -cnotin $tool.fields -and $key -cnotin $tool.legacyFields) { throw "Unknown field: $key" }
                             $field = if ($tool.overrides -and $tool.overrides[$key]) { $tool.overrides[$key] } else { $catalog.fields[$key] }
                             $v = $argsMap[$key]
                             switch ($field.type) {
