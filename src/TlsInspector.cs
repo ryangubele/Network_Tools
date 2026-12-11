@@ -103,11 +103,21 @@ namespace __NAMESPACE__
 
                 capture.ReadHandshake(result);
                 if (result.Protocol == "TLSv1.3" && RuntimeInformation.IsOSPlatform(OSPlatform.Linux) &&
-                    result.Leaf != null && callbackCertificates != null && callbackCertificates.Length > 0 &&
-                    callbackCertificates[0].AsSpan().SequenceEqual(result.Leaf))
+                    result.Leaf != null && callbackCertificates != null)
                 {
-                    // The Linux SslStream backend adds the peer's list in order to an initially empty ExtraStore.
-                    result.Presented = callbackCertificates;
+                    if (Environment.Version.Major == 11)
+                    {
+                        // The .NET 11 Linux callback passes the first peer entry separately as the leaf.
+                        result.Presented = new byte[callbackCertificates.Length + 1][];
+                        result.Presented[0] = result.Leaf;
+                        callbackCertificates.CopyTo(result.Presented, 1);
+                    }
+                    else if (Environment.Version.Major < 11 && callbackCertificates.Length > 0 &&
+                        callbackCertificates[0].AsSpan().SequenceEqual(result.Leaf))
+                    {
+                        // Earlier Linux runtimes put the full peer list in ExtraStore.
+                        result.Presented = callbackCertificates;
+                    }
                 }
                 result.IssuerCandidates = result.Presented ?? callbackCertificates ?? Array.Empty<byte[]>();
                 if (result.Presented != null) result.Leaf = result.Presented[0];

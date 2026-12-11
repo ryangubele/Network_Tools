@@ -263,6 +263,7 @@ namespace __NAMESPACE__
             }
         }
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [DllImport("ncrypt.dll", CharSet = CharSet.Unicode)]
         private static extern int NCryptDeriveKey(SafeNCryptSecretHandle agreement, string kdf, IntPtr parameters,
             [Out] byte[] output, int outputLength, out int resultLength, int flags);

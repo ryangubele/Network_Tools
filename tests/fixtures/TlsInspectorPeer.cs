@@ -14,7 +14,6 @@ public sealed class TlsInspectorPeer : IDisposable
     public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
     public string ServerName { get; private set; }
     public string CipherSuite { get; private set; }
-    public Exception Error { get; private set; }
 
     public TlsInspectorPeer(X509Certificate2 leaf, X509Certificate2Collection issuers, SslProtocols protocol)
     {
@@ -100,7 +99,8 @@ public sealed class TlsInspectorPeer : IDisposable
                 using (connection)
                 {
                     try { await serve(connection.GetStream()); }
-                    catch (Exception ex) when (ex is IOException || ex is AuthenticationException) { Error = ex; }
+                    catch (IOException) { }
+                    catch (AuthenticationException) { }
                 }
             }
         });
