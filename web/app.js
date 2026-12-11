@@ -2216,9 +2216,9 @@ function tlsDownloads(runId,selection,bundle) {
     return group;
 }
 
-function tlsCertificate(cert,open,runId,index) {
+function tlsCertificate(cert,open,runId,index,view='') {
     const card = el('details',undefined,'tls-cert');
-    card.dataset.detail = 'cert-' + index + '-' + cert.Fingerprint;
+    card.dataset.detail = view + 'cert-' + index + '-' + cert.Fingerprint;
     card.open = open;
     const title = el('summary');
     const heading = el('span',undefined,'tls-cert-name');
@@ -2248,11 +2248,11 @@ function tlsCertificate(cert,open,runId,index) {
     ]));
     details.append(tlsDownloads(runId,index,false));
     for (const [key,label,value] of [
-        ['openssl','OpenSSL x509 text',cert.OpenSslText], ['pem','PEM certificate',cert.Pem]
+        ['x509','X.509 certificate details',cert.CertificateText], ['pem','PEM certificate',cert.Pem]
     ]) {
         if (!value) continue;
         const raw = el('details',undefined,'tls-raw');
-        raw.dataset.detail = key + '-' + index + '-' + cert.Fingerprint;
+        raw.dataset.detail = view + key + '-' + index + '-' + cert.Fingerprint;
         raw.append(el('summary',label),el('pre',value));
         details.append(raw);
     }
@@ -2302,7 +2302,8 @@ function appendTlsHandshakeReport(panel,report,runId) {
     if (local) {
         const badges = el('div',undefined,'tls-badges');
         badges.append(
-            tlsBadge(local.NameMatches ? 'Name matches' : 'Name mismatch',local.NameMatches ? 'Good' : 'Error'),
+            local.NameMatches == null ? tlsBadge('Name check unavailable','Neutral') :
+                tlsBadge(local.NameMatches ? 'Name matches' : 'Name mismatch',local.NameMatches ? 'Good' : 'Error'),
             local.Trusted == null ? tlsBadge('Trust unavailable','Neutral') :
                 tlsBadge(local.Trusted ? 'Trusted path' : 'Path validation failed',local.Trusted ? 'Good' : 'Error')
         );
@@ -2335,13 +2336,30 @@ function appendTlsHandshakeReport(panel,report,runId) {
     panel.append(views);
     if (local) {
         const chain = el('section',undefined,'tls-chain');
-        chain.append(el('h3','Local certificate chain'),
-            el('p',`${local.PresentedCount} sent by the server. Trust uses this machine’s certificate store. Revocation checks are off.`,'tls-endpoint'));
+        chain.append(el('h3','Peer certificates'));
+        if (local.PresentedCount != null) {
+            chain.append(el('p',`${local.PresentedCount} sent by the server.`,'tls-endpoint'));
+        }
         if (local.ChainStatus?.length) chain.append(tlsFields([['Path checks',local.ChainStatus.join(', ')]]));
         if (local.Findings?.length) chain.append(tlsFindings(local.Findings));
         if (local.Certificates.length > 1) chain.append(tlsDownloads(runId,'all',true));
-        for (const [index,cert] of local.Certificates.entries()) chain.append(tlsCertificate(cert,index === 0,runId,index));
+        const path = [];
+        for (const [index,cert] of local.Certificates.entries()) {
+            if (cert.Source === 'Presented' || cert.Source === 'Peer leaf') {
+                chain.append(tlsCertificate(cert,index === 0,runId,index));
+            }
+            if (cert.PathPosition != null) path.push({index,cert});
+        }
         panel.append(chain);
+        if (path.length) {
+            const trust = el('details',undefined,'tls-chain');
+            trust.dataset.detail = 'local-trust-path';
+            trust.append(el('summary','Trust path'),
+                el('p','Trust uses this machine’s certificate store. Revocation checks are off.','tls-endpoint'));
+            path.sort((a,b) => a.cert.PathPosition - b.cert.PathPosition);
+            for (const {index,cert} of path) trust.append(tlsCertificate(cert,false,runId,index,'path-'));
+            panel.append(trust);
+        }
     }
     }
     if (external?.Certificates?.length) {
