@@ -4,13 +4,15 @@ Runs a parallel IPv4 ping sweep and returns each responding host's IP address, M
 
 Requires PowerShell 7.
 
+On Linux, the scan reads the kernel's IPv4 neighbor cache. It uses raw ICMP sockets or, for users permitted by `net.ipv4.ping_group_range`, ICMP echo sockets. The scan reports an error if neither socket is available.
+
 ## Parameters
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `-Target` | string | Attached IPv4 subnets, position 0 | Network as CIDR (`192.168.1.0/24`) or address plus mask (`'192.168.1.0 255.255.255.0'`). |
 | `-TimeoutMs` | int | `300` | Native ICMP timeout. The worker retries a probe once if it is still pending 50 ms after this timeout. |
-| `-ThrottleLimit` | int | 1,024 on Windows and Linux with raw ICMP access, 256 on the Linux subprocess fallback, 50 on other platforms | Maximum concurrent pings, up to 1,024. |
+| `-ThrottleLimit` | int | 1,024 on Windows and Linux with raw ICMP access, 256 with Linux ICMP echo sockets, 50 on other platforms | Maximum concurrent pings, up to 1,024. |
 | `-ResolveMacVendor` | switch | | Look up the vendor of each discovered MAC address (see [Resolve-MacVendor](resolve-macvendor.md)). |
 | `-ResolveDns` | switch | | Reverse DNS (PTR) lookup for each host. |
 | `-DnsTimeout` | int | `5` | Timeout in seconds for each reverse DNS lookup. Increase it if hostnames are missed on slow DNS. |
@@ -27,7 +29,7 @@ If discovery finds no eligible subnet, the scan issues a warning and returns no 
 
 ## Probe worker
 
-A single worker reuses its asynchronous ping pool across batches of up to 10,240 addresses. If an ICMP request is still pending after `-TimeoutMs + 50 ms`, the worker sets that slot aside and finishes work in its other slots. The scan waits for the worker to exit, then starts a fresh worker to retry unfinished addresses once. An ordinary ICMP timeout finishes the probe on the first attempt.
+A single worker handles batches of up to 10,240 addresses. If an ICMP request is still pending after `-TimeoutMs + 50 ms`, the worker sets that slot aside and finishes work in its other slots. The scan waits for the worker to exit, then starts a fresh worker to retry unfinished addresses once. An ordinary ICMP timeout finishes the probe on the first attempt.
 
 ## Output
 

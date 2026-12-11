@@ -8800,6 +8800,28 @@ Describe 'Get-NetworkHostInfo' -Tag 'HostInfo' {
         (Get-NetworkHostInfo -InterfaceName 'missing-adapter-for-test-*').Primary | Should -BeNullOrEmpty
     }
 
+    It 'reads active Windows loopback routes with PATH cleared' -Skip:(!$IsWindows) {
+        $savedPath = $env:PATH
+        try {
+            $env:PATH = ''
+            $info = Get-NetworkHostInfo -ErrorAction Stop
+        } finally { $env:PATH = $savedPath }
+
+        $loopback = $info.Interfaces | Where-Object Type -eq 'Loopback'
+        $ipv4 = @($info.Routes.Where({ $_.Destination -eq '127.0.0.1/32' -and $_.InterfaceIndex -in $loopback.IPv4Index }))
+        $ipv4.Count | Should -BeGreaterThan 0
+        $ipv4[0].PreferredSource | Should -Be '127.0.0.1'
+        $ipv4[0].EffectiveMetric | Should -Not -BeNullOrEmpty
+        $ipv4[0].NextHop | Should -BeNullOrEmpty
+
+        if ('::1' -in $loopback.Addresses.IPAddress) {
+            $ipv6 = @($info.Routes.Where({ $_.Destination -eq '::1/128' -and $_.InterfaceIndex -in $loopback.IPv6Index }))
+            $ipv6.Count | Should -BeGreaterThan 0
+            $ipv6[0].EffectiveMetric | Should -Not -BeNullOrEmpty
+            $ipv6[0].NextHop | Should -BeNullOrEmpty
+        }
+    }
+
     It 'returns the Windows CPU model when reading the entire processor key fails' -Skip:(!$IsWindows) {
         InModuleScope Network-Tools {
             Mock Get-ItemProperty {

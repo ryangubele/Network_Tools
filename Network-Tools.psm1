@@ -1,6 +1,6 @@
 function Get-ArpTable {
     [CmdletBinding()]
-    param ([string]$InterfaceName, [switch]$IncludeIPv6)
+    param ([string]$InterfaceName, [switch]$IncludeIPv6, [string]$LinuxSourcePath)
 
     $arpTable = @{}
 
@@ -21,19 +21,24 @@ function Get-ArpTable {
             }
         }
     } elseif ($IsLinux) {
-        $ipCommand = Get-Command -Name ip -ErrorAction SilentlyContinue
-        if ($null -ne $ipCommand) {
-            try {
-                $interfaceArgs = if ($InterfaceName) { 'dev', $InterfaceName }
-                (ip neigh show @interfaceArgs) | ForEach-Object {
-                    if ($_ -match '^(\S+)\s+dev\s+\S+\s+lladdr\s+([a-fA-F0-9:]+)' -and
-                        ($IncludeIPv6 -or $Matches[1] -notlike '*:*')) {
-                        $arpTable[$Matches[1]] = $Matches[2]
+        try {
+            if (!('NetworkTools.LinuxNeighborCache' -as [type])) {
+                if (!$LinuxSourcePath) { $LinuxSourcePath = Join-Path $PSScriptRoot 'src/LinuxNeighborCache.cs' }
+                $compileLock = [string]::Intern('NetworkTools.LinuxNeighborCache')
+                [Threading.Monitor]::Enter($compileLock)
+                try {
+                    if (!('NetworkTools.LinuxNeighborCache' -as [type])) {
+                        Add-Type -Path $LinuxSourcePath -ErrorAction Stop
                     }
+                } finally {
+                    [Threading.Monitor]::Exit($compileLock)
                 }
             }
-            catch {
+            foreach ($entry in [NetworkTools.LinuxNeighborCache]::Read($InterfaceName, [bool]$IncludeIPv6).GetEnumerator()) {
+                $arpTable[$entry.Key] = $entry.Value
             }
+        } catch {
+            Write-Verbose "Could not read the Linux neighbor cache: $($_.Exception.GetBaseException().Message)"
         }
     }
 
@@ -693,6 +698,13 @@ function ConvertTo-NetworkScanIPv4Number {
     [BitConverter]::ToUInt32($bytes, 0)
 }
 
+function ConvertTo-NetworkScanIPv4Mask {
+    param ([int]$PrefixLength)
+
+    $allBits = [long][uint32]::MaxValue
+    [uint32](($allBits -shl (32 - $PrefixLength)) -band $allBits)
+}
+
 function Get-NetworkScanHostRange {
     param (
         [uint32]$Address,
@@ -730,12 +742,12 @@ function Get-NetworkScanAttachedRange {
                     [System.Net.IPAddress]::IsLoopback($address)) { continue }
 
                 $number = ConvertTo-NetworkScanIPv4Number $address
-                if ($number -lt 0x01000000 -or $number -ge 0xE0000000L) { continue }
-                $mask = [uint32]((0xFFFFFFFFL -shl (32 - $prefix)) -band 0xFFFFFFFFL)
+                if ($number -lt 0x01000000 -or $number -ge (224L -shl 24)) { continue }
+                $mask = ConvertTo-NetworkScanIPv4Mask $prefix
                 $range = Get-NetworkScanHostRange -Address $number -Mask $mask -IncludeEndpoints:(!$broadcastLink -or $prefix -eq 31)
                 if ($prefix -lt 22) {
                     $limited = $true
-                    $window = Get-NetworkScanHostRange -Address $number -Mask 0xFFFFFC00L -IncludeEndpoints
+                    $window = Get-NetworkScanHostRange -Address $number -Mask (ConvertTo-NetworkScanIPv4Mask 22) -IncludeEndpoints
                     $range.First = [Math]::Max($range.First, $window.First)
                     $range.Last = [Math]::Min($range.Last, $window.Last)
                 }
@@ -822,10 +834,13 @@ function Stop-NetworkScanWorker {
 $script:NetworkScanWorkerCode = @'
 using System;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -834,6 +849,56 @@ namespace NetworkTools
     public sealed class IPv4ProbeWorker : IDisposable
     {
         private readonly Ping[] pool = new Ping[1024];
+        private readonly bool useLinuxEchoSocket;
+
+        public IPv4ProbeWorker()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux)) return;
+
+            try
+            {
+                using var raw = new Socket(AddressFamily.InterNetwork, SocketType.Raw, ProtocolType.Icmp);
+            }
+            catch (SocketException)
+            {
+                try
+                {
+                    using var echo = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Icmp);
+                    useLinuxEchoSocket = true;
+                }
+                catch (SocketException error)
+                {
+                    throw new InvalidOperationException("Linux ICMP sockets are unavailable. Allow the current group in net.ipv4.ping_group_range or run PowerShell with CAP_NET_RAW.", error);
+                }
+            }
+        }
+
+        private static async Task<long?> ProbeLinuxEchoSocket(IPAddress address, int timeoutMs)
+        {
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Icmp);
+            using var timeout = new CancellationTokenSource(timeoutMs);
+            // Closing the socket also cancels pending receives on .NET Core 3.1.
+            using var cancellation = timeout.Token.Register(socket.Dispose);
+            var request = new byte[24];
+            var reply = new byte[request.Length];
+            request[0] = 8; // Echo request. Linux fills in the identifier and checksum.
+            Guid.NewGuid().TryWriteBytes(request.AsSpan(8));
+            var clock = Stopwatch.StartNew();
+
+            try
+            {
+                socket.Connect(new IPEndPoint(address, 0));
+                await socket.SendAsync(new ArraySegment<byte>(request), SocketFlags.None).ConfigureAwait(false);
+                while (true)
+                {
+                    int length = await socket.ReceiveAsync(new ArraySegment<byte>(reply), SocketFlags.None).ConfigureAwait(false);
+                    if (length == request.Length && reply[0] == 0 && reply[1] == 0 &&
+                        reply.AsSpan(8).SequenceEqual(request.AsSpan(8))) return clock.ElapsedMilliseconds;
+                }
+            }
+            catch (ObjectDisposedException) when (timeout.IsCancellationRequested) { return null; }
+            catch (SocketException) { return null; }
+        }
 
         public async Task<int[]> Probe(string[] addresses, int timeoutMs, int limit)
         {
@@ -846,12 +911,19 @@ namespace NetworkTools
             async Task Work(int slot)
             {
                 await Task.Yield();
-                Ping ping = pool[slot] ??= new Ping();
+                Ping ping = useLinuxEchoSocket ? null : (pool[slot] ??= new Ping());
                 for (int i = slot; i < addresses.Length; i = Interlocked.Increment(ref cursor))
                 {
                     try
                     {
-                        Task<PingReply> reply = ping.SendPingAsync(IPAddress.Parse(addresses[i]), timeoutMs);
+                        IPAddress address = IPAddress.Parse(addresses[i]);
+                        if (useLinuxEchoSocket)
+                        {
+                            long? latency = await ProbeLinuxEchoSocket(address, timeoutMs).ConfigureAwait(false);
+                            if (latency.HasValue) WriteReply(i, latency.Value);
+                            continue;
+                        }
+                        Task<PingReply> reply = ping.SendPingAsync(address, timeoutMs);
                         if (!reply.IsCompleted)
                         {
                             using var cancelDelay = new CancellationTokenSource();
@@ -867,8 +939,7 @@ namespace NetworkTools
                         PingReply result = await reply.ConfigureAwait(false);
                         if (result.Status == IPStatus.Success)
                         {
-                            Console.WriteLine(i.ToString(CultureInfo.InvariantCulture) + " " +
-                                result.RoundtripTime.ToString(CultureInfo.InvariantCulture));
+                            WriteReply(i, result.RoundtripTime);
                         }
                     }
                     catch (PingException)
@@ -882,6 +953,12 @@ namespace NetworkTools
             await Task.WhenAll(requests).ConfigureAwait(false);
             int firstUnsubmitted = Math.Min(cursor + 1, addresses.Length);
             return stalled.Concat(Enumerable.Range(firstUnsubmitted, addresses.Length - firstUnsubmitted)).ToArray();
+        }
+
+        private static void WriteReply(int index, long milliseconds)
+        {
+            Console.WriteLine(index.ToString(CultureInfo.InvariantCulture) + " " +
+                milliseconds.ToString(CultureInfo.InvariantCulture));
         }
 
         public void Dispose()
@@ -905,8 +982,19 @@ function Start-NetworkScanWorker {
 
     $workerScript = {
         $ErrorActionPreference = 'Stop'
-        $null = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($env:NETWORK_TOOLS_PROBE_ASSEMBLY))
-        $probe = [NetworkTools.IPv4ProbeWorker]::new()
+        try {
+            $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($env:NETWORK_TOOLS_PROBE_ASSEMBLY))
+            $workerType = $assembly.GetType('NetworkTools.IPv4ProbeWorker', $true)
+            $probe = [Activator]::CreateInstance($workerType)
+        } catch {
+            $failure = $_.Exception
+            while ($failure.InnerException -and ($failure -is [System.Management.Automation.MethodInvocationException] -or
+                $failure -is [Reflection.TargetInvocationException])) {
+                $failure = $failure.InnerException
+            }
+            [Console]::WriteLine('error ' + ($failure.Message -replace '[\r\n]+', ' '))
+            return
+        }
         $stalled = @()
         try {
             [Console]::WriteLine('ready')
@@ -939,7 +1027,9 @@ function Start-NetworkScanWorker {
     $Worker.Process = [Diagnostics.Process]::Start($start)
     $Worker.ErrorOutput = $Worker.Process.StandardError.ReadToEndAsync()
     $ready = $Worker.Process.StandardOutput.ReadLineAsync()
-    if (!$ready.Wait(10000) -or $ready.GetAwaiter().GetResult() -cne 'ready') {
+    $response = if ($ready.Wait(10000)) { $ready.GetAwaiter().GetResult() }
+    if ($response -like 'error *') { throw $response.Substring(6) }
+    if ($response -cne 'ready') {
         throw 'The IPv4 probe worker failed to start.'
     }
 }
@@ -1042,17 +1132,18 @@ function New-NetworkScanLookupReader {
     try {
         if ($Kind -eq 'Arp') {
             [void]$shell.AddScript({
-                param ([string]$LocalSource, [string]$NeighborSource)
+                param ([string]$LocalSource, [string]$NeighborSource, [string]$LinuxSourcePath)
                 if ($null -eq $script:LocalMacs) {
                     $script:LocalMacs = & ([scriptblock]::Create($LocalSource))
                 }
-                $table = & ([scriptblock]::Create($NeighborSource))
+                $table = & ([scriptblock]::Create($NeighborSource)) -LinuxSourcePath $LinuxSourcePath
                 foreach ($entry in $script:LocalMacs.GetEnumerator()) {
                     $table[$entry.Key] = $entry.Value
                 }
                 $table
             }.ToString()).AddParameter('LocalSource', (Get-Item Function:Get-NetworkScanLocalMacTable).Definition).
-                AddParameter('NeighborSource', (Get-Item Function:Get-ArpTable).Definition)
+                AddParameter('NeighborSource', (Get-Item Function:Get-ArpTable).Definition).
+                AddParameter('LinuxSourcePath', (Join-Path $PSScriptRoot 'src/LinuxNeighborCache.cs'))
         } else {
             [void]$shell.AddScript('$script:OuiLookupCache = @{}').AddStatement()
             [void]$shell.AddScript((Get-Item Function:Get-OuiLookupData).Definition).
@@ -1208,7 +1299,6 @@ function Get-NetworkScanDefaultThrottleLimit {
             [Net.Sockets.Socket]::new('InterNetwork','Raw','Icmp').Dispose()
             return 1024
         } catch [Net.Sockets.SocketException] {
-            # .NET uses a ping subprocess for each probe when raw sockets are unavailable.
             return 256
         }
     }
@@ -1227,6 +1317,8 @@ function Invoke-NetworkScan {
     is found, writes a warning and returns no results.
     Requires PowerShell 7+.
     Emits result objects as hosts are discovered instead of waiting for full scan completion.
+    On Linux, the scan reads the kernel neighbor cache and uses raw ICMP sockets or ICMP echo
+    sockets permitted by net.ipv4.ping_group_range.
 
     .PARAMETER Target
     Target IPv4 network expressed as CIDR (192.168.1.0/24) or address plus subnet mask.
@@ -1237,8 +1329,8 @@ function Invoke-NetworkScan {
 
     .PARAMETER ThrottleLimit
     Maximum concurrent IPv4 pings, up to 1,024. Defaults to 1,024 on Windows and on Linux
-    when raw ICMP sockets are available. Linux defaults to 256 when .NET uses the ping
-    subprocess fallback. Other platforms default to 50.
+    when raw ICMP sockets are available. Linux defaults to 256 with ICMP echo sockets.
+    Other platforms default to 50.
 
     .PARAMETER ResolveMacVendor
     When set, resolves discovered MAC addresses to likely vendors using Resolve-MacVendor.
@@ -1303,7 +1395,7 @@ function Invoke-NetworkScan {
             if (![int]::TryParse($suffix, [ref]$prefix) -or $prefix -lt 0 -or $prefix -gt 32) {
                 throw "Invalid IPv4 prefix length in '$Target'. Use a value from 0 to 32."
             }
-            $mask = [uint32]((0xFFFFFFFFL -shl (32 - $prefix)) -band 0xFFFFFFFFL)
+            $mask = ConvertTo-NetworkScanIPv4Mask $prefix
         }
         else {
             $mask = ConvertTo-NetworkScanIPv4Number ([System.Net.IPAddress]::Parse($suffix))
@@ -25556,37 +25648,30 @@ function Get-NetworkHostRoutes {
         $version = if ($ipv4) { '-4' } else { '-6' }
         $default = if ($ipv4) { '0.0.0.0/0' } else { '::/0' }
         if ($IsWindows) {
-            $output = Invoke-NetworkHostProgram route.exe @('print', $version)
-            if (!$output) { continue }
-            # The separators delimit the active table independently of the display language.
-            $active = ($output -split '(?m)^={5,}\r?$')[3]
-            if ($ipv4) {
-                foreach ($line in $active -split '\r?\n') {
-                    if ($line -notmatch '^\s*([\d.]+)\s+([\d.]+)\s+(\S+)\s+([\d.]+)\s+(\d+)\s*$') { continue }
-                    $destination, $mask, $gateway, $source, $metric = $Matches[1..5]
-                    $prefix = 0
-                    foreach ($octet in $mask.Split('.')) {
-                        $prefix += [Convert]::ToString([int]$octet, 2).Replace('0', '').Length
-                    }
-                    $adapter = $Interfaces.Where({ $_.Addresses.IPAddress -contains $source }, 'First')[0]
-                    [pscustomobject]@{
-                        AddressFamily = $family; Destination = "$destination/$prefix"
-                        NextHop = if ($gateway -match '^[\d.]+$') { $gateway }
-                        InterfaceName = $adapter.InterfaceName; InterfaceIndex = $adapter.$indexField
-                        EffectiveMetric = [long]$metric; PreferredSource = $source; Table = 'Active'; Type = $null; Unusable = $false
+            try {
+                if (!('NetworkTools.WindowsRouteTable' -as [type])) {
+                    $compileLock = [string]::Intern('NetworkTools.WindowsRouteTable')
+                    [Threading.Monitor]::Enter($compileLock)
+                    try {
+                        if (!('NetworkTools.WindowsRouteTable' -as [type])) {
+                            Add-Type -Path (Join-Path $PSScriptRoot 'src/WindowsRouteTable.cs') -ErrorAction Stop
+                        }
+                    } finally {
+                        [Threading.Monitor]::Exit($compileLock)
                     }
                 }
-            } else {
-                # Long IPv6 prefixes can wrap the gateway onto the following line.
-                foreach ($row in [regex]::Matches($active, '(?m)^[ \t]*(\d+)[ \t]+(\d+)[ \t]+([\da-f:]+/\d+)[ \t\r\n]+(\S+)', 'IgnoreCase')) {
-                    $index, $metric, $destination, $gateway = $row.Groups[1..4].Value
-                    $adapter = $Interfaces.Where({ $_.$indexField -eq [int]$index }, 'First')[0]
-                    [pscustomobject]@{
-                        AddressFamily = $family; Destination = $destination
-                        NextHop = if ($gateway -like '*:*') { $gateway }
-                        InterfaceName = $adapter.InterfaceName; InterfaceIndex = [int]$index
-                        EffectiveMetric = [long]$metric; PreferredSource = $null; Table = 'Active'; Type = $null; Unusable = $false
-                    }
+                $windowsRoutes = [NetworkTools.WindowsRouteTable]::Read($ipv4)
+            } catch {
+                Write-Verbose "Could not read Windows $family routes: $($_.Exception.GetBaseException().Message)"
+                continue
+            }
+            foreach ($row in $windowsRoutes) {
+                $adapter = $Interfaces.Where({ $_.$indexField -eq $row.InterfaceIndex }, 'First')[0]
+                [pscustomobject]@{
+                    AddressFamily = $family; Destination = $row.Destination; NextHop = $row.NextHop
+                    InterfaceName = $adapter.InterfaceName; InterfaceIndex = [int]$row.InterfaceIndex
+                    EffectiveMetric = $row.EffectiveMetric; PreferredSource = $row.PreferredSource
+                    Table = 'Active'; Type = $null; Unusable = $false
                 }
             }
         } elseif ($IsLinux) {
