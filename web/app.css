@@ -296,6 +296,8 @@ button:disabled{opacity:.48;cursor:default}
 .tls-cert-name small{color:var(--sub)}
 .tls-cert-body,.tls-external-chain{padding:10px 12px}
 .tls-cert-body .tls-fields{margin-top:0}
+.tls-downloads{gap:6px;padding:0;margin:10px 0;color:var(--sub);font-size:12px}
+.tls-downloads a{padding:4px 8px;font-size:12px}
 .tls-raw>summary,.tls-external-chain>summary{margin:8px 0 0;color:var(--accent);font-size:13px}
 .tls-external-chain>summary{margin:0}
 .tls-external-chain .tls-fields+.tls-fields{padding-top:10px;border-top:1px solid var(--line)}

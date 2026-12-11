@@ -967,12 +967,80 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         $report.Local.ChainStatus | Should -Contain 'UntrustedRoot'
         ($report.Local.Certificates.PresentedPosition -join ',') | Should -Be '1,2,3'
         $report.Local.Leaf.SubjectAltNames | Should -Match 'tls-fixture\.test'
-        $report.Local.Leaf.Issues.Message | Should -Match 'expires in'
+        $report.Local.Leaf.ValidFrom | Should -BeLessThan $report.Local.Leaf.ValidTo
+        $report.Local.Leaf.ValidityStatus | Should -Be 'ExpiresSoon'
+        $report.Local.Leaf.Issues.Message | Should -Match '^Certificate expires in \d+ days\.$'
         foreach ($certificate in $report.Local.Certificates) {
             $certificate.Source | Should -Be 'Presented'
             $certificate.OpenSslText | Should -Match 'Certificate:'
             $certificate.Fingerprint | Should -Match '^[0-9A-F]{64}$'
         }
+    }
+
+    It 'accepts a TLS URL with an inline port and ignores the URL path' {
+        $report = Get-TlsCertificate "https://127.0.0.1:$completePort/status?full=true" -ServerName tls-fixture.test
+        $report.LocalError | Should -BeNullOrEmpty
+        $report.Port | Should -Be $completePort
+        $report.Local.Leaf.Name | Should -Be 'tls-fixture.test'
+    }
+
+    It 'resolves <Address> to <HostName> on port <Port>' -TestCases @(
+        @{ Address = 'example.org:8443'; HostName = 'example.org'; Port = 8443 }
+        @{ Address = 'ldaps://example.org'; HostName = 'example.org'; Port = 636 }
+        @{ Address = '[::1]:9443'; HostName = '::1'; Port = 9443 }
+        @{ Address = '2001:db8::1'; HostName = '2001:db8::1'; Port = 443 }
+    ) {
+        param ($Address, $HostName, $Port)
+        InModuleScope Network-Tools -Parameters @{ Address = $Address; HostName = $HostName; Port = $Port } {
+            $endpoint = Resolve-TlsInspectorEndpoint $Address
+            $endpoint.ComputerName | Should -Be $HostName
+            $endpoint.Port | Should -Be $Port
+        }
+    }
+
+    It 'rejects ambiguous ports and non-TLS schemes before connecting' {
+        { Get-TlsCertificate 'example.org:8443' -Port 443 } | Should -Throw '*different ports*'
+        { Get-TlsCertificate 'example.org:65536' } | Should -Throw '*1 to 65535*'
+        { Get-TlsCertificate 'smtp://example.org' } | Should -Throw '*STARTTLS*'
+    }
+
+    It 'inspects a protected PKCS#12 file and keeps its key out of the report and downloads' {
+        $inputFile = Join-Path $TestDrive 'protected.p12'
+        Invoke-TestOpenSsl pkcs12 -export -in $leafCert -inkey $leafKey -certfile $chain -out $inputFile -passout 'pass:local test password'
+        $password = ConvertTo-SecureString 'local test password' -AsPlainText -Force
+        $report = Get-TlsCertificate -LiteralPath $inputFile -Password $password
+        $report.File.Format | Should -Be 'PKCS#12'
+        $report.File.Certificates.Count | Should -Be 3
+        $report.File.Certificates.Name | Should -Contain 'tls-fixture.test'
+        $report | ConvertTo-Json -Depth 8 | Should -Not -Match 'PRIVATE KEY|local test password'
+        { Get-TlsCertificate -LiteralPath $inputFile } | Should -Throw '*Check the password*'
+        InModuleScope Network-Tools -Parameters @{ Rows = $report.File.Certificates } {
+            $data = Export-TlsInspectorCertificates $Rows pkcs12
+            $collection = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
+            try {
+                $collection.Import($data, '', 'EphemeralKeySet')
+                $collection.Count | Should -Be 3
+                $collection.HasPrivateKey | Should -Not -Contain $true
+            } finally { foreach ($cert in $collection) { $cert.Dispose() } }
+        }
+    }
+
+    It 'round trips the certificate fingerprints through <Format> export' -TestCases @(
+        @{ Format = 'pem'; Label = 'PEM'; Bundle = $true }
+        @{ Format = 'der'; Label = 'DER'; Bundle = $false }
+        @{ Format = 'base64'; Label = 'Base64 DER'; Bundle = $false }
+        @{ Format = 'pkcs7'; Label = 'PKCS#7'; Bundle = $true }
+    ) {
+        param ($Format, $Label, $Bundle)
+        $rows = (Get-TlsCertificate -LiteralPath $chain).File.Certificates
+        if (!$Bundle) { $rows = @($rows[0]) }
+        $path = Join-Path $TestDrive "export.$Format"
+        InModuleScope Network-Tools -Parameters @{ Rows = $rows; Format = $Format; Path = $path } {
+            [IO.File]::WriteAllBytes($Path, (Export-TlsInspectorCertificates $Rows $Format))
+        }
+        $report = Get-TlsCertificate -LiteralPath $path
+        $report.File.Format | Should -Be $Label
+        ($report.File.Certificates.Fingerprint | Sort-Object) -join ',' | Should -Be (($rows.Fingerprint | Sort-Object) -join ',')
     }
 
     It 'returns an inspectable certificate when the expected name differs' {
@@ -987,11 +1055,14 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             $port = [int]([uri]::UnescapeDataString($Uri.Query) -split ':')[-1]
             @{ ok = $true; data = @{ host = 'public.example.org'; port = $port; authorized = $true
                 fingerprint256 = 'AB' * 32; protocol = 'TLSv1.3'; subject = @{ CN = 'public.example.org' }
-                issuer = @{ CN = 'Public issuer' }; chain = @() } }
+                issuer = @{ CN = 'Public issuer' }; chain = @()
+                validFrom = [datetime]::UtcNow.AddDays(-3).ToString('o')
+                validTo = [datetime]::UtcNow.AddDays(20).ToString('o') } }
         }
         $report = Get-TlsCertificate 127.0.0.1 -Port $completePort -ServerName public.example.org -External
         $report.Local.Leaf.Name | Should -Be 'tls-fixture.test'
         $report.External.IssuerName | Should -Be 'Public issuer'
+        $report.External.ValidityStatus | Should -Be 'ExpiresSoon'
         $report.Comparison | Should -Be 'Different'
         Should -Invoke Invoke-RestMethod -ModuleName Network-Tools -Exactly 1 -ParameterFilter { $Uri -match 'host=public\.example\.org%3A\d+$' }
     }

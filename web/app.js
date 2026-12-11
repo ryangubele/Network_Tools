@@ -36,7 +36,7 @@ const emptyMessages = {
     interfaces:'Read a device to see its interfaces and counters.',
     sockets:'Refresh sockets to read the local socket table.',
     tcp:'Run a port test to see reachability and connection times.',
-    tls:'Enter a host and port to inspect its TLS certificates.',
+    tls:'Enter a hostname, IP address, or direct TLS URL.',
     cidr:'Enter an IPv4 prefix to see its subnet mask.',
     subnetcalc:'Enter an IPv4 address and prefix or subnet mask to see its subnet details.',
     vendor:'Enter MAC addresses to look up their vendors.',
@@ -755,6 +755,28 @@ function buildForm(t,slot) {
         }
     }
     if (advanced.children.length > 1) form.append(advanced);
+    if (t.id === 'tls') {
+        const {TlsSource,ComputerName,CertificateData,Password} = form.elements;
+        const showSource = () => {
+            const fromFile = TlsSource.value === 'Local file';
+            for (const input of [ComputerName,form.elements.External,CertificateData,Password]) {
+                const fileField = input === CertificateData || input === Password;
+                input.disabled = fromFile !== fileField;
+                input.closest('.field,.check').hidden = input.disabled;
+                const hint = input.getAttribute('aria-describedby');
+                if (hint) form.querySelector('#' + hint).hidden = input.disabled;
+            }
+            advanced.hidden = fromFile;
+            CertificateData.required = fromFile;
+            ComputerName.required = !fromFile;
+            if (!fromFile) Password.value = '';
+            setHint(fromFile ? 'PEM, DER, base64 DER, PKCS#7, or PKCS#12. Up to 2 MiB.' :
+                'Enter a hostname, IP address, or direct TLS URL. Put brackets around an IPv6 address with a port.');
+        };
+        CertificateData.onchange = () => { Password.value = ''; };
+        form.addEventListener('change',event => { if (event.target === TlsSource || event.target === form) showSource(); });
+        showSource();
+    }
     if (catalog.discoveryAccess && t.id === 'discovery') {
         configureDiscoveryAccess(form,protocolPickers.get('Protocol'));
     }
@@ -948,6 +970,10 @@ function buildForm(t,slot) {
         if (dhcpLocked(t.id) || dhcpCapacityReached(t.id,slot)) return;
         const elevate = e.submitter?.name === 'TftpElevate';
         if (t.id === 'tftpserver' && Boolean(tftpNeedsElevation(form)) !== elevate) return;
+        if (t.id === 'tls' && form.elements.TlsSource.value === 'Local file') {
+            await submitTlsFile(t,slot,form);
+            return;
+        }
         const args = {};
         for (const key of t.fields) {
             const picker = protocolPickers.get(key);
@@ -1001,6 +1027,37 @@ function buildForm(t,slot) {
         send(t,slot,elevate ? 'elevate' : 'start',args);
     };
     return form;
+}
+async function submitTlsFile(t,slot,form) {
+    if (pending || running(runs[slot])) return;
+    const file = form.elements.CertificateData.files[0];
+    if (!file || !file.size || file.size > 2 * 1024 * 1024) {
+        byId('problem').textContent = 'Choose a certificate file up to 2 MiB.';
+        return;
+    }
+    const password = form.elements.Password;
+    const args = {TlsSource:'Local file',FileName:file.name,Password:password.value};
+    password.value = '';
+    pending = true;
+    controls();
+    try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        try {
+            let binary = '';
+            for (let offset = 0; offset < bytes.length; offset += 16384) {
+                binary += String.fromCharCode(...bytes.subarray(offset,offset + 16384));
+            }
+            args.CertificateData = btoa(binary);
+        } finally { bytes.fill(0); }
+        await send(t,slot,'start',args);
+    } catch (error) {
+        if (tool === t && activeSlot() === slot) byId('problem').textContent = error.message;
+    } finally {
+        delete args.CertificateData;
+        delete args.Password;
+        pending = false;
+        controls();
+    }
 }
 async function send(t,slot,action,args) {
     pending = true;
@@ -2105,10 +2162,20 @@ function tlsHandshakeFields(handshake,leaf) {
         ['Negotiated TLS',[handshake.Protocol,handshake.CipherSuite].filter(Boolean).join(' · ')],
         ['Leaf subject name',leaf.Name],
         ['Leaf issuer',leaf.IssuerName],
+        ['Leaf valid from',tlsDate(leaf.ValidFrom)],
         ['Leaf expires',tlsDate(leaf.ValidTo)],
         ['Leaf SHA-256',tlsFingerprint(leaf.Fingerprint)]
     ];
     return tlsFields(fields.map(([label,value]) => [label,value || 'Unavailable']));
+}
+
+function appendTlsValidity(badges,cert) {
+    const badge = {
+        Expired:['Expired','Error'],
+        NotYetValid:['Not yet valid','Error'],
+        ExpiresSoon:['Expires soon','Warning']
+    }[cert.ValidityStatus];
+    if (badge) badges.append(tlsBadge(...badge));
 }
 
 function tlsBadge(text,tone) {
@@ -2135,17 +2202,35 @@ function tlsFindings(findings) {
     return list;
 }
 
-function tlsCertificate(cert,open) {
+function tlsDownloads(runId,selection,bundle) {
+    const formats = [['pem','PEM'],['pkcs7','PKCS#7'],['pkcs12','PKCS#12 (certificates only)']];
+    if (!bundle) formats.splice(1,0,['der','DER'],['base64','Base64 DER']);
+    const group = el('div',undefined,'tls-downloads downloads');
+    group.append(el('span',bundle ? 'Download all' : 'Download certificate'));
+    for (const [format,label] of formats) {
+        const download = el('a',label);
+        download.href = `/tools/tls/export/${runId}/${selection}/${format}`;
+        download.download = '';
+        group.append(download);
+    }
+    return group;
+}
+
+function tlsCertificate(cert,open,runId,index) {
     const card = el('details',undefined,'tls-cert');
-    card.dataset.detail = 'cert-' + cert.Fingerprint;
+    card.dataset.detail = 'cert-' + index + '-' + cert.Fingerprint;
     card.open = open;
     const title = el('summary');
     const heading = el('span',undefined,'tls-cert-name');
-    heading.append(el('small',cert.Role),el('strong',cert.Name || cert.Subject));
+    if (cert.Role) heading.append(el('small',cert.Role));
+    heading.append(el('strong',cert.Name || cert.Subject));
     const tone = cert.Source === 'Missing from handshake' ? 'Warning' : 'Neutral';
-    title.append(heading,tlsBadge(cert.Source,tone));
-    if (cert.Issues?.length || cert.ChainStatus?.length) {
-        const error = cert.ChainStatus?.length || cert.Issues.some(issue => issue.Severity === 'Error');
+    title.append(heading);
+    if (cert.Source !== 'File') title.append(tlsBadge(cert.Source,tone));
+    appendTlsValidity(title,cert);
+    const otherIssues = cert.Issues?.filter(issue => !issue.Validity);
+    if (otherIssues?.length || cert.ChainStatus?.length) {
+        const error = cert.ChainStatus?.length || otherIssues.some(issue => issue.Severity === 'Error');
         title.append(tlsBadge(error ? 'Check failed' : 'Warning',error ? 'Error' : 'Warning'));
     }
     card.append(title);
@@ -2161,12 +2246,13 @@ function tlsCertificate(cert,open) {
         ['Serial number',cert.SerialNumber], ['SHA-256 fingerprint',tlsFingerprint(cert.Fingerprint)],
         ['Path checks',cert.ChainStatus?.join(', ')]
     ]));
+    details.append(tlsDownloads(runId,index,false));
     for (const [key,label,value] of [
         ['openssl','OpenSSL x509 text',cert.OpenSslText], ['pem','PEM certificate',cert.Pem]
     ]) {
         if (!value) continue;
         const raw = el('details',undefined,'tls-raw');
-        raw.dataset.detail = key + '-' + cert.Fingerprint;
+        raw.dataset.detail = key + '-' + index + '-' + cert.Fingerprint;
         raw.append(el('summary',label),el('pre',value));
         details.append(raw);
     }
@@ -2176,13 +2262,31 @@ function tlsCertificate(cert,open) {
 
 function renderTls(box,run) {
     const report = run.tls;
-    const local = report.Local;
-    const external = report.External;
     const previous = box.querySelector('.tls-results');
     const priorDetails = previous?.dataset.run === run.id
         ? new Map(Array.from(previous.querySelectorAll('details[data-detail]'),node => [node.dataset.detail,node.open])) : null;
     const panel = el('div',undefined,'tls-results');
     panel.dataset.run = run.id;
+    if (report.File) {
+        const {Name,Format,Certificates} = report.File;
+        const file = el('section',undefined,'tls-chain');
+        file.append(el('h3',Name),el('p',Format + ' · ' + Certificates.length +
+            (Certificates.length === 1 ? ' certificate' : ' certificates'),'tls-endpoint'));
+        if (Certificates.length > 1) file.append(tlsDownloads(run.id,'all',true));
+        for (const [index,cert] of Certificates.entries()) file.append(tlsCertificate(cert,index === 0,run.id,index));
+        panel.append(file);
+    } else appendTlsHandshakeReport(panel,report,run.id);
+    if (priorDetails) {
+        for (const node of panel.querySelectorAll('details[data-detail]')) {
+            if (priorDetails.has(node.dataset.detail)) node.open = priorDetails.get(node.dataset.detail);
+        }
+    }
+    box.replaceChildren(panel);
+}
+
+function appendTlsHandshakeReport(panel,report,runId) {
+    const local = report.Local;
+    const external = report.External;
     if (report.Comparison) {
         const same = report.Comparison === 'Match';
         const comparison = el('div',undefined,'tls-comparison');
@@ -2202,6 +2306,7 @@ function renderTls(box,run) {
             local.Trusted == null ? tlsBadge('Trust unavailable','Neutral') :
                 tlsBadge(local.Trusted ? 'Trusted path' : 'Path validation failed',local.Trusted ? 'Good' : 'Error')
         );
+        appendTlsValidity(badges,local.Leaf);
         localSummary.append(badges,tlsHandshakeFields(local,local.Leaf));
         appendTlsAltNames(localSummary,local.Leaf.SubjectAltNames,'local');
         const connection = [local.ServerName && 'Server name ' + local.ServerName,
@@ -2218,8 +2323,7 @@ function renderTls(box,run) {
             const badges = el('div',undefined,'tls-badges');
             if (external.Authorized != null) badges.append(tlsBadge(
                 external.Authorized ? 'Trusted by Domainee' : 'Provider validation failed',external.Authorized ? 'Good' : 'Error'));
-            if (external.DaysUntilExpiry < 0) badges.append(tlsBadge('Expired','Error'));
-            else if (external.DaysUntilExpiry != null && external.DaysUntilExpiry < 30) badges.append(tlsBadge('Expires soon','Warning'));
+            appendTlsValidity(badges,external);
             remoteSummary.append(badges,tlsHandshakeFields(external,external));
             appendTlsAltNames(remoteSummary,external.SubjectAltNames?.join('\n'),'external');
             if (external.AuthorizationError) remoteSummary.append(tlsFindings([{Severity:'Error',Message:external.AuthorizationError}]));
@@ -2235,8 +2339,10 @@ function renderTls(box,run) {
             el('p',`${local.PresentedCount} sent by the server. Trust uses this machine’s certificate store. Revocation checks are off.`,'tls-endpoint'));
         if (local.ChainStatus?.length) chain.append(tlsFields([['Path checks',local.ChainStatus.join(', ')]]));
         if (local.Findings?.length) chain.append(tlsFindings(local.Findings));
-        for (const [index,cert] of local.Certificates.entries()) chain.append(tlsCertificate(cert,index === 0));
+        if (local.Certificates.length > 1) chain.append(tlsDownloads(runId,'all',true));
+        for (const [index,cert] of local.Certificates.entries()) chain.append(tlsCertificate(cert,index === 0,runId,index));
         panel.append(chain);
+    }
     }
     if (external?.Certificates?.length) {
         const chain = el('details',undefined,'tls-external-chain');
@@ -2249,13 +2355,6 @@ function renderTls(box,run) {
             ]));
         }
         panel.append(chain);
-    }
-    if (priorDetails) {
-        for (const node of panel.querySelectorAll('details[data-detail]')) {
-            if (priorDetails.has(node.dataset.detail)) node.open = priorDetails.get(node.dataset.detail);
-        }
-    }
-    box.replaceChildren(panel);
 }
 
 function render() {
