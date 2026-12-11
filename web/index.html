@@ -5,7 +5,10 @@
 <title>Network Tools</title>
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/host-info.css"><script src="/host-info.js" defer></script>
-<script src="/discovery.js" defer></script><script src="/app.js" defer></script>
+<script src="/discovery.js" defer></script>
+<script src="/certificate-tools.js" defer></script>
+<script src="/certificate-requests.js" defer></script>
+<script src="/app.js" defer></script>
 </head>
 <body>
 <header>
@@ -54,7 +57,7 @@
 <div id="tool-content">
 <p id="tool-hint" class="tool-hint" hidden></p>
 <div id="tool-tabs" role="group" hidden></div>
-<div class="workspace">
+<div id="tool-workspace" class="workspace">
 <section class="card settings" aria-labelledby="settings-title">
 <div class="section-head"><h2 id="settings-title">Configuration</h2></div><form id="settings"></form>
 </section>
@@ -63,6 +66,7 @@
 <button id="discovery-send-early" type="button" hidden>Send early</button></div>
 <div id="problem" role="status"></div><div id="results"></div></section>
 </div>
+<section id="certificate-tools-panel" class="card settings" hidden></section>
 </div>
 <section id="dhcp-access" class="access-overlay" aria-labelledby="dhcp-access-title" hidden>
 <div class="access-card">

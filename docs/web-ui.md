@@ -61,6 +61,32 @@ Select a column header to sort by that field. Use **Download table CSV** to save
 
 See [DNS client](tools/invoke-dnsquery.md#watch-queries-in-the-web-ui) for using and refreshing query watches.
 
+### Certificate tools
+
+Under **Utilities**, open **Certificate tools** and choose an input file and an output format.
+
+| Input | Available outputs |
+| --- | --- |
+| Certificate or bundle | PEM, DER, base64 DER, PKCS#7, or PFX. Add a matching key to include an identity in the PFX. |
+| PFX | Public certificates, a PKCS#8 private key, or a PFX with a new passphrase. Repackaging supports one identity and may drop bag attributes such as friendly names. |
+| Private key | PKCS#8 PEM or DER, or PFX when you also supply the matching certificate. |
+
+Use PEM or PKCS#7 to export multiple certificates. DER and base64 DER export a single certificate. For a PFX, this is the certificate paired with its private key when one identity is present.
+
+When assembling a PFX with a key, the tool requires exactly one matching input certificate. Validation of additional certificates is limited to file parsing.
+
+Private keys can be written with AES-256, AES-128, or no passphrase. Encrypted inputs use PKCS#8. Unencrypted RSA PKCS#1 and EC SEC 1 PEM inputs are also accepted. **Download** creates a new file. Where the browser offers **Save as**, you can select an existing file and confirm replacement in the browser's file picker.
+
+#### Generate a certificate signing request
+
+In **Certificate tools**, select **Generate CSR**. Load a template or enter it in the editor. **Insert example** fills an empty editor with a template for the selected syntax. Choose PEM or DER and either supply an existing RSA or ECDSA private key or generate a new key. With a generated key, the download is a ZIP containing the CSR and the PKCS#8 PEM key.
+
+For OpenSSL templates, use `[req]` and a `distinguished_name` section. Set `prompt = no` for literal subject values or use the `_default` entries from a prompt template. Supported subject fields include `CN`, `O`, `OU`, `C`, `ST`, `L`, `emailAddress`, and numeric OIDs. Optional `req_extensions` supports `subjectAltName` (inline or an `@section`), `keyUsage`, `extendedKeyUsage`, `basicConstraints`, and `subjectKeyIdentifier = hash`. Use DNS, IP, email, or URI alternative names. `default_bits` accepts 2048, 3072, or 4096 for a newly generated RSA key, and `default_md` accepts SHA-256, SHA-384, or SHA-512 as `sha256`, `sha384`, or `sha512`. [OpenSSL req](https://docs.openssl.org/3.4/man1/openssl-req/)
+
+For certtool templates, use subject fields `cn`, `organization`, `unit`, `country`, `state`, `locality`, `uid`, or `dc`. Use `dn_oid` for an additional subject field. Alternative names use repeatable `dns_name`, `ip_address`, `email`, and `uri` entries. Bare flags include `signing_key`, `encryption_key`, `tls_www_server`, and `tls_www_client`. CA requests can use `ca`, `path_len`, `cert_signing_key`, and `crl_signing_key`. Custom extended key purposes can use `key_purpose_oid`. [GnuTLS certtool templates](https://gnutls.org/manual/html_node/certtool-Invocation.html)
+
+Use literal values in one UTF-8 template. Includes, variable expansion, and challenge passwords are unavailable. Enter key passphrases in the form. Certificate tools require PowerShell 7.1 or later and process files in memory on the loopback dashboard.
+
 ### TFTP
 
 Open **TFTP server** under **Servers** and enter a file or folder on the computer running PowerShell or select it with **Browse**. Start the server to see its listening address and recent transfer activity. Use **Stop** to close the UDP listener and cancel active transfers. To serve more than one interface, start a separate server on each address from PowerShell.

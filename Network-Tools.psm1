@@ -27939,6 +27939,33 @@ function Start-NetworkToolsWebUI {
                     continue
                 }
                 $path = $request.Url.AbsolutePath
+                if ($path -ceq '/certificate-tools/convert') {
+                    if ($request.HttpMethod -cne 'POST') {
+                        $response.Headers['Allow'] = 'POST'
+                        $response.StatusCode = 405
+                        continue
+                    }
+                    if ($PSVersionTable.PSVersion -lt [version]'7.1') {
+                        $response.StatusCode = 501
+                        $response.ContentType = 'text/plain; charset=utf-8'
+                        $bytes = [Text.Encoding]::UTF8.GetBytes('Certificate tools require PowerShell 7.1 or later.')
+                        $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                        continue
+                    }
+                    if (!('NetworkTools.CertificateTools' -as [type])) {
+                        $references = Join-Path $PSHOME 'ref'
+                        $compiler = @{}
+                        if (![IO.File]::Exists((Join-Path $references 'System.Security.Cryptography.Pkcs.dll'))) {
+                            $compiler.ReferencedAssemblies = [IO.Directory]::GetFiles($references, '*.dll') +
+                                [Security.Cryptography.Pkcs.Pkcs12Builder].Assembly.Location
+                        }
+                        $sources = @((Join-Path $PSScriptRoot 'src/CertificateTools.cs'), (Join-Path $PSScriptRoot 'src/CertificateRequests.cs'))
+                        Add-Type -Path $sources @compiler
+                    }
+                    [NetworkTools.CertificateTools]::Begin($context, $address)
+                    $isStream = $true
+                    continue
+                }
                 if ($request.HttpMethod -eq 'GET') {
                     if ($path -ceq '/tools/discovery-sender/capabilities') {
                         $adapterName = $request.QueryString['interface']
@@ -28081,6 +28108,8 @@ function Start-NetworkToolsWebUI {
                         continue
                     }
                     $static = @{ '/'='index.html'; '/app.js'='app.js'; '/app.css'='app.css'; '/discovery.js'='discovery.js'; '/host-info.js'='host-info.js'; '/host-info.css'='host-info.css' }
+                    $static['/certificate-tools.js'] = 'certificate-tools.js'
+                    $static['/certificate-requests.js'] = 'certificate-requests.js'
                     if ($downloads.Count -ge 32) { $response.StatusCode = 503; continue }
                     $filePath = $null
                     $recording = $null
@@ -28266,7 +28295,7 @@ function Start-NetworkToolsWebUI {
                         $action = 'start'
                     }
                     $tool = $catalog.tools.Where({ $_.id -ceq $id }) | Select-Object -First 1
-                    if (!$tool -or $id -eq 'tftpclient') { $response.StatusCode = 404; continue }
+                    if (!$tool -or $id -in 'tftpclient','certificate-tools') { $response.StatusCode = 404; continue }
                     if ($action -eq 'apply' -and $id -ne 'dnsserver') { $response.StatusCode = 404; continue }
                     if ($request.Headers['X-Network-Tools'] -cne '1' -or $request.ContentType -notmatch '^application/json(;|$)') {
                         $response.StatusCode = 403; continue

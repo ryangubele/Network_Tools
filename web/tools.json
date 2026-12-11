@@ -787,6 +787,12 @@
       ]
     },
     {
+      "id": "certificate-tools",
+      "title": "Certificate tools",
+      "description": "Convert certificate and key files or generate certificate signing requests.",
+      "group": "Utilities"
+    },
+    {
       "id": "stimulus",
       "title": "UDP stimulus",
       "command": "Send-Stimulus",

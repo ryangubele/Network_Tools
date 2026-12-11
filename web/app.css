@@ -181,6 +181,14 @@ button:disabled{opacity:.48;cursor:default}
 
 .field-note{font-size:12px;line-height:1.5;color:var(--sub)}.filterbar{gap:18px;font-size:13px}.filterbar label{display:flex;align-items:center;gap:6px}.filterbar select{width:auto;padding:4px 8px;font-size:13px}.filterbar input{margin:0}
 .check.unavailable{color:var(--sub)}
+#certificate-tools-panel{max-width:640px}
+#certificate-tools-panel .field:first-child,#certificate-status,#certificate-tools-panel .field-note,.csr-template,.csr-status{grid-column:1/-1}
+#certificate-status:not(:empty),.csr-status:not(:empty){margin-top:12px;font-size:13px}
+.certificate-mode{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+.certificate-mode [aria-pressed=true]{color:var(--accent);border-color:var(--accent)}
+.certificate-shortcuts{grid-column:1/-1}
+.certificate-shortcuts .certificate-mode{margin-bottom:0}
+.csr-template button{margin-bottom:12px}
 .dns-server-workspace{grid-template-columns:minmax(0,1fr)}
 .dns-server-workspace #settings{display:grid;grid-template-columns:minmax(0,1fr);gap:18px}
 .dns-server-workspace #problem:not(:empty){margin:16px 18px 0;border-radius:4px;overflow-wrap:anywhere}

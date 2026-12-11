@@ -11275,8 +11275,9 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $webCommands = @(Get-Command -Module Network-Tools -CommandType Function).Name.Where({
             $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Get-NetworkHostInfo', 'Install-NetworkToolsXdp'
         })
-        $catalog.tools.Count | Should -Be $webCommands.Count
-        @($catalog.tools.command | Sort-Object) | Should -Be ($webCommands | Sort-Object)
+        $catalogCommands = @($catalog.tools | Where-Object command | ForEach-Object command)
+        $catalogCommands.Count | Should -Be $webCommands.Count
+        @($catalogCommands | Sort-Object) | Should -Be ($webCommands | Sort-Object)
         $catalog.tools.command | Should -Contain 'Invoke-BandwidthTest'
         $r = Invoke-WebRequest "$base/tools/cidr/start" -Method Post -ContentType application/json -Body '{"Cidr":"10.0.0.1/8"}' -Headers @{'X-Network-Tools'='1'; Origin='http://other.invalid'} -SkipHttpErrorCheck
         $r.StatusCode | Should -Be 403

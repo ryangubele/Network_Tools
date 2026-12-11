@@ -42,7 +42,7 @@ async function exerciseUi() {
         window.EventSource = class {
             constructor() { events = this; }
         };
-        window.eval(['host-info.js','discovery.js','app.js'].map(readAsset).join('\n'));
+        window.eval(['host-info.js','discovery.js','certificate-tools.js','certificate-requests.js','app.js'].map(readAsset).join('\n'));
         await flush();
         events.onopen();
 
@@ -57,8 +57,25 @@ async function exerciseUi() {
             assert.equal(find('main h1').textContent,tool.title);
             assert.equal(find('nav a[href="#' + tool.id + '"]').textContent,tool.title);
             assert.equal(find('#tool-description').textContent,tool.description ?? '');
-            assert.equal(find('#command').textContent,tool.command);
+            assert.equal(find('#command').textContent,tool.command ?? '');
+            assert.equal(find('#command').parentElement.hidden,!tool.command);
         }
+
+        await navigate('certificate-tools');
+        const input = find('#certificate-input');
+        const format = find('#certificate-format');
+        for (const [type,outputs] of [
+            ['certificates',['pem','der','base64','pkcs7','pfx']],
+            ['pfx',['pem','der','base64','pkcs7','pfx','key-pem','key-der']],
+            ['key',['pfx','key-pem','key-der']]
+        ]) {
+            input.value = type;
+            input.dispatchEvent(new window.Event('change'));
+            assert.deepEqual(Array.from(format.options,option => option.value).slice(1),outputs);
+        }
+        find('#certificate-show-csr').click();
+        assert.equal(find('#certificate-csr').hidden,false);
+        assert.equal(find('#certificate-converter').hidden,true);
 
         await navigate('dnsserver');
         assert.equal(find('.workspace').classList.contains('dns-server-workspace'),true);
