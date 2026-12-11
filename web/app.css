@@ -182,13 +182,22 @@ button:disabled{opacity:.48;cursor:default}
 .field-note{font-size:12px;line-height:1.5;color:var(--sub)}.filterbar{gap:18px;font-size:13px}.filterbar label{display:flex;align-items:center;gap:6px}.filterbar select{width:auto;padding:4px 8px;font-size:13px}.filterbar input{margin:0}
 .check.unavailable{color:var(--sub)}
 #certificate-tools-panel{max-width:640px}
-#certificate-tools-panel .field:first-child,#certificate-status,#certificate-tools-panel .field-note,.csr-template,.csr-status{grid-column:1/-1}
+#certificate-tools-panel .field:first-child,#certificate-status,#certificate-tools-panel .field-note,.csr-status{grid-column:1/-1}
 #certificate-status:not(:empty),.csr-status:not(:empty){margin-top:12px;font-size:13px}
 .certificate-mode{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
 .certificate-mode [aria-pressed=true]{color:var(--accent);border-color:var(--accent)}
 .certificate-shortcuts{grid-column:1/-1}
 .certificate-shortcuts .certificate-mode{margin-bottom:0}
-.csr-template button{margin-bottom:12px}
+#certificate-csr fieldset{border:0;padding:0;margin:0 0 16px;min-width:0}
+#certificate-csr legend{font-weight:600;margin-bottom:8px;padding:0}
+#certificate-csr h3{font-size:13px;font-weight:550;margin:12px 0 6px}
+#csr-key-usage{display:flex;flex-wrap:wrap;column-gap:12px}
+.csr-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) auto;gap:8px;margin-bottom:8px}
+.csr-purpose-row{grid-template-columns:minmax(0,1fr) auto}
+#csr-configs textarea{display:block;width:100%;resize:vertical;min-height:8rem;padding:8px 10px;
+  color:var(--ink);background:var(--page);border:1px solid var(--line);border-radius:4px;font:12px var(--mono)}
+.csr-config-actions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+#csr-configs .field-note{margin:8px 0}
 .dns-server-workspace{grid-template-columns:minmax(0,1fr)}
 .dns-server-workspace #settings{display:grid;grid-template-columns:minmax(0,1fr);gap:18px}
 .dns-server-workspace #problem:not(:empty){margin:16px 18px 0;border-radius:4px;overflow-wrap:anywhere}

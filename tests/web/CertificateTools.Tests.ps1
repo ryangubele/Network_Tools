@@ -94,6 +94,24 @@ Describe 'Certificate tools' -Tag 'CertificateTools', 'WebUI' -Skip:($PSVersionT
                 $Bytes, $hash, [Security.Cryptography.X509Certificates.CertificateRequestLoadOptions]::UnsafeLoadCertificateExtensions, $padding)
         }
 
+        function Import-TestCsrTemplate([string]$Template, [string]$Syntax) {
+            $body = [Text.Encoding]::UTF8.GetBytes($Template)
+            $reply = Invoke-CertificateFile csr-import json $body -Headers @{'X-Csr-Template' = $Syntax}
+            $reply.Status | Should -Be 200 -Because $reply.Text
+            ([Text.Encoding]::UTF8.GetString($reply.Bytes) | ConvertFrom-Json).settings
+        }
+
+        function Invoke-TestCsrForm($Settings, [string]$Operation = 'csr-prepare', [string]$Format = 'json',
+            [byte[]]$SigningKey = @(), [string]$KeyMode = 'existing', [string]$InputPassword,
+            [string]$OutputPassword, [string]$Protection) {
+            $body = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Settings -Depth 8 -Compress))
+            $headers = @{ 'X-Csr-Template' = 'form' }
+            if ($Operation -eq 'csr') { $headers['X-Csr-Key'] = $KeyMode }
+            $parts = @{ Companion = $SigningKey; InputPassword = $InputPassword; OutputPassword = $OutputPassword
+                Protection = $Protection; Headers = $headers }
+            Invoke-CertificateFile $Operation $Format $body @parts
+        }
+
         $hash = [Security.Cryptography.HashAlgorithmName]::SHA256
         $padding = [Security.Cryptography.RSASignaturePadding]::Pkcs1
         $fixturePassword = 'certificate-test-input'
@@ -342,15 +360,12 @@ tls_www_server
     }
 
     It 'signs and verifies a PEM CSR with an existing encrypted key and OpenSSL template' -Skip:($PSVersionTable.PSVersion -lt [version]'7.3') {
-        $source = [Text.Encoding]::UTF8.GetBytes($fixtureOpenSsl)
+        $settings = Import-TestCsrTemplate $fixtureOpenSsl openssl
         $encrypted = Invoke-CertificateFile rekey key-der $keyPem -Protection aes128 -OutputPassword $fixturePassword
         $encrypted.Status | Should -Be 200 -Because $encrypted.Text
-        $headers = @{
-            'X-Csr-Template' = 'openssl'; 'X-Csr-Key' = 'existing'
-        }
-        (Invoke-CertificateFile csr pem $source -Companion $encrypted.Bytes -InputPassword 'incorrect-key-password' -Headers $headers).Status |
-            Should -Be 400
-        $reply = Invoke-CertificateFile csr pem $source -Companion $encrypted.Bytes -InputPassword $fixturePassword -Headers $headers
+        $params = @{ Operation = 'csr'; Format = 'pem'; SigningKey = $encrypted.Bytes }
+        (Invoke-TestCsrForm $settings -InputPassword 'incorrect-key-password' @params).Status | Should -Be 400
+        $reply = Invoke-TestCsrForm $settings -InputPassword $fixturePassword @params
         $reply.Status | Should -Be 200 -Because $reply.Text
         $reply.Filename | Should -BeExactly 'request.csr'
         $request = Read-TestCsr (Read-TestPem $reply.Bytes 'CERTIFICATE REQUEST')
@@ -373,10 +388,10 @@ tls_www_server
         @{ KeyMode = 'ec384'; Syntax = 'openssl'; Format = 'der'; RequestName = 'request.der'; Protection = 'aes128'; ExpectedBits = 384 }
     ) {
         $config = if ($Syntax -eq 'openssl') { $fixtureOpenSsl } else { $fixtureCerttool }
+        $settings = Import-TestCsrTemplate $config $Syntax
         $keyPassword = if ($Protection -eq 'plain') { '' } else { $fixturePassword }
-        $csrParams = @{ Protection = $Protection; OutputPassword = $keyPassword
-            Headers = @{ 'X-Csr-Template' = $Syntax; 'X-Csr-Key' = $KeyMode } }
-        $reply = Invoke-CertificateFile csr $Format ([Text.Encoding]::UTF8.GetBytes($config)) @csrParams
+        $csrParams = @{ Operation = 'csr'; KeyMode = $KeyMode; Protection = $Protection; OutputPassword = $keyPassword }
+        $reply = Invoke-TestCsrForm $settings -Format $Format @csrParams
         $reply.Status | Should -Be 200 -Because $reply.Text
         $reply.Filename | Should -BeExactly 'csr-and-key.zip'
         $archive = [IO.Compression.ZipArchive]::new([IO.MemoryStream]::new($reply.Bytes), [IO.Compression.ZipArchiveMode]::Read)
@@ -405,7 +420,11 @@ tls_www_server
                 [Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPublicKey($certificate)
             }
             $publicKey | Should -Not -BeNullOrEmpty
-            try { $publicKey.KeySize | Should -Be $ExpectedBits } finally { $publicKey.Dispose() }
+            try {
+                $keyBits = if ($KeyMode -eq 'rsa') { $publicKey.ExportParameters($false).Modulus.Length * 8 }
+                    else { $publicKey.KeySize }
+                $keyBits | Should -Be $ExpectedBits
+            } finally { $publicKey.Dispose() }
             $pfxParams = @{ Companion = $zipFiles['private-key.pem']; Protection = 'aes256'
                 InputPassword = $keyPassword; OutputPassword = $outputPassword }
             $pfx = Invoke-CertificateFile assemble pfx $certificate.RawData @pfxParams
@@ -414,31 +433,140 @@ tls_www_server
         } finally { $certificate.Dispose() }
     }
 
-    It 'rejects a CSR request with <Case>' -ForEach @(
+    It 'rejects a config import with <Case>' -ForEach @(
         @{ Case = 'invalid UTF-8'; Syntax = 'openssl'; Scenario = 'utf8' }
         @{ Case = 'a missing OpenSSL subject section'; Syntax = 'openssl'; Scenario = 'section' }
         @{ Case = 'an OpenSSL include directive'; Syntax = 'openssl'; Scenario = 'include' }
         @{ Case = 'OpenSSL variable expansion'; Syntax = 'openssl'; Scenario = 'variable' }
         @{ Case = 'an invalid alternative name'; Syntax = 'openssl'; Scenario = 'san' }
         @{ Case = 'an unsupported GnuTLS template field'; Syntax = 'certtool'; Scenario = 'unknown' }
-        @{ Case = 'a malformed signing key'; Syntax = 'openssl'; Scenario = 'key' }
-        @{ Case = 'a missing generated-key passphrase'; Syntax = 'certtool'; Scenario = 'passphrase' }
     ) {
         $config = if ($Syntax -eq 'openssl') { $fixtureOpenSsl } else { $fixtureCerttool }
-        $params = @{ Companion = $keyDer; Headers = @{ 'X-Csr-Template' = $Syntax; 'X-Csr-Key' = 'existing' } }
         switch ($Scenario) {
             section { $config = $config.Replace('[subject]','[wrong]') }
             include { $config = ".include sample.cnf`n$config" }
             variable { $config = $config.Replace('CN = request.example.test','CN = $ENV::PRIVATE_TEMPLATE_VALUE') }
             san { $config = $config.Replace('192.0.2.15','invalid-ip') }
             unknown { $config += "`nunknown_field = value" }
-            key { $params.Companion = [byte[]]@(0x30, 0x81, 0xff) }
-            passphrase { $params.Companion = @(); $params.Headers['X-Csr-Key'] = 'rsa'; $params.Protection = 'aes128' }
         }
         $source = if ($Scenario -eq 'utf8') { ,([byte[]]@(0xff, 0xfe, 0xff)) } else { ,([Text.Encoding]::UTF8.GetBytes($config)) }
-        $reply = Invoke-CertificateFile csr pem $source @params
+        $reply = Invoke-CertificateFile csr-import json $source -Headers @{ 'X-Csr-Template' = $Syntax }
         $reply.Status | Should -Be 400 -Because $reply.Text
         $reply.Filename | Should -BeNullOrEmpty
         $reply.NoStore | Should -BeTrue
+    }
+
+    It 'rejects a template sent directly for signing, a malformed signing key, and a missing key passphrase' {
+        $template = [Text.Encoding]::UTF8.GetBytes($fixtureOpenSsl)
+        $raw = Invoke-CertificateFile csr pem $template -Companion $keyDer -Headers @{
+            'X-Csr-Template' = 'openssl'; 'X-Csr-Key' = 'existing'
+        }
+        $settings = Import-TestCsrTemplate $fixtureOpenSsl openssl
+        $invalidKey = Invoke-TestCsrForm $settings -Operation csr -Format pem -SigningKey ([byte[]]@(0x30, 0x81, 0xff))
+        $missingPassword = Invoke-TestCsrForm $settings -Operation csr -Format pem -KeyMode rsa -Protection aes128
+        foreach ($reply in $raw,$invalidKey,$missingPassword) {
+            $reply.Status | Should -Be 400
+            $reply.Filename | Should -BeNullOrEmpty
+            $reply.NoStore | Should -BeTrue
+        }
+    }
+
+    It 'round-trips the compatible settings through both formats and signs directly from the form' -Skip:($PSVersionTable.PSVersion -lt [version]'7.3') {
+        $settings = @{
+            subject = @(
+                @{ name = 'CN'; value = 'from-form.example.test' }
+                @{ name = 'OU'; value = 'First group' }
+                @{ name = 'OU'; value = 'Second group' }
+                @{ name = '2.5.4.12'; value = 'Custom field' }
+            )
+            san = @(
+                @{ name = 'dns'; value = 'from-form.example.test' }
+                @{ name = 'ip'; value = '192.0.2.22' }
+                @{ name = 'uri'; value = 'https://example.test/a,b' }
+            )
+            keyUsage = @('digitalSignature','keyCertSign')
+            keyUsageCritical = $true
+            extendedKeyUsage = @('serverAuth','1.3.6.1.4.1.12345.1')
+            ca = $true
+            pathLength = 0
+            basicConstraintsCritical = $true
+        }
+        $reply = Invoke-TestCsrForm $settings
+        $reply.Status | Should -Be 200 -Because $reply.Text
+        $reply.NoStore | Should -BeTrue
+        $prepared = [Text.Encoding]::UTF8.GetString($reply.Bytes) | ConvertFrom-Json
+        foreach ($syntax in 'openssl','certtool') {
+            $prepared.$syntax.error | Should -BeNullOrEmpty
+            $template = [Text.Encoding]::UTF8.GetBytes($prepared.$syntax.text)
+            $loaded = Invoke-CertificateFile csr-import json $template -Headers @{'X-Csr-Template' = $syntax}
+            $loaded.Status | Should -Be 200 -Because $loaded.Text
+            $restored = [Text.Encoding]::UTF8.GetString($loaded.Bytes) | ConvertFrom-Json
+            (ConvertTo-Json $restored.settings -Depth 8 -Compress) |
+                Should -BeExactly (ConvertTo-Json $prepared.settings -Depth 8 -Compress)
+        }
+        $signed = Invoke-TestCsrForm $settings -Operation csr -Format der -SigningKey $keyDer
+        $signed.Status | Should -Be 200 -Because $signed.Text
+        $request = Read-TestCsr $signed.Bytes
+        $request.SubjectName.Name | Should -Match 'from-form\.example\.test'
+        $request.SubjectName.Name | Should -Match 'Second group'
+        $names = $request.CertificateExtensions | Where-Object { $_.Oid.Value -eq '2.5.29.17' }
+        $names.Format($true) | Should -Match '192\.0\.2\.22'
+        $names.Format($true) | Should -Match 'https://example\.test/a,b'
+        $constraints = $request.CertificateExtensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' }
+        $constraints = [Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($constraints, $constraints.Critical)
+        $constraints.CertificateAuthority | Should -BeTrue
+        $constraints.HasPathLengthConstraint | Should -BeTrue
+        $constraints.PathLengthConstraint | Should -Be 0
+    }
+
+    It 'exports all OpenSSL settings and explains why a certtool export would lose values' {
+        $settings = @{
+            subject = @(@{ name = 'CN'; value = 'advanced.example.test' }, @{ name = 'O'; value = 'Lab "A" \ $ group' },
+                @{ name = '1.2.3.4.5'; value = 'Unknown DN field' })
+            san = @(@{ name = 'dns'; value = 'advanced.example.test' })
+            sanCritical = $true
+            keyUsage = @('encipherOnly')
+            extendedKeyUsage = @('clientAuth')
+            extendedKeyUsageCritical = $true
+            ca = $false
+            ski = $true
+            rsaBits = 3072
+            digest = 'sha384'
+        }
+        $reply = Invoke-TestCsrForm $settings
+        $reply.Status | Should -Be 200 -Because $reply.Text
+        $prepared = [Text.Encoding]::UTF8.GetString($reply.Bytes) | ConvertFrom-Json
+        $prepared.certtool.text | Should -BeNullOrEmpty
+        foreach ($detail in 'digest','RSA key size','critical subject alternative names','critical extended key usage',
+            'noncritical key usage','encipherOnly','CA:FALSE','subject key identifier','subject OID 1.2.3.4.5') {
+            $prepared.certtool.error | Should -Match ([regex]::Escape($detail))
+        }
+        $loaded = Invoke-CertificateFile csr-import json ([Text.Encoding]::UTF8.GetBytes($prepared.openssl.text)) -Headers @{
+            'X-Csr-Template' = 'openssl'
+        }
+        $loaded.Status | Should -Be 200 -Because $loaded.Text
+        $restored = [Text.Encoding]::UTF8.GetString($loaded.Bytes) | ConvertFrom-Json
+        (ConvertTo-Json $restored.settings -Depth 8 -Compress) |
+            Should -BeExactly (ConvertTo-Json $prepared.settings -Depth 8 -Compress)
+    }
+
+    It 'rejects <Case> both when validating and when signing from the form' -ForEach @(
+        @{ Case = 'an empty subject'; Settings = @{ subject = @() } }
+        @{ Case = 'an invalid subject OID'; Settings = @{ subject = @(@{ name = '9.2.3'; value = 'test' }) } }
+        @{ Case = 'a path length on an end entity'; Settings = @{ subject = @(@{ name = 'CN'; value = 'test' }); ca = $false; pathLength = 1 } }
+        @{ Case = 'an invalid alternative name'; Settings = @{ subject = @(@{ name = 'CN'; value = 'test' }); san = @(@{ name = 'ip'; value = 'invalid-ip' }) } }
+    ) {
+        $check = Invoke-TestCsrForm $Settings
+        $sign = Invoke-TestCsrForm $Settings -Operation csr -Format pem -SigningKey $keyDer
+        foreach ($reply in $check,$sign) {
+            $reply.Status | Should -Be 400
+            $reply.NoStore | Should -BeTrue
+            $reply.Filename | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'keeps the form and editable configs synchronized in the web UI' {
+        $output = & node (Join-Path $PSScriptRoot 'csr-form-fixture.cjs') $base 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
     }
 }

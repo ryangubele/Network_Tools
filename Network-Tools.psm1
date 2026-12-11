@@ -27959,7 +27959,9 @@ function Start-NetworkToolsWebUI {
                             $compiler.ReferencedAssemblies = [IO.Directory]::GetFiles($references, '*.dll') +
                                 [Security.Cryptography.Pkcs.Pkcs12Builder].Assembly.Location
                         }
-                        $sources = @((Join-Path $PSScriptRoot 'src/CertificateTools.cs'), (Join-Path $PSScriptRoot 'src/CertificateRequests.cs'))
+                        $sources = foreach ($name in 'CertificateTools', 'CertificateRequests', 'CertificateRequestTemplates') {
+                            Join-Path $PSScriptRoot "src/$name.cs"
+                        }
                         Add-Type -Path $sources @compiler
                     }
                     [NetworkTools.CertificateTools]::Begin($context, $address)

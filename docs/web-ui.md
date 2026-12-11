@@ -79,13 +79,21 @@ Private keys can be written with AES-256, AES-128, or no passphrase. Encrypted i
 
 #### Generate a certificate signing request
 
-In **Certificate tools**, select **Generate CSR**. Load a template or enter it in the editor. **Insert example** fills an empty editor with a template for the selected syntax. Choose PEM or DER and either supply an existing RSA or ECDSA private key or generate a new key. With a generated key, the download is a ZIP containing the CSR and the PKCS#8 PEM key.
+In **Certificate tools**, select **Generate CSR**. Enter at least one subject value, then add as many subject fields and alternative names as the request needs. Open **Request extensions and signing options** for key usage, extended key usage, basic constraints, the subject key identifier, the signing digest, and the size of a new RSA key.
+
+Choose PEM or DER and either supply an existing RSA or ECDSA private key or generate a new key. The CSR always uses the form values. A generated key is downloaded in a ZIP with the CSR and the PKCS#8 PEM key.
+
+Open **OpenSSL config** or **GnuTLS certtool config** to work with template text. Choose **Load config file**, paste a template, or edit the generated text. A valid template replaces the request details, including clearing fields it omits. The signing key, its passphrases, and the download format are set separately. While the tool checks an edit, signing and config downloads pause. If the edit is invalid, correct the text or select **Restore from form** to return to the last valid settings.
+
+Form edits update both config views. **Save config** downloads the selected format with the current settings. If a format cannot represent a setting, its editor identifies the conflict and disables that download. The template contains public request settings only.
 
 For OpenSSL templates, use `[req]` and a `distinguished_name` section. Set `prompt = no` for literal subject values or use the `_default` entries from a prompt template. Supported subject fields include `CN`, `O`, `OU`, `C`, `ST`, `L`, `emailAddress`, and numeric OIDs. Optional `req_extensions` supports `subjectAltName` (inline or an `@section`), `keyUsage`, `extendedKeyUsage`, `basicConstraints`, and `subjectKeyIdentifier = hash`. Use DNS, IP, email, or URI alternative names. `default_bits` accepts 2048, 3072, or 4096 for a newly generated RSA key, and `default_md` accepts SHA-256, SHA-384, or SHA-512 as `sha256`, `sha384`, or `sha512`. [OpenSSL req](https://docs.openssl.org/3.4/man1/openssl-req/)
 
 For certtool templates, use subject fields `cn`, `organization`, `unit`, `country`, `state`, `locality`, `uid`, or `dc`. Use `dn_oid` for an additional subject field. Alternative names use repeatable `dns_name`, `ip_address`, `email`, and `uri` entries. Bare flags include `signing_key`, `encryption_key`, `tls_www_server`, and `tls_www_client`. CA requests can use `ca`, `path_len`, `cert_signing_key`, and `crl_signing_key`. Custom extended key purposes can use `key_purpose_oid`. [GnuTLS certtool templates](https://gnutls.org/manual/html_node/certtool-Invocation.html)
 
-Use literal values in one UTF-8 template. Includes, variable expansion, and challenge passwords are unavailable. Enter key passphrases in the form. Certificate tools require PowerShell 7.1 or later and process files in memory on the loopback dashboard.
+Certtool templates use the form's default SHA-256 digest and 2048-bit RSA size. Use OpenSSL config for custom signing defaults, unknown subject OIDs, critical alternative names, the subject key identifier, and explicit end-entity basic constraints.
+
+Use literal values in one UTF-8 file of up to 64 KiB. Includes, variable expansion, and challenge passwords are unavailable. Certificate tools require PowerShell 7.1 or later and process files in memory on the loopback dashboard.
 
 ### TFTP
 

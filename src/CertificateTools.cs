@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.Pkcs;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -73,12 +74,15 @@ namespace NetworkTools
                 var template = request.Headers["X-Csr-Template"];
                 var csrKey = request.Headers["X-Csr-Key"];
                 bool csr = operation == "csr";
+                bool csrSettings = operation == "csr-import" || operation == "csr-prepare";
+                if (operation == "csr-import" && template != "openssl" && template != "certtool")
+                    throw new InputError("Choose OpenSSL or GnuTLS certtool template syntax.");
                 if (protection == null && (format == "aes256" || format == "aes128" || format == "plain"))
                 {
                     protection = format;
                     format = operation == "assemble" || operation == "repack" ? "pfx" : "key-pem";
                 }
-                string filename = csr ? CsrDownloadName(format, protection, template, csrKey) :
+                string filename = csrSettings ? null : csr ? CsrDownloadName(format, protection, template, csrKey) :
                     DownloadName(operation, format, protection);
                 var header = new byte[HeaderSize];
                 await ReadExactly(request.InputStream, header, deadline.Token).ConfigureAwait(false);
@@ -95,6 +99,7 @@ namespace NetworkTools
                     (!csr && operation != "assemble" && (sizes[1] != 0 || sizes[2] != 0)) ||
                     (csr && (sizes[0] > CsrTemplateLimit || sizes[2] != 0 ||
                         (csrKey == "existing" ? sizes[1] == 0 : sizes[1] != 0 || sizes[3] != 0))) ||
+                    (csrSettings && (sizes[0] > CsrTemplateLimit || sizes[3] != 0 || sizes[4] != 0 || protection != null)) ||
                     ((operation == "convert" || (operation == "assemble" && sizes[1] == 0)) && sizes[3] != 0) ||
                     ((protection == null || protection == "plain") && sizes[4] != 0))
                     throw new InputError("The submitted files or passphrases do not match the selected operation.");
@@ -104,14 +109,16 @@ namespace NetworkTools
                     fields[i] = new byte[sizes[i]];
                     await ReadExactly(request.InputStream, fields[i], deadline.Token).ConfigureAwait(false);
                 }
-                output = Process(operation, format, protection, fields, template, csrKey);
-                response.ContentType = "application/octet-stream";
-                response.Headers["Content-Disposition"] = "attachment; filename=\"" + filename + "\"";
+                output = csrSettings ? PrepareCsr(fields[0], operation == "csr-prepare" ? "form" : template) :
+                    Process(operation, format, protection, fields, csrKey);
+                response.ContentType = csrSettings ? "application/json; charset=utf-8" : "application/octet-stream";
+                if (filename != null) response.Headers["Content-Disposition"] = "attachment; filename=\"" + filename + "\"";
                 response.ContentLength64 = output.Length;
                 await response.OutputStream.WriteAsync(output, 0, output.Length, deadline.Token).ConfigureAwait(false);
             }
             catch (InputError error) { ReplyError(response, 400, error.Message); }
             catch (DecoderFallbackException) { ReplyError(response, 400, "The file or passphrase contains invalid text encoding."); }
+            catch (JsonException) { ReplyError(response, 400, "The CSR form contains invalid data. Check the fields and try again."); }
             catch (AsnContentException) { ReplyError(response, 400, "The file contains invalid DER."); }
             catch (ArgumentException) { ReplyError(response, 400, "A file or template contains an invalid value."); }
             catch (CryptographicException) { ReplyError(response, 400, "The file or passphrase could not be read. Check the format and passphrase."); }
@@ -187,7 +194,7 @@ namespace NetworkTools
             throw new InputError("Choose a supported input and output format.");
         }
 
-        private static byte[] Process(string operation, string format, string protection, byte[][] fields, string template, string csrKey)
+        private static byte[] Process(string operation, string format, string protection, byte[][] fields, string csrKey)
         {
             var certificates = new X509Certificate2Collection();
             char[] inputPassword = null;
@@ -212,7 +219,7 @@ namespace NetworkTools
                 switch (operation)
                 {
                     case "csr":
-                        return CreateCsr(format, template, csrKey, fields[0], fields[1], inputPassword, outputPassword, encryption);
+                        return CreateCsr(format, csrKey, fields[0], fields[1], inputPassword, outputPassword, encryption);
                     case "convert":
                         ImportPublic(certificates, fields[0]);
                         return ExportPublic(certificates, format);
