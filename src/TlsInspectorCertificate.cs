@@ -12,27 +12,33 @@ namespace __NAMESPACE__
         public static bool MatchesName(X509Certificate2 cert, string name)
         {
             var extension = cert.Extensions["2.5.29.17"];
-            if (extension == null) return false;
             var ipBytes = IPAddress.TryParse(name, out var ip) ? ip.GetAddressBytes() : null;
+            bool hasDnsName = false;
             try
             {
-                var names = new DerValue(extension.RawData).Read(0x30);
-                while (names.Remaining != 0)
+                var names = extension == null ? null : new DerValue(extension.RawData).Read(0x30);
+                while (names != null && names.Remaining != 0)
                 {
                     var entry = names.ReadValue(out int tag);
                     if (ipBytes != null && tag == 0x87 && entry.Rest().AsSpan().SequenceEqual(ipBytes)) return true;
                     if (ipBytes == null && tag == 0x82)
                     {
-                        string dns = Encoding.ASCII.GetString(entry.Rest()).TrimEnd('.');
-                        if (dns.Equals(name, StringComparison.OrdinalIgnoreCase)) return true;
-                        int dot = name.IndexOf('.');
-                        if (dot > 0 && dns.StartsWith("*.", StringComparison.Ordinal) &&
-                            dns.Substring(1).Equals(name.Substring(dot), StringComparison.OrdinalIgnoreCase)) return true;
+                        hasDnsName = true;
+                        if (MatchesDnsName(name, Encoding.ASCII.GetString(entry.Rest()))) return true;
                     }
                 }
             }
-            catch (InvalidDataException) { }
-            return false;
+            catch (InvalidDataException) { return false; }
+            return ipBytes == null && !hasDnsName && MatchesDnsName(name, cert.GetNameInfo(X509NameType.DnsName, false));
+        }
+
+        private static bool MatchesDnsName(string name, string dns)
+        {
+            dns = dns?.TrimEnd('.') ?? string.Empty;
+            if (dns.Equals(name, StringComparison.OrdinalIgnoreCase)) return true;
+            int dot = name.IndexOf('.');
+            return dot > 0 && dns.StartsWith("*.", StringComparison.Ordinal) &&
+                dns.Substring(1).Equals(name.Substring(dot), StringComparison.OrdinalIgnoreCase);
         }
 
         public static int KeySize(X509Certificate2 cert)
