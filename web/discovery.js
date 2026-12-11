@@ -138,12 +138,15 @@ function discoveryDnsFacts(row) {
     return facts;
 }
 
-function discoveryMacIdentity(row, chassisBySource) {
+function discoveryMacIdentity(row, source, chassisBySource) {
     const identityMac = discoveryMac(row.IdentityMac);
     const mac = row.ClaimId ? identityMac : identityMac || discoveryMac(row.SourceMac || row.Source);
     const scope = row.InterfaceName ?? '';
     const key = (type,value) => scope + '\0' + type + ':' + value;
-    const sourceIdentity = identityMac || discoveryMac(row.Source) || (row.IsLocal || row.SourceMacOrigin === 'Advertisement' ||
+    const onLinkMac = source && row.IdentityAddresses == null && row.Details?.VlanScopeAmbiguous !== 'true' &&
+        (row.SourceMacOrigin === 'NeighborCache' || (row.SourceMacOrigin === 'Frame' &&
+            (row.SourceMacOnLink === true || row.Protocol === 'NDP' || /^fe[89ab][0-9a-f]:/.test(source))));
+    const sourceIdentity = identityMac || discoveryMac(row.Source) || (onLinkMac || row.IsLocal || row.SourceMacOrigin === 'Advertisement' ||
         (!row.SourceMacOrigin && (discoveryLinkProtocols.includes(row.Protocol) || discoveryVendorProtocols.includes(row.Protocol))) ? mac : '');
     const chassis = discoveryChassisMac(row);
     const hardMac = row.ClaimId ? '' : chassis || (sourceIdentity && !row.IsLocal
@@ -200,7 +203,7 @@ function discoveryIdentity(row, chassisBySource, now, fallback, confirmedEndpoin
     const frameMac = !claim && row.SourceMacOrigin === 'Frame' ? discoveryMac(row.SourceMac) : '';
     const query = discoveryIsQuery(row);
     const dns = row.Protocol === 'MDNS' ? discoveryDnsFacts(row) : null;
-    const identity = discoveryMacIdentity(row,chassisBySource);
+    const identity = discoveryMacIdentity(row,source,chassisBySource);
     const {macKey,key} = identity;
     const networkKey = (type,value) => key(type,JSON.stringify([discoveryVlan(row),value]));
     const {entity,clientKeys = [],serialKey} = discoveryProtocolIds(row,key,networkKey);
@@ -501,7 +504,8 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60, no
         const found = new Set(identityMatches.length ? identityMatches :
             observation.keys.flatMap(key => (anchors.get(key) ?? []).map(root)));
         const matched = found.size === 1 ? found.values().next().value : null;
-        if (matched && (!observation.hardMac || !matched.mac || observation.hardMac === matched.mac)) return matched;
+        if (matched && (!observation.hardMac || !matched.mac || observation.hardMac === matched.mac ||
+            anchors.get(observation.macKey)?.some(group => root(group) === matched))) return matched;
         const key = observation.macKey || observation.networkKey('source',observation.source || observation.mac || 'unknown');
         if (!unknownSources.has(key)) unknownSources.set(key,{mac:observation.hardMac,fallbackId:key});
         return unknownSources.get(key);
@@ -1171,7 +1175,7 @@ function updateDiscoveryView(view, run) {
 function renderDiscoveryView(view) {
     const {groups} = view.model;
     const terms = view.search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
-    const visible = groups.filter(group => discoveryMatches(terms,[group.title,group.host,group.mac,group.macVendor,group.role,group.nasName,
+    const visible = groups.filter(group => discoveryMatches(terms,[group.title,group.host,...group.macs.keys(),group.macVendor,group.role,group.nasName,
         group.signature?.label,group.signature?.kind,group.isLocal ? 'Local host' : '',
         ...group.addresses,...group.protocols,...Array.from(group.names.values(),item => item.name),
         ...Array.from(group.queries,type => discoveryServiceLabel(type,view.catalog)),

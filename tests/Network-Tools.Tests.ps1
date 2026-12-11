@@ -9989,6 +9989,34 @@ Describe 'Discovery listener' -Tag 'Discovery' {
         }
     }
 
+    It 'marks captured discovery sources on the selected link' {
+        & $discoveryModule {
+            $local = @{ Addresses = [Collections.Generic.HashSet[string]]::new(); UnicastAddresses = @(
+                @{ Address = [ipaddress]'192.0.2.5'; IPv4Mask = [ipaddress]'255.255.255.0'; PrefixLength = 24 }
+                @{ Address = [ipaddress]'2001:db8::1'; PrefixLength = 65 }
+            ) }
+            foreach ($test in @(
+                @{ Source = '192.0.2.10'; OnLink = $true }
+                @{ Source = '192.0.2.255'; OnLink = $false }
+                @{ Source = '198.51.100.10'; OnLink = $false }
+                @{ Source = 'fe80::10'; OnLink = $true }
+                @{ Source = '2001:db8::10'; OnLink = $true }
+                @{ Source = '2001:db8:0:0:8000::10'; OnLink = $false }
+                @{ Source = '192.0.2.10'; OnLink = $false; Ambiguous = $true }
+            )) {
+                $message = [pscustomobject]@{ Protocol = 'MDNS'; Summary = 'Query'; Details = @{} }
+                $address = [ipaddress]$test.Source
+                $datagram = @{
+                    Source = [Net.IPEndPoint]::new($address,5353)
+                    Destination = if ($address.AddressFamily -eq 'InterNetwork') { [ipaddress]'224.0.0.251' } else { [ipaddress]'ff02::fb' }
+                }
+                $observation = ConvertTo-DiscoveryObservation $message 'test' $datagram -LocalAdapter $local `
+                    -FrameMac '02:01:02:03:04:06' -AmbiguousFrame:([bool]$test.Ambiguous)
+                $observation.SourceMacOnLink | Should -Be $test.OnLink -Because $test.Source
+            }
+        }
+    }
+
     It 'decodes DNS-SD compression and the mDNS cache-flush bit' {
         $bytes = Read-DiscoveryTestBytes @'
 00 00 84 00 00 00 00 01 00 00 00 01

@@ -25,6 +25,60 @@ const ubiquiti = {
     Summary: 'Advertisement', Time: timeAt(-1), HistorySource: 'ubnt'
 };
 
+const deviceMac = '02:7d:9e:24:b0:61';
+const deviceV4 = '203.0.113.36';
+const deviceV6 = 'fe80::128:af0e:9b63:a201';
+const dualStackSightings = [
+    { Protocol:'NDP', Source:deviceV6, SourceMacOrigin:'Frame', Summary:'Neighbor solicitation',
+        Time:timeAt(-300), HistorySource:'ndp-v6' },
+    { Protocol:'WSD', Source:deviceV4, SourceMac:deviceMac.toUpperCase().replaceAll(':','-'), SourceMacOrigin:'Frame', SourceMacOnLink:true,
+        Summary:'Probe', Time:timeAt(-2), HistorySource:'wsd-v4' },
+    { Protocol:'MDNS', Source:deviceV4, SourceMacOrigin:'NeighborCache', Summary:'Query: PTR',
+        Time:timeAt(-1), HistorySource:'mdns-v4' },
+    { Protocol:'WSD', Source:deviceV6, SourceMacOrigin:'NeighborCache', Summary:'Probe',
+        Time:timeAt(0), HistorySource:'wsd-v6' }
+].map(row => ({ InterfaceName:'Ethernet', SourceMac:deviceMac, ...row }));
+const replySummary = { MDNS:'Response', WSD:'ProbeMatch' };
+const dualStackReplies = dualStackSightings.map(row => ({ ...row, Summary:replySummary[row.Protocol] ?? row.Summary }));
+
+test('combines quiet NDP and active IPv4 and IPv6 traffic by source MAC', () => {
+    const queries = dualStackSightings.slice(1);
+    const queryOnly = model.discoveryInventory(queries, [], {}, 60, now).groups;
+    for (const rows of [dualStackReplies, dualStackSightings, [...dualStackSightings].reverse()]) {
+        const { groups } = model.discoveryInventory(rows, rows, {}, 60, now);
+        assert.equal(groups.length, 1);
+        const [group] = groups;
+        assert.equal(group.id, queryOnly[0].id);
+        assert.equal(group.mac, deviceMac);
+        assert.deepEqual([...group.macs.keys()], [deviceMac]);
+        assert.deepEqual([...group.addresses], [deviceV4, deviceV6]);
+        assert.deepEqual([...group.protocols].sort(), ['MDNS', 'NDP', 'WSD']);
+        assert.deepEqual([...group.historySources].sort(), ['mdns-v4', 'ndp-v6', 'wsd-v4', 'wsd-v6']);
+        assert.deepEqual([...group.history], rows);
+        assert.equal(group.first, timeAt(-300));
+        assert.equal(group.last, timeAt(0));
+        assert.ok(group.expires > now);
+    }
+    assert.equal(queryOnly.length, 1);
+});
+
+test('keeps forwarding traffic, claims, and observations on another adapter separate from the MAC owner', () => {
+    const [host, query] = dualStackSightings;
+    const lookup = { ...query, Summary:'ProbeMatch' };
+    const forwarded = { ...lookup, Source:'198.51.100.4', SourceMacOnLink:false };
+    const ambiguous = { ...lookup, Source:'203.0.113.129', Details:{ VlanScopeAmbiguous:'true' } };
+    const proxy = { ...host, Summary:'Neighbor advertisement', ClaimId:'proxy',
+        IdentityMac:deviceMac, IdentityAddresses:'fe80::42', HistorySource:'proxy' };
+    const otherAdapter = { ...query, InterfaceName:'USB Ethernet' };
+    const rows = [host, lookup, forwarded, ambiguous, proxy, otherAdapter];
+    const { groups } = model.discoveryInventory(rows, rows, {}, 60, now);
+    assert.equal(groups.length, 5);
+    const owner = groups.find(group => group.addresses.includes(deviceV6));
+    assert.deepEqual([...owner.addresses], [deviceV4, deviceV6]);
+    assert.deepEqual([...owner.history], [host, lookup]);
+    assert.ok(groups.some(group => group.claim && group.addresses.includes('fe80::42')));
+});
+
 test('resolves the full name and LLDP port from independent sightings of the same MAC', () => {
     const portMac = { ...ubiquiti, SourceMac: lldp.SourceMac };
     const dhcp = { ...ubiquiti, Protocol: 'DHCPV4', Source: '0.0.0.0', SourceMacOrigin: 'Frame',
@@ -103,6 +157,10 @@ test('joins hardware serials across MACs in the same manufacturer namespace', ()
     assert.ok(groups[0].protocols.has('LLDP'));
     assert.equal(groups[0].title, 'XXXCORE-1');
     assert.equal(model.discoveryLinkNeighbors({ discovery:[link,camera] })[0].device, 'XXXCORE-1');
+    const query = { ...camera, Protocol:'LLMNR', Summary:'Query: A', SourceMacOrigin:'NeighborCache', Details:{} };
+    const withQuery = model.discoveryInventory([link,camera,query], [query]).groups;
+    assert.equal(withQuery.length, 1);
+    assert.deepEqual([...withQuery[0].history], [query]);
     const otherMaker = { ...camera, Details:{ ...camera.Details, Manufacturer:'Other' } };
     assert.equal(model.discoveryInventory([link,otherMaker], []).groups.length, 2);
     const otherSerial = { ...camera, SourceMac:link.Details.ChassisId, Details:{ ...camera.Details, SerialNumber:'AB-456' } };
@@ -171,7 +229,7 @@ test('groups scoped protocol entities and relates the observed host without adop
     assert.equal(model.discoveryInventory([ospf,otherArea], []).groups.length, 2);
 });
 
-test('updates local host link details from the discovery stream on another tool tab', async () => {
+test('updates local host links and exports the grouped inventory from the discovery stream', async () => {
     const { window } = new JSDOM(asset('index.html'), {
         url: 'http://127.0.0.1/#scan', runScripts: 'outside-only'
     });
@@ -234,6 +292,29 @@ test('updates local host link details from the discovery stream on another tool 
         await delay(1100);
         assert.equal(find('host-link').hidden, true);
         assert.equal(find('host-links').hidden, true);
+
+        send(dualStackReplies);
+        const search = window.document.querySelector('.discovery-filter input');
+        search.value = deviceMac;
+        search.dispatchEvent(new window.Event('input'));
+        const [device, ...duplicates] = window.document.querySelectorAll('.discovery-device:not([hidden])');
+        assert.ok(device);
+        assert.equal(duplicates.length, 0);
+        assert.equal(device.hasAttribute('data-quiet'), false);
+        assert.ok(device.querySelector('summary').textContent.includes(deviceV4));
+        assert.ok(device.querySelector('summary').textContent.includes(deviceV6));
+
+        let csv, filename;
+        window.Blob = class { constructor(parts) { csv = parts.join(''); } };
+        window.URL.createObjectURL = () => 'blob:inventory';
+        window.URL.revokeObjectURL = () => {};
+        window.HTMLAnchorElement.prototype.click = function () { filename = this.download; };
+        window.document.querySelector('.discovery-export button').click();
+        assert.equal(filename, 'discovery-inventory.csv');
+        const [, row, end] = csv.split('\r\n');
+        assert.ok(row.includes(`"${deviceV4}, ${deviceV6}","${deviceMac}"`));
+        assert.ok(row.includes('"MDNS, NDP, WSD"'));
+        assert.equal(end, '');
     } finally {
         window.close();
     }

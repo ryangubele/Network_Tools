@@ -24071,8 +24071,8 @@ function ConvertTo-DiscoveryObservation {
 
     if ($VlanTags) { $Message.Details['VlanTags'] = $VlanTags }
     if ($AmbiguousFrame) { $Message.Details['VlanScopeAmbiguous'] = 'true' }
-    $source = if ($Datagram) { $Datagram.Source.Address.ToString() }
-        elseif ($Message.SourceAddress) { $Message.SourceAddress.ToString() } else { $Message.SourceMac }
+    $sourceAddress = if ($Datagram) { $Datagram.Source.Address } else { $Message.SourceAddress }
+    $source = if ($sourceAddress) { $sourceAddress.ToString() } else { $Message.SourceMac }
     $isLocal = if ($LocalAdapter -and $Datagram) {
         !$AmbiguousFrame -and $LocalAdapter.Addresses.Contains(($source -replace '%\d+$','')) -and
             (!$FrameMac -or $FrameMac -eq $LocalAdapter.Mac)
@@ -24095,6 +24095,8 @@ function ConvertTo-DiscoveryObservation {
             elseif ($Message.DestinationAddress) { $Message.DestinationAddress.ToString() } else { $Message.Details['DestinationMac'] }
         SourceMac = $sourceMac
         SourceMacOrigin = $origin
+        SourceMacOnLink = $origin -eq 'Frame' -and !$AmbiguousFrame -and $null -ne $sourceAddress -and
+            (Test-DiscoveryOnLinkSource $sourceAddress $LocalAdapter.UnicastAddresses)
         FrameSourceMac = if ($FrameMac -and $FrameMac -ne $sourceMac) { $FrameMac }
         IsLocal = $isLocal
         ClaimId = if ($Message.ClaimId) {
@@ -24166,6 +24168,31 @@ function Test-DiscoveryOnLinkIpv4 {
     $network = [BitConverter]::ToUInt32($Local.Address.GetAddressBytes()) -band $mask
     ($remote -band $mask) -eq $network -and
         ($Local.PrefixLength -ge 31 -or ($remote -ne $network -and $Source -ne (Get-DiscoveryBroadcast $Local)))
+}
+
+function Test-DiscoveryOnLinkSource {
+    param ([ipaddress]$Source, $UnicastAddresses)
+
+    if ($Source.IsIPv6LinkLocal) { return $true }
+    if ($Source.IsIPv6Multicast -or $Source.Equals([ipaddress]::IPv6Any) -or [ipaddress]::IsLoopback($Source)) { return $false }
+
+    $bytes = $Source.GetAddressBytes()
+    foreach ($local in $UnicastAddresses) {
+        if ($local.Address.AddressFamily -ne $Source.AddressFamily -or $local.PrefixLength -le 0) { continue }
+        if ($bytes.Length -eq 4) {
+            if (Test-DiscoveryOnLinkIpv4 $Source $local) { return $true }
+            continue
+        }
+        $localBytes = $local.Address.GetAddressBytes()
+        $bits = [int]$local.PrefixLength
+        for ($i = 0; $bits -gt 0; $i++) {
+            $mask = 0xff -shl [Math]::Max(0, 8 - $bits)
+            if ((($bytes[$i] -bxor $localBytes[$i]) -band $mask) -ne 0) { break }
+            $bits -= 8
+        }
+        if ($bits -le 0) { return $true }
+    }
+    return $false
 }
 
 function ConvertFrom-DiscoverySsdpDescription {
@@ -24418,6 +24445,7 @@ function Invoke-DiscoveryListener {
     $localAdapter = @{
         Mac = ($adapter.GetPhysicalAddress().GetAddressBytes() | ForEach-Object { $_.ToString('x2') }) -join ':'
         Addresses = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        UnicastAddresses = $properties.UnicastAddresses
     }
     foreach ($localAddress in $properties.UnicastAddresses) {
         [void]$localAdapter.Addresses.Add(($localAddress.Address.ToString() -replace '%\d+$',''))
