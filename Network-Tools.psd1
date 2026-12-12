@@ -23,12 +23,13 @@ Inspect DHCPv4 exchanges with Invoke-DhcpClient. Run Invoke-DhcpServer on a loca
 
 Transfer files with Start-TftpServer and Invoke-TftpClient. Inspect local connections with Get-LocalSocket and host details with Get-NetworkHostInfo.
 
-Inspect TLS certificates with Get-TlsCertificate and calculate IPv4 subnet details with Invoke-SubnetCalculator, using an address with a prefix or subnet mask in one field. Install-NetworkToolsXdp installs the optional Windows XDP runtime.
+Inspect TLS certificates with Get-TlsCertificate and convert certificate and private-key files with Convert-Certificate. Calculate IPv4 subnet details with Invoke-SubnetCalculator, using an address with a prefix or subnet mask in one field. Install-NetworkToolsXdp installs the optional Windows XDP runtime.
 '@
     PowerShellVersion = '7.0'
 
     FunctionsToExport = @(
         'Get-TlsCertificate',
+        'Convert-Certificate',
         'Get-NetworkHostInfo',
         'Send-Stimulus',
         'Test-TcpPort',

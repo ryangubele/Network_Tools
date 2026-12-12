@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.Formats.Asn1;
 using System.IO;
 using System.Net;
+using System.Runtime.InteropServices;
+using System.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.Pkcs;
 using System.Security.Cryptography.X509Certificates;
@@ -11,6 +13,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace NetworkTools
 {
@@ -63,6 +66,8 @@ namespace NetworkTools
             var request = context.Request;
             var response = context.Response;
             var fields = new byte[FieldCount][];
+            char[] inputPassword = null;
+            char[] outputPassword = null;
             byte[] output = null;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             using var abort = deadline.Token.Register(response.Abort);
@@ -109,8 +114,10 @@ namespace NetworkTools
                     fields[i] = new byte[sizes[i]];
                     await ReadExactly(request.InputStream, fields[i], deadline.Token).ConfigureAwait(false);
                 }
+                inputPassword = Utf8.GetChars(fields[3]);
+                outputPassword = Utf8.GetChars(fields[4]);
                 output = csrSettings ? PrepareCsr(fields[0], operation == "csr-prepare" ? "form" : template) :
-                    Process(operation, format, protection, fields, csrKey);
+                    Process(operation, format, protection, fields, inputPassword, outputPassword, csrKey);
                 response.ContentType = csrSettings ? "application/json; charset=utf-8" : "application/octet-stream";
                 if (filename != null) response.Headers["Content-Disposition"] = "attachment; filename=\"" + filename + "\"";
                 response.ContentLength64 = output.Length;
@@ -130,6 +137,8 @@ namespace NetworkTools
             {
                 foreach (byte[] field in fields)
                     if (field != null) CryptographicOperations.ZeroMemory(field);
+                if (inputPassword != null) Array.Clear(inputPassword, 0, inputPassword.Length);
+                if (outputPassword != null) Array.Clear(outputPassword, 0, outputPassword.Length);
                 if (output != null) CryptographicOperations.ZeroMemory(output);
                 try { response.Close(); }
                 catch (ObjectDisposedException) { }
@@ -194,15 +203,145 @@ namespace NetworkTools
             throw new InputError("Choose a supported input and output format.");
         }
 
-        private static byte[] Process(string operation, string format, string protection, byte[][] fields, string csrKey)
+        public static void ConvertFile(string source, string destination, string format, string privateKey, string chain,
+            SecureString inputPassphrase, SecureString outputPassphrase, string protection, bool overwrite)
         {
-            var certificates = new X509Certificate2Collection();
+            if (string.IsNullOrEmpty(protection)) protection = null;
+            if (!overwrite && File.Exists(destination))
+                throw new InputError("The output file already exists. Use -Force to replace it.");
+
+            var fields = new byte[3][];
             char[] inputPassword = null;
             char[] outputPassword = null;
+            byte[] output = null;
             try
             {
-                inputPassword = Utf8.GetChars(fields[3]);
-                outputPassword = Utf8.GetChars(fields[4]);
+                fields[0] = ReadConversionFile(source);
+                bool pfxInput = IsBinaryPfx(fields[0]);
+                bool pfxOutput = format == "pfx";
+                bool keyOutput = format == "key-pem" || format == "key-der";
+                bool assemble = pfxOutput && !pfxInput;
+                bool hasKey = !string.IsNullOrEmpty(privateKey);
+                if (!assemble && (hasKey || !string.IsNullOrEmpty(chain)))
+                    throw new InputError("Use -PrivateKeyPath or -ChainPath when assembling a PFX from certificates.");
+                if (inputPassphrase != null && !pfxInput && !keyOutput && !(assemble && hasKey))
+                    throw new InputError("Use -InputPassword with a PFX or private key.");
+
+                string operation;
+                if (pfxOutput) operation = assemble ? "assemble" : "repack";
+                else if (keyOutput) operation = pfxInput ? "extract" : "rekey";
+                else operation = pfxInput ? "certificates" : "convert";
+                DownloadName(operation, format, protection);
+                if (assemble)
+                {
+                    fields[1] = hasKey ? ReadConversionFile(privateKey) : Array.Empty<byte>();
+                    fields[2] = string.IsNullOrEmpty(chain) ? Array.Empty<byte>() : ReadConversionFile(chain);
+                }
+                inputPassword = CopyPassphrase(inputPassphrase);
+                outputPassword = CopyPassphrase(outputPassphrase);
+                output = Process(operation, format, protection, fields, inputPassword, outputPassword, null);
+                WriteConversionFile(destination, output, pfxOutput || keyOutput, overwrite);
+            }
+            catch (DecoderFallbackException) { throw new InputError("The file contains invalid text encoding."); }
+            catch (AsnContentException) { throw new InputError("The file contains invalid DER."); }
+            catch (CryptographicException)
+            {
+                throw new InputError("The file or passphrase could not be read. Check the format and passphrase.");
+            }
+            finally
+            {
+                foreach (byte[] field in fields)
+                    if (field != null) CryptographicOperations.ZeroMemory(field);
+                if (inputPassword != null) Array.Clear(inputPassword, 0, inputPassword.Length);
+                if (outputPassword != null) Array.Clear(outputPassword, 0, outputPassword.Length);
+                if (output != null) CryptographicOperations.ZeroMemory(output);
+            }
+        }
+
+        private static bool IsBinaryPfx(byte[] data)
+        {
+            if (data[0] != 0x30) return false;
+            try { return X509Certificate2.GetCertContentType(data) == X509ContentType.Pkcs12; }
+            catch (CryptographicException) { return false; }
+        }
+
+        private static byte[] ReadConversionFile(string path)
+        {
+            using var stream = File.OpenRead(path);
+            long length = stream.Length;
+            if (length == 0 || length > FileLimit)
+                throw new InputError("Choose a nonempty certificate or key file up to 4 MiB: " + path);
+            var data = new byte[(int)length];
+            try
+            {
+                int offset = 0;
+                while (offset < data.Length)
+                {
+                    int count = stream.Read(data, offset, data.Length - offset);
+                    if (count == 0) throw new IOException("The input file changed during conversion: " + path);
+                    offset += count;
+                }
+                return data;
+            }
+            catch
+            {
+                CryptographicOperations.ZeroMemory(data);
+                throw;
+            }
+        }
+
+        private static char[] CopyPassphrase(SecureString secret)
+        {
+            if (secret == null) return Array.Empty<char>();
+            IntPtr pointer = Marshal.SecureStringToGlobalAllocUnicode(secret);
+            try
+            {
+                var password = new char[secret.Length];
+                Marshal.Copy(pointer, password, 0, password.Length);
+                return password;
+            }
+            finally { Marshal.ZeroFreeGlobalAllocUnicode(pointer); }
+        }
+
+        [DllImport("libc", SetLastError = true)]
+        private static extern int open(string path, int flags, int mode);
+
+        private static void WriteConversionFile(string path, byte[] data, bool privateOutput, bool overwrite)
+        {
+            string temp = Path.Combine(Path.GetDirectoryName(path), ".cert-" + Path.GetRandomFileName());
+            bool created = false;
+            try
+            {
+                if (privateOutput && RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+                {
+                    const int writeOnly = 1, create = 0x40, exclusive = 0x80, closeOnExec = 0x80000;
+                    const int ownerReadWrite = 0x180;
+                    int fd = open(temp, writeOnly | create | exclusive | closeOnExec, ownerReadWrite);
+                    if (fd < 0) throw new IOException("Could not create a private output file in " + Path.GetDirectoryName(path),
+                        new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
+                    created = true;
+                    using var handle = new SafeFileHandle((IntPtr)fd, true);
+                    using var file = new FileStream(handle, FileAccess.Write);
+                    file.Write(data, 0, data.Length);
+                }
+                else
+                {
+                    using var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    created = true;
+                    file.Write(data, 0, data.Length);
+                }
+                File.Move(temp, path, overwrite);
+                created = false;
+            }
+            finally { if (created) File.Delete(temp); }
+        }
+
+        private static byte[] Process(string operation, string format, string protection, byte[][] fields,
+            char[] inputPassword, char[] outputPassword, string csrKey)
+        {
+            var certificates = new X509Certificate2Collection();
+            try
+            {
                 if (Array.IndexOf(inputPassword, '\0') >= 0 || Array.IndexOf(outputPassword, '\0') >= 0)
                     throw new InputError("Passphrases cannot contain null characters.");
 
@@ -255,8 +394,6 @@ namespace NetworkTools
             }
             finally
             {
-                if (inputPassword != null) Array.Clear(inputPassword, 0, inputPassword.Length);
-                if (outputPassword != null) Array.Clear(outputPassword, 0, outputPassword.Length);
                 foreach (X509Certificate2 certificate in certificates) certificate.Dispose();
             }
         }

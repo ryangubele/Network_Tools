@@ -27809,6 +27809,142 @@ function Get-TlsCertificate {
 
 #endregion TLS certificate inspector
 
+function Initialize-CertificateTools {
+    if ($script:CertificateToolsType) { return $script:CertificateToolsType }
+    $sources = foreach ($name in 'CertificateTools', 'CertificateRequests', 'CertificateRequestTemplates') {
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$name.cs"))
+    }
+    $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sources -join "`n")))
+    $namespace = 'NetworkTools.Certificates.N' + $digest.Substring(0, 16)
+    $typeName = "$namespace.CertificateTools"
+    [Threading.Monitor]::Enter([string]::Intern($typeName))
+    try {
+        if (!($typeName -as [type])) {
+            $references = Join-Path $PSHOME 'ref'
+            $compiler = @{}
+            if (![IO.File]::Exists((Join-Path $references 'System.Security.Cryptography.Pkcs.dll'))) {
+                $compiler.ReferencedAssemblies = [IO.Directory]::GetFiles($references, '*.dll') +
+                    [Security.Cryptography.Pkcs.Pkcs12Builder].Assembly.Location
+            }
+            $lines = $sources -split '\r?\n'
+            $imports = @($lines | Where-Object { $_ -clike 'using *' } | Sort-Object -Unique)
+            $body = $lines | Where-Object { $_ -cnotlike 'using *' }
+            $body = $body -creplace '^namespace NetworkTools$', "namespace $namespace"
+            Add-Type -TypeDefinition (($imports + $body) -join "`n") @compiler -ErrorAction Stop
+        }
+        $script:CertificateToolsType = $typeName -as [type]
+        $script:CertificateToolsType
+    } finally { [Threading.Monitor]::Exit([string]::Intern($typeName)) }
+}
+
+function Resolve-CertificateConversionPath {
+    param ([string]$Path)
+    $provider = $null
+    $drive = $null
+    $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    if ($provider.Name -ne 'FileSystem') { throw 'Choose a filesystem path.' }
+    $fullPath
+}
+
+function Convert-Certificate {
+    <#
+    .SYNOPSIS
+    Converts a certificate, certificate bundle, or private key to a local file.
+    .DESCRIPTION
+    Infers the output format from the destination extension. Use -Format to override it.
+    Reads the input and writes the output locally. Returns the output file as a FileInfo.
+    Requires PowerShell 7.1 or later.
+    .PARAMETER LiteralPath
+    Input certificate, binary PFX, or private key. The path is literal.
+    .PARAMETER OutputPath
+    Destination file. Use .pem or .crt for certificate PEM, .der or .cer for certificate DER,
+    .b64 for base64 DER, .p7b or .p7c for PKCS#7, .pfx or .p12 for PKCS#12, or .key for a PEM private key.
+    .PARAMETER Format
+    Explicit output format. Use KeyPem or KeyDer to write a private key to a .pem or .der file.
+    .PARAMETER PrivateKeyPath
+    Matching private-key file to include when assembling a PFX from certificates.
+    .PARAMETER ChainPath
+    Additional certificates to include when assembling a PFX.
+    .PARAMETER InputPassword
+    SecureString passphrase for the input PFX or encrypted private key.
+    .PARAMETER OutputPassword
+    SecureString passphrase for an output PFX or encrypted private key.
+    .PARAMETER Encryption
+    AES256 by default. Specify AES128 for encrypted output when needed.
+    .PARAMETER Unencrypted
+    Write a private key without a passphrase.
+    .PARAMETER Force
+    Replace an existing output file.
+    .EXAMPLE
+    Convert-Certificate ./server.cer ./server.pem
+    .EXAMPLE
+    Convert-Certificate ./server.pem ./server.pfx -PrivateKeyPath ./server.key -ChainPath ./chain.pem -OutputPassword (Read-Host 'PFX passphrase' -AsSecureString)
+    .EXAMPLE
+    Convert-Certificate ./server.pfx ./server-key.pem -Format KeyPem -InputPassword $pfxPassword -OutputPassword $keyPassword
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([IO.FileInfo])]
+    param (
+        [Parameter(Mandatory, Position = 0)][Alias('Path')][ValidateNotNullOrEmpty()][string]$LiteralPath,
+        [Parameter(Mandatory, Position = 1)][Alias('OutFile')][ValidateNotNullOrEmpty()][string]$OutputPath,
+        [ValidateSet('Pem','Der','Base64','Pkcs7','Pfx','Pkcs12','KeyPem','KeyDer')][string]$Format,
+        [ValidateNotNullOrEmpty()][string]$PrivateKeyPath,
+        [ValidateNotNullOrEmpty()][string]$ChainPath,
+        [ValidateNotNull()][Security.SecureString]$InputPassword,
+        [ValidateNotNull()][Security.SecureString]$OutputPassword,
+        [ValidateSet('Aes128','Aes256')][string]$Encryption = 'Aes256',
+        [switch]$Unencrypted,
+        [switch]$Force
+    )
+
+    $ErrorActionPreference = 'Stop'
+    if ($PSVersionTable.PSVersion -lt [version]'7.1') { throw 'Convert-Certificate requires PowerShell 7.1 or later.' }
+    if (!$Format) {
+        $Format = switch -Regex ([IO.Path]::GetExtension($OutputPath)) {
+            '^\.(pem|crt)$' { 'Pem' }
+            '^\.(der|cer)$' { 'Der' }
+            '^\.b64$' { 'Base64' }
+            '^\.(p7b|p7c|pkcs7)$' { 'Pkcs7' }
+            '^\.(pfx|p12)$' { 'Pfx' }
+            '^\.key$' { 'KeyPem' }
+            default { throw 'Specify -Format when the output filename has no recognized extension.' }
+        }
+    }
+    $outputFormat = switch ($Format) {
+        'Pkcs12' { 'pfx' }
+        'KeyPem' { 'key-pem' }
+        'KeyDer' { 'key-der' }
+        default { $Format.ToLowerInvariant() }
+    }
+    $keyOutput = $outputFormat -in 'key-pem','key-der'
+    $protection = $null
+    if ($Unencrypted) {
+        if (!$keyOutput -or $OutputPassword -or $PSBoundParameters.ContainsKey('Encryption')) {
+            throw 'Use -Unencrypted for KeyPem or KeyDer without -OutputPassword or -Encryption.'
+        }
+        $protection = 'plain'
+    } elseif ($outputFormat -eq 'pfx' -or $keyOutput) {
+        if (!$OutputPassword -or !$OutputPassword.Length) {
+            throw 'Supply -OutputPassword for PFX or encrypted private-key output. Use -Unencrypted for a private key without a passphrase.'
+        }
+        $protection = $Encryption.ToLowerInvariant()
+    } elseif ($OutputPassword -or $PSBoundParameters.ContainsKey('Encryption')) {
+        throw 'Use -OutputPassword or -Encryption with a PFX or private-key output.'
+    }
+
+    $source = Resolve-CertificateConversionPath $LiteralPath
+    $destination = Resolve-CertificateConversionPath $OutputPath
+    $key = if ($PrivateKeyPath) { Resolve-CertificateConversionPath $PrivateKeyPath }
+    $chain = if ($ChainPath) { Resolve-CertificateConversionPath $ChainPath }
+    if ($PSCmdlet.ShouldProcess($destination, "Write $outputFormat conversion")) {
+        $engine = Initialize-CertificateTools
+        try {
+            $engine::ConvertFile($source, $destination, $outputFormat, $key, $chain, $InputPassword, $OutputPassword, $protection, $Force.IsPresent)
+        } catch { throw $_.Exception.GetBaseException().Message }
+        Get-Item -LiteralPath $destination -Force
+    }
+}
+
 function Start-NetworkToolsWebUI {
     <#
     .SYNOPSIS
@@ -28249,19 +28385,8 @@ function Start-NetworkToolsWebUI {
                         $response.OutputStream.Write($bytes, 0, $bytes.Length)
                         continue
                     }
-                    if (!('NetworkTools.CertificateTools' -as [type])) {
-                        $references = Join-Path $PSHOME 'ref'
-                        $compiler = @{}
-                        if (![IO.File]::Exists((Join-Path $references 'System.Security.Cryptography.Pkcs.dll'))) {
-                            $compiler.ReferencedAssemblies = [IO.Directory]::GetFiles($references, '*.dll') +
-                                [Security.Cryptography.Pkcs.Pkcs12Builder].Assembly.Location
-                        }
-                        $sources = foreach ($name in 'CertificateTools', 'CertificateRequests', 'CertificateRequestTemplates') {
-                            Join-Path $PSScriptRoot "src/$name.cs"
-                        }
-                        Add-Type -Path $sources @compiler
-                    }
-                    [NetworkTools.CertificateTools]::Begin($context, $address)
+                    $certificateTools = Initialize-CertificateTools
+                    $certificateTools::Begin($context, $address)
                     $isStream = $true
                     continue
                 }
@@ -29045,3 +29170,4 @@ function Start-NetworkToolsWebUI {
 Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Invoke-DnsServer, Update-DnsTxtProviderList, Invoke-DhcpClient, Start-TftpServer, Invoke-TftpClient, Get-LocalSocket, Invoke-DhcpServer -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
 Export-ModuleMember -Function Get-NetworkHostInfo, Invoke-DiscoveryListener, Send-DiscoveryAdvertisement, Install-NetworkToolsXdp, Invoke-SubnetCalculator
 Export-ModuleMember -Function Get-TlsCertificate
+Export-ModuleMember -Function Convert-Certificate

@@ -73,6 +73,8 @@ Under **Utilities**, open **Certificate tools** and choose an input file and an 
 
 Use PEM or PKCS#7 to export multiple certificates. DER and base64 DER export a single certificate. For a PFX, this is the certificate paired with its private key when one identity is present.
 
+Use [`Convert-Certificate`](tools/convert-certificate.md) to run these file conversions from PowerShell.
+
 When assembling a PFX with a key, the tool requires exactly one matching input certificate. Validation of additional certificates is limited to file parsing.
 
 Private keys can be written with AES-256, AES-128, or no passphrase. Encrypted inputs use PKCS#8. Unencrypted RSA PKCS#1 and EC SEC 1 PEM inputs are also accepted. **Download** creates a new file. Where the browser offers **Save as**, you can select an existing file and confirm replacement in the browser's file picker.

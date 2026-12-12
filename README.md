@@ -33,6 +33,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [DHCP server](docs/tools/invoke-dhcpserver.md) | `Invoke-DhcpServer` |
 | [TCP ports](docs/tools/test-tcpport.md) | `Test-TcpPort` |
 | [TLS certificate inspector](docs/tools/get-tlscertificate.md) | `Get-TlsCertificate` |
+| [Certificate conversion](docs/tools/convert-certificate.md) | `Convert-Certificate` |
 | [MAC lookup](docs/tools/resolve-macvendor.md) | `Resolve-MacVendor` |
 | [CIDR calculator](docs/tools/convert-fromcidr.md) | `Convert-FromCidr` |
 | [Subnet calculator](docs/tools/invoke-subnetcalculator.md) | `Invoke-SubnetCalculator` |
