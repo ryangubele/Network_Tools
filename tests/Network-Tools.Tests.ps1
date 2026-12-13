@@ -12035,6 +12035,87 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         }
     }
 
+    Context 'PEM certificate bundles' {
+        BeforeAll {
+            $key = [Security.Cryptography.RSA]::Create(2048)
+            $now = [datetimeoffset]::UtcNow
+            try {
+                $base64 = @(1..3 | ForEach-Object {
+                    $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=PEM bundle test $_", $key,
+                        [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+                    $certificate = $request.CreateSelfSigned($now.AddMinutes(-1), $now.AddDays(1))
+                    try { [Convert]::ToBase64String($certificate.RawData, 'InsertLineBreaks') }
+                    finally { $certificate.Dispose() }
+                })
+            } finally { $key.Dispose() }
+            $pemBlocks = @($base64 | ForEach-Object { "-----BEGIN CERTIFICATE-----`n$_`n-----END CERTIFICATE-----`n" })
+            $bagAttributes = "Bag Attributes`n    friendlyName: test certificate`nsubject=CN=PEM bundle test`n"
+            $annotatedBundle = $bagAttributes + ($pemBlocks -join $bagAttributes) + "issuer=CN=PEM bundle test`n"
+            $bundlePath = Join-Path $TestDrive 'bundle.pem'
+
+            function Invoke-WebCertificateConversion([string]$Pem) {
+                $bytes = [Text.Encoding]::ASCII.GetBytes($Pem)
+                $buffer = [IO.MemoryStream]::new()
+                $writer = [IO.BinaryWriter]::new($buffer)
+                try {
+                    $writer.Write($bytes.Length)
+                    1..4 | ForEach-Object { $writer.Write(0) }
+                    $writer.Write($bytes)
+                    $body = $buffer.ToArray()
+                } finally { $writer.Dispose() }
+                $headers = @{ Origin = $base; 'X-Network-Tools' = '1'
+                    'X-Certificate-Operation' = 'convert'; 'X-Certificate-Output' = 'pem' }
+                Invoke-WebRequest "$base/certificate-tools/convert" -Method Post -Headers $headers -Body $body `
+                    -ContentType 'application/octet-stream' -SkipHttpErrorCheck -TimeoutSec 20
+            }
+        }
+
+        Context 'with a truncated <Position> certificate block' -ForEach @(
+            @{ Position = 'first'; Index = 0 }
+            @{ Position = 'middle'; Index = 1 }
+            @{ Position = 'final'; Index = 2 }
+        ) {
+            BeforeAll {
+                $blocks = $pemBlocks.Clone()
+                $blocks[$Index] = "-----BEGIN CERTIFICATE-----`n$($base64[$Index].Substring(0, 13))`n"
+                $truncatedBundle = $blocks -join ''
+                $truncationError = "Certificate $($Index + 1) of the bundle starts but has no matching END CERTIFICATE line. " +
+                    'The file may have been cut off or copied only partly. Re-export or recopy the full certificate chain.'
+            }
+
+            It 'rejects the bundle in the inspector' {
+                [IO.File]::WriteAllText($bundlePath, $truncatedBundle)
+                { Get-TlsCertificate -LiteralPath $bundlePath } | Should -Throw $truncationError
+            }
+
+            It 'rejects the bundle in the converter' -Skip:($PSVersionTable.PSVersion -lt [version]'7.1') {
+                $reply = Invoke-WebCertificateConversion $truncatedBundle
+                $reply.StatusCode | Should -Be 400
+                $reply.Content | Should -BeExactly $truncationError
+            }
+
+            It 'publishes the inspector error for the uploaded file' {
+                $previousTlsRun = $observed.tls.id
+                Send-WebToolRequest 'tls/start' @{ TlsSource = 'Local file'; FileName = 'bundle.pem'
+                    CertificateData = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($truncatedBundle)) }
+                $run = Wait-WebTool tls { param($state) $state.status -eq 'Failed' -and $state.id -ne $previousTlsRun }
+                $run.settings.TlsSource | Should -Be 'Local file'
+                $run.message | Should -BeExactly $truncationError
+            }
+        }
+
+        It 'inspects all certificate blocks surrounded by OpenSSL metadata' {
+            [IO.File]::WriteAllText($bundlePath, $annotatedBundle)
+            (Get-TlsCertificate -LiteralPath $bundlePath).File.Certificates.Count | Should -Be 3
+        }
+
+        It 'converts all certificate blocks surrounded by OpenSSL metadata' -Skip:($PSVersionTable.PSVersion -lt [version]'7.1') {
+            $reply = Invoke-WebCertificateConversion $annotatedBundle
+            $reply.StatusCode | Should -Be 200
+            [regex]::Matches([Text.Encoding]::ASCII.GetString($reply.Content), '-----BEGIN CERTIFICATE-----').Count | Should -Be 3
+        }
+    }
+
     It 'serves and refreshes the local socket table' -Tag 'LocalSockets' {
         $tool = $catalog.tools | Where-Object id -eq sockets
         $tool.group | Should -Be 'Measure'

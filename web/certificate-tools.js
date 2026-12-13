@@ -63,7 +63,7 @@ function createCertificateTools(panel) {
         <form id="certificate-converter" autocomplete="off">
             <label class="field">
                 <span>Input file</span>
-                <input type="file" id="certificate-source" required>
+                <input type="file" id="certificate-source" aria-describedby="certificate-status" required>
             </label>
             <label class="field">
                 <span>Input type</span>
@@ -80,9 +80,10 @@ function createCertificateTools(panel) {
             </label>
             <label class="field">
                 <span id="certificate-companion-label"></span>
-                <input type="file" id="certificate-companion">
+                <input type="file" id="certificate-companion" aria-describedby="certificate-status">
             </label>
-            <label class="field"><span>Additional certificates (optional)</span><input type="file" id="certificate-chain"></label>
+            <label class="field"><span>Additional certificates (optional)</span><input type="file" id="certificate-chain" aria-describedby="certificate-status"></label>
+            <p id="certificate-status" role="status"></p>
             <label class="field">
                 <span id="certificate-old-label"></span>
                 <input type="password" id="certificate-old-passphrase" autocomplete="new-password" maxlength="1024">
@@ -105,7 +106,6 @@ function createCertificateTools(panel) {
                 <button id="certificate-download" type="submit" class="primary">Download</button>
                 <button id="certificate-save" type="submit" hidden>Save as…</button>
             </div>
-            <p id="certificate-status" role="status"></p>
             <details class="certificate-shortcuts">
                 <summary>Task shortcuts</summary>
                 <div class="certificate-mode">

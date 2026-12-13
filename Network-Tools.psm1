@@ -27512,7 +27512,18 @@ function Get-TlsInspectorFileReport {
         $expectedType = $null
         if ($CertificateData[0] -ne 0x30) {
             $source = [Text.Encoding]::UTF8.GetString($CertificateData).TrimStart([char]0xFEFF).Trim()
-            $blocks = [regex]::Matches($source, '-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)-----END CERTIFICATE-----')
+            $beginMarker = '-----BEGIN CERTIFICATE-----'
+            $begins = [regex]::Matches($source, "(?=$beginMarker)")
+            $blocks = [regex]::Matches($source, "$beginMarker\s*([A-Za-z0-9+/=\s]+?)-----END CERTIFICATE-----")
+            if ($begins.Count -ne $blocks.Count) {
+                $index = 0
+                while ($index -lt $blocks.Count -and $begins[$index].Index -eq $blocks[$index].Index) { $index++ }
+                $end = $source.IndexOf('-----END CERTIFICATE-----', $begins[$index].Index + $beginMarker.Length, [StringComparison]::Ordinal)
+                $nextBegin = if ($index + 1 -lt $begins.Count) { $begins[$index + 1].Index } else { $source.Length }
+                $problem = if ($end -lt 0 -or $end -ge $nextBegin) { 'starts but has no matching END CERTIFICATE line.' }
+                    else { 'contains invalid PEM encoding.' }
+                throw "Certificate $($index + 1) of the bundle $problem The file may have been cut off or copied only partly. Re-export or recopy the full certificate chain."
+            }
             if ($blocks.Count) {
                 if ($blocks.Count -gt 64) { throw 'The inspector can read up to 64 certificates per file.' }
                 foreach ($block in $blocks) {
