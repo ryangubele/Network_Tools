@@ -39,72 +39,6 @@ AfterAll {
     foreach ($name in $script:savedAutoUpdateEnv.Keys) { Set-Item -Path "Env:$name" -Value $script:savedAutoUpdateEnv[$name] -ErrorAction SilentlyContinue }
 }
 
-Describe 'Convert-FromCidr' {
-    It 'converts /24 to dotted decimal mask' {
-        $result = Convert-FromCidr -Cidr '192.168.10.0/24'
-
-        $result.IPAddress | Should -Be '192.168.10.0'
-        $result.PrefixLength | Should -Be 24
-        $result.SubnetMask | Should -Be '255.255.255.0'
-    }
-
-    It 'converts /0 correctly' {
-        $result = Convert-FromCidr -Cidr '10.0.0.0/0'
-
-        $result.PrefixLength | Should -Be 0
-        $result.SubnetMask | Should -Be '0.0.0.0'
-    }
-
-    It 'converts /32 correctly' {
-        $result = Convert-FromCidr -Cidr '10.0.0.15/32'
-
-        $result.PrefixLength | Should -Be 32
-        $result.SubnetMask | Should -Be '255.255.255.255'
-    }
-
-    It 'accepts pipeline input' {
-        $result = '172.16.0.0/16' | Convert-FromCidr
-
-        $result.SubnetMask | Should -Be '255.255.0.0'
-    }
-
-    It 'rejects prefix lengths above 32' {
-        $thrown = $false
-        try {
-            Convert-FromCidr -Cidr '192.168.1.0/33' -ErrorAction Stop | Out-Null
-        }
-        catch {
-            $thrown = $true
-        }
-
-        $thrown | Should -Be $true
-    }
-
-    It 'rejects invalid IPv4 octets above 255' {
-        $thrown = $false
-        try {
-            Convert-FromCidr -Cidr '999.999.999.999/24' -ErrorAction Stop | Out-Null
-        }
-        catch {
-            $thrown = $true
-        }
-
-        $thrown | Should -Be $true
-    }
-
-    It 'rejects mixed valid and invalid octets' {
-        $thrown = $false
-        try {
-            Convert-FromCidr -Cidr '256.1.1.1/24' -ErrorAction Stop | Out-Null
-        }
-        catch {
-            $thrown = $true
-        }
-
-        $thrown | Should -Be $true
-    }
-}
-
 Describe 'Invoke-SubnetCalculator' {
     It 'calculates addresses, masks, and notations for a /30' {
         $result = Invoke-SubnetCalculator '192.0.2.5/30'
@@ -11522,8 +11456,8 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             ($fallbackBase.Port -in 8080..8090) | Should -BeFalse
             $fallbackCatalog = Invoke-RestMethod ([uri]::new($fallbackBase, 'tools.json')) -TimeoutSec 5
             $fallbackCatalog.tools.Count | Should -Be $catalog.tools.Count
-            $request = Invoke-WebRequest ([uri]::new($fallbackBase, 'tools/cidr/start')) -Method Post -ContentType application/json `
-                -Headers @{'X-Network-Tools'='1'; Origin=$fallbackBase.GetLeftPart([UriPartial]::Authority)} -Body '{"Cidr":"10.2.3.4/20"}' -TimeoutSec 5
+            $request = Invoke-WebRequest ([uri]::new($fallbackBase, 'tools/subnetcalc/start')) -Method Post -ContentType application/json `
+                -Headers @{'X-Network-Tools'='1'; Origin=$fallbackBase.GetLeftPart([UriPartial]::Authority)} -Body '{"SubnetAddress":"10.2.3.4/20"}' -TimeoutSec 5
             $request.StatusCode | Should -Be 202
         } finally {
             if ($fallbackServer) { Remove-Job $fallbackServer -Force }
@@ -11588,9 +11522,9 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $catalogCommands.Count | Should -Be $webCommands.Count
         @($catalogCommands | Sort-Object) | Should -Be ($webCommands | Sort-Object)
         $catalog.tools.command | Should -Contain 'Invoke-BandwidthTest'
-        $r = Invoke-WebRequest "$base/tools/cidr/start" -Method Post -ContentType application/json -Body '{"Cidr":"10.0.0.1/8"}' -Headers @{'X-Network-Tools'='1'; Origin='http://other.invalid'} -SkipHttpErrorCheck
+        $r = Invoke-WebRequest "$base/tools/subnetcalc/start" -Method Post -ContentType application/json -Body '{"SubnetAddress":"10.0.0.1/8"}' -Headers @{'X-Network-Tools'='1'; Origin='http://other.invalid'} -SkipHttpErrorCheck
         $r.StatusCode | Should -Be 403
-        $r = Invoke-WebRequest "$base/tools/cidr/start" -Method Post -ContentType application/json -Body '{"Cidr":"10.0.0.1/8","OutputPath":"invalid"}' -Headers @{'X-Network-Tools'='1'} -SkipHttpErrorCheck
+        $r = Invoke-WebRequest "$base/tools/subnetcalc/start" -Method Post -ContentType application/json -Body '{"SubnetAddress":"10.0.0.1/8","OutputPath":"invalid"}' -Headers @{'X-Network-Tools'='1'} -SkipHttpErrorCheck
         $r.StatusCode | Should -Be 400
     }
 
@@ -12225,9 +12159,9 @@ function Get-OuiLookupData {
             $snapshot.Rows[0].PSObject.Properties.Name | Should -Not -Contain 'InLogFraction'
             $snapshot.Rows[0].PSObject.Properties.Name | Should -Not -Contain 'OutLogFraction'
             Send-WebToolRequest 'monitor/start' @{ ComputerName='127.0.0.1'; Port=$agent.Port; IntervalSeconds=0.25 }
-            Send-WebToolRequest 'cidr/start' @{ Cidr='10.2.3.4/20' }
-            $cidr = Wait-WebTool cidr { param($r) $r.status -eq 'Completed' }
-            $cidr.rows[0].SubnetMask | Should -Be '255.255.240.0'
+            Send-WebToolRequest 'subnetcalc/start' @{ SubnetAddress='10.2.3.4/20' }
+            $subnet = Wait-WebTool subnetcalc { param($r) $r.status -eq 'Completed' -and $r.rows[0].Cidr -eq '10.2.0.0/20' }
+            $subnet.rows[0].SubnetMask | Should -Be '255.255.240.0'
             $monitor = Wait-WebTool monitor { param($r) $r.monitor -and $null -ne $r.monitor.Rows[0].InBps }
             $monitor.status | Should -Be 'Running'
             $monitor.monitor.Device | Should -Be 'test-agent'

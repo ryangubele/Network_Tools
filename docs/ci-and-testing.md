@@ -13,7 +13,7 @@ Import-Module Pester -RequiredVersion 5.9.1
 Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1
 ```
 
-`tests/Network-Tools.Tests.ps1` imports `Network-Tools.psd1` and covers every command: CIDR conversion, stimulus frames, network scans (with stubbed probes), TCP ports, MAC vendor lookup, SNMP BER encoding and SNMPv3 USM keys, SNMP security handling, the bandwidth monitor's rendering and state, and the bandwidth test's settings, buckets, and stream control.
+`tests/Network-Tools.Tests.ps1` imports `Network-Tools.psd1` and covers command behavior, including subnet calculation, stimulus frames, network scans (with stubbed probes), TCP ports, MAC vendor lookup, SNMP BER encoding and SNMPv3 USM keys, SNMP security handling, the bandwidth monitor's rendering and state, and the bandwidth test's settings, buckets, and stream control.
 
 Point `Invoke-Pester` at this file, as CI does, rather than at the whole `tests/` folder. The other scripts in `tests/` are helpers and link tests, not Pester test files.
 

@@ -127,8 +127,7 @@ async function exerciseUi() {
         const subnet = find('#settings');
         assert.deepEqual(Array.from(subnet.querySelectorAll('input:not([type=checkbox])'),input => input.name),['SubnetAddress']);
         assert.match(subnet.textContent,/192\.168\.1\.1\/24.*192\.168\.1\.1\/255\.255\.255\.0/);
-        await navigate('cidr');
-        const field = find('input[name=Cidr]');
+        const field = subnet.elements.SubnetAddress;
         const button = field.closest('.field').querySelector('.copy-button');
         assert.equal(button.hidden,true);
         field.value = '192.0.2.0/24';

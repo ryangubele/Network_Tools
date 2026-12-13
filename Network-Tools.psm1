@@ -391,57 +391,6 @@ function Resolve-MacVendor {
     }
 }
 
-function Convert-FromCidr {
-    <#
-    .SYNOPSIS
-    Converts CIDR notation into an IPv4 subnet mask.
-
-    .DESCRIPTION
-    Accepts an IPv4 CIDR string such as 192.168.10.0/24 and returns the source network address,
-    prefix length, and dotted-decimal subnet mask. This helps network engineers translate between
-    prefix and mask formats when documenting or validating network configurations.
-
-    .PARAMETER Cidr
-    IPv4 CIDR input in address/prefix format, such as 192.168.10.0/24.
-
-    .EXAMPLE
-    Convert-FromCidr -Cidr 10.10.0.0/16
-    Returns IPAddress, PrefixLength, and SubnetMask for the specified CIDR block.
-    #>
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory = $true, Position = 0, ValueFromPipeline = $true)]
-        [ValidatePattern('^(?:\d{1,3}\.){3}\d{1,3}/(?:[0-9]|[12][0-9]|3[0-2])$')]
-        [Alias('InputObject')]
-        [string]$Cidr
-    )
-
-    process {
-        $ip, $prefixLength = $Cidr.Split('/')
-
-        $parsedIp = $null
-        if (-not [System.Net.IPAddress]::TryParse($ip, [ref]$parsedIp) -or
-            $parsedIp.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
-            throw "Invalid IPv4 address in CIDR input: $ip"
-        }
-
-        $maskInt = if ([int]$prefixLength -eq 0) {
-            [uint32]0
-        } else {
-            [uint32]((0xFFFFFFFFL -shl (32 - [int]$prefixLength)) -band 0xFFFFFFFFL)
-        }
-
-        $maskBytes = [System.BitConverter]::GetBytes($maskInt)
-        [array]::Reverse($maskBytes)
-
-        [PSCustomObject]@{
-            IPAddress    = $parsedIp.IPAddressToString
-            PrefixLength = [int]$prefixLength
-            SubnetMask   = ([ipaddress]$maskBytes).IPAddressToString
-        }
-    }
-}
-
 $script:SubnetHostListLimit = 65536
 
 # IPv4 special-purpose blocks (RFC 6890 and the IANA registry), most specific first.
@@ -29213,7 +29162,7 @@ function Start-NetworkToolsWebUI {
     }
 }
 
-Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Convert-FromCidr, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Invoke-DnsServer, Update-DnsTxtProviderList, Invoke-DhcpClient, Start-TftpServer, Invoke-TftpClient, Get-LocalSocket, Invoke-DhcpServer -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
+Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Invoke-DnsServer, Update-DnsTxtProviderList, Invoke-DhcpClient, Start-TftpServer, Invoke-TftpClient, Get-LocalSocket, Invoke-DhcpServer -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
 Export-ModuleMember -Function Get-NetworkHostInfo, Invoke-DiscoveryListener, Send-DiscoveryAdvertisement, Install-NetworkToolsXdp, Invoke-SubnetCalculator
 Export-ModuleMember -Function Get-TlsCertificate
 Export-ModuleMember -Function Convert-Certificate
