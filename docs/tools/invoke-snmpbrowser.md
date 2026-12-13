@@ -14,15 +14,20 @@ The browser uses the [SNMP connection options](get-snmpinterface.md#parameters) 
 | Web | Terminal | Effect |
 |---|---|---|
 | Select a branch | ↑ ↓ to move, Enter to toggle, → to open, ← to close or move to the parent | Expand or collapse a branch |
+| Scroll | Page Up, Page Down, Home, End | Move through loaded rows |
 | Compact paths | C | Toggle path compression |
 | More | M on the branch | Read up to 64 more children |
 | Refresh arrow | R | Read one metric or enumerate a branch again, including its previously loaded subtrees |
 | Auto | A | Toggle repeated refresh for the selected branch or metric |
+| Pinned readings above the tree | Tab | View pinned readings even when branches are collapsed |
+| Auto refresh (s) before starting | + or - during browsing | Adjust the refresh interval |
 | Filter field | / then type, Enter to finish | Match visible names, numeric OIDs, types and values, retaining ancestors |
 | Type menu | T to cycle, Esc to clear | Filter by SNMP data type |
 | Copy icons beside the object | O for numeric | Copy the full symbolic path with the first icon or the numeric OID with the second. Hover to preview each path. |
 | Copy beside the value | V | Copy the displayed value |
 | Stop | Q | Close the session |
+
+The terminal uses the same full-screen layout as the bandwidth tools. Press **?** for key hints. Use `-NoColor` for plain text. Exiting restores the previous terminal screen.
 
 Automatic refresh defaults to five seconds. Set **Auto refresh (s)** or `-IntervalSeconds` before starting. Watches remain active when collapsed. An ancestor watch covers watched descendants in the same cycle. Filtering makes no SNMP requests. Binary values appear in hexadecimal, and large counters retain all their digits. The terminal needs a clipboard provider for `Set-Clipboard`.
 

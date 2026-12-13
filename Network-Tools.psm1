@@ -5244,6 +5244,17 @@ function Get-BandwidthMonitorHeader {
     return , [string[]]@($line1, $line2)
 }
 
+function Write-NetworkToolsTerminalFrame {
+    param ([string[]]$Lines, [int]$Height)
+    $escape = [char]27
+    $frame = [System.Text.StringBuilder]::new()
+    for ($i = 0; $i -lt [Math]::Min($Lines.Count, $Height); $i++) {
+        [void]$frame.Append("$escape[$($i + 1);1H").Append($Lines[$i]).Append("$escape[0m$escape[K")
+    }
+    [void]$frame.Append("$escape[J")
+    [Console]::Write($frame.ToString())
+}
+
 function Format-BandwidthMonitorFrame {
     # Returns the screen as an array of lines (ANSI-coloured unless -NoColor), each at most $Width-1 visible chars.
     param ([hashtable]$State, [int]$Width, [int]$Height, [switch]$NoColor)
@@ -5925,46 +5936,128 @@ function Select-SnmpBrowserRows {
     foreach ($row in $Rows) { if ($keep[$row.Oid]) { $row } }
 }
 
-function Show-SnmpBrowserFrame {
-    param ($State, $Screen)
-    $width = [math]::Max(1, [Console]::WindowWidth - 1)
-    $height = [math]::Max(1, [Console]::WindowHeight - 6)
-    $Screen.Width = $width
-    $Screen.Height = $height
+function Format-SnmpBrowserFrame {
+    param ($State, $Screen, [int]$Width, [int]$Height, [switch]$NoColor)
+
+    $usable = [math]::Max(0,$Width - 1)
     $frame = Get-SnmpBrowserFrame $State
-    $rows = @(Select-SnmpBrowserRows $frame.Rows $Screen.Filter $Screen.Type)
+    if (!$frame.Watches -and $Screen.Pins) {
+        $Screen.Pins = $false
+        $Screen.Index = $Screen.TreeIndex
+    }
+    $rows = if ($Screen.Pins) { ,$frame.Pins } else { ,@(Select-SnmpBrowserRows $frame.Rows $Screen.Filter $Screen.Type) }
     $Screen.Rows = $rows
-    $Screen.Index = [math]::Clamp($Screen.Index, 0, $rows.Count - 1)
-    $Screen.Top = [math]::Clamp($Screen.Top, [math]::Max(0, $Screen.Index - $height + 1), $Screen.Index)
+    $Screen.Index = [math]::Clamp([int]$Screen.Index, 0, $rows.Count - 1)
     $selected = $rows[$Screen.Index]
-    $nameWidth = [math]::Max(12, [int]($width * 0.43))
-    $status = if ($frame.Busy) { 'Reading…' } else { $frame.Message }
-    $typeName = if ($Screen.Type) { $Screen.Type } else { 'all' }
-    $lines = @(
-        "SNMP   $($State.Session.ComputerName)   Auto $($frame.Watches) / $($frame.Interval)s   Type $typeName   /$($Screen.Filter)   $status"
-        for ($i = $Screen.Top; $i -lt $Screen.Top + $height; $i++) {
-            if ($i -ge $rows.Count) { ''; continue }
-            $row = $rows[$i]
-            $prefix = if ($row.ReadError) { '!' } elseif ($row.Watch) { '*' } else { ' ' }
-            $marker = if ($row.Type) { ' ' } elseif ($row.Open) { '-' } else { '+' }
-            $name = "$prefix $('  ' * [math]::Min(10,$row.Depth))$marker $($row.Label)"
-            if ($row.More) { $name += ' [more]' }
-            $line = (Get-SnmpFitText $name $nameWidth) + ' ' + (Get-SnmpFitText $row.Type 16) + ' ' + $row.Value
-            if ($i -eq $Screen.Index) { '> ' + $line } else { '  ' + $line }
-        }
-        "$($selected.Oid)   $($selected.Time)   $($selected.ReadError ?? $selected.Value)"
-        '↑↓ Move   → Open   ← Close/parent   Enter Toggle   r Refresh   a Auto   m More'
-        '/ Search   t Type   c Compact   o Copy OID   v Copy value   q Quit'
-        if ($Screen.Editing) { "Filter: $($Screen.Filter)  (Enter to finish, Esc to clear)" } else { $Screen.Notice }
+    $errorText = $selected.ReadError ?? $frame.Message
+    $extra = if ($errorText -and !$Screen.Editing -and $Height -gt 6) { 1 } else { 0 }
+    $Screen.PageSize = [math]::Max(1, $Height - 5 - $extra)
+    $minTop = [math]::Max(0,$Screen.Index - $Screen.PageSize + 1)
+    $maxTop = [math]::Min($Screen.Index,[math]::Max(0,$rows.Count - $Screen.PageSize))
+    $Screen.Top = [math]::Clamp([int]$Screen.Top,$minTop,$maxTop)
+    if ($Height -lt 6 -or $usable -lt 28) {
+        return ,@((Get-SnmpFitText ' q quit  Enlarge terminal' $usable))
+    }
+
+    $escape = [char]27
+    $sgr = { param ($code) if ($NoColor) { '' } else { "$escape[${code}m" } }
+    $reset = & $sgr '0'
+    $reverse = & $sgr '7'
+    $dim = & $sgr '2'
+    $lines = [Collections.Generic.List[string]]::new()
+    $target = $State.Session.ComputerName -replace '[\p{Cc}\p{Cf}]',' '
+    $view = if ($Screen.Pins) { 'pins' } elseif ($frame.Compact) { 'compact' } else { 'tree' }
+    $left = @(
+        New-BandwidthSegment @(New-BandwidthPart (Get-SnmpFitText $target ([math]::Min($target.Length,$usable-2))) '1') 0
+        New-BandwidthSegment @(New-BandwidthPart "SNMP $($State.Session.VersionLabel)") 2
     )
-    [Console]::SetCursorPosition(0,0)
-    [Console]::Write((($lines | ForEach-Object { Get-SnmpFitText ($_ -replace '[\p{Cc}\p{Cf}]',' ') $width }) -join [Environment]::NewLine))
+    $right = @(
+        New-BandwidthSegment @(New-BandwidthPart $view '1') 3
+        New-BandwidthSegment @(New-BandwidthPart "auto $($frame.Watches) / $($frame.Interval)s") 1
+    )
+    $lines.Add((Join-BandwidthHeader -Left $left -Right $right -Width $usable -BaseCode '30;46' -NoColor:$NoColor))
+    $left = @(
+        New-BandwidthSegment @(New-BandwidthPart "$($State.Nodes.Count - 1) objects" '1') 1
+        if ($frame.Busy) { New-BandwidthSegment @(New-BandwidthPart 'reading…' '93') 0 }
+        if (!$Screen.Pins) {
+            $type = if ($Screen.Type) { $Screen.Type } else { 'all' }
+            New-BandwidthSegment @(New-BandwidthPart "type $type" '96') 2
+            if ($Screen.Filter) { New-BandwidthSegment @(New-BandwidthPart ("/$($Screen.Filter)" -replace '[\p{Cc}\p{Cf}]',' ') '93') 3 }
+        }
+    )
+    $position = New-BandwidthSegment @(New-BandwidthPart "$($Screen.Index + 1)/$($rows.Count)" '2') 1
+    $lines.Add((Join-BandwidthHeader -Left $left -Right @($position) -Width $usable -NoColor:$NoColor))
+
+    $keys = if ($Screen.Editing) { 'Enter apply  Esc clear' }
+        elseif ($Screen.Pins) { 'q quit  ? keys  Tab tree  a unpin  r refresh  o copy OID  v copy value  +/- rate' }
+        else { 'q quit  ? keys  Enter toggle  r refresh  a auto  Tab pins  / find  t type  c compact  m more  o copy OID  v copy value  +/- rate' }
+    if ($Screen.Help) {
+        $lines.Add($reverse + (Get-SnmpFitText ' Keyboard shortcuts' $usable) + $reset)
+        $keys += '  ↑↓ move  PgUp/PgDn page  Home/End first/last'
+        if (!$Screen.Pins) { $keys += '  → open  ← close/parent  Esc clear filters' }
+    }
+    # Keep shortcuts whole on narrow screens. The help view wraps the list.
+    $footer = ''
+    foreach ($key in ($keys -split '  ')) {
+        if ($footer.Length + $key.Length + 2 -gt $usable) {
+            if (!$Screen.Help -or $lines.Count -ge $Height - 1) { break }
+            $lines.Add($footer)
+            $footer = ''
+        }
+        $footer += $(if ($footer) { '  ' } else { ' ' }) + $key
+    }
+    if ($Screen.Help) {
+        if ($lines.Count -lt $Height - 1) { $lines.Add($footer) }
+        while ($lines.Count -lt $Height - 1) { $lines.Add('') }
+        $lines.Add($reverse + (Get-SnmpFitText ' ? back  q quit' $usable) + $reset)
+        return ,$lines.ToArray()
+    }
+
+    # Drop the timestamp and then the type on narrow terminals.
+    $timeWidth = if ($usable -ge 87) { 10 } else { 0 }
+    $typeWidth = if ($usable -ge 60) { 16 } else { 0 }
+    $autoWidth = if ($usable -ge 45) { 6 } else { 2 }
+    $available = $usable - $typeWidth - $timeWidth - $autoWidth
+    $nameWidth = [math]::Min(56,[int]($available * 0.53))
+    $valueWidth = $available - $nameWidth
+    $heading = (Get-SnmpFitText '    Object' $nameWidth) + (Get-SnmpFitText 'Type' $typeWidth) +
+        (Get-SnmpFitText 'Value' $valueWidth) + (Get-SnmpFitText '  Read' $timeWidth) + $(if ($autoWidth -eq 6) { ' Auto ' } else { ' A' })
+    $lines.Add($reverse + $heading + $reset)
+    for ($i = $Screen.Top; $i -lt [math]::Min($rows.Count,$Screen.Top + $Screen.PageSize); $i++) {
+        $row = $rows[$i]
+        $focus = $i -eq $Screen.Index
+        $prefix = if ($focus) { '>' } else { ' ' }
+        $marker = if ($row.ReadError) { '!' } elseif ($row.Type -or $Screen.Pins) { ' ' } elseif ($row.Open) { '▾' } else { '▸' }
+        $indent = '  ' * [math]::Min([int]$row.Depth,[int]($nameWidth / 6))
+        $name = "$prefix $indent$marker $($row.Label)"
+        if ($row.More) { $name += ' [more]' }
+        $object = Get-SnmpFitText ($name -replace '[\p{Cc}\p{Cf}]',' ') ($nameWidth - 1)
+        $kind = Get-SnmpFitText $row.Type $typeWidth
+        $value = Get-SnmpFitText ($row.Value -replace '[\p{Cc}\p{Cf}]',' ') $valueWidth
+        $read = Get-SnmpFitText $row.Time $timeWidth -AlignRight
+        $auto = if ($row.Watch -or $Screen.Pins) { if ($autoWidth -eq 6) { '  *   ' } else { ' *' } } else { ' ' * $autoWidth }
+        if ($focus) {
+            $lines.Add($reverse + $object + ' ' + $kind + $value + $read + $auto + $reset)
+        } else {
+            $color = if ($row.ReadError) { & $sgr '1;91' } elseif (!$row.Type) { & $sgr '1;96' } else { $reset }
+            $lines.Add($color + $object + ' ' + $reset + $dim + $kind + $reset + $value + $dim + $read + $reset + (& $sgr '92') + $auto + $reset)
+        }
+    }
+    while ($lines.Count -lt $Height - 2 - $extra) { $lines.Add('') }
+    if ($extra) { $lines.Add((& $sgr '1;91') + (Get-SnmpFitText (" ! $errorText" -replace '[\p{Cc}\p{Cf}]',' ') $usable) + $reset) }
+    $detail = if ($Screen.Editing) { " /$($Screen.Filter)_" }
+        elseif ($Screen.Notice) { " $($Screen.Notice)" }
+        else { " $($selected.Oid)  $($selected.Type)  $($selected.Value)" }
+    $lines.Add((& $sgr '96') + (Get-SnmpFitText ($detail -replace '[\p{Cc}\p{Cf}]',' ') $usable) + $reset)
+    $lines.Add($reverse + (Get-SnmpFitText $footer $usable) + $reset)
+    return ,$lines.ToArray()
 }
 
 function Invoke-SnmpBrowserKey {
     param ($State, $Screen, $Key)
     $Screen.Notice = ''
     $State.Dirty = $true
+    if ($Key.Key -eq 'C' -and ($Key.Modifiers -band [ConsoleModifiers]::Control)) { $Screen.Quit = $true; return }
     if ($Screen.Editing) {
         switch ($Key.Key) {
             'Enter' { $Screen.Editing = $false }
@@ -5976,9 +6069,29 @@ function Invoke-SnmpBrowserKey {
         return
     }
     $row = $Screen.Rows[$Screen.Index]
+    if ($Key.KeyChar -eq '?') { $Screen.Help = !$Screen.Help; return }
+    if ($Screen.Help) {
+        $Screen.Help = $false
+        if ($Key.Key -ne 'Q') { return }
+    }
+    if ($Key.KeyChar -in '+','=','-','_') {
+        $steps = $script:BandwidthIntervalSteps.Where({ $_ -ge 1 })
+        $State.Interval = Get-BandwidthNextStep $steps $State.Interval -Down:($Key.KeyChar -in '-','_')
+        $State.NextPoll = 0
+        return
+    }
+    if ($Screen.Pins -and $Key.Key -in 'RightArrow','LeftArrow','Enter','M','C','T') { return }
     $kind = switch ([string]$Key.Key) {
         'UpArrow' { $Screen.Index--; return }
         'DownArrow' { $Screen.Index++; return }
+        'PageUp' { $Screen.Index -= $Screen.PageSize; return }
+        'PageDown' { $Screen.Index += $Screen.PageSize; return }
+        'Tab' {
+            if ($Screen.Pins) { $Screen.Pins = $false; $Screen.Index = $Screen.TreeIndex }
+            elseif ($State.Watch.Count) { $Screen.TreeIndex = $Screen.Index; $Screen.Index = 0; $Screen.Pins = $true }
+            else { $Screen.Notice = 'Press a to pin a metric or branch.' }
+            return
+        }
         'Home' { $Screen.Index = 0; return }
         'End' { $Screen.Index = $Screen.Rows.Count - 1; return }
         'RightArrow' { 'open' }
@@ -6000,8 +6113,13 @@ function Invoke-SnmpBrowserKey {
         'O' { Set-Clipboard -Value $row.Oid -ErrorAction Stop; $Screen.Notice = 'Copied OID'; return }
         'V' { if ($row.Type) { Set-Clipboard -Value $row.Value -ErrorAction Stop; $Screen.Notice = 'Copied value' }; return }
         'Q' { $Screen.Quit = $true; return }
-        'Escape' { $Screen.Filter = ''; $Screen.Type = ''; return }
-        default { if ($Key.KeyChar -eq '/') { $Screen.Editing = $true }; return }
+        'Escape' {
+            if ($Screen.Pins) { $Screen.Pins = $false; $Screen.Index = $Screen.TreeIndex }
+            elseif ($Screen.Filter -or $Screen.Type) { $Screen.Filter = ''; $Screen.Type = '' }
+            else { $Screen.Quit = $true }
+            return
+        }
+        default { if (!$Screen.Pins -and $Key.KeyChar -eq '/') { $Screen.Editing = $true }; return }
     }
     if ($kind) { Invoke-SnmpBrowserAction $State @{ kind = $kind; oid = $row.Oid } }
 }
@@ -6014,7 +6132,8 @@ function Invoke-SnmpBrowser {
     Uses the same v1, v2c and v3 credentials as Get-SnmpInterface. Use arrows
     to navigate, Enter to expand or collapse, R to refresh, A to toggle periodic
     refresh, M for the next page, C to toggle compact paths, / to search loaded
-    rows and T to cycle data types. O and V copy the OID and value. Q exits.
+    rows and T to cycle data types. Tab switches between the tree and pinned
+    readings. +/- adjusts the interval. O and V copy the OID and value. Q exits.
 
     Place text MIBs in %LOCALAPPDATA%\Network-Tools\mibs on Windows or
     $XDG_DATA_HOME/Network-Tools/mibs (default ~/.local/share/Network-Tools/mibs)
@@ -6022,6 +6141,8 @@ function Invoke-SnmpBrowser {
     Update-SnmpMib to refresh registry files, then reopen the browser.
     .PARAMETER IntervalSeconds
     Minimum interval between automatic refresh cycles, in seconds. Defaults to 5.
+    .PARAMETER NoColor
+    Disable ANSI colours in the terminal.
     .EXAMPLE
     Invoke-SnmpBrowser -ComputerName router.example.net -Version 2c
     .LINK
@@ -6039,6 +6160,7 @@ function Invoke-SnmpBrowser {
         [ValidateRange(100,60000)][int]$TimeoutMs = 2000,
         [ValidateRange(0,10)][int]$Retries = 2,
         [ValidateRange(1,86400)][int]$IntervalSeconds = 5,
+        [switch]$NoColor,
         [Parameter(DontShow)][Collections.Concurrent.ConcurrentQueue[object]]$BrowserActions,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
@@ -6047,12 +6169,21 @@ function Invoke-SnmpBrowser {
     if (!$web -and ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected)) { throw 'Use an interactive terminal for Invoke-SnmpBrowser.' }
     $parameters = Get-SnmpSessionParameter $PSBoundParameters
     $session = New-SnmpSession @parameters
+    $escape = [char]27
+    $screenActive = $false
     try {
         $state = New-SnmpBrowserState $session (Get-SnmpBrowserLabels) $IntervalSeconds
         $state.StopToken = $StopToken
         Request-SnmpBrowserRead $state $state.Root -Follow
         $screen = @{ Index = 0; Top = 0; Filter = ''; Type = ''; Editing = $false; Quit = $false }
-        if (!$web) { [Console]::Clear() }
+        if (!$web) {
+            $savedEncoding = [Console]::OutputEncoding
+            $savedTreatControlC = [Console]::TreatControlCAsInput
+            $screenActive = $true
+            [Console]::OutputEncoding = [Text.Encoding]::UTF8
+            [Console]::TreatControlCAsInput = $true
+            [Console]::Write("$escape[?1049h$escape[?25l$escape[2J")
+        }
         $nextFrame = 0
         while (!$StopToken.IsCancellationRequested -and !$screen.Quit) {
             try {
@@ -6071,8 +6202,9 @@ function Invoke-SnmpBrowser {
                     }
                 } elseif ($web -and $BrowserActions.TryDequeue([ref]$action)) {
                     Invoke-SnmpBrowserAction $state $action
-                } elseif (!$web -and $screen.Rows -and [Console]::KeyAvailable) {
-                    Invoke-SnmpBrowserKey $state $screen ([Console]::ReadKey($true))
+                } elseif (!$web -and (!$screen.Rows -or [Console]::KeyAvailable)) {
+                    if ($screen.Rows) { Invoke-SnmpBrowserKey $state $screen ([Console]::ReadKey($true)) }
+                    if ($screen.Quit) { break }
                     $nextFrame = 0
                 } else {
                     Update-SnmpBrowser $state
@@ -6082,21 +6214,32 @@ function Invoke-SnmpBrowser {
                 $state.Dirty = $true
             }
             $idle = !$state.Active -and !$state.Queue.Count
-            if (!$web -and ($screen.Width -ne [Console]::WindowWidth - 1 -or $screen.Height -ne [Console]::WindowHeight - 6)) {
+            if (!$web -and ($screen.Width -ne [Console]::WindowWidth -or $screen.Height -ne [Console]::WindowHeight)) {
+                $screen.Width = [Console]::WindowWidth
+                $screen.Height = [Console]::WindowHeight
+                [Console]::Write("$escape[2J")
                 $state.Dirty = $true
+                $nextFrame = 0
             }
             if ($state.Dirty -and ($idle -or $session.Clock.ElapsedMilliseconds -ge $nextFrame)) {
                 if ($web) { Get-SnmpBrowserFrame $state }
-                else { Show-SnmpBrowserFrame $state $screen }
+                else {
+                    $lines = Format-SnmpBrowserFrame $state $screen $screen.Width $screen.Height -NoColor:$NoColor
+                    Write-NetworkToolsTerminalFrame $lines $screen.Height
+                }
                 $state.Dirty = $false
                 $nextFrame = $session.Clock.ElapsedMilliseconds + 150
             }
-            if ($idle) { Start-Sleep -Milliseconds 50 }
+            if ($idle -and ($web -or ![Console]::KeyAvailable)) { Start-Sleep -Milliseconds 50 }
         }
     } finally {
+        if ($screenActive) {
+            [Console]::Write("$escape[0m$escape[?25h$escape[?1049l")
+            [Console]::TreatControlCAsInput = $savedTreatControlC
+            [Console]::OutputEncoding = $savedEncoding
+        }
         Close-SnmpSession $session
         if ($state.Updater) { $state.Updater.Worker.Dispose() }
-        if (!$web) { [Console]::WriteLine() }
     }
 }
 
@@ -6607,12 +6750,7 @@ function Invoke-BandwidthMonitor {
             if ($dirty) {
                 $state.Now = $session.Clock.Elapsed.TotalSeconds
                 $lines = Format-BandwidthMonitorFrame -State $state -Width $width -Height $height -NoColor:$NoColor
-                $frame = [System.Text.StringBuilder]::new()
-                for ($i = 0; $i -lt [Math]::Min($lines.Count, $height); $i++) {
-                    [void]$frame.Append("$escape[$($i + 1);1H").Append($lines[$i]).Append("$escape[0m$escape[K")
-                }
-                [void]$frame.Append("$escape[J")
-                [Console]::Write($frame.ToString())
+                Write-NetworkToolsTerminalFrame $lines $height
                 $dirty = $false
             }
 
@@ -17766,12 +17904,7 @@ function Invoke-BandwidthTest {
                     $lastSize = "$width x $height"
                 }
                 $lines = Format-BandwidthTestFrame -State $state -Width $width -Height $height -NoColor:$NoColor
-                $frame = [System.Text.StringBuilder]::new()
-                for ($i = 0; $i -lt [Math]::Min($lines.Count, $height); $i++) {
-                    [void]$frame.Append("$escape[$($i + 1);1H").Append($lines[$i]).Append("$escape[0m$escape[K")
-                }
-                [void]$frame.Append("$escape[J")
-                [Console]::Write($frame.ToString())
+                Write-NetworkToolsTerminalFrame $lines $height
                 $nextRender = $now + 0.25
             }
             Start-Sleep -Milliseconds 10

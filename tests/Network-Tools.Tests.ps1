@@ -2576,6 +2576,72 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
         }
     }
 
+    It 'fits the bandwidth-style screen to the terminal and protects the display from data escape sequences' {
+        InModuleScope Network-Tools {
+            $state = New-SnmpBrowserState @{ ComputerName='router'; VersionLabel='v2c' } @{}
+            $task = @{ Oid=$state.Root; Seen=[Collections.Generic.List[string]]::new() }
+            foreach ($i in 1..12) {
+                $oid = "$($state.Root).$i"
+                Add-SnmpBrowserChild $state $task $oid @{ Oid=$oid; Type='OctetString'; Value="port$i$([char]27)[2J" }
+            }
+            $screen = @{ Index=1; Top=0; Filter=''; Type='' }
+            $plain = Format-SnmpBrowserFrame $state $screen 120 9 -NoColor
+            $plain.Count | Should -Be 9
+            $plain[0] | Should -Match 'router  SNMP v2c.*compact  auto 0 / 5s'
+            $plain[1] | Should -Match '12 objects.*2/13'
+            $plain[2] | Should -Match 'Object.*Type.*Value.*Read.*Auto'
+            $plain[4] | Should -Match '^>.*OctetString.*port1'
+            $plain[-1] | Should -Match 'q quit.*r refresh.*a auto'
+            ($plain -join '') | Should -Not -Match ([char]27)
+            foreach ($width in 32,55,80,100,160) {
+                $lines = Format-SnmpBrowserFrame $state $screen $width 9
+                $lines[0] | Should -Match '\x1b\[0;30;46m'
+                $lines[4] | Should -Match '\x1b\[7m'
+                ($lines -join '') | Should -Not -Match '\x1b\[2J'
+                $lines[-1] | Should -Not -Match '…'
+                foreach ($line in $lines) {
+                    ($line -replace '\x1b\[[0-9;]*m','').Length | Should -BeLessThan $width
+                }
+            }
+            Invoke-SnmpBrowserKey $state $screen @{ Key='Oem2'; KeyChar='?' }
+            $help = Format-SnmpBrowserFrame $state $screen 60 12 -NoColor
+            $help.Count | Should -Be 12
+            ($help -join ' ') | Should -Match 'Keyboard shortcuts.*v copy value.*close/parent'
+            Invoke-SnmpBrowserKey $state $screen @{ Key='Escape' }
+            $screen.Quit | Should -Not -BeTrue
+            $null = Format-SnmpBrowserFrame $state $screen 80 9 -NoColor
+            Invoke-SnmpBrowserKey $state $screen @{ Key='PageDown' }
+            $lines = Format-SnmpBrowserFrame $state $screen 80 9 -NoColor
+            $screen.Index | Should -Be 5
+            $lines[6] | Should -Match '^>.*port5'
+            Invoke-SnmpBrowserKey $state $screen @{ Key='PageUp' }
+            $screen.Index | Should -Be 1
+        }
+    }
+
+    It 'switches between the tree and pinned readings, adjusts the interval and quits with Ctrl+C' {
+        InModuleScope Network-Tools {
+            $state = New-SnmpBrowserState @{ ComputerName='router'; VersionLabel='v3' } @{}
+            $screen = @{ Index=0; Top=0; Filter=''; Type='' }
+            $null = Format-SnmpBrowserFrame $state $screen 100 10
+            Invoke-SnmpBrowserKey $state $screen @{ Key='A' }
+            Invoke-SnmpBrowserKey $state $screen @{ Key='Tab' }
+            Invoke-SnmpBrowserKey $state $screen @{ Key='Add'; KeyChar='+' }
+            $lines = Format-SnmpBrowserFrame $state $screen 100 10 -NoColor
+            $lines[0] | Should -Match 'pins  auto 1 / 10s'
+            $lines[3] | Should -Match 'internet.*\*'
+            $lines[-1] | Should -Match 'Tab tree.*a unpin'
+            Invoke-SnmpBrowserKey $state $screen @{ Key='Subtract'; KeyChar='-' }
+            $state.Interval | Should -Be 5
+            Invoke-SnmpBrowserKey $state $screen @{ Key='A' }
+            $lines = Format-SnmpBrowserFrame $state $screen 100 10 -NoColor
+            $lines[0] | Should -Match 'compact  auto 0'
+            $lines[3] | Should -Match 'iso.org.dod.internet'
+            Invoke-SnmpBrowserKey $state $screen ([ConsoleKeyInfo]::new([char]3,'C',$false,$false,$true))
+            $screen.Quit | Should -BeTrue
+        }
+    }
+
     It 'preserves counter precision and renders binary data safely' {
         InModuleScope Network-Tools {
             $state = New-SnmpBrowserState $null @{}
