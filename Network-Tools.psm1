@@ -27715,7 +27715,7 @@ function Get-TlsInspectorExternalView {
     }
     $validity = Get-TlsInspectorValidity ([datetime]::UtcNow) $data.validFrom $data.validTo $ExpiryWarningDays
     if ($null -eq $validity.DaysUntilExpiry -and !$validity.Status) {
-        if ($data.expired -eq $true -or $data.daysUntilExpiry -lt 0 -and $null -ne $data.daysUntilExpiry) { $validity.Status = 'Expired' }
+        if ($data.expired -eq $true -or ($null -ne $data.daysUntilExpiry -and $data.daysUntilExpiry -lt 0)) { $validity.Status = 'Expired' }
         elseif ($null -ne $data.daysUntilExpiry -and $ExpiryWarningDays -gt 0 -and $data.daysUntilExpiry -lt $ExpiryWarningDays) {
             $validity.Status = 'ExpiresSoon'
         }
@@ -27794,7 +27794,12 @@ function Get-TlsCertificate {
         Local = $null; LocalError = $null; External = $null; ExternalError = $null; Comparison = $null
     }
     try { $report.Local = Get-TlsInspectorLocalView $ComputerName $ServerName $Port $TimeoutMs $ExpiryWarningDays $FetchIssuers $StopToken }
-    catch { $StopToken.ThrowIfCancellationRequested(); $report.LocalError = $_.Exception.Message }
+    catch {
+        $StopToken.ThrowIfCancellationRequested()
+        $failure = $_.Exception
+        if ($failure -is [System.Management.Automation.MethodInvocationException]) { $failure = $failure.InnerException ?? $failure }
+        $report.LocalError = $failure.Message
+    }
     if ($External) {
         $StopToken.ThrowIfCancellationRequested()
         try { $report.External = Get-TlsInspectorExternalView $ServerName $Port $TimeoutMs $ExpiryWarningDays }
