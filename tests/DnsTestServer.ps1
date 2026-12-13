@@ -44,12 +44,10 @@ namespace NetworkTools.Tests
             this.shortType = shortType;
             this.role = role;
             var address = IPAddress.Parse(ip);
-            tcp = new TcpListener(address, port);
-            tcp.Start();
+            (udp, tcp) = BindSockets(address, port);
             try
             {
                 Endpoint = (IPEndPoint)tcp.LocalEndpoint;
-                udp = new UdpClient(Endpoint);
                 if (tls)
                 {
                     using (var rsa = RSA.Create(2048))
@@ -75,6 +73,36 @@ namespace NetworkTools.Tests
                 _ = ServeTcp(tcp, false);
             }
             catch { Dispose(); throw; }
+        }
+
+        private static (UdpClient, TcpListener) BindSockets(IPAddress address, int port)
+        {
+            // Windows can hand out consecutive UDP ports across a TCP exclusion range.
+            const int maxAttempts = 512;
+            for (int attempt = 1; ; attempt++)
+            {
+                var udp = new UdpClient(address.AddressFamily);
+                TcpListener tcp = null;
+                bool bound = false;
+                try
+                {
+                    udp.Client.Bind(new IPEndPoint(address, port));
+                    tcp = new TcpListener((IPEndPoint)udp.Client.LocalEndPoint);
+                    tcp.Start();
+                    bound = true;
+                    return (udp, tcp);
+                }
+                catch (SocketException error) when (port == 0 && attempt < maxAttempts &&
+                    (error.SocketErrorCode == SocketError.AddressAlreadyInUse || error.SocketErrorCode == SocketError.AccessDenied)) { }
+                finally
+                {
+                    if (!bound)
+                    {
+                        tcp?.Stop();
+                        udp.Dispose();
+                    }
+                }
+            }
         }
 
         public HttpClient CreateDohClient()

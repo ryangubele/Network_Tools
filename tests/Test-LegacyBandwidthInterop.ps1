@@ -10,6 +10,7 @@ param (
 )
 
 . (Join-Path $PSScriptRoot 'BandwidthInteropCases.ps1')
+. (Join-Path $PSScriptRoot 'TestPorts.ps1')
 $ErrorActionPreference = 'Stop'
 
 $modulePath = (Resolve-Path (Join-Path $PSScriptRoot '../Network-Tools.psd1')).Path
@@ -22,10 +23,7 @@ if ($BtestServer -or $BtestClient) {
 Import-Module $modulePath -Force
 
 function Get-LegacyTestPort {
-    $socket = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0)
-    $socket.Start()
-    try { return $socket.LocalEndpoint.Port }
-    finally { $socket.Stop() }
+    Get-TestDualProtocolPort
 }
 
 function Wait-LegacyListener {
