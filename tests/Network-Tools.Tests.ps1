@@ -1671,6 +1671,34 @@ Describe 'Grid labels' {
     }
 }
 
+Describe 'SNMP test agent startup' {
+    It 'reports a module import failure before returning an agent' {
+        $failingModulePath = Join-Path $TestDrive 'FailingSnmpTestModule.psm1'
+        Set-Content -LiteralPath $failingModulePath -Value "throw 'SNMP test module failed to import'"
+
+        {
+            $agent = $null
+            try {
+                $agent = Start-SnmpTestAgent -ModulePath $failingModulePath -Mib @{}
+            }
+            finally {
+                Stop-SnmpTestAgent $agent
+            }
+        } | Should -Throw '*SNMP test module failed to import*'
+    }
+
+    It 'answers an SNMP request immediately after startup' {
+        $agent = Start-SnmpTestAgent -ModulePath $modulePath -Mib (New-SnmpTestMib -InterfaceCount 1)
+        try {
+            $result = @(Get-SnmpInterface 127.0.0.1 -Port $agent.Port -V2c -Retries 0)
+            $result.Name | Should -Contain 'Gi1/0/1'
+        }
+        finally {
+            Stop-SnmpTestAgent $agent
+        }
+    }
+}
+
 Describe 'Get-SnmpInterface' {
     BeforeAll {
         $agent = Start-SnmpTestAgent -ModulePath $modulePath -Mib (New-SnmpTestMib -InterfaceCount 3)

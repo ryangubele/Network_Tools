@@ -95,7 +95,6 @@ function Start-SnmpTestAgent {
         [int]$Port = 0
     )
 
-    $udp = [System.Net.Sockets.UdpClient]::new([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, $Port))
     $engine = [hashtable]::Synchronized(@{
         Id = [byte[]](@(0x80, 0x00, 0x1F, 0x88, 0x04) + [System.Text.Encoding]::ASCII.GetBytes('nt-test'))
         Discoveries = 0
@@ -113,12 +112,17 @@ function Start-SnmpTestAgent {
     }
 
     $agentScript = {
-        param ($Udp, $ModulePath, $Mib, $Options)
+        param ($Udp, $ModulePath, $Mib, $Options, $Ready)
 
+        $previousErrorAction = $ErrorActionPreference
+        $ErrorActionPreference = 'Stop'
         $module = Import-Module $ModulePath -PassThru -Force
+        $ErrorActionPreference = $previousErrorAction
         & $module {
-            param ($Udp, $Mib, $Options)
+            param ($Udp, $Mib, $Options, $Ready)
 
+            $previousErrorAction = $ErrorActionPreference
+            $ErrorActionPreference = 'Stop'
             $clock = [System.Diagnostics.Stopwatch]::StartNew()
             $sortKey = { param ($oid) ($oid.Split('.') | ForEach-Object { $_.PadLeft(10, '0') }) -join '.' }
             $ordered = @($Mib.Keys | ForEach-Object { [PSCustomObject]@{ Oid = $_; Key = (& $sortKey $_) } } |
@@ -223,144 +227,190 @@ function Start-SnmpTestAgent {
             }
 
             $agentSession = $null
-            if ($Options.V3User) {
-                $user = $Options.V3User
-                $sessionParams = @{
-                    ComputerName = '127.0.0.1'
-                    V3           = $true
-                    UserName     = $user.UserName
-                }
-                foreach ($name in 'AuthProtocol', 'AuthPassword', 'PrivProtocol', 'PrivPassword') {
-                    if ($user[$name]) {
-                        $sessionParams[$name] = $user[$name]
+            try {
+                if ($Options.V3User) {
+                    $user = $Options.V3User
+                    $sessionParams = @{
+                        ComputerName = '127.0.0.1'
+                        V3           = $true
+                        UserName     = $user.UserName
                     }
-                }
-                $agentSession = New-SnmpSession @sessionParams
-                # The agent only needs the session's keys, not its client socket. Close-SnmpSession
-                # would also wipe the keys, so it runs when the agent stops (below).
-                $agentSession.Socket.Dispose()
-                $agentSession.Socket = $null
-                Set-SnmpV3Engine -Session $agentSession -EngineId $Options.Engine.Id -Boots 7 -Time 4242
-            }
-
-            $sendReport = {
-                param ($remote, $message, $reportOid, $level)
-                $requestId = if ($message.Pdu) { $message.Pdu.RequestId } else { 0 }
-                $reportPdu = ConvertTo-SnmpPduBytes -PduType 0xA8 -RequestId $requestId -Varbinds @(
-                    [PSCustomObject]@{ Oid = $reportOid; Type = 'Counter32'; Value = 1 }
-                )
-                $reportSession = $agentSession
-                if ($Options.HideEngineTime -and $reportOid -eq '1.3.6.1.6.3.15.1.1.4.0') {
-                    $reportSession = $agentSession.Clone()
-                    $reportSession.EngineBoots = 0
-                    $reportSession.EngineTime = 0
-                    $reportSession.EngineTimeSyncedAt = $reportSession.Clock.Elapsed.TotalSeconds
-                }
-                $bytes = ConvertTo-SnmpV3Message -Session $reportSession -MsgId $message.MsgId -Pdu $reportPdu -SecurityLevel $level -Reportable $false -UserName $message.UserName
-                if ($Options.ReportDelayMs -gt 0) {
-                    Start-Sleep -Milliseconds $Options.ReportDelayMs
-                }
-                [void]$Udp.Send($bytes, $bytes.Length, $remote)
-            }
-
-            $sendResponse = {
-                param ($Bytes, $Remote)
-                if ($Options.ResponseDelayMs -gt 0) {
-                    Start-Sleep -Milliseconds $Options.ResponseDelayMs
-                }
-                [void]$Udp.Send($Bytes, $Bytes.Length, $Remote)
-            }
-
-            while ($true) {
-                $remote = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Any, 0)
-                try {
-                    $data = $Udp.Receive([ref]$remote)
-                }
-                catch [System.ObjectDisposedException] {
-                    break
-                }
-                catch [System.Net.Sockets.SocketException] {
-                    if ($null -eq $Udp.Client) { break }
-                    continue
-                }
-                catch {
-                    break
-                }
-
-                try {
-                    $message = ConvertFrom-SnmpMessage -Data $data
-                    if ($message.Version -in 0, 1) {
-                        if ($message.Community -ne $Options.Community) {
-                            continue
+                    foreach ($name in 'AuthProtocol', 'AuthPassword', 'PrivProtocol', 'PrivPassword') {
+                        if ($user[$name]) {
+                            $sessionParams[$name] = $user[$name]
                         }
-                        $responsePdu = & $answer $message.Pdu $message.Version
-                        $bytes = ConvertTo-SnmpCommunityMessage -Version $message.Version -Community $message.Community -Pdu $responsePdu
-                        & $sendResponse $bytes $remote
-                        continue
                     }
+                    $agentSession = New-SnmpSession @sessionParams
+                    # The agent only needs the session's keys, not its client socket. Close-SnmpSession
+                    # would also wipe the keys, so it runs when the agent stops (below).
+                    $agentSession.Socket.Dispose()
+                    $agentSession.Socket = $null
+                    Set-SnmpV3Engine -Session $agentSession -EngineId $Options.Engine.Id -Boots 7 -Time 4242
+                }
 
-                    if ($null -eq $agentSession) {
-                        continue
+                $sendReport = {
+                    param ($remote, $message, $reportOid, $level)
+                    $requestId = if ($message.Pdu) { $message.Pdu.RequestId } else { 0 }
+                    $reportPdu = ConvertTo-SnmpPduBytes -PduType 0xA8 -RequestId $requestId -Varbinds @(
+                        [PSCustomObject]@{ Oid = $reportOid; Type = 'Counter32'; Value = 1 }
+                    )
+                    $reportSession = $agentSession
+                    if ($Options.HideEngineTime -and $reportOid -eq '1.3.6.1.6.3.15.1.1.4.0') {
+                        $reportSession = $agentSession.Clone()
+                        $reportSession.EngineBoots = 0
+                        $reportSession.EngineTime = 0
+                        $reportSession.EngineTimeSyncedAt = $reportSession.Clock.Elapsed.TotalSeconds
                     }
-                    $engineId = $Options.Engine.Id
-                    if (-not (Test-SnmpBytesEqual $engineId $agentSession.EngineId)) {
-                        Set-SnmpV3Engine -Session $agentSession -EngineId $engineId -Boots 7 -Time 4242
+                    $bytes = ConvertTo-SnmpV3Message -Session $reportSession -MsgId $message.MsgId -Pdu $reportPdu -SecurityLevel $level -Reportable $false -UserName $message.UserName
+                    if ($Options.ReportDelayMs -gt 0) {
+                        Start-Sleep -Milliseconds $Options.ReportDelayMs
                     }
-                    if (-not (Test-SnmpBytesEqual $message.EngineId $agentSession.EngineId)) {
-                        if ($message.EngineId.Length -eq 0) {
-                            $Options.Engine.Discoveries++
-                        }
-                        & $sendReport $remote $message '1.3.6.1.6.3.15.1.1.4.0' 'NoAuthNoPriv'
-                        continue
+                    [void]$Udp.Send($bytes, $bytes.Length, $remote)
+                }
+
+                $sendResponse = {
+                    param ($Bytes, $Remote)
+                    if ($Options.ResponseDelayMs -gt 0) {
+                        Start-Sleep -Milliseconds $Options.ResponseDelayMs
                     }
-                    if ($message.UserName -ne $agentSession.UserName) {
-                        & $sendReport $remote $message '1.3.6.1.6.3.15.1.1.3.0' 'NoAuthNoPriv'
-                        continue
-                    }
-                    $requiredFlags = switch ($agentSession.SecurityLevel) { 'AuthPriv' { 3 } 'AuthNoPriv' { 1 } default { 0 } }
-                    if (($message.Flags -band 3) -ne $requiredFlags) {
-                        & $sendReport $remote $message '1.3.6.1.6.3.15.1.1.1.0' 'NoAuthNoPriv'
-                        continue
-                    }
+                    [void]$Udp.Send($Bytes, $Bytes.Length, $Remote)
+                }
+
+                $ErrorActionPreference = $previousErrorAction
+                [void]$Ready.Set()
+
+                while ($true) {
+                    $remote = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Any, 0)
                     try {
-                        $scoped = Resolve-SnmpV3Message -Session $agentSession -Data $data -Message $message
+                        $data = $Udp.Receive([ref]$remote)
+                    }
+                    catch [System.ObjectDisposedException] {
+                        break
+                    }
+                    catch [System.Net.Sockets.SocketException] {
+                        if ($null -eq $Udp.Client) { break }
+                        continue
                     }
                     catch {
-                        $reportOid = if ($_.Exception.Message -match 'digest') { '1.3.6.1.6.3.15.1.1.5.0' } else { '1.3.6.1.6.3.15.1.1.6.0' }
-                        & $sendReport $remote $message $reportOid 'NoAuthNoPriv'
-                        continue
-                    }
-                    $agentTime = Get-SnmpEngineTime -Session $agentSession
-                    if ($message.EngineBoots -ne $agentSession.EngineBoots -or [Math]::Abs($message.EngineTime - $agentTime) -gt 150) {
-                        $level = if ($agentSession.SecurityLevel -eq 'NoAuthNoPriv') { 'NoAuthNoPriv' } else { 'AuthNoPriv' }
-                        & $sendReport $remote $message '1.3.6.1.6.3.15.1.1.2.0' $level
-                        continue
+                        break
                     }
 
-                    $responsePdu = & $answer $scoped.Pdu 3
-                    $bytes = ConvertTo-SnmpV3Message -Session $agentSession -MsgId $message.MsgId -Pdu $responsePdu -Reportable $false
-                    & $sendResponse $bytes $remote
-                }
-                catch {
-                    # Ignore anything the agent cannot parse or answer, like a real agent would.
+                    try {
+                        $message = ConvertFrom-SnmpMessage -Data $data
+                        if ($message.Version -in 0, 1) {
+                            if ($message.Community -ne $Options.Community) {
+                                continue
+                            }
+                            $responsePdu = & $answer $message.Pdu $message.Version
+                            $bytes = ConvertTo-SnmpCommunityMessage -Version $message.Version -Community $message.Community -Pdu $responsePdu
+                            & $sendResponse $bytes $remote
+                            continue
+                        }
+
+                        if ($null -eq $agentSession) {
+                            continue
+                        }
+                        $engineId = $Options.Engine.Id
+                        if (-not (Test-SnmpBytesEqual $engineId $agentSession.EngineId)) {
+                            Set-SnmpV3Engine -Session $agentSession -EngineId $engineId -Boots 7 -Time 4242
+                        }
+                        if (-not (Test-SnmpBytesEqual $message.EngineId $agentSession.EngineId)) {
+                            if ($message.EngineId.Length -eq 0) {
+                                $Options.Engine.Discoveries++
+                            }
+                            & $sendReport $remote $message '1.3.6.1.6.3.15.1.1.4.0' 'NoAuthNoPriv'
+                            continue
+                        }
+                        if ($message.UserName -ne $agentSession.UserName) {
+                            & $sendReport $remote $message '1.3.6.1.6.3.15.1.1.3.0' 'NoAuthNoPriv'
+                            continue
+                        }
+                        $requiredFlags = switch ($agentSession.SecurityLevel) { 'AuthPriv' { 3 } 'AuthNoPriv' { 1 } default { 0 } }
+                        if (($message.Flags -band 3) -ne $requiredFlags) {
+                            & $sendReport $remote $message '1.3.6.1.6.3.15.1.1.1.0' 'NoAuthNoPriv'
+                            continue
+                        }
+                        try {
+                            $scoped = Resolve-SnmpV3Message -Session $agentSession -Data $data -Message $message
+                        }
+                        catch {
+                            $reportOid = if ($_.Exception.Message -match 'digest') { '1.3.6.1.6.3.15.1.1.5.0' } else { '1.3.6.1.6.3.15.1.1.6.0' }
+                            & $sendReport $remote $message $reportOid 'NoAuthNoPriv'
+                            continue
+                        }
+                        $agentTime = Get-SnmpEngineTime -Session $agentSession
+                        if ($message.EngineBoots -ne $agentSession.EngineBoots -or [Math]::Abs($message.EngineTime - $agentTime) -gt 150) {
+                            $level = if ($agentSession.SecurityLevel -eq 'NoAuthNoPriv') { 'NoAuthNoPriv' } else { 'AuthNoPriv' }
+                            & $sendReport $remote $message '1.3.6.1.6.3.15.1.1.2.0' $level
+                            continue
+                        }
+
+                        $responsePdu = & $answer $scoped.Pdu 3
+                        $bytes = ConvertTo-SnmpV3Message -Session $agentSession -MsgId $message.MsgId -Pdu $responsePdu -Reportable $false
+                        & $sendResponse $bytes $remote
+                    }
+                    catch {
+                        # Ignore anything the agent cannot parse or answer, like a real agent would.
+                    }
                 }
             }
-            if ($null -ne $agentSession) {
-                Close-SnmpSession $agentSession
+            finally {
+                if ($null -ne $agentSession) {
+                    Close-SnmpSession $agentSession
+                }
             }
-        } $Udp $Mib $Options
+        } $Udp $Mib $Options $Ready
     }
 
-    $powershell = [powershell]::Create()
-    [void]$powershell.AddScript($agentScript).AddArgument($udp).AddArgument((Resolve-Path $ModulePath).Path).AddArgument($Mib).AddArgument($options)
-    $handle = $powershell.BeginInvoke()
+    $ready = [System.Threading.ManualResetEvent]::new($false)
+    $udp = $null
+    $powershell = $null
+    try {
+        $resolvedPath = (Resolve-Path -LiteralPath $ModulePath -ErrorAction Stop).ProviderPath
+        $udp = [System.Net.Sockets.UdpClient]::new([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, $Port))
+        $powershell = [powershell]::Create()
+        [void]$powershell.AddScript($agentScript).AddArgument($udp).AddArgument($resolvedPath).AddArgument($Mib).AddArgument($options).AddArgument($ready)
+        $handle = $powershell.BeginInvoke()
 
-    [PSCustomObject]@{
-        Port       = ([System.Net.IPEndPoint]$udp.Client.LocalEndPoint).Port
-        Udp        = $udp
-        PowerShell = $powershell
-        Handle     = $handle
-        Engine     = $engine
+        $startup = [System.Threading.WaitHandle]::WaitAny(@($ready, $handle.AsyncWaitHandle), 10000)
+        if ($startup -eq [System.Threading.WaitHandle]::WaitTimeout) {
+            throw 'Timed out waiting for the runspace to become ready (10 seconds).'
+        }
+        if ($startup -eq 1) {
+            # EndInvoke surfaces a terminating startup error even when the error stream is empty.
+            [void]$powershell.EndInvoke($handle)
+            throw 'The runspace exited before signaling readiness.'
+        }
+
+        return [PSCustomObject]@{
+            Port       = ([System.Net.IPEndPoint]$udp.Client.LocalEndPoint).Port
+            Udp        = $udp
+            PowerShell = $powershell
+            Handle     = $handle
+            Engine     = $engine
+        }
+    }
+    catch {
+        $message = $_.Exception.Message
+        if ($null -ne $udp) {
+            $udp.Dispose()
+        }
+        if ($null -ne $powershell) {
+            try {
+                $powershell.Stop()
+                $errors = $powershell.Streams.Error -join '; '
+            }
+            finally {
+                $powershell.Dispose()
+            }
+            if ($errors) {
+                $message += " Runspace errors: $errors"
+            }
+        }
+        throw "SNMP test agent failed to start: $message"
+    }
+    finally {
+        $ready.Dispose()
     }
 }
 
