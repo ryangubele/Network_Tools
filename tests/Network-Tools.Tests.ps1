@@ -10163,6 +10163,21 @@ namespace NetworkTools.Dhcp.ServerTests {
     }
 }
 
+Describe 'Linux Ethernet integration' -Tag 'LinuxEthernet' -Skip:(!$IsLinux -or $env:NETWORK_TOOLS_TEST_LINUX_ETHERNET -ne '1') {
+    It 'exchanges <Scenario> frames across a veth pair' -ForEach @(
+        @{ Scenario = 'Discovery' }
+        @{ Scenario = 'DHCP' }
+    ) {
+        $script = Join-Path $PSScriptRoot 'Test-LinuxEthernet.ps1'
+        $pwsh = (Get-Process -Id $PID).Path
+        $output = & sudo -n -- $pwsh -NoProfile -NonInteractive -File $script -Scenario $Scenario 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $details = $output -join [Environment]::NewLine
+            throw "$Scenario Ethernet check failed with exit code $LASTEXITCODE.$([Environment]::NewLine)$details"
+        }
+    }
+}
+
 Describe 'Discovery listener' -Tag 'Discovery' {
     BeforeAll {
         $discoveryModule = Get-Module Network-Tools
