@@ -801,6 +801,40 @@ Describe 'Test-TcpPort' {
         }
     }
 
+    It 'resolves DNS once for multiple ports and excludes it from connect latency' {
+        InModuleScope Network-Tools {
+            Mock Resolve-TcpPortAddress {
+                Start-Sleep -Milliseconds 800
+                [System.Net.IPAddress]::Loopback
+            }
+
+            $listeners = 1..3 | ForEach-Object {
+                [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            }
+            try {
+                $ports = foreach ($listener in $listeners) {
+                    $listener.Start()
+                    $listener.LocalEndpoint.Port
+                }
+
+                $results = @(Test-TcpPort -ComputerName '127.0.0.1' -Port $ports -TimeoutMs 1000 -ResolveDns)
+
+                $results.Port | Should -Be $ports
+                Should -Invoke Resolve-TcpPortAddress -Times 1 -Exactly
+                foreach ($result in $results) {
+                    $result.Reachable | Should -BeTrue
+                    $result.ResolvedAddress | Should -Be '127.0.0.1'
+                    $result.LatencyMs | Should -BeLessThan 400
+                }
+            }
+            finally {
+                foreach ($listener in $listeners) {
+                    $listener.Stop()
+                }
+            }
+        }
+    }
+
     It 'returns boolean output when Quiet is used' {
         $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
         try {

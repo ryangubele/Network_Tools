@@ -174,6 +174,12 @@ function Send-Stimulus {
     }
 }
 
+function Resolve-TcpPortAddress {
+    param ([string]$ComputerName)
+
+    [System.Net.Dns]::GetHostAddresses($ComputerName)
+}
+
 function Test-TcpPort {
     <#
     .SYNOPSIS
@@ -196,7 +202,8 @@ function Test-TcpPort {
     Returns only boolean reachability values instead of detailed objects.
 
     .PARAMETER ResolveDns
-    Attempts DNS resolution and includes the first IPv4 address in the output.
+    Resolves the target once before probing its ports. Latency excludes DNS resolution.
+    Includes the first IPv4 address in the output when available.
 
     .EXAMPLE
     Test-TcpPort -ComputerName 192.168.1.20 -Port 22,443 -TimeoutMs 800
@@ -226,37 +233,48 @@ function Test-TcpPort {
     )
 
     process {
-        foreach ($targetPort in $Port) {
-            $client = [System.Net.Sockets.TcpClient]::new()
-            $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-            $reachable = $false
-            $errorMessage = $null
-            $resolvedAddress = $null
-
-            if ($ResolveDns) {
-                try {
-                    $resolvedAddress = [System.Net.Dns]::GetHostAddresses($ComputerName) |
-                        Where-Object AddressFamily -eq ([System.Net.Sockets.AddressFamily]::InterNetwork) |
-                        Select-Object -ExpandProperty IPAddressToString -First 1
-                }
-                catch {
-                }
-            }
-
+        $connectTarget = $ComputerName
+        $resolvedAddress = $null
+        $resolutionError = $null
+        if ($ResolveDns) {
             try {
-                $connectTask = $client.ConnectAsync($ComputerName, $targetPort)
-                if ($connectTask.Wait($TimeoutMs) -and $client.Connected) {
-                    $reachable = $true
-                } else {
-                    $errorMessage = 'Timed out'
+                $addresses = [System.Net.IPAddress[]]@(Resolve-TcpPortAddress -ComputerName $ComputerName)
+                if ($addresses.Count -eq 0) {
+                    throw "No IP addresses found for '$ComputerName'."
                 }
+                $resolvedAddress = $addresses |
+                    Where-Object AddressFamily -eq ([System.Net.Sockets.AddressFamily]::InterNetwork) |
+                    Select-Object -ExpandProperty IPAddressToString -First 1
+                $connectTarget = $addresses
             }
             catch {
-                $errorMessage = $_.Exception.Message
+                $resolutionError = $_.Exception.Message
             }
-            finally {
-                $stopwatch.Stop()
-                $client.Dispose()
+        }
+
+        foreach ($targetPort in $Port) {
+            $stopwatch = [System.Diagnostics.Stopwatch]::new()
+            $reachable = $false
+            $errorMessage = $resolutionError
+
+            if ($null -eq $resolutionError) {
+                $client = [System.Net.Sockets.TcpClient]::new()
+                try {
+                    $stopwatch.Start()
+                    $connectTask = $client.ConnectAsync($connectTarget, $targetPort)
+                    if ($connectTask.Wait($TimeoutMs) -and $client.Connected) {
+                        $reachable = $true
+                    } else {
+                        $errorMessage = 'Timed out'
+                    }
+                }
+                catch {
+                    $errorMessage = $_.Exception.Message
+                }
+                finally {
+                    $stopwatch.Stop()
+                    $client.Dispose()
+                }
             }
 
             if ($Quiet) {
