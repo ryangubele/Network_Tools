@@ -29,3 +29,15 @@ Describe 'Web UI TLS inspection' -Tag 'WebUi', 'WebTls' {
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
     }
 }
+
+Describe 'Web UI live results' -Tag 'WebUi' {
+    It '<Behavior>' -ForEach @(
+        @{ Renderer = 'dns'; Behavior = 'keeps a DNS question open and replaces its answer on refresh' }
+        @{ Renderer = 'monitor'; Behavior = 'updates SNMP rows by interface index and keeps the active filter' }
+        @{ Renderer = 'bandwidth'; Behavior = 'shows Total only for multiple peers and counts live peers' }
+        @{ Renderer = 'dhcp'; Behavior = 'displays DHCP lease durations and keeps a collapsed offer closed' }
+    ) {
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') $Renderer 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+}
