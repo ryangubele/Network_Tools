@@ -29662,14 +29662,7 @@ function Test-NetworkToolsWebInput {
                 }
             }
             'scan-target' {
-                $address, $suffix = if ($value.Contains('/')) { $value.Split('/', 2) } else { $value -split '\s+|,', 2 }
-                $null = ConvertTo-NetworkInput $address 'Scan address' -IPv4Only
-                if ($value.Contains('/')) {
-                    $prefix = 0
-                    if (![int]::TryParse($suffix, [ref]$prefix) -or $prefix -lt 0 -or $prefix -gt 32) {
-                        throw "Invalid IPv4 prefix length in '$value'. Use a value from 0 to 32."
-                    }
-                } else { $null = ConvertTo-NetworkInput $suffix 'Scan subnet mask' -IPv4Only }
+                if ($value) { $null = Get-NetworkScanTargetRange -Target $value }
             }
             'subnet' { $null = Invoke-SubnetCalculator $value }
             'dhcp-address' { $null = ConvertTo-DhcpIPv4 $value 'Address' }
