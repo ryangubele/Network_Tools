@@ -23,7 +23,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [Bandwidth test interoperability](docs/bandwidth-test-interoperability.md) | iperf3, iperf2, and MikroTik btest |
 | [Bandwidth monitor](docs/tools/invoke-bandwidthmonitor.md) | `Invoke-BandwidthMonitor` (`Invoke-BwMon`) |
 | [SNMP interfaces](docs/tools/get-snmpinterface.md) | `Get-SnmpInterface` |
-| [SNMP browser](docs/tools/invoke-snmpbrowser.md) | `Invoke-SnmpBrowser`, `Update-SnmpMib` |
+| [SNMP browser (Beta)](docs/tools/invoke-snmpbrowser.md) | `Invoke-SnmpBrowser`, `Update-SnmpMib` |
 | [Local sockets](docs/tools/get-localsocket.md) | `Get-LocalSocket` |
 | [Network scan](docs/tools/invoke-networkscan.md) | `Invoke-NetworkScan` |
 | [Discovery](docs/tools/discovery.md) | `Invoke-DiscoveryListener`, `Send-DiscoveryAdvertisement` |

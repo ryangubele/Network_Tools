@@ -1,6 +1,6 @@
-# SNMP browser
+# SNMP browser (Beta)
 
-Open **Discover → SNMP browser** in `Start-NetworkToolsWebUI`, enter one device and select **Browse**. For the same tree in a terminal, run the following in PowerShell 7.
+Open **Discover → SNMP browser (Beta)** in `Start-NetworkToolsWebUI`, enter one device and select **Browse**. For the same tree in a terminal, run the following in PowerShell 7.
 
 ```powershell
 Invoke-SnmpBrowser router.example.net -Version 2c

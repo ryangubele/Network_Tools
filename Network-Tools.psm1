@@ -6127,7 +6127,7 @@ function Invoke-SnmpBrowserKey {
 function Invoke-SnmpBrowser {
     <#
     .SYNOPSIS
-    Browse a device's readable SNMP tree from iso.org.dod.internet (1.3.6.1) in an interactive terminal.
+    Browse a device's readable SNMP tree from iso.org.dod.internet (1.3.6.1) in an interactive terminal (Beta).
     .DESCRIPTION
     Uses the same v1, v2c and v3 credentials as Get-SnmpInterface. Use arrows
     to navigate, Enter to expand or collapse, R to refresh, A to toggle periodic
