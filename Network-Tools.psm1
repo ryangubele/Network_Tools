@@ -5469,6 +5469,10 @@ function Get-SnmpInterface {
             }
             $latest = $second ?? $first
             $elapsed = if ($second) { $second.Time - $first.Time } else { 0 }
+            $restarted = $null -ne $second -and $null -ne $first.UpTime -and $null -ne $second.UpTime -and $second.UpTime -lt $first.UpTime
+            if ($restarted) {
+                Write-Warning "The SNMP agent restarted during the sample on $ComputerName. Rates and deltas are unavailable."
+            }
 
             foreach ($entry in $interfaces) {
                 $now = $latest.Counters[$entry.Index]
@@ -5476,7 +5480,7 @@ function Get-SnmpInterface {
                 $inBps = $null
                 $outBps = $null
                 $deltas = @{}
-                if ($second -and $elapsed -gt 0) {
+                if ($second -and $elapsed -gt 0 -and -not $restarted) {
                     $inDelta = Get-SnmpCounterDelta $before.InOctets $now.InOctets -Counter64:$entry.HighCapacity
                     $outDelta = Get-SnmpCounterDelta $before.OutOctets $now.OutOctets -Counter64:$entry.HighCapacity
                     if ($null -ne $inDelta) { $inBps = [Math]::Round($inDelta * 8.0 / $elapsed, 1) }

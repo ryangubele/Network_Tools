@@ -1707,6 +1707,44 @@ Describe 'Get-SnmpInterface' {
         $result[0].InRate | Should -Match 'Mbps$'
     }
 
+    It 'omits rates and deltas when the agent restarts between samples' {
+        InModuleScope Network-Tools -Parameters @{ Port = $agent.Port } {
+            $samples = [System.Collections.Generic.Queue[object]]::new()
+            foreach ($reading in @(@{ Time = 1; UpTime = 5000; Counter = 110 }, @{ Time = 2; UpTime = 10; Counter = 10 })) {
+                $samples.Enqueue([PSCustomObject]@{
+                    Time     = $reading.Time
+                    UpTime   = $reading.UpTime
+                    Counters = @{
+                        2 = [PSCustomObject]@{
+                            InOctets    = $reading.Counter
+                            OutOctets   = $reading.Counter
+                            InErrors    = $reading.Counter
+                            OutErrors   = $reading.Counter
+                            InDiscards  = $reading.Counter
+                            OutDiscards = $reading.Counter
+                            OperStatus  = 1
+                        }
+                    }
+                })
+            }
+            Mock Get-SnmpInterfaceSample { $samples.Dequeue() }
+
+            $result = @(Get-SnmpInterface 127.0.0.1 -Port $Port -V1 -Interface 'Gi1/0/2' -SampleSeconds 1 -WarningVariable warnings -WarningAction SilentlyContinue)
+
+            $result.Count | Should -Be 1
+            $result[0].InOctets | Should -Be 10
+            $result[0].InErrors | Should -Be 10
+            $result[0].SampleSeconds | Should -Be 1
+            $result[0].InBitsPerSec | Should -Be $null
+            foreach ($field in 'OutBitsPerSec', 'InRate', 'OutRate', 'InUtilizationPct', 'OutUtilizationPct',
+                'InErrorsDelta', 'OutErrorsDelta', 'InDiscardsDelta', 'OutDiscardsDelta') {
+                $result[0].$field | Should -Be $null -Because "$field spans an agent restart"
+            }
+            $warnings.Count | Should -Be 1
+            $warnings[0].Message | Should -Match 'agent restarted during the sample'
+        }
+    }
+
     It 'works over SNMPv1 with 32-bit counters' {
         $result = @(Get-SnmpInterface 127.0.0.1 -Port $agent.Port -V1)
         $result.Count | Should -Be 4
