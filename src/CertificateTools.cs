@@ -1,7 +1,6 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
-using System.Formats.Asn1;
 using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -17,15 +16,21 @@ using Microsoft.Win32.SafeHandles;
 
 namespace NetworkTools
 {
+#if !NETWORK_TOOLS_PS70
+    using System.Formats.Asn1;
+#endif
+
     public static partial class CertificateTools
     {
         private const int FileLimit = 4 * 1024 * 1024;
+        private const int Iterations = 100000;
+        private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+
+#if !NETWORK_TOOLS_PS70
         private const int PasswordLimit = 4096;
         private const int FieldCount = 5;
         private const int HeaderSize = FieldCount * sizeof(int);
-        private const int Iterations = 100000;
         private static readonly SemaphoreSlim Slots = new SemaphoreSlim(2);
-        private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
 
         public static void Begin(HttpListenerContext context, string origin)
         {
@@ -170,6 +175,7 @@ namespace NetworkTools
             catch (Exception error) when (error is HttpListenerException || error is IOException ||
                 error is InvalidOperationException || error is ProtocolViolationException) { }
         }
+#endif
 
         private static string DownloadName(string operation, string format, string protection)
         {
@@ -243,7 +249,9 @@ namespace NetworkTools
                 WriteConversionFile(destination, output, pfxOutput || keyOutput, overwrite);
             }
             catch (DecoderFallbackException) { throw new InputError("The file contains invalid text encoding."); }
+#if !NETWORK_TOOLS_PS70
             catch (AsnContentException) { throw new InputError("The file contains invalid DER."); }
+#endif
             catch (CryptographicException)
             {
                 throw new InputError("The file or passphrase could not be read. Check the format and passphrase.");
@@ -357,8 +365,10 @@ namespace NetworkTools
 
                 switch (operation)
                 {
+#if !NETWORK_TOOLS_PS70
                     case "csr":
                         return CreateCsr(format, csrKey, fields[0], fields[1], inputPassword, outputPassword, encryption);
+#endif
                     case "convert":
                         ImportPublic(certificates, fields[0]);
                         return ExportPublic(certificates, format);
@@ -375,10 +385,15 @@ namespace NetworkTools
                             return ExportKey(key, format, outputPassword, encryption);
                     default:
                         ImportPfx(certificates, fields[0], inputPassword, operation != "certificates");
-                        if (operation == "certificates")
-                            return ExportPublic(certificates, format, format == "der" || format == "base64" ? FindIdentity(certificates) : null);
+                        if (operation == "certificates" && format != "der" && format != "base64")
+                            return ExportPublic(certificates, format);
 
+#if NETWORK_TOOLS_PS70
+                        if (certificates.Count > 1 && RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+                            CheckPfxKeyCount(fields[0], inputPassword);
+#endif
                         var identity = FindIdentity(certificates);
+                        if (operation == "certificates") return ExportPublic(certificates, format, identity);
                         if (identity == null && operation == "repack")
                             return ExportPfx(certificates, null, null, outputPassword, encryption);
                         if (identity == null)
@@ -387,7 +402,7 @@ namespace NetworkTools
                         {
                             if (key == null)
                                 throw new InputError("The PFX private key could not be opened. Supported algorithms are RSA, ECDSA, and DSA.");
-                            return operation == "extract" ? ExportKey(key, format, outputPassword, encryption)
+                            return operation == "extract" ? ExportKey(key, format, outputPassword, encryption, fromPfx: true)
                                 : ExportPfx(certificates, identity, key, outputPassword, encryption);
                         }
                 }
@@ -445,9 +460,13 @@ namespace NetworkTools
         {
             if (input[0] == 0x30)
             {
+#if NETWORK_TOOLS_PS70
+                bool encrypted = IsEncryptedKeyDer(input);
+#else
                 var sequence = new AsnReader(input, AsnEncodingRules.BER).ReadSequence();
-                var label = sequence.PeekTag().HasSameClassAndValue(Asn1Tag.Sequence) ? "ENCRYPTED PRIVATE KEY" : "PRIVATE KEY";
-                return ReadPrivateKey(input, label, password);
+                bool encrypted = sequence.PeekTag().HasSameClassAndValue(Asn1Tag.Sequence);
+#endif
+                return ReadPrivateKey(input, encrypted ? "ENCRYPTED PRIVATE KEY" : "PRIVATE KEY", password);
             }
             var text = Utf8.GetChars(input);
             byte[] der = null;
@@ -477,7 +496,7 @@ namespace NetworkTools
             }
         }
 
-        private static AsymmetricAlgorithm ReadPrivateKey(byte[] der, string label, char[] password)
+        private static AsymmetricAlgorithm ReadPrivateKey(byte[] der, string label, ReadOnlySpan<char> password)
         {
             var readers = label == "RSA PRIVATE KEY" ? new Func<AsymmetricAlgorithm>[] { RSA.Create } :
                 label == "EC PRIVATE KEY" ? new Func<AsymmetricAlgorithm>[] { ECDsa.Create } :
@@ -505,10 +524,14 @@ namespace NetworkTools
             throw new InputError("Could not open the private key. Check its passphrase, format, and key algorithm.");
         }
 
-        private static byte[] ExportKey(AsymmetricAlgorithm key, string format, char[] password, PbeParameters encryption)
+        private static byte[] ExportKey(AsymmetricAlgorithm key, string format, char[] password, PbeParameters encryption, bool fromPfx = false)
         {
             bool plain = encryption == null;
+#if NETWORK_TOOLS_PS70
+            byte[] der = plain ? ExportPlainKeyLegacy(key, fromPfx) : key.ExportEncryptedPkcs8PrivateKey(password, encryption);
+#else
             byte[] der = plain ? key.ExportPkcs8PrivateKey() : key.ExportEncryptedPkcs8PrivateKey(password, encryption);
+#endif
             if (format == "key-der") return der;
             try
             {
@@ -523,11 +546,15 @@ namespace NetworkTools
         {
             if (X509Certificate2.GetCertContentType(input) != X509ContentType.Pkcs12)
                 throw new InputError("Choose a binary PKCS#12 file (.pfx or .p12).");
-            // The collection API is available on PowerShell 7.1 and later.
 #pragma warning disable SYSLIB0057
             var flags = X509KeyStorageFlags.EphemeralKeySet;
             if (exportable) flags |= X509KeyStorageFlags.Exportable;
+#if NETWORK_TOOLS_PS70
+            // .NET Core 3.1 requires a string passphrase for collection import.
+            certificates.Import(input, new string(password), flags);
+#else
             certificates.Import(input.AsSpan(), password.AsSpan(), flags);
+#endif
 #pragma warning restore SYSLIB0057
         }
 
@@ -598,6 +625,11 @@ namespace NetworkTools
 
         private static void ImportPublicDer(X509Certificate2Collection certificates, ReadOnlySpan<byte> der)
         {
+#if NETWORK_TOOLS_PS70
+            byte[] data = der.ToArray();
+            try { ImportPublicDerLegacy(certificates, data); }
+            finally { CryptographicOperations.ZeroMemory(data); }
+#else
             var type = X509Certificate2.GetCertContentType(der);
             if (type != X509ContentType.Cert && type != X509ContentType.Pkcs7)
                 throw new InputError("Use a public X.509 certificate or a PKCS#7 certificate bundle.");
@@ -606,6 +638,7 @@ namespace NetworkTools
             certificates.Import(der, ReadOnlySpan<char>.Empty, X509KeyStorageFlags.EphemeralKeySet);
 #pragma warning restore SYSLIB0057
             if (certificates.Count == count) throw new InputError("The file contains no certificates.");
+#endif
         }
 
         private static byte[] ExportPublic(X509Certificate2Collection certificates, string format, X509Certificate2 selected = null)

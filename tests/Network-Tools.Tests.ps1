@@ -1368,7 +1368,7 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
     }
 }
 
-Describe 'Convert-Certificate' -Tag 'CertificateConversion' -Skip:($PSVersionTable.PSVersion -lt [version]'7.1') {
+Describe 'Convert-Certificate' -Tag 'CertificateConversion' {
     BeforeAll {
         $conversionKey = [Security.Cryptography.RSA]::Create(2048)
         $conversionRequest = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
@@ -1379,7 +1379,7 @@ Describe 'Convert-Certificate' -Tag 'CertificateConversion' -Skip:($PSVersionTab
         $conversionKeyPath = Join-Path $TestDrive 'input [key].der'
         [IO.File]::WriteAllBytes($conversionSource, $conversionCert.RawData)
         [IO.File]::WriteAllBytes($conversionKeyPath, $conversionKey.ExportPkcs8PrivateKey())
-        $conversionPassword = ConvertTo-SecureString 'PFX test passphrase' -AsPlainText -Force
+        $conversionPassword = ConvertTo-SecureString ('PFX test passphrase ' + [char]0x00e9) -AsPlainText -Force
         $newConversionPassword = ConvertTo-SecureString 'New PFX test passphrase' -AsPlainText -Force
     }
 
@@ -1413,6 +1413,18 @@ Describe 'Convert-Certificate' -Tag 'CertificateConversion' -Skip:($PSVersionTab
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($target)) | Should -BeExactly ([Convert]::ToBase64String($conversionCert.RawData))
     }
 
+    It 'reads a PKCS#7 PEM block with a BOM and CRLF line endings' {
+        $bundle = Join-Path $TestDrive 'certificates.p7b'
+        Convert-Certificate $conversionSource $bundle | Out-Null
+        $base64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($bundle), 'InsertLineBreaks')
+        $pem = Join-Path $TestDrive 'p7b.pem'
+        [IO.File]::WriteAllText($pem, "Exported certificates`r`n-----BEGIN PKCS7-----`r`n$base64`r`n-----END PKCS7-----`r`n",
+            [Text.UTF8Encoding]::new($true))
+        $result = Convert-Certificate $pem (Join-Path $TestDrive 'converted.b64')
+        (Get-Content -LiteralPath $result.FullName -Raw).Trim() |
+            Should -BeExactly ([Convert]::ToBase64String($conversionCert.RawData))
+    }
+
     It 'assembles and repackages a PFX, then exports only certificates to PEM' {
         $pfx = Join-Path $TestDrive 'identity.p12'
         Convert-Certificate $conversionSource $pfx -PrivateKeyPath $conversionKeyPath -OutputPassword $conversionPassword | Out-Null
@@ -1438,6 +1450,68 @@ Describe 'Convert-Certificate' -Tag 'CertificateConversion' -Skip:($PSVersionTab
             Should -BeExactly ([Convert]::ToBase64String([IO.File]::ReadAllBytes($conversionKeyPath)))
     }
 
+    It 'selects the DER certificate from a passwordless PFX with one identity and a chain' {
+        $chainKey = [Security.Cryptography.RSA]::Create(2048)
+        $chainCert = $null
+        $chainPublic = $null
+        try {
+            $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=conversion-chain.test',
+                $chainKey, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            $chainCert = $request.CreateSelfSigned([datetimeoffset]::UtcNow.AddDays(-1), [datetimeoffset]::UtcNow.AddDays(1))
+            $chainPublic = [Security.Cryptography.X509Certificates.X509Certificate2]::new($chainCert.RawData)
+            $certs = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
+            $certs.Add($conversionCert) | Out-Null
+            $certs.Add($chainPublic) | Out-Null
+            $pfx = Join-Path $TestDrive 'passwordless-chain.pfx'
+            [IO.File]::WriteAllBytes($pfx, $certs.Export('Pkcs12'))
+            $der = Convert-Certificate $pfx (Join-Path $TestDrive 'passwordless-chain.der')
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($der.FullName)) |
+                Should -BeExactly ([Convert]::ToBase64String($conversionCert.RawData))
+        } finally {
+            if ($chainPublic) { $chainPublic.Dispose() }
+            if ($chainCert) { $chainCert.Dispose() }
+            $chainKey.Dispose()
+        }
+    }
+
+    It 'rejects single-identity output from a PFX with two identities' {
+        $otherKey = [Security.Cryptography.RSA]::Create(2048)
+        $otherCert = $null
+        $sha256 = [Security.Cryptography.HashAlgorithmName]::SHA256
+        $fixturePassword = 'multi-identity test passphrase'
+        $password = ConvertTo-SecureString $fixturePassword -AsPlainText -Force
+        try {
+            $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=other-conversion.test',
+                $otherKey, $sha256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            $otherCert = $request.CreateSelfSigned([datetimeoffset]::UtcNow.AddDays(-1), [datetimeoffset]::UtcNow.AddDays(1))
+            $keys = [Security.Cryptography.Pkcs.Pkcs12SafeContents]::new()
+            $certs = [Security.Cryptography.Pkcs.Pkcs12SafeContents]::new()
+            $encryption = [Security.Cryptography.PbeParameters]::new('Aes256Cbc', $sha256, 1000)
+            $id = [Security.Cryptography.Pkcs.Pkcs9LocalKeyId]::new([byte[]]@(1))
+            $keys.AddShroudedKey($conversionKey, $fixturePassword, $encryption).Attributes.Add($id) | Out-Null
+            $certs.AddCertificate($conversionCert).Attributes.Add($id) | Out-Null
+            $id = [Security.Cryptography.Pkcs.Pkcs9LocalKeyId]::new([byte[]]@(2))
+            $keys.AddShroudedKey($otherKey, $fixturePassword, $encryption).Attributes.Add($id) | Out-Null
+            $certs.AddCertificate($otherCert).Attributes.Add($id) | Out-Null
+            $builder = [Security.Cryptography.Pkcs.Pkcs12Builder]::new()
+            $builder.AddSafeContentsEncrypted($keys, $fixturePassword, $encryption)
+            $builder.AddSafeContentsUnencrypted($certs)
+            $builder.SealWithMac($fixturePassword, $sha256, 1000)
+            $pfx = Join-Path $TestDrive 'two-identities.pfx'
+            [IO.File]::WriteAllBytes($pfx, $builder.Encode())
+
+            $der = Join-Path $TestDrive 'single-identity.der'
+            { Convert-Certificate $pfx $der -InputPassword $password } | Should -Throw '*single certificate and private key*'
+            Test-Path -LiteralPath $der | Should -BeFalse
+            $pem = Convert-Certificate $pfx (Join-Path $TestDrive 'two-identities.pem') -InputPassword $password
+            [regex]::Matches([IO.File]::ReadAllText($pem.FullName), '-----BEGIN CERTIFICATE-----').Count | Should -Be 2
+        } finally {
+            if ($otherCert) { $otherCert.Dispose() }
+            $otherKey.Dispose()
+            $password.Dispose()
+        }
+    }
+
     It 'requires an explicit plaintext choice and preserves the key when converted' {
         $keyPem = Join-Path $TestDrive 'plain.key'
         { Convert-Certificate $conversionKeyPath $keyPem } | Should -Throw '*Supply -OutputPassword*'
@@ -1445,6 +1519,8 @@ Describe 'Convert-Certificate' -Tag 'CertificateConversion' -Skip:($PSVersionTab
         Convert-Certificate $conversionKeyPath $keyPem -Unencrypted | Out-Null
         if ($IsLinux -and [Environment]::Version.Major -ge 7) {
             [IO.File]::GetUnixFileMode($keyPem) | Should -Be ([IO.UnixFileMode]'UserRead, UserWrite')
+        } elseif ($IsLinux) {
+            (& stat -c '%a' -- $keyPem) | Should -BeExactly '600'
         }
         $keyDer = Join-Path $TestDrive 'encrypted.der'
         Convert-Certificate $keyPem $keyDer -Format KeyDer -OutputPassword $conversionPassword | Out-Null
@@ -1452,6 +1528,20 @@ Describe 'Convert-Certificate' -Tag 'CertificateConversion' -Skip:($PSVersionTab
         Convert-Certificate $keyDer $plainDer -Format KeyDer -InputPassword $conversionPassword -Unencrypted | Out-Null
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($plainDer)) |
             Should -BeExactly ([Convert]::ToBase64String([IO.File]::ReadAllBytes($conversionKeyPath)))
+    }
+
+    It 'reads RSA PKCS#1 PEM and rejects a file containing a second private key' {
+        $pkcs1 = Join-Path $TestDrive 'pkcs1.key'
+        $base64 = [Convert]::ToBase64String($conversionKey.ExportRSAPrivateKey())
+        $block = "-----BEGIN RSA PRIVATE KEY-----`n$base64`n-----END RSA PRIVATE KEY-----`n"
+        [IO.File]::WriteAllText($pkcs1, $block)
+        $target = Join-Path $TestDrive 'from-pkcs1.der'
+        Convert-Certificate $pkcs1 $target -Format KeyDer -Unencrypted | Out-Null
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($target)) |
+            Should -BeExactly ([Convert]::ToBase64String([IO.File]::ReadAllBytes($conversionKeyPath)))
+
+        [IO.File]::WriteAllText($pkcs1, $block + $block)
+        { Convert-Certificate $pkcs1 $target -Format KeyDer -Unencrypted -Force } | Should -Throw '*one private key*'
     }
 }
 
