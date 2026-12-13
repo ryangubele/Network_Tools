@@ -35,5 +35,5 @@
 .host-section>.host-properties+.host-table{margin-top:10px}
 #host-dialog :focus-visible,.host-summary :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 @media(max-width:800px){.header-status{gap:7px}#connection{font-size:0}#connection::before{margin:0}}
-@media(max-width:680px){header{grid-template-columns:minmax(0,1fr) minmax(0,auto)}.header-status{grid-area:1/2}.host-summary{max-width:37vw}}
+@media(max-width:680px){.host-summary{max-width:37vw}}
 @media(max-width:430px){.host-dialog-bar,.host-section{padding-inline:12px}.host-properties{column-gap:8px}.brand{font-size:14px}}
