@@ -124,8 +124,9 @@ async function testDhcp({find, update, startDhcp}) {
 const rendererTests = {dns:testDns, monitor:testMonitor, bandwidth:testBandwidth, dhcp:testDhcp};
 
 async function exerciseUi() {
-    const renderer = process.argv[2];
-    assert.ok(!renderer || Object.hasOwn(rendererTests,renderer),'Unknown renderer test: ' + renderer);
+    const isRendererTest = process.argv[2] === '--renderer';
+    const renderer = isRendererTest ? process.argv[3] : undefined;
+    if (isRendererTest) assert.ok(Object.hasOwn(rendererTests,renderer),'Unknown renderer test: ' + renderer);
     const {window} = new JSDOM(readAsset('index.html'),{
         url:'http://127.0.0.1/#' + (renderer || 'bandwidth'),
         runScripts:'outside-only'
