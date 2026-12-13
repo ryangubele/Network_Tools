@@ -22,7 +22,22 @@
 .dhcp-packet td:last-child{white-space:normal;overflow-wrap:anywhere}
 .snmp-browser .filterbar{gap:12px}
 .snmp-browser .filterbar input[type=search]{flex:1;min-width:14ch;padding:7px 10px}
-.snmp-browser .snmp-mibs{padding:0 16px 10px;font-size:13px;color:var(--sub);border-bottom:1px solid var(--line)}
+.snmp-browser .snmp-mibs{padding:0 16px;font-size:13px;color:var(--sub);border-top:1px solid var(--line)}
+.snmp-browser .snmp-mibs[open]{padding-bottom:12px}
+.snmp-pins{padding:0 16px 8px;border-bottom:1px solid var(--line);font-size:13px}
+.snmp-pins>div{display:flex;align-items:center;gap:8px;justify-content:space-between;margin-bottom:4px;color:var(--accent)}
+.snmp-pins>div button{font-size:12px;padding:3px 8px}
+.snmp-pins ul{list-style:none;padding:0;margin:0;max-height:23vh;overflow:auto}
+.snmp-pins li{display:grid;grid-template-columns:minmax(10em,2fr) minmax(6em,3fr) auto auto;gap:12px;align-items:center;min-height:28px}
+.snmp-pins input{margin:0}
+.snmp-pins code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.snmp-pins time{font:12px var(--mono);color:var(--sub)}
+.snmp-pins li>span:first-child code{color:var(--sub)}
+@media(max-width:540px){
+    .snmp-pins li{grid-template-columns:minmax(0,1fr) auto auto;gap:0 8px;padding:4px 0}
+    .snmp-pins li>span:first-child{grid-column:1/3}
+    .snmp-pins input{grid-column:3;grid-row:1/3}
+}
 .snmp-mibs>summary{width:fit-content;color:var(--accent);cursor:pointer}
 .snmp-mibs>p{margin:10px 0 0}
 .snmp-mibs .license-row{position:relative;max-width:26rem;color:var(--ink)}
@@ -30,10 +45,11 @@
 .snmp-mibs button{margin-right:14px}
 .snmp-browser td{padding:6px 10px}
 .snmp-browser th{z-index:1}
-.snmp-browser td:first-child .copy-button{width:21px;height:22px}
+.snmp-browser td:first-child .copy-button,.snmp-pins li>span:first-child .copy-button{width:21px;height:22px}
 .snmp-browser td:first-child span+.copy-button{margin-inline-start:4px}
 .snmp-browser td:nth-child(3) code{white-space:pre-wrap;overflow-wrap:anywhere;min-width:8ch;max-width:42ch}
 .snmp-browser td:nth-child(2),.snmp-browser td:nth-child(4){color:var(--sub);font:12px var(--mono)}
+.snmp-browser td.snmp-read-error:nth-child(4),.snmp-pins time.snmp-read-error{color:var(--error);cursor:help;white-space:nowrap}
 .snmp-browser .snmp-toggle{font:600 13px var(--mono);border:0;background:none;color:var(--accent);padding:3px 0}
 .snmp-browser .snmp-toggle:hover{text-decoration:underline}
 .snmp-browser .snmp-more{padding:2px 6px;margin-left:8px;font-size:12px}

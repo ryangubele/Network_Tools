@@ -31,7 +31,9 @@ The upper-right host summary shows the hostname, primary IP address, and interfa
 
 ### SNMP browser
 
-Open **Discover → SNMP browser** and select **Browse** to start at `iso.org.dod.internet` (`1.3.6.1`). Use **+** to browse another device in a separate tab. Expand branches to load them. Use the refresh arrow or check **Auto** on a metric or branch. Hover over the two copy icons beside the object to preview the symbolic and numeric OIDs. Values have their own copy icon. Open **MIBs** to add a local module or update labels. See [SNMP browser controls and MIB sources](tools/invoke-snmpbrowser.md).
+Open **Discover → SNMP browser** and select **Browse** to start at `iso.org.dod.internet` (`1.3.6.1`). Use **+** to browse another device in a separate tab. Expand branches to load them. Hover over the two copy icons beside the object to preview the symbolic and numeric OIDs. Values have their own copy icon.
+
+Use the refresh arrow for a single read. Check **Auto** to pin a metric or branch above the tree. Pinned readings stay visible when you filter or collapse branches. Uncheck a pin to stop watching it, or use **Clear all** to turn off auto refresh for this tab. Open **MIBs** below the tree to add a local module or update labels. See [SNMP browser controls and MIB sources](tools/invoke-snmpbrowser.md).
 
 ### Bandwidth monitor
 

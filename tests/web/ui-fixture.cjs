@@ -281,6 +281,50 @@ async function exerciseUi() {
         assert.deepEqual(snmpActions.at(-1),{id:'session',kind:'refresh',oid:'1.3.6.1'});
         find('.snmp-browser tbody input[type=checkbox]').click();
         assert.deepEqual(snmpActions.at(-1),{id:'session',kind:'watch',oid:'1.3.6.1'});
+        const showPins = (value,ReadError) => events.onmessage({data:JSON.stringify({
+            monitors:['monitor'],snmpTabs:['snmp'],dnsTabs:['dns'],runs:[{...snapshot,browser:{
+                ...snapshot.browser,Rows:[{...snapshot.browser.Rows[0],Open:false}],Watches:2,
+                Pins:[{...snapshot.browser.Rows[2],Path:symbolicOid,Value:value,ReadError,Time:'12:00:01'},
+                    {Oid:'1.3.6.1.4',Label:'private',Path:'iso.org.dod.internet.private'}]
+            }}]
+        })});
+        showPins('router-a','Read timed out');
+        const pins = find('.snmp-pins');
+        const pinTime = pins.querySelector('time');
+        assert.equal(pinTime.title,'Read timed out');
+        assert.equal(pinTime.textContent,'⚠ 12:00:01');
+        assert.equal(pins.hidden,false);
+        assert.equal(pins.querySelectorAll('li').length,2);
+        assert.ok(pins.textContent.includes('sysName.0'));
+        assert.ok(pins.textContent.includes('router-a'));
+        assert.equal(find('.snmp-browser tbody').rows.length,1);
+        assert.equal(find('.snmp-browser').lastElementChild,find('.snmp-mibs'));
+        const pin = pins.querySelector('li');
+        assert.equal(pin.lastElementChild,pin.querySelector('input[type=checkbox]'));
+        const [pinSymbolic,pinNumeric,pinValue] = pin.querySelectorAll('.copy-button');
+        assert.equal(pinSymbolic.title,'Copy symbolic OID ' + symbolicOid);
+        assert.equal(pinNumeric.title,'Copy numeric OID ' + oid);
+        const beforeCopy = snmpActions.length;
+        pinSymbolic.click();
+        await flush();
+        assert.equal(copied,symbolicOid);
+        pinNumeric.click();
+        await flush();
+        assert.equal(copied,oid);
+        assert.equal(snmpActions.length,beforeCopy);
+        assert.equal(pins.querySelector('li:last-child .copy-button').title,'Copy symbolic OID iso.org.dod.internet.private');
+        showPins('router-b');
+        pinValue.click();
+        await flush();
+        assert.equal(copied,'router-b');
+        assert.equal(pinTime.title,'');
+        assert.equal(pinTime.textContent,'12:00:01');
+        assert.equal(pinTime.hasAttribute('aria-label'),false);
+        assert.ok(pins.textContent.includes('router-b'));
+        pins.querySelector('input').click();
+        assert.deepEqual(snmpActions.at(-1),{id:'session',kind:'unwatch',oid});
+        pins.querySelector('button').click();
+        assert.deepEqual(snmpActions.at(-1),{id:'session',kind:'clear-watches',oid:'1.3.6.1'});
         find('#tool-tabs .tab-add').click();
         await flush();
         assert.equal(tabRequests.at(-1),'/tools/snmp/add');
@@ -289,12 +333,14 @@ async function exerciseUi() {
             monitors:['monitor'],dnsTabs:['dns'],snmpTabs,runs
         })});
         emitTabs(['snmp',secondSlot],[second]);
+        assert.equal(find('.snmp-pins').hidden,true);
         assert.equal(find('.snmp-browser select').value,'');
         assert.equal(find('#tool-tabs [aria-pressed="true"]').textContent,'router2');
         find('.snmp-browser tbody .snmp-refresh').click();
         assert.equal(tabRequests.at(-1),'/tools/snmp/' + secondSlot + '/browse');
         assert.equal(snmpActions.at(-1).id,'second');
         find('#tool-tabs .tool-tab button').click();
+        assert.equal(find('.snmp-pins').hidden,false);
         assert.equal(find('.snmp-browser select').value,'TimeTicks');
         find('[aria-label="Close router2"]').click();
         await flush();

@@ -5562,8 +5562,8 @@ function New-SnmpBrowserState {
     $root = @{ Oid = '1.3.6.1'; Open = $true; Children = [Collections.Generic.List[string]]::new() }
     @{
         Session = $Session; Labels = $Labels; Root = $root.Oid; Nodes = @{ ($root.Oid) = $root }; Interval = $IntervalSeconds
-        Queue = [Collections.Generic.Queue[object]]::new(); Active = $null; Message = ''
-        Watch = @{}; NextPoll = 0; Dirty = $true; ValueBytes = 0; Compact = $true
+        Queue = [Collections.Generic.Queue[object]]::new(); Active = $null; Message = ''; ReadMessage = ''
+        Watch = [ordered]@{}; NextPoll = 0; Dirty = $true; ValueBytes = 0; Compact = $true
     }
 }
 
@@ -5582,6 +5582,8 @@ function Set-SnmpBrowserValue {
     $Node.Value = $text
     $Node.Type = $Binding.Type
     $Node.Time = [datetime]::Now.ToString('HH:mm:ss')
+    $Node.ReadError = $null
+    $State.ReadMessage = ''
 }
 
 function Remove-SnmpBrowserNode {
@@ -5594,16 +5596,16 @@ function Remove-SnmpBrowserNode {
 }
 
 function Request-SnmpBrowserRead {
-    param ($State, [string]$Oid, [switch]$More, [switch]$Follow)
+    param ($State, [string]$Oid, [switch]$More, [switch]$Follow, [string]$AutoRoot)
     if ($State.Queue.Count -ge 4096) { throw 'Too many pending reads.' }
-    $State.Queue.Enqueue(@{ Oid = $Oid; More = $More.IsPresent; Follow = $Follow.IsPresent })
+    $State.Queue.Enqueue(@{ Oid = $Oid; More = $More.IsPresent; Follow = $Follow.IsPresent; AutoRoot = $AutoRoot })
     $State.Dirty = $true
 }
 
 function Invoke-SnmpBrowserAction {
     param ($State, $Action)
     $State.Dirty = $true
-    $oid = if ($Action.kind -in 'compact','import','update') { $State.Root } else { $Action.oid }
+    $oid = if ($Action.kind -in 'compact','import','update','clear-watches') { $State.Root } else { $Action.oid }
     $node = $State.Nodes[$oid]
     if (!$node) { throw 'That OID is no longer in the tree.' }
     switch ($Action.kind) {
@@ -5621,9 +5623,11 @@ function Invoke-SnmpBrowserAction {
             Request-SnmpBrowserRead $State $oid -Follow:$first
         }
         'watch' {
-            if ($State.Watch.ContainsKey($oid)) { $State.Watch.Remove($oid) }
+            if ($State.Watch.Contains($oid)) { $State.Watch.Remove($oid) }
             else { $State.Watch[$oid] = $true }
         }
+        'unwatch' { $State.Watch.Remove($oid) }
+        'clear-watches' { $State.Watch.Clear() }
         'compact' { $State.Compact = !$State.Compact }
         'import' {
             $name = Save-SnmpMib $Action.text
@@ -5675,9 +5679,31 @@ function Add-SnmpBrowserChild {
 }
 
 function Update-SnmpBrowser {
-    # Advance one exchange per tick. A GETNEXT after child.max skips a whole
-    # unopened column, including for v1. If max itself has children, extend the
-    # cursor until past that prefix. A .0 instance needs one lookahead to
+    param ($State)
+    try { Step-SnmpBrowserRead $State }
+    catch {
+        if (!$State.Active) { throw }
+        $oid = $State.Active.Oid
+        $State.Nodes[$oid].ReadError = $_.Exception.Message
+        $State.ReadMessage = if ($_.Exception -is [TimeoutException]) {
+            "Timed out reading $oid."
+        } else { "$oid — $($_.Exception.Message)" }
+        $State.Active = $null
+        $State.Dirty = $true
+    }
+}
+
+function Move-SnmpBrowserPastChild {
+    # Start GETNEXT at the next sibling. A synthetic index of 4294967295
+    # can make an agent wrap to the first row or prematurely end the table.
+    param ($Task, [string]$Child)
+    $arc = [long]$Child.Substring($Task.Oid.Length + 1)
+    $Task.Boundary = $arc -lt [uint32]::MaxValue
+    $Task.Cursor = if ($Task.Boundary) { "$($Task.Oid).$($arc + 1)" }
+}
+
+function Step-SnmpBrowserRead {
+    # Advance one exchange per tick. A .0 instance needs one lookahead to
     # distinguish a scalar from a table whose first index happens to be zero.
     param ($State)
     $session = $State.Session
@@ -5686,26 +5712,35 @@ function Update-SnmpBrowser {
         $State.NextPoll = $session.Clock.ElapsedMilliseconds + 1000 * $State.Interval
         foreach ($oid in $State.Watch.Keys) {
             $parent = $State.Nodes[$oid].Parent
-            while ($parent -and !$State.Watch.ContainsKey($parent)) { $parent = $State.Nodes[$parent].Parent }
-            if (!$parent) { Request-SnmpBrowserRead $State $oid }
+            while ($parent -and !$State.Watch.Contains($parent)) { $parent = $State.Nodes[$parent].Parent }
+            if (!$parent) { Request-SnmpBrowserRead $State $oid -AutoRoot $oid }
         }
         if (!$State.Queue.Count) { return }
     }
     $State.Dirty = $true
+    if ($State.Active.AutoRoot -and !$State.Watch.Contains($State.Active.AutoRoot)) { $State.Active = $null }
+    while ($State.Queue.Count -and $State.Queue.Peek().AutoRoot -and !$State.Watch.Contains($State.Queue.Peek().AutoRoot)) {
+        [void]$State.Queue.Dequeue()
+    }
     if (!$State.Active) {
+        if (!$State.Queue.Count) { return }
         $task = $State.Queue.Dequeue()
         $node = $State.Nodes[$task.Oid]
         if (!$node) { return }
-        if ($State.FailedOid -eq $task.Oid) { $State.Message = ''; $State.FailedOid = $null }
         $State.Active = $task
         if ($node.Type) {
             $result = Invoke-SnmpGet $session @($node.Oid)
-            Set-SnmpBrowserValue $State $node $result[$node.Oid]
+            $binding = $result[$node.Oid]
+            if ($binding.Type -in 'NoSuchName','NoSuchObject','NoSuchInstance','EndOfMibView') {
+                throw "The agent no longer reports this value ($($binding.Type))."
+            }
+            Set-SnmpBrowserValue $State $node $binding
             $State.Active = $null
             return
         }
         if ($task.More -and !$node.More) { $State.Active = $null; return }
-        $task.Cursor = if ($task.More) { $node.More } else { $node.Oid }
+        $task.Cursor = if ($task.More) { $node.More.Cursor } else { $node.Oid }
+        $task.Boundary = $task.More -and $node.More.Boundary
         $task.Seen = [Collections.Generic.List[string]]::new()
         if ($task.More) { $task.Seen.AddRange($node.Children) }
         $task.Limit = if ($task.More) { $node.Children.Count + 64 } else { [math]::Max(64, $node.Children.Count) }
@@ -5714,8 +5749,30 @@ function Update-SnmpBrowser {
     $task = $State.Active
     $root = $task.Oid
     $node = $State.Nodes[$root]
-    $request = @{ PduType = $script:SnmpPduTypes.GetNext; Oids = @($task.Cursor) }
-    $reply = (Invoke-SnmpExchange $session @($request) -Deadline $task.Deadline)[0]
+    $resumeExact = $false
+    if ($task.Pending) {
+        # GETNEXT excludes the cursor itself. When it skips the sibling
+        # entirely, check for a direct leaf there before consuming the reply.
+        $request = @{ PduType = $script:SnmpPduTypes.Get; Oids = @($task.Cursor) }
+        $exact = (Invoke-SnmpExchange $session @($request) -Deadline $task.Deadline)[0]
+        if ($exact.ErrorStatus -notin 0,2) {
+            throw "SNMP agent returned $(Get-SnmpErrorName $exact.ErrorStatus) for $($task.Cursor)."
+        }
+        if (!$exact.ErrorStatus -and $exact.Varbinds[0].Type -notin 'NoSuchObject','NoSuchInstance','EndOfMibView') {
+            if ($task.Seen.Count -lt $task.Limit) {
+                Add-SnmpBrowserChild $State $task $task.Cursor $exact.Varbinds[0]
+            } else { $resumeExact = $true }
+        }
+        $reply = $task.Pending
+        $task.Pending = $null
+        $task.Boundary = $false
+    } elseif ($task.Cursor) {
+        $request = @{ PduType = $script:SnmpPduTypes.GetNext; Oids = @($task.Cursor) }
+        $reply = (Invoke-SnmpExchange $session @($request) -Deadline $task.Deadline)[0]
+    } else {
+        # A child with the maximum subidentifier has no possible sibling.
+        $reply = @{ ErrorStatus = 0; Varbinds = @(@{ Type = 'EndOfMibView' }) }
+    }
     $binding = $reply.Varbinds[0]
     # Some agents send the v1 noSuchName status instead of endOfMibView
     # after the last subtree, even in a v2c response.
@@ -5724,35 +5781,42 @@ function Update-SnmpBrowser {
         throw "SNMP agent returned $(Get-SnmpErrorName $reply.ErrorStatus) after $($task.Cursor)."
     }
     $end = $reply.ErrorStatus -or $binding.Type -in 'EndOfMibView','NoSuchObject','NoSuchInstance'
-    if (!$end -and (!$binding -or (Compare-SnmpOid (ConvertTo-SnmpOidArcs $binding.Oid) (ConvertTo-SnmpOidArcs $task.Cursor)) -le 0)) {
-        throw 'The agent did not advance to the next OID.'
-    }
+    # Some devices wrap or repeat the last OID instead of sending an end marker.
+    # Stop without accepting that binding or pruning previously read descendants.
+    $stalled = !$end -and $binding -and (Compare-SnmpOid (ConvertTo-SnmpOidArcs $binding.Oid) (ConvertTo-SnmpOidArcs $task.Cursor)) -le 0
+    # A healthy reply clears the session notice. Keep the warning on the
+    # affected object until its own read completes, including on parent refresh.
+    if (!$stalled) { $State.ReadMessage = '' }
+    if ($stalled) { $end = $true }
     if (!$end -and !$binding.Oid.StartsWith("$root.")) { $end = $true }
+    if ($task.Boundary -and ($end -or !$binding.Oid.StartsWith("$($task.Cursor)."))) {
+        $task.Pending = $reply
+        return
+    }
+    $task.Boundary = $false
     if ($task.Scalar) {
         $scalar = $task.Scalar
         $task.Scalar = $null
         if (!$end -and $binding.Oid.StartsWith("$scalar.")) {
             Add-SnmpBrowserChild $State $task $scalar $binding
-            $task.Skip = $scalar
-            $task.Cursor = "$scalar.4294967295"
+            Move-SnmpBrowserPastChild $task $scalar
             return
         }
         Add-SnmpBrowserChild $State $task "$scalar.0" $task.Sample
     }
-    if (!$end -and $task.Skip -and $binding.Oid.StartsWith("$($task.Skip).")) {
-        $task.Cursor += '.4294967295'
-        return
-    }
     if ($end -or $task.Seen.Count -ge $task.Limit) {
-        $node.More = if (!$end) { $task.Cursor }
-        foreach ($old in $node.Children) {
-            if (!$task.Seen.Contains($old)) { Remove-SnmpBrowserNode $State $old }
+        $node.More = if (!$end -or $resumeExact) { @{ Cursor = $task.Cursor; Boundary = [bool]$resumeExact } }
+        if (!$stalled) {
+            $node.ReadError = $null
+            foreach ($old in $node.Children) {
+                if (!$task.Seen.Contains($old)) { Remove-SnmpBrowserNode $State $old }
+            }
+            $node.Children = $task.Seen
         }
-        $node.Children = $task.Seen
         $node.Loaded = $true
-        if ($root -eq $State.Root -and !$node.Children.Count) {
-            $State.Message = 'No readable objects under iso.org.dod.internet (1.3.6.1).'
-            $State.FailedOid = $root
+        $node.LastRead = [datetime]::Now.ToString('HH:mm:ss')
+        if (!$stalled -and $root -eq $State.Root -and !$node.Children.Count) {
+            $State.ReadMessage = 'No readable objects under iso.org.dod.internet (1.3.6.1).'
         }
         $State.Active = $null
         foreach ($child in $node.Children) {
@@ -5761,7 +5825,7 @@ function Update-SnmpBrowser {
             if ($task.Follow -and $node.Children.Count -eq 1) {
                 $item.Open = $true
                 Request-SnmpBrowserRead $State $child -Follow
-            } elseif ($item.Loaded) { Request-SnmpBrowserRead $State $child }
+            } elseif ($item.Loaded) { Request-SnmpBrowserRead $State $child -AutoRoot $task.AutoRoot }
         }
         return
     }
@@ -5774,12 +5838,10 @@ function Update-SnmpBrowser {
         return
     }
     Add-SnmpBrowserChild $State $task $oid $binding
-    $task.Skip = $null
     if ($binding.Oid -eq $oid) {
         $task.Cursor = $oid
     } else {
-        $task.Skip = $oid
-        $task.Cursor = "$oid.4294967295"
+        Move-SnmpBrowserPastChild $task $oid
     }
 }
 
@@ -5797,8 +5859,8 @@ function Get-SnmpBrowserRows {
             } else { $suffix }
         }
         $parts += $label
-        if (!$State.Compact -or $node.Oid -eq $State.Root -or !$node.Open -or !$node.Loaded -or
-            $node.More -or $node.Children.Count -ne 1 -or $State.Watch.ContainsKey($node.Oid)) { break }
+        if (!$State.Compact -or $node.ReadError -or $node.Oid -eq $State.Root -or !$node.Open -or !$node.Loaded -or
+            $node.More -or $node.Children.Count -ne 1 -or $State.Watch.Contains($node.Oid)) { break }
         $next = $State.Nodes[$node.Children[0]]
         if ($next.Type) { break }
         $node = $next
@@ -5806,18 +5868,43 @@ function Get-SnmpBrowserRows {
     # Copy only display fields. Job output can outlive any mutable node.
     [pscustomobject]@{
         Oid = $node.Oid; Parent = $Parent; Depth = $Depth; Label = $parts -join '.'
-        Type = $node.Type; Value = $node.Value; Time = $node.Time
-        Open = [bool]$node.Open; More = [bool]$node.More; Watch = $State.Watch.ContainsKey($node.Oid)
+        Type = $node.Type; Value = $node.Value; Time = $node.Time; ReadError = $node.ReadError
+        Open = [bool]$node.Open; More = [bool]$node.More; Watch = $State.Watch.Contains($node.Oid)
     }
     if ($node.Open) {
         foreach ($child in $node.Children) { Get-SnmpBrowserRows $State $child ($Depth + 1) $node.Oid }
     }
 }
 
+function Get-SnmpBrowserPins {
+    # A collapsed parent omits its descendants from Rows. Read watched nodes
+    # directly from the same cache, without scheduling any extra SNMP requests.
+    param ($State)
+    foreach ($oid in $State.Watch.Keys) {
+        $node = $State.Nodes[$oid]
+        $prefix = $oid
+        $path = ''
+        $label = $null
+        while ($prefix -ne $State.Root) {
+            $dot = $prefix.LastIndexOf('.')
+            $name = $State.Labels[$prefix]
+            if (!$label -and $name) { $label = $name + $oid.Substring($prefix.Length) }
+            $part = $name ?? $prefix.Substring($dot + 1)
+            $path = ".$part$path"
+            $prefix = $prefix.Substring(0,$dot)
+        }
+        [pscustomobject]@{
+            Oid = $oid; Label = $label ?? "internet$path"; Path = "iso.org.dod.internet$path"
+            Type = $node.Type; Value = $node.Value; Time = $node.Time ?? $node.LastRead; ReadError = $node.ReadError
+        }
+    }
+}
+
 function Get-SnmpBrowserFrame {
     param ($State)
     @{
-        Rows = @(Get-SnmpBrowserRows $State); Message = $State.Message
+        Rows = @(Get-SnmpBrowserRows $State); Pins = @(Get-SnmpBrowserPins $State)
+        Message = (@($State.ReadMessage, $State.Message) -ne '') -join ' · '
         Busy = [bool]($State.Active -or $State.Queue.Count); Compact = $State.Compact
         Interval = $State.Interval; Watches = $State.Watch.Count; Updating = [bool]$State.Updater
     }
@@ -5858,14 +5945,14 @@ function Show-SnmpBrowserFrame {
         for ($i = $Screen.Top; $i -lt $Screen.Top + $height; $i++) {
             if ($i -ge $rows.Count) { ''; continue }
             $row = $rows[$i]
-            $prefix = if ($row.Watch) { '*' } else { ' ' }
+            $prefix = if ($row.ReadError) { '!' } elseif ($row.Watch) { '*' } else { ' ' }
             $marker = if ($row.Type) { ' ' } elseif ($row.Open) { '-' } else { '+' }
             $name = "$prefix $('  ' * [math]::Min(10,$row.Depth))$marker $($row.Label)"
             if ($row.More) { $name += ' [more]' }
             $line = (Get-SnmpFitText $name $nameWidth) + ' ' + (Get-SnmpFitText $row.Type 16) + ' ' + $row.Value
             if ($i -eq $Screen.Index) { '> ' + $line } else { '  ' + $line }
         }
-        "$($selected.Oid)   $($selected.Time)   $($selected.Value)"
+        "$($selected.Oid)   $($selected.Time)   $($selected.ReadError ?? $selected.Value)"
         '↑↓ Move   → Open   ← Close/parent   Enter Toggle   r Refresh   a Auto   m More'
         '/ Search   t Type   c Compact   o Copy OID   v Copy value   q Quit'
         if ($Screen.Editing) { "Filter: $($Screen.Filter)  (Enter to finish, Esc to clear)" } else { $Screen.Notice }
@@ -5969,7 +6056,6 @@ function Invoke-SnmpBrowser {
         $nextFrame = 0
         while (!$StopToken.IsCancellationRequested -and !$screen.Quit) {
             try {
-                $reading = $false
                 $action = $null
                 if ($state.Updater.Result.IsCompleted) {
                     $update = $state.Updater
@@ -5989,14 +6075,9 @@ function Invoke-SnmpBrowser {
                     Invoke-SnmpBrowserKey $state $screen ([Console]::ReadKey($true))
                     $nextFrame = 0
                 } else {
-                    $reading = $true
                     Update-SnmpBrowser $state
                 }
             } catch {
-                if ($reading -and $state.Active) {
-                    $state.FailedOid = $state.Active.Oid
-                    $state.Active = $null
-                }
                 $state.Message = $_.Exception.Message
                 $state.Dirty = $true
             }
@@ -30281,7 +30362,7 @@ function Start-NetworkToolsWebUI {
                         if ($argsMap -isnot [Collections.IDictionary]) { throw 'Expected a JSON object.' }
                         if ($action -eq 'browse') {
                             if ($argsMap.id -isnot [string] -or $argsMap.id -cne $run.View.id) { $response.StatusCode = 409; continue }
-                            if ($argsMap.kind -isnot [string] -or $argsMap.kind -cnotin 'open','close','watch','refresh','more','compact','import','update' -or
+                            if ($argsMap.kind -isnot [string] -or $argsMap.kind -cnotin 'open','close','watch','unwatch','clear-watches','refresh','more','compact','import','update' -or
                                 $argsMap.oid -isnot [string] -or $argsMap.oid -cnotmatch '^1(\.[0-9]{1,10}){0,127}$') {
                                 throw 'Invalid SNMP browser action.'
                             }

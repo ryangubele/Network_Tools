@@ -26,6 +26,8 @@ The browser uses the [SNMP connection options](get-snmpinterface.md#parameters) 
 
 Automatic refresh defaults to five seconds. Set **Auto refresh (s)** or `-IntervalSeconds` before starting. Watches remain active when collapsed. An ancestor watch covers watched descendants in the same cycle. Filtering makes no SNMP requests. Binary values appear in hexadecimal, and large counters retain all their digits. The terminal needs a clipboard provider for `Set-Clipboard`.
 
+If a read fails, the status shows the affected OID until the next successful response. The last reading stays visible. Hover over the warning in **Read** or beside a pin for details. In the terminal, select a row marked **!**. The warning clears when that object refreshes successfully.
+
 Each read of a branch has a 60-second deadline. Sessions cache up to 4,096 nodes and 4 MiB of value text. Restart to clear the cache.
 
 Use **+** to open up to nine SNMP browser tabs. Each tab has its own connection, tree, watches and filters. **Stop** keeps the latest readings visible. **×** closes that tab and its session. Other windows connected to the same server share the running sessions and watches. Search and type filters stay local to each window.
@@ -34,7 +36,7 @@ Use **+** to open up to nine SNMP browser tabs. Each tab has its own connection,
 
 Common labels work offline. Unresolved arcs stay numeric. The reader extracts named OID assignments from text MIBs and resolves references across files. It does not compile arbitrary ASN.1, interpret every textual convention or load compiled Windows MIB databases.
 
-Open **MIBs** during a web session to add a text module up to 2 MiB. The module name determines the filename. Adding the same module again replaces your copy. You can also put text files in the following per-user directory and reopen the browser.
+Open **MIBs** below the web tree to add a text module up to 2 MiB. The module name determines the filename. Adding the same module again replaces your copy. You can also put text files in the following per-user directory and reopen the browser.
 
 - Windows uses `%LOCALAPPDATA%\Network-Tools\mibs`.
 - Linux uses `$XDG_DATA_HOME/Network-Tools/mibs`, normally `~/.local/share/Network-Tools/mibs`.
