@@ -1113,6 +1113,93 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
     }
 }
 
+Describe 'Convert-Certificate' -Tag 'CertificateConversion' -Skip:($PSVersionTable.PSVersion -lt [version]'7.1') {
+    BeforeAll {
+        $conversionKey = [Security.Cryptography.RSA]::Create(2048)
+        $conversionRequest = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
+            'CN=certificate-conversion.test', $conversionKey, [Security.Cryptography.HashAlgorithmName]::SHA256,
+            [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $conversionCert = $conversionRequest.CreateSelfSigned([datetimeoffset]::UtcNow.AddDays(-1), [datetimeoffset]::UtcNow.AddDays(1))
+        $conversionSource = Join-Path $TestDrive 'input [certificate].bin'
+        $conversionKeyPath = Join-Path $TestDrive 'input [key].der'
+        [IO.File]::WriteAllBytes($conversionSource, $conversionCert.RawData)
+        [IO.File]::WriteAllBytes($conversionKeyPath, $conversionKey.ExportPkcs8PrivateKey())
+        $conversionPassword = ConvertTo-SecureString 'PFX test passphrase' -AsPlainText -Force
+        $newConversionPassword = ConvertTo-SecureString 'New PFX test passphrase' -AsPlainText -Force
+    }
+
+    AfterAll {
+        if ($conversionCert) { $conversionCert.Dispose() }
+        if ($conversionKey) { $conversionKey.Dispose() }
+        if ($conversionPassword) { $conversionPassword.Dispose() }
+        if ($newConversionPassword) { $newConversionPassword.Dispose() }
+    }
+
+    It 'infers the output format and honors relative literal paths' {
+        Push-Location -LiteralPath $TestDrive
+        try {
+            $result = Convert-Certificate './input [certificate].bin' './output [cert].PEM'
+            $result | Should -BeOfType ([IO.FileInfo])
+            $result.Name | Should -BeExactly 'output [cert].PEM'
+            $report = Get-TlsCertificate -LiteralPath $result.FullName
+            $report.File.Format | Should -BeExactly 'PEM'
+            $report.File.Certificates[0].SerialNumber | Should -BeExactly $conversionCert.SerialNumber
+        } finally { Pop-Location }
+    }
+
+    It 'accepts explicit formats and refuses to replace an output unless requested' {
+        $target = Join-Path $TestDrive 'existing.unknown'
+        Set-Content -LiteralPath $target -Value 'sentinel' -NoNewline
+        { Convert-Certificate $conversionSource $target } | Should -Throw '*Specify -Format*'
+        { Convert-Certificate $conversionSource $target -Format Der } | Should -Throw '*Use -Force*'
+        Convert-Certificate $conversionSource $target -Format Der -Force -WhatIf
+        Get-Content -LiteralPath $target -Raw | Should -BeExactly 'sentinel'
+        Convert-Certificate $conversionSource $target -Format Der -Force | Out-Null
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($target)) | Should -BeExactly ([Convert]::ToBase64String($conversionCert.RawData))
+    }
+
+    It 'assembles and repackages a PFX, then exports only certificates to PEM' {
+        $pfx = Join-Path $TestDrive 'identity.p12'
+        Convert-Certificate $conversionSource $pfx -PrivateKeyPath $conversionKeyPath -OutputPassword $conversionPassword | Out-Null
+        $repacked = Join-Path $TestDrive 'repacked.data'
+        Convert-Certificate $pfx $repacked -Format Pkcs12 -InputPassword $conversionPassword -OutputPassword $newConversionPassword | Out-Null
+        $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($repacked, $newConversionPassword, 'EphemeralKeySet')
+        try {
+            $cert.HasPrivateKey | Should -BeTrue
+            $cert.Thumbprint | Should -BeExactly $conversionCert.Thumbprint
+        } finally { $cert.Dispose() }
+
+        $pem = Join-Path $TestDrive 'public.pem'
+        { Convert-Certificate $repacked $pem -InputPassword $conversionPassword } | Should -Throw '*Check the format and passphrase*'
+        Test-Path -LiteralPath $pem | Should -BeFalse
+        Convert-Certificate $repacked $pem -InputPassword $newConversionPassword | Out-Null
+        $text = Get-Content -LiteralPath $pem -Raw
+        $text | Should -Match 'BEGIN CERTIFICATE'
+        $text | Should -Not -Match 'PRIVATE KEY'
+
+        $extractedKey = Join-Path $TestDrive 'extracted.der'
+        Convert-Certificate $repacked $extractedKey -Format KeyDer -InputPassword $newConversionPassword -Unencrypted | Out-Null
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($extractedKey)) |
+            Should -BeExactly ([Convert]::ToBase64String([IO.File]::ReadAllBytes($conversionKeyPath)))
+    }
+
+    It 'requires an explicit plaintext choice and preserves the key when converted' {
+        $keyPem = Join-Path $TestDrive 'plain.key'
+        { Convert-Certificate $conversionKeyPath $keyPem } | Should -Throw '*Supply -OutputPassword*'
+        Test-Path -LiteralPath $keyPem | Should -BeFalse
+        Convert-Certificate $conversionKeyPath $keyPem -Unencrypted | Out-Null
+        if ($IsLinux -and [Environment]::Version.Major -ge 7) {
+            [IO.File]::GetUnixFileMode($keyPem) | Should -Be ([IO.UnixFileMode]'UserRead, UserWrite')
+        }
+        $keyDer = Join-Path $TestDrive 'encrypted.der'
+        Convert-Certificate $keyPem $keyDer -Format KeyDer -OutputPassword $conversionPassword | Out-Null
+        $plainDer = Join-Path $TestDrive 'plain.der'
+        Convert-Certificate $keyDer $plainDer -Format KeyDer -InputPassword $conversionPassword -Unencrypted | Out-Null
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($plainDer)) |
+            Should -BeExactly ([Convert]::ToBase64String([IO.File]::ReadAllBytes($conversionKeyPath)))
+    }
+}
+
 Describe 'Resolve-MacVendor' {
     It 'resolves known vendor from local OUI map file' {
         $result = Resolve-MacVendor -MacAddress '00-50-56-11-22-33'
@@ -11428,10 +11515,12 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
 
     It 'serves the tool catalog and refuses cross-origin starts and unknown arguments' {
         $catalog.tools.command | Should -Contain 'Invoke-DhcpClient'
+        $catalog.tools.id | Should -Contain 'certificate-tools'
         $catalog.tools.Where({ $_.navTitle -eq 'DNS' -and $_.group -eq 'Discover' }).id | Should -Be 'dns'
         $catalog.tools.Where({ $_.navTitle -eq 'DHCP' -and $_.group -eq 'Discover' }).id | Should -Be 'dhcp'
         $webCommands = @(Get-Command -Module Network-Tools -CommandType Function).Name.Where({
-            $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Get-NetworkHostInfo', 'Install-NetworkToolsXdp'
+            $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Get-NetworkHostInfo',
+                'Install-NetworkToolsXdp', 'Convert-Certificate'
         })
         $catalogCommands = @($catalog.tools | Where-Object command | ForEach-Object command)
         $catalogCommands.Count | Should -Be $webCommands.Count
