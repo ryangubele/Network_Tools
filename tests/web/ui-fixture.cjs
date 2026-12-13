@@ -15,6 +15,8 @@ async function exerciseUi() {
     });
     try {
         const catalog = JSON.parse(readAsset('tools.json'));
+        catalog.fields.ListenAddress.suggestions = [{value:'192.0.2.8',label:'Test adapter'}];
+        catalog.udpBind = {available:true,firstUnprivilegedPort:1024,canElevate:true};
         catalog.dhcpAccess = {available:true,windows:true,xdp:{available:true}};
         catalog.dhcpServerAccess = {available:true};
         catalog.discoveryAccess = {windows:true,raw:true,pktmon:true,npcap:{},automaticAdapter:'Fallback adapter'};
@@ -95,6 +97,12 @@ async function exerciseUi() {
             }
             return;
         }
+        // A reloaded client gets the listener settings without the community or OID draft.
+        const serverEvent = (status,settings) => events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[
+            {id:'b'.repeat(32),tool:'snmpserver',slot:'snmpserver',status,rows:[],files:[],settings}
+        ]})});
+        const remote = {Mode:'Custom',AllowWrite:true,Version:'1/2c',ListenAddress:'192.0.2.8',Port:1161};
+        serverEvent('Running',remote);
         for (const tool of catalog.tools) {
             await navigate(tool.id);
             assert.equal(find('main h1').textContent,tool.title);
@@ -169,19 +177,54 @@ async function exerciseUi() {
         await navigate('snmpserver');
         const snmp = find('#settings');
         const originalFetch = window.fetch;
-        let submitted;
+        let submitted, route = '/tools/snmpserver/start';
         window.fetch = async (path,options) => {
-            assert.equal(path,'/tools/snmpserver/start');
+            assert.equal(path,route);
             submitted = JSON.parse(options.body);
             return {ok:true};
         };
-        assert.equal(snmp.elements.Mode.value,'Host');
+        assert.equal(snmp.elements.ListenAddress.value,remote.ListenAddress);
+        assert.ok(snmp.elements.AllowWrite.checked && snmp.elements.AllowWrite.disabled);
+        serverEvent('Stopped',remote);
         snmp.requestSubmit();
         await flush();
-        assert.deepEqual(submitted,{ListenAddress:'127.0.0.1',Mode:'Host'});
+        assert.deepEqual(submitted,{ListenAddress:'127.0.0.1',Mode:'Host',Version:'1/2c'});
+        assert.equal(snmp.elements.Port.placeholder,'161');
+        const chooser = find('.snmp-address select');
+        assert.match(chooser.textContent,/192\.0\.2\.8.*Test adapter/);
+        chooser.value = '192.0.2.8';
+        chooser.dispatchEvent(new window.Event('change'));
+        assert.equal(snmp.elements.ListenAddress.value,'192.0.2.8');
+        snmp.elements.ListenAddress.value = '127.0.0.2';
+        catalog.udpBind.available = false;
+        const portInput = () => snmp.elements.Port.dispatchEvent(new window.Event('input'));
+        portInput();
+        assert.equal(find('#state').textContent,'Locked');
+        assert.equal(snmp.elements.UdpElevate.hidden,false);
+        route = '/tools/snmpserver/elevate';
+        snmp.requestSubmit(snmp.elements.UdpElevate);
+        await flush();
+        assert.equal(submitted.ListenAddress,'127.0.0.2');
+        route = '/tools/snmpserver/start';
+        snmp.elements.Port.value = '0';
+        portInput();
+        assert.equal(snmp.elements.UdpElevate.hidden,true);
+        assert.equal(find('#state').textContent,'Stopped');
+        catalog.udpBind.available = true;
+        snmp.elements.Port.value = '';
+        portInput();
+        snmp.elements.ListenAddress.value = '127.0.0.1';
+        assert.equal(snmp.elements.Mode.value,'Host');
+        const host = find('.output #snmp-tab-Host'), custom = find('.output #snmp-tab-Custom');
+        assert.equal(host.getAttribute('aria-selected'),'true');
+        snmp.requestSubmit();
+        await flush();
+        assert.deepEqual(submitted,{ListenAddress:'127.0.0.1',Mode:'Host',Version:'1/2c'});
+        assert.equal(snmp.elements.AllowWrite.disabled,true);
+        assert.equal(snmp.elements.UserName.disabled,true);
         assert.equal(find('.snmp-editor').hidden,true);
-        snmp.elements.Mode.value = 'Custom';
-        snmp.elements.Mode.dispatchEvent(new window.Event('change'));
+        custom.click();
+        assert.equal(custom.getAttribute('aria-selected'),'true');
         assert.equal(find('.snmp-editor').hidden,false);
         find('.snmp-actions button').click();
         const added = find('.snmp-record:last-child');
@@ -196,6 +239,48 @@ async function exerciseUi() {
         snmp.requestSubmit();
         await flush();
         assert.equal(submitted.OidJson,snmp.elements.OidJson.value);
+        const changeField = (field,value) => {
+            field.value = value;
+            field.dispatchEvent(new window.Event('change'));
+        };
+        snmp.elements.AllowWrite.click();
+        snmp.elements.Community.value = 'unused-community';
+        changeField(snmp.elements.Version,'3');
+        assert.equal(snmp.elements.Community.disabled,true);
+        assert.equal(snmp.elements.UserName.required,true);
+        assert.equal(snmp.elements.PrivPassword.required,true);
+        snmp.elements.UserName.value = 'lab';
+        snmp.elements.AuthPassword.value = 'test-auth-pass';
+        snmp.elements.PrivPassword.value = 'test-priv-pass';
+        snmp.requestSubmit();
+        await flush();
+        assert.equal(submitted.AllowWrite,true);
+        assert.equal(submitted.Version,'3');
+        assert.equal(submitted.Community,undefined);
+        assert.equal(submitted.AuthProtocol,'SHA256');
+        assert.equal(submitted.PrivProtocol,'AES');
+        changeField(snmp.elements.AuthProtocol,'');
+        serverEvent('Running',{Mode:'Custom',AllowWrite:true,Version:'3',ListenAddress:'127.0.0.1',Port:161});
+        assert.ok(host.disabled && custom.disabled && snmp.elements.AllowWrite.disabled);
+        assert.equal(snmp.elements.ListenAddress.disabled,true);
+        host.click();
+        assert.equal(snmp.elements.Mode.value,'Custom');
+        await navigate('subnetcalc');
+        assert.equal(find('.snmp-source'),null);
+        await navigate('snmpserver');
+        assert.equal(snmp.elements.AllowWrite.checked,true);
+        assert.ok(custom.disabled);
+        serverEvent('Stopping');
+        assert.ok(custom.disabled);
+        serverEvent('Stopped');
+        assert.equal(custom.disabled,false);
+        assert.equal(snmp.elements.ListenAddress.disabled,false);
+        assert.equal(snmp.elements.OidJson.value,submitted.OidJson);
+        assert.equal(snmp.elements.Port.value,'');
+        host.click();
+        snmp.requestSubmit();
+        await flush();
+        assert.deepEqual(submitted,{ListenAddress:'127.0.0.1',Version:'3',UserName:'lab',Mode:'Host'});
         window.fetch = originalFetch;
 
         await navigate('subnetcalc');

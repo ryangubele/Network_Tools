@@ -797,20 +797,21 @@
     },
     {
       "id": "snmpserver",
-      "title": "SNMP server",
-      "navTitle": "SNMP",
+      "title": "SNMP server (Beta)",
       "command": "Invoke-SnmpServer",
-      "description": "Answer read-only SNMP v1 and v2c queries with host data or custom OID values.",
+      "description": "Serve host data or custom OIDs over SNMP v1, v2c or v3. Optionally accept SET requests in custom mode.",
       "group": "Servers",
       "action": "Start server",
-      "fields": ["ListenAddress", "Port", "Community", "Mode", "OidJson"],
+      "fields": ["ListenAddress", "Port", "Version", "Community", "UserName", "AuthProtocol", "AuthPassword", "PrivProtocol", "PrivPassword", "Context", "Mode", "AllowWrite", "OidJson"],
       "required": ["ListenAddress", "Mode"],
       "overrides": {
-        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "placeholder": "1161"},
+        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "placeholder": "161"},
+        "Version": {"label": "SNMP version", "type": "select", "options": ["1/2c","3"], "defaultValue": "1/2c"},
+        "AllowWrite": {"label": "Allow SET to update and create OIDs", "type": "switch"},
         "Mode": {"label": "Data source", "type": "select", "defaultValue": "Host", "options": ["Host", "Custom"]},
         "OidJson": {"label": "OID records (JSON)", "type": "textarea"}
       },
-      "columns": ["Time", "Operation", "Endpoint", "Version", "Mode", "Oid", "Count"]
+      "columns": ["Time", "Operation", "Endpoint", "Oid", "Type", "OldValue", "NewValue", "Result", "Version", "Mode", "Count"]
     },
     {
       "id": "tftpserver",

@@ -205,9 +205,22 @@ button:disabled{opacity:.48;cursor:default}
 .dns-listener-fields .field{flex:1 1 11rem;min-width:0;margin:0}
 .dns-listener-fields .field:nth-child(2){flex:0 1 7rem}
 .dns-listener-fields .field:last-child{flex:2 1 18rem}
-.snmp-editor{grid-column:1/-1}
-.snmp-record{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;padding-block:10px;border-top:1px solid var(--line)}
-.snmp-record input,.snmp-record textarea{grid-column:1/-1}
+.snmp-address{position:relative;display:grid;grid-template-columns:minmax(0,1fr) 36px}
+.snmp-address::after{content:"";position:absolute;right:14px;top:calc(50% - 6px);width:8px;height:8px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg);pointer-events:none}
+.snmp-address input{border-radius:4px 0 0 4px}
+.snmp-address select{cursor:pointer;border-radius:0 4px 4px 0;border-left:0;padding:0;color:transparent;background:#1f2a36;appearance:none}
+.snmp-address option{color:var(--ink);background:#111820}
+.snmp-source{border-bottom:1px solid var(--line);container-type:inline-size}
+.snmp-source .section-head{justify-content:flex-start;gap:14px}
+.snmp-tabs{display:flex;gap:4px}
+.snmp-tabs button{border-color:transparent;color:var(--sub)}
+.snmp-tabs [aria-selected=true]{background:#203644;border-color:var(--accent);color:var(--accent);opacity:1}
+.snmp-host,.snmp-custom{margin:0;padding:14px 18px}
+.snmp-host{font-size:14px;color:var(--sub)}
+.snmp-custom .check{margin:0}
+.snmp-editor{margin:14px 0 0;grid-template-columns:minmax(0,1fr)}
+.snmp-record{display:grid;grid-template-columns:minmax(0,1fr) 10rem minmax(0,1fr) auto;align-items:start;gap:8px;padding-block:10px;border-top:1px solid var(--line)}
+@container (max-width:650px){.snmp-record{grid-template-columns:minmax(0,1fr) auto}.snmp-record input,.snmp-record textarea{grid-column:1/-1}.snmp-record button{grid-area:2/2}}
 .snmp-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 .snmp-actions button,.snmp-record button{font-size:12px;padding:6px 9px}
 .zone-editor{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
