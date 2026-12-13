@@ -855,7 +855,7 @@ function buildForm(t,slot) {
             for (const help of advanced.querySelectorAll('.npcap-license-help[open]')) help.open = false;
         }
     });
-    const snmp = ['interfaces','monitor'].includes(t.id);
+    const snmp = ['interfaces','monitor','snmp'].includes(t.id);
     const protocolPickers = new Map();
     for (const [index,key] of t.fields.entries()) {
         const f = fieldDef(t,key);
@@ -2644,6 +2644,10 @@ function render() {
     const fileFailure = fileProblem && run?.settings?.TlsSource === 'Local file' && run.status === 'Failed';
     if (fileProblem) setText(fileProblem,fileFailure && fileProblem.dataset.dismissedRun !== run.id ? run.message : '');
     setText(byId('problem'),run?.monitor?.Error || run?.live?.Error || (fileFailure ? '' : run?.message));
+    if (tool.id === 'snmp') {
+        renderSnmpBrowser(box,run);
+        return;
+    }
     if (run?.monitor) {
         renderMonitor(box,run.monitor);
         return;

@@ -48,7 +48,7 @@ async function exerciseUi() {
         window.EventSource = class {
             constructor() { events = this; }
         };
-        window.eval(['host-info.js','discovery.js','certificate-tools.js','certificate-requests.js','app.js'].map(readAsset).join('\n'));
+        window.eval(['host-info.js','discovery.js','snmp.js','certificate-tools.js','certificate-requests.js','app.js'].map(readAsset).join('\n'));
         await flush();
         events.onopen();
 
@@ -209,6 +209,26 @@ async function exerciseUi() {
         assert.equal(option.hidden,false);
         assert.equal(help.open,false);
 
+        await navigate('snmp');
+        const oid = '1.3.6.1.2.1.1.5.0';
+        const snapshot = {id:'session',tool:'snmp',status:'Running',browser:{Compact:true,Interval:5,Watches:0,Rows:[
+            {Oid:'1',Depth:0,Label:'iso',Open:true},
+            {Oid:oid,Depth:1,Parent:'1',Label:'sysName.0',Type:'OctetString',Value:'<router>'},
+            {Oid:'1.3.6.1.2.1.1.3.0',Depth:1,Parent:'1',Label:'sysUpTime.0',Type:'TimeTicks',Value:'123'}
+        ]}};
+        events.onmessage({data:JSON.stringify({monitors:['monitor'],dnsTabs:['dns'],runs:[snapshot]})});
+        find('[aria-label="Copy OID ' + oid + '"]').click();
+        await flush();
+        assert.equal(copied,oid);
+        find('[aria-label="Copy value for ' + oid + '"]').click();
+        await flush();
+        assert.equal(copied,'<router>');
+        assert.equal(find('.snmp-browser router'),null);
+        const type = find('.snmp-browser select');
+        type.value = 'TimeTicks';
+        type.dispatchEvent(new window.Event('change'));
+        assert.equal(find('.snmp-browser tbody').rows.length,2);
+        assert.ok(!find('.snmp-browser tbody').textContent.includes('sysName'));
         await navigate('monitor');
         assert.equal(find('input[name=Community]').closest('.field').querySelector('.copy-button'),null);
         await navigate('snmpserver');

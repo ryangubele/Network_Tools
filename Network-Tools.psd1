@@ -38,6 +38,8 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
         'Resolve-MacVendor',
         'Invoke-NetworkScan',
         'Get-SnmpInterface',
+        'Invoke-SnmpBrowser',
+        'Update-SnmpMib',
         'Invoke-BandwidthMonitor',
         'Invoke-BandwidthTest',
         'Start-NetworkToolsWebUI',

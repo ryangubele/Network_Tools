@@ -2221,6 +2221,83 @@ Describe 'SNMP test agent startup' {
     }
 }
 
+Describe 'SNMP browser' -Tag 'SnmpBrowser' {
+    BeforeAll {
+        $mib = New-SnmpTestMib -InterfaceCount 3
+        $agent = Start-SnmpTestAgent -ModulePath $modulePath -Mib $mib
+    }
+    AfterAll { Stop-SnmpTestAgent $agent }
+
+    It 'opens only to the first fork, then reads scalars and refreshes one metric over v<Version>' -ForEach @(
+        @{ Version = '1' }, @{ Version = '2c' }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ TestPort = $agent.Port; Protocol = $Version } {
+            param ($TestPort, $Protocol)
+            $session = New-SnmpSession 127.0.0.1 -Port $TestPort -Version $Protocol
+            try {
+                $state = New-SnmpBrowserState $session (Get-SnmpBrowserLabels -Files @())
+                Request-SnmpBrowserRead $state '1' -Follow
+                $steps = 0
+                while ($state.Active -or $state.Queue.Count) {
+                    Update-SnmpBrowser $state
+                    if (++$steps -gt 20) { throw 'Initial expansion walked past the fork.' }
+                }
+                $rows = (Get-SnmpBrowserFrame $state).Rows
+                $rows.Label | Should -Contain 'org.dod.internet.mgmt.mib-2'
+                $rows.Label | Should -Contain 'interfaces'
+                $rows.Label | Should -Not -Contain 'sysName.0'
+                $branch = '1.3.6.1.2.1.1'
+                Invoke-SnmpBrowserAction $state @{ kind = 'open'; oid = $branch }
+                while ($state.Active -or $state.Queue.Count) { Update-SnmpBrowser $state }
+                $rows = (Get-SnmpBrowserFrame $state).Rows
+                $filtered = @(Select-SnmpBrowserRows $rows 'test-agent' 'OctetString')
+                $filtered.Label | Should -Be @('iso','org.dod.internet.mgmt.mib-2','system','sysName.0')
+                $filtered[-1].Oid | Should -Be "$branch.5.0"
+                $state.Nodes["$branch.5.0"].Value = 'old'
+                Invoke-SnmpBrowserAction $state @{ kind = 'refresh'; oid = "$branch.5.0" }
+                Update-SnmpBrowser $state
+                $state.Nodes["$branch.5.0"].Value | Should -Be 'test-agent'
+                Invoke-SnmpBrowserAction $state @{ kind = 'close'; oid = $branch }
+                (Get-SnmpBrowserFrame $state).Rows.Label | Should -Not -Contain 'sysName.0'
+                Invoke-SnmpBrowserAction $state @{ kind = 'watch'; oid = $branch }
+                Invoke-SnmpBrowserAction $state @{ kind = 'watch'; oid = "$branch.5.0" }
+                Update-SnmpBrowser $state
+                $state.Active.Oid | Should -Be $branch
+                $state.Queue.Count | Should -Be 0
+            } finally { Close-SnmpSession $session }
+        }
+    }
+
+    It 'resolves cross-file MIB assignments, excludes comments and preserves user copies' {
+        InModuleScope Network-Tools -Parameters @{ Directory = $TestDrive } {
+            param ($Directory)
+            Mock Get-SnmpMibDirectory { $Directory }
+            $vendor = 'VENDOR-MIB DEFINITIONS ::= BEGIN vendor OBJECT IDENTIFIER ::= { enterprises 99999 } END'
+            Save-SnmpMib $vendor | Should -Be 'VENDOR-MIB'
+            Save-SnmpMib ($vendor.Replace('99999','88888')) -Registry | Should -Be 'VENDOR-MIB'
+            Save-SnmpMib 'DEVICE-MIB DEFINITIONS ::= BEGIN
+                -- fake OBJECT IDENTIFIER ::= { enterprises 456 }
+                load OBJECT-TYPE SYNTAX INTEGER DESCRIPTION "ignored ::= { vendor 5 }" ::= { vendor 7 }
+                END' | Should -Be 'DEVICE-MIB'
+            $labels = Get-SnmpBrowserLabels -Files @(Get-ChildItem $Directory -File | Sort-Object Name)
+            $labels['1.3.6.1.4.1.99999.7'] | Should -Be 'load'
+            $labels.ContainsKey('1.3.6.1.4.1.456') | Should -BeFalse
+            { Save-SnmpMib '<html>oops</html>' } | Should -Throw
+        }
+    }
+
+    It 'preserves counter precision and renders binary data safely' {
+        InModuleScope Network-Tools {
+            $state = New-SnmpBrowserState $null @{}
+            $row = @{}
+            Set-SnmpBrowserValue $state $row @{ Type='Counter64'; Value=[uint64]::MaxValue }
+            $row.Value | Should -BeExactly '18446744073709551615'
+            Set-SnmpBrowserValue $state $row @{ Type='OctetString'; Value=[byte[]](27,0,255) }
+            $row.Value | Should -BeExactly '0x1B00FF'
+        }
+    }
+}
+
 Describe 'Get-SnmpInterface' {
     BeforeAll {
         $agent = Start-SnmpTestAgent -ModulePath $modulePath -Mib (New-SnmpTestMib -InterfaceCount 3)
@@ -12565,7 +12642,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $catalog.tools.Where({ $_.navTitle -eq 'DNS' -and $_.group -eq 'Discover' }).id | Should -Be 'dns'
         $catalog.tools.Where({ $_.navTitle -eq 'DHCP' -and $_.group -eq 'Discover' }).id | Should -Be 'dhcp'
         $webCommands = @(Get-Command -Module Network-Tools -CommandType Function).Name.Where({
-            $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Get-NetworkHostInfo',
+            $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Update-SnmpMib', 'Get-NetworkHostInfo',
                 'Install-NetworkToolsXdp', 'Convert-Certificate'
         })
         $catalogCommands = @($catalog.tools | Where-Object command | ForEach-Object command)
@@ -12576,6 +12653,28 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $r.StatusCode | Should -Be 403
         $r = Invoke-WebRequest "$base/tools/subnetcalc/start" -Method Post -ContentType application/json -Body '{"SubnetAddress":"10.0.0.1/8","OutputPath":"invalid"}' -Headers @{'X-Network-Tools'='1'} -SkipHttpErrorCheck
         $r.StatusCode | Should -Be 400
+    }
+
+    It 'streams lazy SNMP expansion, rejects stale actions and excludes credentials' -Tag 'SnmpBrowser' {
+        $agent = Start-SnmpTestAgent -ModulePath $modulePath -Mib (New-SnmpTestMib -InterfaceCount 2)
+        try {
+            (Invoke-WebRequest "$base/snmp.js").StatusCode | Should -Be 200
+            Send-WebToolRequest snmp/start @{ ComputerName='127.0.0.1'; Port=$agent.Port; Community='public' }
+            $run = Wait-WebTool snmp { param($r) $r.browser -and !$r.browser.Busy }
+            $run.settings.PSObject.Properties.Name | Should -Not -Contain 'Community'
+            $run.browser.Rows.Oid | Should -Not -Contain '1.3.6.1.2.1.1.5.0'
+            $headers = @{ 'X-Network-Tools'='1'; Origin=$base }
+            $action = @{ id='stale'; kind='open'; oid='1.3.6.1.2.1.1' }
+            $url = "$base/tools/snmp/browse"
+            (Invoke-WebRequest $url -Method Post -ContentType application/json -Headers $headers -Body ($action | ConvertTo-Json) -SkipHttpErrorCheck).StatusCode | Should -Be 409
+            $action.id = $run.id
+            (Invoke-WebRequest $url -Method Post -ContentType application/json -Headers $headers -Body ($action | ConvertTo-Json)).StatusCode | Should -Be 202
+            $run = Wait-WebTool snmp { param($r) $r.browser.Rows.Oid -contains '1.3.6.1.2.1.1.5.0' }
+            $run.browser.Rows.Value | Should -Contain 'test-agent'
+        } finally {
+            Stop-SnmpTestAgent $agent
+            Send-WebToolRequest snmp/stop @{}
+        }
     }
 
     It 'lists the discovery listener and serves its web assets' -Tag 'Discovery' {
