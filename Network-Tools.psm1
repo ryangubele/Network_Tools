@@ -722,6 +722,31 @@ function Get-NetworkScanHostRange {
     }
 }
 
+function Get-NetworkScanTargetRange {
+    param ([string]$Target)
+
+    $isCidr = $Target.Contains('/')
+    $ipStr, $suffix = if ($isCidr) {
+        $Target -split '/', 2
+    }
+    else {
+        $Target.Trim() -split '\s+|,', 2
+    }
+    $ipInt = ConvertTo-NetworkScanIPv4Number ([System.Net.IPAddress]::Parse($ipStr))
+    if ($isCidr -or $null -eq $suffix) {
+        $prefix = 32
+        if ($isCidr -and (![int]::TryParse($suffix, [ref]$prefix) -or $prefix -lt 0 -or $prefix -gt 32)) {
+            throw "Invalid IPv4 prefix length in '$Target'. Use a value from 0 to 32."
+        }
+        $mask = ConvertTo-NetworkScanIPv4Mask $prefix
+    }
+    else {
+        $mask = ConvertTo-NetworkScanIPv4Number ([System.Net.IPAddress]::Parse($suffix.Trim()))
+        $prefix = Get-SubnetMaskPrefixLength (ConvertFrom-SubnetIPv4Number $mask)
+    }
+    Get-NetworkScanHostRange -Address $ipInt -Mask $mask -IncludeEndpoints:($prefix -ge 31)
+}
+
 function Get-NetworkScanInterface {
     [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
 }
@@ -1321,7 +1346,10 @@ function Invoke-NetworkScan {
     sockets permitted by net.ipv4.ping_group_range.
 
     .PARAMETER Target
-    Target IPv4 network expressed as CIDR (192.168.1.0/24) or address plus subnet mask.
+    A single IPv4 address (192.168.1.5), a CIDR network (192.168.1.0/24), or an
+    IPv4 address and contiguous subnet mask separated by a space or comma.
+    A bare IPv4 address is treated as /32. A /31 includes both addresses,
+    and a /32 includes its single address, including when expressed as masks.
     Omit this parameter or leave it blank to scan subnets on active local IPv4 interfaces.
 
     .PARAMETER TimeoutMs
@@ -1382,25 +1410,7 @@ function Invoke-NetworkScan {
         }
     }
     else {
-        $isCidr = $Target.Contains('/')
-        $ipStr, $suffix = if ($isCidr) {
-            $Target -split '/', 2
-        }
-        else {
-            $Target -split '\s+|,', 2
-        }
-        $ipInt = ConvertTo-NetworkScanIPv4Number ([System.Net.IPAddress]::Parse($ipStr))
-        if ($isCidr) {
-            $prefix = 0
-            if (![int]::TryParse($suffix, [ref]$prefix) -or $prefix -lt 0 -or $prefix -gt 32) {
-                throw "Invalid IPv4 prefix length in '$Target'. Use a value from 0 to 32."
-            }
-            $mask = ConvertTo-NetworkScanIPv4Mask $prefix
-        }
-        else {
-            $mask = ConvertTo-NetworkScanIPv4Number ([System.Net.IPAddress]::Parse($suffix))
-        }
-        $ranges = @(Get-NetworkScanHostRange -Address $ipInt -Mask $mask)
+        $ranges = @(Get-NetworkScanTargetRange -Target $Target)
     }
     if (!$ranges.Count) { return }
 
