@@ -289,14 +289,18 @@ namespace NetworkTools
         {
             value = value.Trim();
             if (value.Length == 0) throw new InputError("Every subject alternative name needs a value.");
-            switch (type.ToLowerInvariant())
+            try
             {
-                case "dns": builder.AddDnsName(value); break;
-                case "email": builder.AddEmailAddress(value); break;
-                case "ip" when IPAddress.TryParse(value, out var ip): builder.AddIpAddress(ip); break;
-                case "uri" when Uri.TryCreate(value, UriKind.Absolute, out var uri): builder.AddUri(uri); break;
-                default: throw new InputError("Use a valid DNS name, IP address, email address, or absolute URI for subject alternative names.");
+                switch (type.ToLowerInvariant())
+                {
+                    case "dns": builder.AddDnsName(StrictNetworkInput.Hostname(value, "DNS SAN")); break;
+                    case "email": builder.AddEmailAddress(value); break;
+                    case "ip": builder.AddIpAddress(StrictNetworkInput.Parse(value, "IP SAN", allowScope: false)); break;
+                    case "uri": builder.AddUri(StrictNetworkInput.ParseUri(value, "URI SAN")); break;
+                    default: throw new InputError("Use a valid DNS name, IP address, email address, or absolute URI for subject alternative names.");
+                }
             }
+            catch (FormatException error) { throw new InputError(error.Message); }
         }
     }
 }

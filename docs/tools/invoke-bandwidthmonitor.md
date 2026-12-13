@@ -6,6 +6,8 @@ A live, htop-style SNMP bandwidth and error-counter monitor for every interface 
 
 ## Live view
 
+Enter the agent's DNS hostname or IP address. Use four decimal octets without leading zeros for IPv4.
+
 Watch every interface on a switch live (SNMPv2c):
 
 ```powershell

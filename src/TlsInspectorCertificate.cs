@@ -12,7 +12,7 @@ namespace __NAMESPACE__
         public static bool MatchesName(X509Certificate2 cert, string name)
         {
             var extension = cert.Extensions["2.5.29.17"];
-            var ipBytes = IPAddress.TryParse(name, out var ip) ? ip.GetAddressBytes() : null;
+            var ipBytes = StrictNetworkInput.Parse(name, "-ServerName", allowHostname: true, allowScope: false)?.GetAddressBytes();
             bool hasDnsName = false;
             try
             {

@@ -48,6 +48,8 @@ alias IN CNAME adopt
 
 The server reads UTF-8 master files with `A`, `AAAA`, `CNAME`, `NS`, `SOA`, `MX`, `PTR`, `TXT`, `SRV`, and `CAA` records in class `IN`. It supports `$ORIGIN`, `$TTL`, relative names, `@`, wildcard owners, indented owner continuation, parenthesized records, and quoted text. A file begins with origin `.` and a default TTL of 300 seconds. Limits are 256 KiB and 4,096 records across loaded files. `$INCLUDE`, `$GENERATE`, transfers, and dynamic updates are outside the supported set.
 
+Use four decimal octets without leading zeros for IPv4 listen addresses, forwarders, and `A` records. IPv6 listen addresses and forwarders can include a local scope ID. An `AAAA` record uses an unscoped IPv6 address.
+
 ## Edit a running server in the web UI
 
 1. Open **Servers → DNS server** and choose the listen address, port, and resolution mode. Use **+** for another interface or port.

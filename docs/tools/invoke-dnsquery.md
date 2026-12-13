@@ -17,7 +17,7 @@ Pass a record type such as `HTTPS` or a numeric type such as `TYPE257` to query 
 
 | Parameter | Use |
 | --- | --- |
-| `-Name` | DNS name to query. A PTR or reverse lookup also accepts an IPv4 or IPv6 address. |
+| `-Name` | DNS name to query, including service names such as `_ldap._tcp.example.com`. The final label must contain more than a decimal or hexadecimal number. A PTR or reverse lookup accepts an unscoped IPv6 address or an IPv4 address with four decimal octets and no leading zeros. A PTR name such as `10.in-addr.arpa` is queried as written. |
 | `-Type` | Record type or shortcut. Omit it for the common bundle. |
 | `-Server` | Use only the specified resolver IPs, HTTPS endpoints, or `local`. |
 | `-LocalOnly` | Query all configured local DNS servers. |

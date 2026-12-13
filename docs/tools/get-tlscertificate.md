@@ -4,6 +4,8 @@ Open **Discover → TLS certificates** in the web UI. Enter an address such as `
 
 Server inspection runs in PowerShell on Windows and Linux. The report shows the negotiated TLS version and cipher, hostname coverage, system trust path, validity dates, and weak key or signature warnings. The local and external handshake summaries both show expiry warnings. Revocation checks are off.
 
+Use four decimal octets without leading zeros for IPv4. An IPv6 endpoint can include a scope ID for the local connection. Use an unscoped address or DNS name for an explicit TLS server name.
+
 **Peer certificates** shows the list in the order the server sent it, including duplicates and certificates outside the trust path. **Trust path** shows the path built using this machine's certificate stores. An intermediate marked **Missing from handshake** was recovered during path building. Roots are normally supplied by the trust store. If the local store cannot complete the path, enable **Download missing issuer certificates** to let the operating system follow issuer URLs supplied by the certificates. On PowerShell 7.0, that option also enables local trust path validation. PowerShell 7.0–7.2 can also perform issuer retrieval during the runtime's TLS handshake.
 
 Open a certificate to see its parsed fields. Expand **X.509 certificate details** for public key data, certificate extensions, and the signature. Expand **PEM certificate** to copy its PEM encoding.

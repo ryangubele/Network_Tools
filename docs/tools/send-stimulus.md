@@ -10,7 +10,7 @@ Each frame carries the ASCII payload `STIMULUS` and is sent to `255.255.255.255`
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `-InterfaceIP` | string | required | IPv4 address of the local interface to bind. |
+| `-InterfaceIP` | string | required | IPv4 address of the local interface to bind. Use four decimal octets without leading zeros. |
 | `-LocalPort` | int (0–65535) | `0` | Local UDP source port. `0` lets the OS pick an ephemeral port. |
 | `-Count` | int (1–1000000) | `100` | Number of frames to send. |
 | `-DelayMs` | int (0–60000) | `50` | Delay in milliseconds between frames. |

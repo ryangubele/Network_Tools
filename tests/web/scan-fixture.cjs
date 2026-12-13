@@ -7,6 +7,13 @@ const { JSDOM } = require('jsdom');
 const assets = join(__dirname, '../../web');
 const readAsset = name => readFileSync(join(assets, name), 'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
+async function waitFor(condition) {
+    const deadline = Date.now() + 3000;
+    while (!condition()) {
+        if (Date.now() > deadline) throw new Error('Timed out waiting for scan address validation');
+        await new Promise(resolve => setTimeout(resolve,10));
+    }
+}
 
 async function exerciseScan() {
     const { window } = new JSDOM(readAsset('index.html'), {
@@ -17,6 +24,7 @@ async function exerciseScan() {
         const catalog = JSON.parse(readAsset('tools.json'));
         const requests = [];
         const stopRequests = [];
+        const validations = new Map();
         const clipboard = [];
         Object.defineProperty(window.navigator,'clipboard',{
             value: { writeText: async value => { clipboard.push(value); } }
@@ -25,6 +33,13 @@ async function exerciseScan() {
         window.fetch = async (path, options) => {
             if (path === '/tools.json') return { ok: true, json: async () => catalog };
             if (path === '/host-info') return { ok: false, status: 503 };
+            if (path === '/tools/validate') {
+                const {kind,value} = JSON.parse(options.body);
+                if (kind !== 'scan-target' || options.headers['X-Network-Tools'] !== '1') throw new Error('Bad validation request');
+                return new Promise(resolve => {
+                    validations.set(value,result => resolve({ok:true,json:async () => result}));
+                });
+            }
             if (path === '/tools/scan/stop') {
                 stopRequests.push(options.method);
                 return { ok: true };
@@ -50,9 +65,33 @@ async function exerciseScan() {
         const form = document.querySelector('#settings');
         const { ResolveDns, ResolveMacVendor, Target, TimeoutMs } = form.elements;
         const defaults = { dns: ResolveDns.checked, vendor: ResolveMacVendor.checked, timeout: TimeoutMs.value };
-        Target.value = '192.0.2.0/24';
+        const start = form.querySelector('button[type="submit"]');
+        const editTarget = value => {
+            Target.value = value;
+            Target.dispatchEvent(new window.Event('input',{bubbles:true}));
+        };
+        const invalidTarget = '192.000.2.0/24';
+        const validTarget = '192.0.2.0/24';
+        const errorNote = document.getElementById(Target.id + '-error');
+        editTarget(invalidTarget);
+        await waitFor(() => validations.has(invalidTarget));
+        if (!start.disabled) throw new Error('Scan can run while its address is being validated');
+        validations.get(invalidTarget)({ok:false,message:'Did you mean 192.0.2.0/24?'});
+        await waitFor(() => errorNote.textContent.includes('Did you mean'));
+        if (!start.disabled || Target.getAttribute('aria-invalid') !== 'true') throw new Error('Scan can run with an invalid address');
+
+        const staleTarget = '127.1/32';
+        editTarget(staleTarget);
+        await waitFor(() => validations.has(staleTarget));
+        editTarget(validTarget);
+        await waitFor(() => validations.has(validTarget));
+        validations.get(validTarget)({ok:true});
+        await waitFor(() => !start.disabled);
+        validations.get(staleTarget)({ok:false,message:'Invalid shorthand'});
+        await flush();
+        if (start.disabled || !errorNote.hidden) throw new Error('An older validation response replaced the valid address');
         const submit = async () => {
-            form.querySelector('button[type="submit"]').click();
+            start.click();
             await flush();
         };
 

@@ -1,3 +1,34 @@
+$script:NetworkInputSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/StrictNetworkInput.cs'))
+
+function ConvertTo-NetworkInput {
+    param ([string]$Value, [string]$Field = 'Address', [switch]$AllowHostname,
+        [switch]$IPv4Only, [switch]$NoScope, [switch]$NormalizeHostname, [switch]$Uri)
+
+    if (!$script:NetworkInputType) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:NetworkInputSource)), 0, 8).Replace('-', '') }
+        finally { $sha.Dispose() }
+        $namespace = "NetworkTools.Input.N$digest"
+        $typeName = "$namespace.StrictNetworkInput"
+        $compileLock = [string]::Intern($namespace)
+        [Threading.Monitor]::Enter($compileLock)
+        try {
+            if (!($typeName -as [type])) {
+                Add-Type -TypeDefinition ($script:NetworkInputSource.Replace('namespace NetworkTools', "namespace $namespace")) -ErrorAction Stop
+            }
+        } finally { [Threading.Monitor]::Exit($compileLock) }
+        $script:NetworkInputType = $typeName -as [type]
+    }
+    try {
+        if ($Uri) { return $script:NetworkInputType::ParseUri($Value.Trim(), $Field) }
+        $address = $script:NetworkInputType::Parse($Value, $Field, $AllowHostname.IsPresent, $IPv4Only.IsPresent, !$NoScope)
+        if ($null -eq $address -and $NormalizeHostname) { return $script:NetworkInputType::Hostname($Value, $Field) }
+        $address
+    } catch [Management.Automation.MethodInvocationException] {
+        throw $_.Exception.GetBaseException()
+    }
+}
+
 function Get-ArpTable {
     [CmdletBinding()]
     param ([string]$InterfaceName, [switch]$IncludeIPv6, [string]$LinuxSourcePath)
@@ -144,7 +175,7 @@ function Send-Stimulus {
     $client = $null
     $sent = 0
     try {
-        $sourceAddress = [System.Net.IPAddress]::Parse($InterfaceIP)
+        $sourceAddress = ConvertTo-NetworkInput $InterfaceIP '-InterfaceIP' -IPv4Only
         $linuxLoopback = $IsLinux -and $sourceAddress.AddressFamily -eq 'InterNetwork' -and
             [System.Net.IPAddress]::IsLoopback($sourceAddress)
         if ($sourceAddress -ne [System.Net.IPAddress]::Any -and !$linuxLoopback) {
@@ -259,7 +290,9 @@ function Test-TcpPort {
     )
 
     process {
-        $connectTarget = $ComputerName
+        $ComputerName = $ComputerName.Trim()
+        $address = ConvertTo-NetworkInput $ComputerName '-ComputerName' -AllowHostname
+        $connectTarget = if ($address) { $address } else { $ComputerName }
         $resolvedAddress = $null
         $resolutionError = $null
         if ($ResolveDns) {
@@ -521,7 +554,7 @@ function Invoke-SubnetCalculator {
             $addressText = $addressText.Trim()
             $prefixText = $prefixText.Trim()
             if ($prefixText.Contains('.')) {
-                $prefixSources["the subnet mask in '$Address'"] = Get-SubnetMaskPrefixLength $prefixText
+                $prefixSources["the subnet mask in '$Address'"] = Get-SubnetMaskPrefixLength $prefixText '-Address subnet mask'
             } elseif ($prefixText -notmatch '^\d{1,2}$' -or [int]$prefixText -gt 32) {
                 throw "Invalid prefix length in '$Address'. Use a value from 0 to 32, such as 192.168.1.10/24."
             } else {
@@ -529,9 +562,9 @@ function Invoke-SubnetCalculator {
             }
         } elseif ($addressText -match '^(\S+)\s+(\S+)$') {
             $addressText = $Matches[1]
-            $prefixSources["the subnet mask in '$Address'"] = Get-SubnetMaskPrefixLength $Matches[2]
+            $prefixSources["the subnet mask in '$Address'"] = Get-SubnetMaskPrefixLength $Matches[2] '-Address subnet mask'
         }
-        $addressNumber = ConvertTo-SubnetIPv4Number $addressText 'IPv4 address'
+        $addressNumber = ConvertTo-SubnetIPv4Number $addressText '-Address'
         if ($PSBoundParameters.ContainsKey('PrefixLength')) { $prefixSources['-PrefixLength'] = $PrefixLength }
         if ($SubnetMask) { $prefixSources['-SubnetMask'] = Get-SubnetMaskPrefixLength $SubnetMask }
         if (!$prefixSources.Count) {
@@ -614,12 +647,9 @@ function Invoke-SubnetCalculator {
 function ConvertTo-SubnetIPv4Number {
     param ([string]$Text, [string]$Name)
 
-    $octet = '(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)'
-    if ($Text -notmatch "^$octet\.$octet\.$octet\.$octet$") {
-        throw "'$Text' is not a valid $Name. Use dotted-decimal notation such as 192.0.2.10."
-    }
+    $address = ConvertTo-NetworkInput $Text $Name -IPv4Only
     $number = 0L
-    foreach ($part in $Text.Split('.')) { $number = $number * 256 + [int]$part }
+    foreach ($part in $address.GetAddressBytes()) { $number = $number * 256 + $part }
     $number
 }
 
@@ -630,9 +660,9 @@ function ConvertFrom-SubnetIPv4Number {
 }
 
 function Get-SubnetMaskPrefixLength {
-    param ([string]$Text)
+    param ([string]$Text, [string]$Field = '-SubnetMask')
 
-    $wildcard = 0xFFFFFFFFL -bxor (ConvertTo-SubnetIPv4Number $Text.Trim() 'subnet mask')
+    $wildcard = 0xFFFFFFFFL -bxor (ConvertTo-SubnetIPv4Number $Text $Field)
     if (($wildcard -band ($wildcard + 1)) -ne 0) {
         throw "'$Text' is not a valid subnet mask. Its one bits must be contiguous from the left, as in 255.255.255.0."
     }
@@ -725,7 +755,7 @@ function Get-NetworkScanTargetRange {
     else {
         $Target.Trim() -split '\s+|,', 2
     }
-    $ipInt = ConvertTo-NetworkScanIPv4Number ([System.Net.IPAddress]::Parse($ipStr))
+    $ipInt = ConvertTo-NetworkScanIPv4Number (ConvertTo-NetworkInput $ipStr '-Target address' -NoScope)
     if ($isCidr -or $null -eq $suffix) {
         $prefix = 32
         if ($isCidr -and (![int]::TryParse($suffix, [ref]$prefix) -or $prefix -lt 0 -or $prefix -gt 32)) {
@@ -734,7 +764,7 @@ function Get-NetworkScanTargetRange {
         $mask = ConvertTo-NetworkScanIPv4Mask $prefix
     }
     else {
-        $mask = ConvertTo-NetworkScanIPv4Number ([System.Net.IPAddress]::Parse($suffix.Trim()))
+        $mask = ConvertTo-NetworkScanIPv4Number (ConvertTo-NetworkInput $suffix.Trim() '-Target subnet mask' -NoScope)
         $prefix = Get-SubnetMaskPrefixLength (ConvertFrom-SubnetIPv4Number $mask)
     }
     Get-NetworkScanHostRange -Address $ipInt -Mask $mask -IncludeEndpoints:($prefix -ge 31)
@@ -1869,7 +1899,7 @@ function ConvertTo-SnmpValueTlv {
         'OctetString' { return , (ConvertTo-SnmpBerOctetStringTlv -Value $Value) }
         'Opaque' { return , (ConvertTo-SnmpBerTlv -Tag 0x44 -Content $Value) }
         'ObjectIdentifier' { return , (ConvertTo-SnmpBerOidTlv -Oid $Value) }
-        'IpAddress' { return , (ConvertTo-SnmpBerTlv -Tag 0x40 -Content ([System.Net.IPAddress]::Parse([string]$Value).GetAddressBytes())) }
+        'IpAddress' { return , (ConvertTo-SnmpBerTlv -Tag 0x40 -Content ((ConvertTo-NetworkInput $Value 'SNMP IpAddress value' -IPv4Only).GetAddressBytes())) }
         { $_ -in 'Counter32', 'Gauge32', 'TimeTicks', 'Counter64' } {
             return , (ConvertTo-SnmpBerIntegerTlv -Tag $script:SnmpTypeTags[$Type] -Value $Value)
         }
@@ -2972,8 +3002,9 @@ function New-SnmpSession {
         }
 
         if ($NoSocket) { return $session }
-        $address = $null
-        if (-not [System.Net.IPAddress]::TryParse($ComputerName, [ref]$address)) {
+        $ComputerName = $ComputerName.Trim()
+        $address = ConvertTo-NetworkInput $ComputerName '-ComputerName' -AllowHostname
+        if (!$address) {
             $candidates = @([System.Net.Dns]::GetHostAddresses($ComputerName))
             $address = ($candidates | Where-Object AddressFamily -eq ([System.Net.Sockets.AddressFamily]::InterNetwork) | Select-Object -First 1) ?? $candidates[0]
             if ($null -eq $address) {
@@ -6812,8 +6843,8 @@ namespace NetworkTools.BandwidthTest
 
         private Socket ConnectControl()
         {
-            IPAddress[] addresses = IPAddress.TryParse(_settings.Host, out IPAddress parsed) ?
-                new[] { parsed } : Dns.GetHostAddresses(_settings.Host);
+            IPAddress parsed = StrictNetworkInput.Parse(_settings.Host, "-InteropArgs -c", allowHostname: true);
+            IPAddress[] addresses = parsed != null ? new[] { parsed } : Dns.GetHostAddresses(_settings.Host.Trim());
             Exception last = null;
             foreach (IPAddress address in addresses)
             {
@@ -7541,8 +7572,8 @@ namespace NetworkTools.BandwidthTest
 
         private Socket ConnectDatagramPeer(int port)
         {
-            IPAddress[] addresses = IPAddress.TryParse(_settings.Host, out IPAddress ip) ?
-                new[] { ip } : Dns.GetHostAddresses(_settings.Host);
+            IPAddress ip = StrictNetworkInput.Parse(_settings.Host, "-InteropArgs -c", allowHostname: true);
+            IPAddress[] addresses = ip != null ? new[] { ip } : Dns.GetHostAddresses(_settings.Host.Trim());
             foreach (IPAddress address in addresses)
             {
                 if (!MatchesFamily(address)) continue;
@@ -11370,19 +11401,21 @@ $script:BandwidthTestPlotColumns = @(
 $script:BandwidthTestCsvHeader = 'Time,IntervalSeconds,Peer,InBpsMin,InBpsAvg,InBpsMax,OutBpsMin,OutBpsAvg,OutBpsMax,InLossPctMin,InLossPctAvg,InLossPctMax,OutLossPctMin,OutLossPctAvg,OutLossPctMax,InPackets,InLost,OutPackets,OutLost,Streams,RttMsMin,RttMsAvg,RttMsMax,InJitterMs,OutJitterMs,StreamState,InLayer,OutLayer'
 
 function Initialize-BandwidthTestEngine {
+    $engineSource = $script:BandwidthTestEngineSource + [Environment]::NewLine +
+        $script:NetworkInputSource.Replace('namespace NetworkTools', 'namespace NetworkTools.BandwidthTest')
 
     if ($script:BandwidthTestEngine) {
         return $script:BandwidthTestEngine
     }
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
-        $digest = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($script:BandwidthTestEngineSource))
+        $digest = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($engineSource))
     } finally {
         $sha.Dispose()
     }
     $namespace = 'NetworkTools.BandwidthTest.E' + ([BitConverter]::ToString($digest, 0, 6) -replace '-', '')
     if (-not ("$namespace.Wire" -as [type])) {
-        $source = $script:BandwidthTestEngineSource.Replace('namespace NetworkTools.BandwidthTest', "namespace $namespace")
+        $source = $engineSource.Replace('namespace NetworkTools.BandwidthTest', "namespace $namespace")
         try {
             $referenceDir = Join-Path $PSHOME 'ref'
             $missingReferences = @(foreach ($assembly in 'Microsoft.Win32.Registry.dll', 'System.Security.Principal.Windows.dll') {
@@ -11433,7 +11466,7 @@ function ConvertFrom-BandwidthTestRate {
 
 function ConvertTo-BandwidthTestEndpoint {
 
-    param ([string]$Spec, [int]$DefaultPort)
+    param ([string]$Spec, [int]$DefaultPort, [string]$Field = '-Peer')
 
     $text = "$Spec".Trim()
     $hostPart = $text
@@ -11450,7 +11483,7 @@ function ConvertTo-BandwidthTestEndpoint {
         $portNumber = if ($portText.Length -le 5) { [long]$portText } else { 0 }
     }
     if (-not $hostPart -or $portNumber -lt 1 -or $portNumber -gt 65535) {
-        throw "'$Spec' isn't a valid host, host:port or [IPv6]:port."
+        throw "$Field '$Spec' needs a host, host:port, or [IPv6]:port with a port from 1 to 65535."
     }
     [PSCustomObject]@{ Spec = $text; Host = $hostPart; Port = [int]$portNumber }
 }
@@ -11467,8 +11500,9 @@ function Get-BandwidthTestAddressText {
 function Resolve-BandwidthTestAddress {
     param ([string]$HostName, [System.Net.IPAddress]$LocalAddress)
 
-    $parsed = $null
-    if ([System.Net.IPAddress]::TryParse($HostName, [ref]$parsed)) {
+    $HostName = $HostName.Trim()
+    $parsed = ConvertTo-NetworkInput $HostName '-Peer' -AllowHostname
+    if ($parsed) {
         $addresses = @($parsed)
     } else {
         try {
@@ -16135,12 +16169,13 @@ function Get-BtestInteropSettings {
         } elseif ($null -ne $value) { throw "btest option $option does not take a value." }
         switch -CaseSensitive ($option) {
             '-s' { $server = $true }
-            '-c' { $settings.Host = $value }
+            '-c' {
+                $literal = ConvertTo-NetworkInput $value '-InteropArgs -c' -AllowHostname
+                $settings.Host = if ($literal) { $literal.ToString() } else { $value.Trim() }
+            }
             '-P' { $settings.Port = [int]::Parse($value, $script:BandwidthTestInvariant) }
             '-B' {
-                $bind = $null
-                if (-not [ipaddress]::TryParse($value, [ref]$bind)) { throw 'MikroTik btest -B requires a local IP address.' }
-                $settings.BindAddress = $bind
+                $settings.BindAddress = ConvertTo-NetworkInput $value '-InteropArgs -B'
             }
             '-d' { $settings.Duration = [int]::Parse($value, $script:BandwidthTestInvariant) }
             '-b' { $bothRates = ConvertFrom-BandwidthInteropQuantity $value $option 1000 }
@@ -16235,13 +16270,14 @@ function Get-BandwidthInteropSettings {
         } elseif ($null -ne $value) { throw "$Protocol option $option does not take a value." }
         switch -CaseSensitive ($option) {
             '-s' { $server = $true }
-            '-c' { $settings.Host = $value }
+            '-c' {
+                $literal = ConvertTo-NetworkInput $value '-InteropArgs -c' -AllowHostname
+                $settings.Host = if ($literal) { $literal.ToString() } else { $value.Trim() }
+            }
             '-1' { $settings.OneOff = $true }
             '-p' { $settings.Port = [int]::Parse($value, $script:BandwidthTestInvariant) }
             '-B' {
-                $address = $null
-                if (-not [ipaddress]::TryParse($value, [ref]$address)) { throw "$Protocol -B requires a local IP address: $value" }
-                $settings.BindAddress = $address
+                $settings.BindAddress = ConvertTo-NetworkInput $value '-InteropArgs -B'
             }
             '-t' { $settings.Duration = [int]::Parse($value, $script:BandwidthTestInvariant) }
             '-l' { $settings.Length = ConvertFrom-BandwidthInteropQuantity $value $option 1024 }
@@ -16613,10 +16649,7 @@ function Invoke-BandwidthTest {
     if ($PSBoundParameters.ContainsKey('Bandwidth')) {
         $bandwidthBps = ConvertFrom-BandwidthTestRate -Value $Bandwidth -Name 'Bandwidth'
     }
-    $localIp = $null
-    if ($LocalAddress -and -not [System.Net.IPAddress]::TryParse($LocalAddress, [ref]$localIp)) {
-        throw "-LocalAddress '$LocalAddress' isn't an IP address."
-    }
+    $localIp = if ($LocalAddress) { ConvertTo-NetworkInput $LocalAddress '-LocalAddress' }
 
     $udpSize = $PacketSize
     $udpRate = 0.0
@@ -16627,9 +16660,9 @@ function Invoke-BandwidthTest {
         $modeText = $Interop
     } elseif ($PSCmdlet.ParameterSetName -eq 'Multicast') {
         $mode = 'Multicast'
-        $groupSpec = ConvertTo-BandwidthTestEndpoint -Spec $Multicast -DefaultPort $Port
-        if (-not [System.Net.IPAddress]::TryParse($groupSpec.Host, [ref]$group) -or
-            -not ($group.IsIPv6Multicast -or ($group.AddressFamily -eq 'InterNetwork' -and ($group.GetAddressBytes()[0] -band 0xF0) -eq 0xE0))) {
+        $groupSpec = ConvertTo-BandwidthTestEndpoint -Spec $Multicast -DefaultPort $Port -Field '-Multicast'
+        $group = ConvertTo-NetworkInput $groupSpec.Host '-Multicast'
+        if (-not ($group.IsIPv6Multicast -or ($group.AddressFamily -eq 'InterNetwork' -and ($group.GetAddressBytes()[0] -band 0xF0) -eq 0xE0))) {
             throw "-Multicast '$Multicast' isn't a multicast group address (224.0.0.0/4 or ff00::/8)."
         }
         $udpRate = if ($PSBoundParameters.ContainsKey('PacketRate')) { [double]$PacketRate } else { 1e6 / ($udpSize * 8) }
@@ -16666,8 +16699,8 @@ function Invoke-BandwidthTest {
             foreach ($item in ($spec -split ',')) {
                 if (-not $item.Trim()) { continue }
                 $endpointSpec = ConvertTo-BandwidthTestEndpoint -Spec $item -DefaultPort $Port
-                $literal = $null
-                $hostKey = if ([ipaddress]::TryParse($endpointSpec.Host, [ref]$literal)) { Get-BandwidthTestAddressText $literal } else { $endpointSpec.Host }
+                $literal = ConvertTo-NetworkInput $endpointSpec.Host '-Peer' -AllowHostname
+                $hostKey = if ($literal) { Get-BandwidthTestAddressText $literal } else { $endpointSpec.Host }
                 $key = "${hostKey}:$($endpointSpec.Port)"
                 if ($seen.ContainsKey($key)) { continue }
                 if ($peerSpecs.Count -ge 32) { throw '-Peer accepts at most 32 distinct peers per instance.' }
@@ -17235,9 +17268,10 @@ namespace NetworkTools.DnsClient
             throw new ArgumentException("Unsupported DNS record type: " + value);
         }
 
-        public static string Normalize(string name)
+        public static string Normalize(string name, bool literalQuery = false)
         {
             if (name == ".") return name;
+            if (literalQuery) return StrictNetworkInput.Hostname(name, "-Name").ToLowerInvariant() + ".";
             if (name.EndsWith(".", StringComparison.Ordinal)) name = name.Substring(0, name.Length - 1);
             var idn = new IdnMapping();
             var labels = name.Split('.');
@@ -17258,7 +17292,7 @@ namespace NetworkTools.DnsClient
 
         public static string ReverseName(string value)
         {
-            if (!IPAddress.TryParse(value, out var ip)) throw new ArgumentException("Enter an IPv4 or IPv6 address.");
+            var ip = StrictNetworkInput.Parse(value, "-Name", allowScope: false);
             byte[] bytes = ip.GetAddressBytes();
             if (ip.AddressFamily == AddressFamily.InterNetwork)
                 return string.Join(".", bytes.Reverse()) + ".in-addr.arpa.";
@@ -18536,8 +18570,10 @@ namespace NetworkTools.DnsClient
                 switch (code)
                 {
                     case 1: case 28:
-                        if (!IPAddress.TryParse(data[0], out var address) || address.AddressFamily != (code == 1 ? AddressFamily.InterNetwork : AddressFamily.InterNetworkV6) ||
-                            code == 1 && address.ToString() != data[0] || code == 28 && (data[0].Contains('%') || data[0].Contains('[')))
+                        IPAddress address;
+                        try { address = StrictNetworkInput.Parse(data[0], type + " record", ipv4Only: code == 1, allowScope: false); }
+                        catch (FormatException error) { throw new FormatException("Invalid address for " + type + ". " + error.Message); }
+                        if (code == 28 && (address.AddressFamily != AddressFamily.InterNetworkV6 || data[0].Contains('[')))
                             throw new FormatException("Invalid address for " + type + ".");
                         byte[] ip = address.GetAddressBytes();
                         output.Write(ip, 0, ip.Length);
@@ -19235,15 +19271,17 @@ namespace NetworkTools.DnsClient
 
 function Initialize-DnsClient {
     if ($script:DnsClient) { return $script:DnsClient }
+    $source = $script:DnsClientSource + [Environment]::NewLine +
+        $script:NetworkInputSource.Replace('namespace NetworkTools', 'namespace NetworkTools.DnsClient')
     $sha = [Security.Cryptography.SHA256]::Create()
-    try { $hash = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:DnsClientSource)) }
+    try { $hash = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($source)) }
     finally { $sha.Dispose() }
     $namespace = 'NetworkTools.DnsClient.D' + ([BitConverter]::ToString($hash, 0, 6) -replace '-', '')
     $compileLock = [string]::Intern($namespace)
     [Threading.Monitor]::Enter($compileLock)
     try {
         if (!("$namespace.Client" -as [type])) {
-            Add-Type -TypeDefinition $script:DnsClientSource.Replace('namespace NetworkTools.DnsClient', "namespace $namespace") -ErrorAction Stop
+            Add-Type -TypeDefinition $source.Replace('namespace NetworkTools.DnsClient', "namespace $namespace") -ErrorAction Stop
         }
     } finally { [Threading.Monitor]::Exit($compileLock) }
     $script:DnsClient = "$namespace.Client" -as [type]
@@ -19276,11 +19314,11 @@ function Get-DnsLocalEndpoints {
 }
 
 function Get-DnsSources {
-    param ([string[]]$Server, [switch]$LocalOnly)
+    param ([string[]]$Server, [switch]$LocalOnly, [string]$Field = '-Server', [switch]$SyntaxOnly)
 
     if ($Server) { $Server = @($Server.ForEach({ $_.Trim() })) }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    if (!$Server -or $Server -contains 'local') {
+    if (!$SyntaxOnly -and (!$Server -or $Server -contains 'local')) {
         $local = @(Get-DnsLocalEndpoints)
         if (!$local.Count) { [pscustomobject]@{ Name = 'Local'; Endpoint = $null; Uri = $null } }
         foreach ($endpoint in $local) {
@@ -19291,6 +19329,7 @@ function Get-DnsSources {
     }
     if ($LocalOnly) { return }
     if (!$Server) {
+        if ($SyntaxOnly) { return }
         [pscustomobject]@{ Name = 'Cloudflare'; Endpoint = $null; Uri = [uri]'https://cloudflare-dns.com/dns-query' }
         [pscustomobject]@{ Name = 'Google'; Endpoint = $null; Uri = [uri]'https://dns.google/dns-query' }
         [pscustomobject]@{ Name = 'Quad9'; Endpoint = $null; Uri = [uri]'https://dns.quad9.net/dns-query' }
@@ -19301,16 +19340,25 @@ function Get-DnsSources {
         if ($value -eq 'local') { continue }
         $uri = $null
         $endpoint = $null
-        $address = $null
-        if ([Net.IPEndPoint]::TryParse($value, [ref]$endpoint) -and $endpoint.Port -gt 0) {
-            $value = $endpoint.ToString()
-        } elseif ($value -notmatch '\]:' -and [Net.IPAddress]::TryParse($value, [ref]$address)) {
-            $endpoint = [Net.IPEndPoint]::new($address, 53)
-        } elseif ([uri]::TryCreate($value, [UriKind]::Absolute, [ref]$uri) -and $uri.Scheme -eq 'https' -and
-            $uri.Host -and !$uri.UserInfo -and !$uri.Fragment) {
+        if ($value -match '^[a-z][a-z0-9+.-]*://') {
+            $uri = ConvertTo-NetworkInput $value $Field -Uri
+            if ($uri.Scheme -ne 'https' -or !$uri.Host -or $uri.UserInfo -or $uri.Fragment) {
+                throw "$Field '$source' must be an HTTPS DNS URL without credentials or a fragment."
+            }
             $value = $uri.AbsoluteUri
         } else {
-            throw "Invalid DNS server '$source'. Enter an IP address, IP address and port, HTTPS URL, or 'local'."
+            $hostText = $value
+            $port = 53
+            if ($value -match '^(?<host>\[[^\]]+\]|[^:\[\]]+):(?<port>[0-9]+)$') {
+                $hostText = $Matches.host
+                if (![int]::TryParse($Matches.port, [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
+                    throw "$Field '$source' has an invalid port. Use a port from 1 to 65535."
+                }
+            }
+            $address = ConvertTo-NetworkInput $hostText $Field -AllowHostname
+            if (!$address) { throw "$Field '$source' needs an IP address, optionally with a port, an HTTPS URL, or 'local'." }
+            $endpoint = [Net.IPEndPoint]::new($address, $port)
+            if ($hostText -ne $value) { $value = $endpoint.ToString() }
         }
         $identity = if ($endpoint) { $endpoint.ToString() } else { $value }
         if (!$seen.Add($identity)) { continue }
@@ -19327,12 +19375,14 @@ function Get-DnsQuestions {
     if (($Service -or $Protocol) -and $Type -ne 'SRV') { throw 'A service or protocol requires an SRV query.' }
     if ($Protocol -and !$Service) { throw 'Specify a service with the SRV protocol.' }
     if ($Reverse -and $Type -and $Type -ne 'PTR') { throw 'A reverse lookup queries PTR records.' }
-    $ip = $null
-    if ($Reverse -or ($Type -eq 'PTR' -and [Net.IPAddress]::TryParse($Name, [ref]$ip))) {
+    $ip = if ($Name -ne '.' -or $Reverse) {
+        ConvertTo-NetworkInput $Name '-Name' -AllowHostname:(!$Reverse) -NoScope
+    }
+    if ($Reverse -or ($Type -eq 'PTR' -and $ip)) {
         $Name = $Client::ReverseName($Name)
         $Type = 'PTR'
     }
-    $owner = $Client::Normalize($Name)
+    $owner = $Client::Normalize($Name, !$ip)
     $suffix = if ($owner -ne '.') { $owner }
     $requests = if (!$Type) { 'A', 'AAAA', 'MX', 'NS', 'TXT', 'DMARC' } else { @($Type.ToUpperInvariant()) }
     foreach ($request in $requests) {
@@ -20513,7 +20563,7 @@ function New-DnsServerSettings {
     $endpoints = [Collections.Generic.List[Net.IPEndPoint]]::new()
     if ($Mode -eq 'Forward') {
         if (!$Forwarder) { $Forwarder = @('local') }
-        foreach ($source in @(Get-DnsSources -Server $Forwarder)) {
+        foreach ($source in @(Get-DnsSources -Server $Forwarder -Field '-Forwarder')) {
             if ($source.Uri) { throw 'DNS server forwarders use IP addresses and optional ports.' }
             if ($source.Endpoint) { $endpoints.Add($source.Endpoint) }
         }
@@ -20566,7 +20616,7 @@ function Invoke-DnsServer {
     #>
     [CmdletBinding()]
     param (
-        [Net.IPAddress]$ListenAddress = [Net.IPAddress]::Loopback,
+        [string]$ListenAddress = '127.0.0.1',
         [ValidateRange(1, 65535)][int]$Port = 53,
         [ValidateSet('Forward','Recursive','Authoritative')][string]$Mode = 'Forward',
         [string[]]$Forwarder,
@@ -20574,6 +20624,7 @@ function Invoke-DnsServer {
     )
 
     $ErrorActionPreference = 'Stop'
+    $listenIp = ConvertTo-NetworkInput $ListenAddress '-ListenAddress'
     $zoneText = @(foreach ($path in $ZoneFile) {
         $file = Get-Item -LiteralPath $path -ErrorAction Stop
         if ($file -isnot [IO.FileInfo] -or $file.Length -gt 262144) { throw "Expected a zone file of up to 256 KiB: $path" }
@@ -20581,7 +20632,7 @@ function Invoke-DnsServer {
     })
     $Mode = [cultureinfo]::InvariantCulture.TextInfo.ToTitleCase($Mode.ToLowerInvariant())
     $settings = New-DnsServerSettings -Mode $Mode -ZoneText $zoneText -Forwarder $Forwarder
-    $server = Start-DnsServerListener -ListenAddress $ListenAddress -Port $Port -Settings $settings
+    $server = Start-DnsServerListener -ListenAddress $listenIp -Port $Port -Settings $settings
     try {
         Write-Host "DNS is listening on $($server.Endpoint) over UDP and TCP ($Mode). Press Ctrl+C to stop."
         while (!$server.Error) { Start-Sleep -Milliseconds 250 }
@@ -24308,12 +24359,10 @@ function Invoke-DhcpClient {
 function ConvertTo-DhcpIPv4 {
     param ([string]$Value, [string]$Field, [switch]$NetworkValue)
 
-    $parsed = $null
-    if ($Value -notmatch '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' -or ![ipaddress]::TryParse($Value, [ref]$parsed) -or
-        $parsed.ToString() -cne $Value -or (!$NetworkValue -and $parsed.GetAddressBytes()[0] -in 0,127) -or
-        (!$NetworkValue -and $parsed.GetAddressBytes()[0] -ge 224)) {
-        $kind = if ($NetworkValue) { 'a dotted-decimal IPv4 address' } else { 'a unicast IPv4 address' }
-        throw "$Field requires $kind. Received '$Value'."
+    $parsed = ConvertTo-NetworkInput $Value "-$Field" -IPv4Only
+    $first = $parsed.GetAddressBytes()[0]
+    if (!$NetworkValue -and ($first -in 0,127 -or $first -ge 224)) {
+        throw "-$Field '$Value' requires a unicast IPv4 address."
     }
     $parsed
 }
@@ -27246,9 +27295,9 @@ namespace __TFTP_NAMESPACE__ {
 
         private static Transfer Open(string server, int port, bool netascii, int timeout, int retries, CancellationToken stop) {
             stop.ThrowIfCancellationRequested();
-            IPAddress address;
-            if (!IPAddress.TryParse(server, out address)) {
-                var addresses = WaitForIo(Dns.GetHostAddressesAsync(server), 10000, stop,
+            IPAddress address = StrictNetworkInput.Parse(server, "-Server", allowHostname: true);
+            if (address == null) {
+                var addresses = WaitForIo(Dns.GetHostAddressesAsync(server.Trim()), 10000, stop,
                     "TFTP server name resolution timed out.").GetAwaiter().GetResult();
                 address = Array.Find(addresses, a => a.AddressFamily == AddressFamily.InterNetwork) ??
                     Array.Find(addresses, a => a.AddressFamily == AddressFamily.InterNetworkV6);
@@ -27524,8 +27573,10 @@ namespace __TFTP_NAMESPACE__ {
 '@
 
 function Initialize-Tftp {
+    $source = $script:TftpSource + [Environment]::NewLine +
+        $script:NetworkInputSource.Replace('namespace NetworkTools', 'namespace __TFTP_NAMESPACE__')
     $hash = [Security.Cryptography.SHA256]::Create()
-    try { $digest = $hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:TftpSource)) }
+    try { $digest = $hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($source)) }
     finally { $hash.Dispose() }
     $namespace = 'NetworkTools.Tftp.N' + ([BitConverter]::ToString($digest, 0, 8) -replace '-', '')
     $typeName = "$namespace.Client"
@@ -27533,7 +27584,7 @@ function Initialize-Tftp {
         $compileLock = [string]::Intern($typeName)
         [Threading.Monitor]::Enter($compileLock)
         try {
-            if (!($typeName -as [type])) { Add-Type -TypeDefinition ($script:TftpSource.Replace('__TFTP_NAMESPACE__', $namespace)) -ErrorAction Stop }
+            if (!($typeName -as [type])) { Add-Type -TypeDefinition ($source.Replace('__TFTP_NAMESPACE__', $namespace)) -ErrorAction Stop }
         } finally { [Threading.Monitor]::Exit($compileLock) }
     }
     $namespace
@@ -27676,7 +27727,7 @@ function Start-TftpServer {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory, Position=0)][ValidateNotNullOrEmpty()][string]$Path,
-        [ipaddress]$LocalAddress = [ipaddress]::Loopback,
+        [string]$LocalAddress = '127.0.0.1',
         [ValidateRange(0,65535)][int]$Port = 69,
         [switch]$AllowWrite,
         [ValidateRange(100,60000)][int]$TimeoutMs = 1000,
@@ -27685,11 +27736,12 @@ function Start-TftpServer {
         [Parameter(DontShow)][uint32[]]$BindIdentity
     )
 
+    $localIp = ConvertTo-NetworkInput $LocalAddress '-LocalAddress'
     $pathOnDisk = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     $namespace = Initialize-Tftp
     $serverType = "$namespace.Server" -as [type]
     try {
-        $server = $serverType::new($pathOnDisk, $LocalAddress, $Port, $AllowWrite.IsPresent, $TimeoutMs, $Retries, $StopToken, $BindIdentity)
+        $server = $serverType::new($pathOnDisk, $localIp, $Port, $AllowWrite.IsPresent, $TimeoutMs, $Retries, $StopToken, $BindIdentity)
     } catch {
         $cause = $_.Exception.GetBaseException()
         if ($Port -gt 0 -and $cause -is [Net.Sockets.SocketException] -and
@@ -27826,6 +27878,7 @@ function Invoke-TftpClient {
     )
 
     $ErrorActionPreference = 'Stop'
+    if ($Server) { $null = ConvertTo-NetworkInput $Server '-Server' -AllowHostname }
     if ($Action) {
         Invoke-TftpTransfer $Server $Port $Action $Source $Destination $Mode $Force.IsPresent $TimeoutMs $Retries
         return
@@ -27873,6 +27926,7 @@ function Invoke-TftpClient {
                     if ($words.Count -eq 3 -and (![int]::TryParse($words[2], [ref]$newPort) -or $newPort -lt 1 -or $newPort -gt 65535)) {
                         throw 'Port must be between 1 and 65535.'
                     }
+                    $null = ConvertTo-NetworkInput $words[1] 'connect HOST' -AllowHostname
                     $Server = $words[1]
                     $Port = $newPort
                     break
@@ -27959,17 +28013,10 @@ function Get-TftpPathListing {
 #region TLS certificate inspector
 
 function Resolve-TlsInspectorHost {
-    param ([string]$Name)
+    param ([string]$Name, [string]$Field = '-ComputerName', [switch]$NoScope)
 
-    $Name = $Name.Trim()
-    if ($Name -match '^\[(.+)\]$') { $Name = $Matches[1] }
-    $address = $null
-    if ([Net.IPAddress]::TryParse($Name, [ref]$address)) { return $address.ToString() }
-    $ascii = [Globalization.IdnMapping]::new().GetAscii($Name.TrimEnd('.')).ToLowerInvariant()
-    if ($ascii.Length -gt 253 -or $ascii -notmatch '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$') {
-        throw 'Enter a DNS hostname or IP address.'
-    }
-    $ascii
+    $hostValue = ConvertTo-NetworkInput $Name $Field -AllowHostname -NormalizeHostname -NoScope:$NoScope
+    $hostValue.ToString().ToLowerInvariant()
 }
 
 function Resolve-TlsInspectorEndpoint {
@@ -27982,20 +28029,19 @@ function Resolve-TlsInspectorEndpoint {
             pop3s = 995; smtps = 465; ftps = 990; mqtts = 8883; nntps = 563 }
         if (!$ports.ContainsKey($Matches.scheme)) { throw 'Use a direct TLS scheme such as https, ldaps, or tls. STARTTLS is unavailable.' }
         $defaultPort = $ports[$Matches.scheme]
-        $Address = $Matches.authority
+        $Address = $Matches.authority -replace '^(\[[^%\]]+)%25(?=[^\]])', '$1%'
     }
 
     $explicitPort = $null
-    $addressIp = $null
-    if ($Address.StartsWith('[') -or ![Net.IPAddress]::TryParse($Address, [ref]$addressIp)) {
+    if ($Address.StartsWith('[') -or $Address.IndexOf(':') -eq $Address.LastIndexOf(':')) {
         if ($Address -notmatch '^(?<host>\[[^\]]+\]|[^:\[\]]+)(?::(?<port>[0-9]+))?$') {
-            throw 'Enter a hostname, an IP address, or host:port. Use brackets around IPv6 with a port.'
+            throw "-ComputerName '$Address' is not a hostname, address, or host:port. Use brackets around IPv6 with a port."
         }
         $Address = $Matches.host
         if ($Matches.port) {
             $number = 0
             if (![int]::TryParse($Matches.port, [ref]$number) -or $number -lt 1 -or $number -gt 65535) {
-                throw 'Enter a port from 1 to 65535.'
+                throw "-ComputerName '$Address' must use a port from 1 to 65535."
             }
             $explicitPort = $number
         }
@@ -28014,6 +28060,7 @@ function Initialize-TlsInspector {
         foreach ($file in 'TlsInspector.cs','TlsInspectorTls13.cs','TlsInspectorCertificate.cs') {
             [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$file"))
         }
+        $script:NetworkInputSource.Replace('namespace NetworkTools', 'namespace __NAMESPACE__')
     )
     $hash = [Security.Cryptography.SHA256]::Create()
     try { $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($source -join '\0'))).Replace('-', '') }
@@ -28359,9 +28406,8 @@ function Get-TlsInspectorLocalView {
 function Test-TlsInspectorPublicName {
     param ([string]$Name)
 
-    $address = $null
     # The service takes a public DNS hostname and performs its own DNS lookup.
-    $Name.Contains('.') -and ![Net.IPAddress]::TryParse($Name, [ref]$address) -and
+    $Name.Contains('.') -and !(ConvertTo-NetworkInput $Name '-ServerName' -AllowHostname -NoScope) -and
         $Name -notmatch '\.(arpa|corp|example|home|internal|invalid|lan|local|localhost|onion|test)$'
 }
 
@@ -28410,7 +28456,8 @@ function Get-TlsInspectorServerReport {
     $endpoint = Resolve-TlsInspectorEndpoint $ComputerName $Port
     $ComputerName = $endpoint.ComputerName
     $Port = $endpoint.Port
-    $ServerName = if ($ServerName) { Resolve-TlsInspectorHost $ServerName } else { $ComputerName }
+    $ServerName = if ($ServerName) { Resolve-TlsInspectorHost $ServerName '-ServerName' -NoScope }
+    else { $ComputerName -replace '%[0-9]+$' }
     $report = [pscustomobject]@{
         PSTypeName = 'NetworkTools.TlsCertificateReport'; ComputerName = $ComputerName; Port = $Port; ServerName = $ServerName
         Local = $null; LocalError = $null; External = $null; ExternalError = $null; Comparison = $null
@@ -28527,7 +28574,7 @@ function Initialize-CertificateTools {
     if ($script:CertificateToolsType) { return $script:CertificateToolsType }
     $legacy = $PSVersionTable.PSVersion -lt [version]'7.1'
     $names = if ($legacy) { 'CertificateTools', 'CertificateTools.Legacy' }
-        else { 'CertificateTools', 'CertificateRequests', 'CertificateRequestTemplates' }
+        else { 'CertificateTools', 'CertificateRequests', 'CertificateRequestTemplates', 'StrictNetworkInput' }
     $sources = foreach ($name in $names) {
         [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$name.cs"))
     }
@@ -28664,6 +28711,84 @@ function Convert-Certificate {
             $engine::ConvertFile($source, $destination, $outputFormat, $key, $chain, $InputPassword, $OutputPassword, $protection, $Force.IsPresent)
         } catch { throw $_.Exception.GetBaseException().Message }
         Get-Item -LiteralPath $destination -Force
+    }
+}
+
+function Test-NetworkToolsWebInput {
+    param ([string]$Kind, [string]$Value)
+
+    $value = $Value.Trim()
+    try {
+        switch -CaseSensitive ($Kind) {
+            'ipv4' { $null = ConvertTo-NetworkInput $value -IPv4Only }
+            'address' { $null = ConvertTo-NetworkInput $value }
+            'host' { $null = ConvertTo-NetworkInput $value 'Host' -AllowHostname }
+            'dns-name' {
+                if ($value -ne '.') { $null = ConvertTo-NetworkInput $value 'DNS name' -AllowHostname -NoScope }
+            }
+            'dns-servers' { $null = Get-DnsSources (($value -split '[\s,]+') -ne '') -SyntaxOnly }
+            'dns-forwarders' {
+                foreach ($source in @(Get-DnsSources (($value -split '[\s,]+') -ne '') -Field '-Forwarder' -SyntaxOnly)) {
+                    if ($source.Uri) { throw 'DNS server forwarders use IP addresses and optional ports.' }
+                }
+            }
+            'tls-endpoint' { $null = Resolve-TlsInspectorEndpoint $value }
+            'tls-name' { $null = Resolve-TlsInspectorHost $value 'TLS server name' -NoScope }
+            'peer-list' {
+                $entries = ($value -split '[\s,]+') -ne ''
+                if (!$entries) { throw 'Enter at least one peer hostname or address.' }
+                foreach ($entry in $entries) {
+                    $endpoint = ConvertTo-BandwidthTestEndpoint $entry 5301
+                    $null = ConvertTo-NetworkInput $endpoint.Host 'Peer' -AllowHostname
+                }
+            }
+            'multicast' {
+                $endpoint = ConvertTo-BandwidthTestEndpoint $value 5301 'Multicast group'
+                $address = ConvertTo-NetworkInput $endpoint.Host 'Multicast group'
+                if (!$address.IsIPv6Multicast -and ($address.AddressFamily -ne 'InterNetwork' -or
+                    ($address.GetAddressBytes()[0] -band 0xF0) -ne 0xE0)) {
+                    throw "Multicast group '$value' must be in 224.0.0.0/4 or ff00::/8."
+                }
+            }
+            'scan-target' {
+                $address, $suffix = if ($value.Contains('/')) { $value.Split('/', 2) } else { $value -split '\s+|,', 2 }
+                $null = ConvertTo-NetworkInput $address 'Scan address' -IPv4Only
+                if ($value.Contains('/')) {
+                    $prefix = 0
+                    if (![int]::TryParse($suffix, [ref]$prefix) -or $prefix -lt 0 -or $prefix -gt 32) {
+                        throw "Invalid IPv4 prefix length in '$value'. Use a value from 0 to 32."
+                    }
+                } else { $null = ConvertTo-NetworkInput $suffix 'Scan subnet mask' -IPv4Only }
+            }
+            'subnet' { $null = Invoke-SubnetCalculator $value }
+            'dhcp-address' { $null = ConvertTo-DhcpIPv4 $value 'Address' }
+            'dhcp-address-list' {
+                foreach ($address in (($value -split '[\s,]+') -ne '')) { $null = ConvertTo-DhcpIPv4 $address 'Address' }
+            }
+            'san-ip' { $null = ConvertTo-NetworkInput $value 'IP SAN' -NoScope }
+            'san-dns' {
+                # A DNS SAN uses hostname syntax even when the text resembles an IP address.
+                $address = ConvertTo-NetworkInput $value 'DNS SAN' -AllowHostname -NoScope
+                if ($address) { throw "DNS SAN '$value' is an IP address. Select the IP address type." }
+            }
+            'san-uri' { $null = ConvertTo-NetworkInput $value 'URI SAN' -Uri }
+            default { throw 'Unknown address validation kind.' }
+        }
+        @{ ok = $true }
+    } catch {
+        $errorDetails = $_.Exception.GetBaseException()
+        $message = $errorDetails.Message
+        $suggestion = $errorDetails.Data['Suggestion']
+        if ($suggestion) {
+            $fragment = $errorDetails.Data['InputValue']
+            $index = $value.IndexOf($fragment, [StringComparison]::Ordinal)
+            if ($index -ge 0) {
+                $corrected = $value.Remove($index, $fragment.Length).Insert($index, $suggestion)
+                $message = $message.Replace("Did you mean ${suggestion}?", "Did you mean ${corrected}?")
+                $suggestion = $corrected
+            }
+        }
+        @{ ok = $false; message = $message; suggestion = $suggestion }
     }
 }
 
@@ -29098,6 +29223,34 @@ function Start-NetworkToolsWebUI {
                     continue
                 }
                 $path = $request.Url.AbsolutePath
+                if ($path -ceq '/tools/validate') {
+                    if ($request.HttpMethod -cne 'POST') {
+                        $response.Headers['Allow'] = 'POST'
+                        $response.StatusCode = 405
+                        continue
+                    }
+                    if ($request.Headers['X-Network-Tools'] -cne '1' -or $request.ContentType -notmatch '^application/json(;|$)') {
+                        $response.StatusCode = 403
+                        continue
+                    }
+                    if ($request.ContentLength64 -lt 2 -or $request.ContentLength64 -gt 16384) {
+                        $response.StatusCode = 400
+                        continue
+                    }
+                    $reader = [IO.StreamReader]::new($request.InputStream, [Text.Encoding]::UTF8)
+                    try {
+                        $read = $reader.ReadToEndAsync()
+                        if (!$read.Wait(2000)) { $response.StatusCode = 408; continue }
+                        $validation = ConvertFrom-Json -InputObject $read.Result -AsHashtable -Depth 3
+                    } finally { $reader.Dispose(); $read = $null }
+                    if ($validation -isnot [Collections.IDictionary] -or
+                        $validation.kind -isnot [string] -or $validation.value -isnot [string]) {
+                        $response.StatusCode = 400
+                        continue
+                    }
+                    & $sendSenderJson $response (Test-NetworkToolsWebInput $validation.kind $validation.value)
+                    continue
+                }
                 if ($path -ceq '/certificate-tools/convert') {
                     if ($request.HttpMethod -cne 'POST') {
                         $response.Headers['Allow'] = 'POST'
@@ -29359,9 +29512,7 @@ function Start-NetworkToolsWebUI {
                     $mode = $request.QueryString['mode']
                     if ($null -ne $mode -and $mode -notin 'octet','netascii') { throw 'Choose octet or netascii mode.' }
                     $netascii = $mode -eq 'netascii'
-                    if ([string]::IsNullOrWhiteSpace($hostName) -or $hostName.Length -gt 253 -or $hostName -match '\s') {
-                        throw 'Enter a TFTP server hostname or IP address.'
-                    }
+                    $null = ConvertTo-NetworkInput $hostName '-Server' -AllowHostname
                     if ([string]::IsNullOrWhiteSpace($remoteFile)) { throw 'Enter a remote file path.' }
                     $overwrite = $false
                     $localFile = $null
@@ -29701,11 +29852,8 @@ function Start-NetworkToolsWebUI {
                                 $settings.Port = $run.View.settings.Port
                                 $run.View.settings = $settings
                             } else {
-                                $ip = $null
                                 $listenAddress = $argsMap.ListenAddress ?? '127.0.0.1'
-                                if ($listenAddress -match '\]:' -or ![Net.IPAddress]::TryParse($listenAddress, [ref]$ip)) {
-                                    throw 'Enter a local IPv4 or IPv6 listen address.'
-                                }
+                                $ip = ConvertTo-NetworkInput $listenAddress '-ListenAddress'
                                 $portValue = $argsMap.Port ?? 53
                                 if ($portValue -lt 1 -or $portValue -gt 65535 -or $portValue -ne [math]::Truncate($portValue)) {
                                     throw 'Enter a whole-number port from 1 to 65535.'

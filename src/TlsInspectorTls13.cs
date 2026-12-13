@@ -185,7 +185,7 @@ namespace __NAMESPACE__
                 Extension(50, Vector(2, U16(0x0401, 0x0501, 0x0601, 0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0809, 0x080A, 0x080B, 0x0201, 0x0203))),
                 Extension(51, Vector(2, share))
             };
-            if (!IPAddress.TryParse(name, out _))
+            if (StrictNetworkInput.Parse(name, "-ServerName", allowHostname: true, allowScope: false) == null)
                 extensions.Add(Extension(0, Vector(2, Join(new byte[] { 0 }, Vector(2, Encoding.ASCII.GetBytes(name))))));
             if (cookie != null) extensions.Add(Extension(44, cookie));
             var hello = Message(1, Join(U16(0x0303), random, Vector(1, session), Vector(2, U16(Ciphers)),

@@ -38,13 +38,13 @@ Use `-Streams` for a fixed count. `-MaxStreams` limits all inbound and outbound 
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `-Peer` | string[] | required (peer mode), position 0 | Up to 32 peer names or addresses, optionally with ports. Use `[address]:port` for IPv6. |
+| `-Peer` | string[] | required (peer mode), position 0 | Up to 32 peer names or addresses, optionally with ports. Use four decimal octets without leading zeros for IPv4 and `[address]:port` for IPv6 with a port. |
 | `-Multicast` | string | required (multicast mode) | UDP multicast group address and optional port. Each participant sends to the group and records traffic from other senders. |
 | `-Interop` | `iperf3`, `iperf2`, `btest` | required (interoperability mode) | Protocol for an interoperable client or server. |
-| `-InteropArgs` | string[] | | Client or server arguments for the selected protocol. |
+| `-InteropArgs` | string[] | | Client or server arguments for the selected protocol. The same address syntax applies to `-c` and `-B`. |
 | `-InteropCredential` | PSCredential | | Credential for MikroTik btest authentication. |
 | `-Port` | int | `5301` | Local listening port and default destination port. |
-| `-LocalAddress` | string | | Local IP address to bind. In multicast mode it selects the interface. |
+| `-LocalAddress` | string | | Local IP address to bind. In multicast mode it selects the interface. IPv6 accepts an interface name or numeric scope ID. |
 | `-Bandwidth` | rate, e.g. `10M` | | Outbound rate in bits per second per peer. Selects paced TCP by default. With UDP, limits the rate at the configured packet size. |
 | `-PacketRate` | int | | Send UDP test datagrams at this many packets per second. |
 | `-PacketSize` | int (52–65000) | `1200` | UDP test datagram payload size in bytes, including the test header. |

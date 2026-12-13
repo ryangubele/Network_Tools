@@ -27,6 +27,7 @@ namespace __NAMESPACE__
 
         public static Handshake Inspect(string host, string serverName, int port, int timeoutMs, CancellationToken stop)
         {
+            StrictNetworkInput.Parse(serverName, "-ServerName", allowHostname: true, allowScope: false);
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
             {
                 deadline.CancelAfter(timeoutMs);
@@ -133,7 +134,12 @@ namespace __NAMESPACE__
             var client = new TcpClient();
             try
             {
-                using (stop.Register(client.Dispose)) await client.ConnectAsync(host, port).ConfigureAwait(false);
+                var address = StrictNetworkInput.Parse(host, "-ComputerName", allowHostname: true);
+                using (stop.Register(client.Dispose))
+                {
+                    if (address != null) await client.ConnectAsync(address, port).ConfigureAwait(false);
+                    else await client.ConnectAsync(host.Trim(), port).ConfigureAwait(false);
+                }
                 stop.ThrowIfCancellationRequested();
                 return client;
             }

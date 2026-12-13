@@ -139,6 +139,7 @@ function createCertificateRequestTools(panel) {
     let reading = false;
     let draft = null;
     let prepared = null;
+    let sanRowNumber = 0;
 
     function addRow(kind, entry = {}, focus = false) {
         const row = document.createElement('div');
@@ -172,6 +173,14 @@ function createCertificateRequestTools(panel) {
         };
         row.append(value,remove);
         field(kind).append(row);
+        if (kind === 'san') {
+            const type = row.querySelector('[data-csr-type]');
+            const check = bindNetworkInputValidation(value,row,'csr-san-error-' + ++sanRowNumber,
+                () => type.value === 'email' ? '' : 'san-' + type.value,updateControls);
+            row.addEventListener('input',() => check());
+            row.addEventListener('change',() => check());
+            check(Boolean(entry.value));
+        }
         if (focus) value.focus();
     }
 
@@ -282,7 +291,7 @@ function createCertificateRequestTools(panel) {
     const editors = [makeEditor('openssl','OpenSSL config','request.cnf'),makeEditor('certtool','GnuTLS certtool config','request.cfg')];
 
     function canSubmit() {
-        return online && !signing && !pending && !draft && Boolean(prepared);
+        return online && !signing && !pending && !draft && Boolean(prepared) && !networkInputBlocked(form);
     }
     function updateControls() {
         requestFields.disabled = Boolean(draft || signing);
