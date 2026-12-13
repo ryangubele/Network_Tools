@@ -1533,6 +1533,7 @@ $script:SnmpPduTypes = @{
     Get      = 0xA0
     GetNext  = 0xA1
     Response = 0xA2
+    Set      = 0xA3
     GetBulk  = 0xA5
     Report   = 0xA8
 }
@@ -1866,6 +1867,7 @@ function ConvertTo-SnmpValueTlv {
         'Null' { return , [byte[]]@(0x05, 0x00) }
         'Integer' { return , (ConvertTo-SnmpBerIntegerTlv -Tag 0x02 -Value $Value) }
         'OctetString' { return , (ConvertTo-SnmpBerOctetStringTlv -Value $Value) }
+        'Opaque' { return , (ConvertTo-SnmpBerTlv -Tag 0x44 -Content $Value) }
         'ObjectIdentifier' { return , (ConvertTo-SnmpBerOidTlv -Oid $Value) }
         'IpAddress' { return , (ConvertTo-SnmpBerTlv -Tag 0x40 -Content ([System.Net.IPAddress]::Parse([string]$Value).GetAddressBytes())) }
         { $_ -in 'Counter32', 'Gauge32', 'TimeTicks', 'Counter64' } {
@@ -2531,7 +2533,8 @@ function ConvertTo-SnmpV3Message {
         [string]$SecurityLevel,
         [bool]$Reportable = $true,
         [switch]$Discovery,
-        [string]$UserName
+        [string]$UserName,
+        [int]$MaxSize = 65507
     )
 
     if (-not $SecurityLevel) {
@@ -2591,7 +2594,7 @@ function ConvertTo-SnmpV3Message {
 
     $globalData = ConvertTo-SnmpBerTlv -Tag 0x30 -Content (Join-SnmpBytes `
         (ConvertTo-SnmpBerIntegerTlv -Value $MsgId) `
-        (ConvertTo-SnmpBerIntegerTlv -Value 65507) `
+        (ConvertTo-SnmpBerIntegerTlv -Value $MaxSize) `
         (ConvertTo-SnmpBerOctetStringTlv -Value ([byte[]]@([byte]$flags))) `
         (ConvertTo-SnmpBerIntegerTlv -Value 3))
 
@@ -2825,7 +2828,8 @@ function New-SnmpSession {
         [string]$Context = '',
         [int]$Port = 161,
         [int]$TimeoutMs = 2000,
-        [int]$Retries = 2
+        [int]$Retries = 2,
+        [switch]$NoSocket
     )
 
     $bound = $PSBoundParameters
@@ -2967,6 +2971,7 @@ function New-SnmpSession {
             $session.VersionLabel = "v3 $($session.SecurityLevel)"
         }
 
+        if ($NoSocket) { return $session }
         $address = $null
         if (-not [System.Net.IPAddress]::TryParse($ComputerName, [ref]$address)) {
             $candidates = @([System.Net.Dns]::GetHostAddresses($ComputerName))
@@ -19894,6 +19899,611 @@ function Invoke-DnsQuery {
 
 #endregion DNS client
 
+#region SNMP server
+function Read-SnmpServerObjects {
+    param ([string]$Json)
+
+    # Preserve integer precision and literal strings (including ISO timestamps).
+    $document = [Text.Json.JsonDocument]::Parse($Json, [Text.Json.JsonDocumentOptions]@{ MaxDepth = 3 })
+    try {
+        if ($document.RootElement.ValueKind -ne 'Array') { throw 'Expected a JSON array of OID records.' }
+        foreach ($item in $document.RootElement.EnumerateArray()) {
+            if ($item.ValueKind -ne 'Object') { throw 'Each OID record must be an object.' }
+            $row = @{}
+            foreach ($field in $item.EnumerateObject()) {
+                if ($field.Name -notin 'Oid','Type','Value','Hex' -or $row.ContainsKey($field.Name)) {
+                    throw 'Unknown or repeated field. Use Oid, Type and either Value or Hex.'
+                }
+                if ($field.Value.ValueKind -eq 'String') { $row[$field.Name] = $field.Value.GetString() }
+                elseif ($field.Name -eq 'Value' -and $field.Value.ValueKind -eq 'Number') { $row.Value = $field.Value.GetRawText() }
+                else { throw 'Use strings for Oid, Type and Hex, and a string or number for Value.' }
+            }
+            $row
+        }
+    } finally { $document.Dispose() }
+}
+
+function Resolve-SnmpServerOid {
+    param ([string]$Oid)
+
+    if ($Oid -notmatch '\A\.?[0-2](?:\.[0-9]{1,10}){1,127}\z') { throw "Invalid OID '$Oid'." }
+    [uint32[]]$arcs = $Oid.TrimStart('.').Split('.')
+    if ($arcs[0] -lt 2 -and $arcs[1] -gt 39) { throw "Invalid OID '$Oid'." }
+    $arcs -join '.'
+}
+
+function ConvertTo-SnmpServerValue {
+    param ([string]$Oid, [hashtable]$Row)
+
+    $type = [string]$Row.Type
+    if (!$script:SnmpTypeTags.ContainsKey($type) -or $type -eq 'Sequence') { throw "$Oid has an unsupported SNMP type." }
+    $tag = $script:SnmpTypeTags[$type]
+    if ($Row.ContainsKey('Hex')) {
+        $hex = [string]$Row.Hex -replace '\s',''
+        if ($Row.ContainsKey('Value') -or $hex -notmatch '\A(?:[0-9a-f]{2})*\z') {
+            throw "$Oid requires even pairs of hex digits and no Value when using Hex."
+        }
+        Write-Warning "$Oid uses unchecked $type content bytes from Hex."
+        $bytes = [byte[]]::new($hex.Length / 2)
+        for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($hex.Substring(2 * $i, 2), 16) }
+        return ,(ConvertTo-SnmpBerTlv -Tag $tag -Content $bytes)
+    }
+
+    $empty = $type -in 'Null','NoSuchObject','NoSuchInstance','EndOfMibView'
+    if (!$empty -and !$Row.ContainsKey('Value')) { throw "$Oid needs a Value or Hex." }
+    $value = [string]$Row.Value
+    if ($type -in 'Integer','Counter32','Gauge32','TimeTicks','Counter64') {
+        if ($value -match '\A[+-]?[0-9]+\z') {
+            $number = [bigint]::Parse($value, [cultureinfo]::InvariantCulture)
+            $low = if ($type -eq 'Integer') { [int]::MinValue } else { 0 }
+            $high = switch ($type) {
+                Integer { [int]::MaxValue }
+                Counter64 { [uint64]::MaxValue }
+                default { [uint32]::MaxValue }
+            }
+            if ($number -lt $low -or $number -gt $high) {
+                Write-Warning "$Oid is outside the $type range. Sending the supplied integer without clipping."
+            }
+            return ,(ConvertTo-SnmpBerIntegerTlv -Tag $tag -Value $number)
+        }
+    } elseif ($type -eq 'ObjectIdentifier') {
+        $resolved = try { Resolve-SnmpServerOid $value } catch { $null }
+        if ($resolved) { return ,(ConvertTo-SnmpBerOidTlv $resolved) }
+    } elseif ($type -eq 'IpAddress') {
+        $ip = $null
+        if ([ipaddress]::TryParse($value, [ref]$ip) -and $ip.AddressFamily -eq 'InterNetwork' -and $ip.ToString() -ceq $value) {
+            return ,(ConvertTo-SnmpValueTlv $type $value)
+        }
+    } elseif ($type -in 'OctetString','Opaque' -or ($empty -and !$value.Length)) {
+        return ,(ConvertTo-SnmpBerTlv -Tag $tag -Content ([Text.Encoding]::UTF8.GetBytes($value)))
+    }
+    Write-Warning "$Oid has an invalid $type value. Sending the literal UTF-8 bytes with that type tag."
+    return ,(ConvertTo-SnmpBerTlv -Tag $tag -Content ([Text.Encoding]::UTF8.GetBytes($value)))
+}
+
+function Get-SnmpServerHostObjects {
+    # Use the same local sources as Get-NetworkHostInfo without collecting routes, DNS or leases.
+    param ([long]$ElapsedMs)
+
+    $add = { param ($Oid, $Type, $Value) @{ Oid = $Oid; Type = $Type; Value = $Value } }
+    & $add $script:IfMib.SysName OctetString ([Net.Dns]::GetHostName())
+    & $add $script:IfMib.SysDescr OctetString ([Runtime.InteropServices.RuntimeInformation]::OSDescription)
+    & $add $script:IfMib.SysUpTime TimeTicks ([long][Math]::Floor($ElapsedMs / 10) % 4294967296)
+    $seen = [Collections.Generic.HashSet[int]]::new()
+    foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        $index = try { $nic.GetIPProperties().GetIPv4Properties().Index } catch { $null }
+        if (!$index) { $index = try { $nic.GetIPProperties().GetIPv6Properties().Index } catch { $null } }
+        if (!$index -or !$seen.Add($index)) { continue }
+        & $add "1.3.6.1.2.1.2.2.1.1.$index" Integer $index
+        & $add "$($script:IfMib.IfName).$index" OctetString $nic.Name
+        & $add "$($script:IfMib.IfDescr).$index" OctetString $nic.Description
+        & $add "$($script:IfMib.IfType).$index" Integer ([int]$nic.NetworkInterfaceType)
+        & $add "$($script:IfMib.IfOper).$index" Integer ([int]$nic.OperationalStatus)
+        $speed = try { $nic.Speed } catch { 0 }
+        if ($speed -gt 0) {
+            & $add "$($script:IfMib.IfSpeed).$index" Gauge32 ([Math]::Min([long][uint32]::MaxValue, $speed))
+            & $add "$($script:IfMib.IfHighSpeed).$index" Gauge32 ([long]($speed / 1e6))
+        }
+        $stats = try { $nic.GetIPStatistics() } catch { continue }
+        $fields = @{
+            InOctets = 'BytesReceived'; OutOctets = 'BytesSent'
+            InErrors = 'IncomingPacketsWithErrors'; OutErrors = 'OutgoingPacketsWithErrors'
+            InDiscards = 'IncomingPacketsDiscarded'; OutDiscards = 'OutgoingPacketsDiscarded'
+        }
+        foreach ($field in $fields.Keys) {
+            $value = try { $stats.($fields[$field]) } catch { $null }
+            if ($null -eq $value -or $value -lt 0) { continue }
+            & $add "$($script:IfMib[$field]).$index" Counter32 ($value % 4294967296)
+            if ($field.EndsWith('Octets')) { & $add "$($script:IfMib["HC$field"]).$index" Counter64 $value }
+        }
+    }
+    & $add '1.3.6.1.2.1.2.1.0' Integer $seen.Count
+}
+
+function New-SnmpServerV3Report {
+    param ($Session, $Request, [int]$Code)
+
+    if (!($Request.Flags -band 4)) { return }
+    $Session.Reports[$Code] = ($Session.Reports[$Code] + 1L) % 4294967296
+    $binding = @{ Oid = "1.3.6.1.6.3.15.1.1.$Code.0"; Type = 'Counter32'; Value = $Session.Reports[$Code] }
+    $report = ConvertTo-SnmpPduBytes -PduType $script:SnmpPduTypes.Report -RequestId $Request.Pdu.RequestId -Varbinds $binding
+    $level = if ($Code -eq 2) { 'AuthNoPriv' } else { 'NoAuthNoPriv' }
+    return ,(ConvertTo-SnmpV3Message -Session $Session -MsgId $Request.MsgId -Pdu $report -SecurityLevel $level -UserName $Request.UserName -Reportable $false -MaxSize 8192)
+}
+
+function Read-SnmpServerV3Request {
+    # A report is sent only for reportable messages. Successful requests return
+    # a scoped header, leaving the varbinds untouched until after authentication.
+    param ($Session, $Request, [byte[]]$Data)
+
+    if ($Request.Flags -band 0xF8) { return }
+    if (!(Test-SnmpBytesEqual $Request.EngineId $Session.EngineId)) {
+        return New-SnmpServerV3Report $Session $Request 4
+    }
+    if (!(Test-SnmpBytesEqual $Request.UserNameBytes $Session.UserNameBytes)) {
+        return New-SnmpServerV3Report $Session $Request 3
+    }
+    $required = switch ($Session.SecurityLevel) { AuthPriv { 3 } AuthNoPriv { 1 } default { 0 } }
+    if (($Request.Flags -band 3) -ne $required) { return New-SnmpServerV3Report $Session $Request 1 }
+    if ($required) {
+        if (!(Test-SnmpV3Mac $Session $Data $Request)) { return }
+        if ($Request.EngineBoots -ne $Session.EngineBoots -or
+            [Math]::Abs($Request.EngineTime - (Get-SnmpEngineTime $Session)) -gt 150) {
+            return New-SnmpServerV3Report $Session $Request 2
+        }
+    } elseif ($Request.AuthParams.Length) { return }
+
+    if ($required -eq 3) {
+        if ($Request.PrivParams.Length -ne 8 -or $null -eq $Request.EncryptedPdu) { return }
+        $scoped = Get-SnmpV3DecryptedScopedPdu $Session $Request -HeaderOnly
+    } else {
+        if ($Request.PrivParams.Length -or !$Request.ScopedPdu) { return }
+        $scoped = $Request.ScopedPdu
+    }
+    if (!(Test-SnmpBytesEqual $scoped.ContextEngineId $Session.EngineId) -or
+        !(Test-SnmpBytesEqual $scoped.ContextNameBytes $Session.ContextBytes)) { return }
+    $scoped.Pdu
+}
+
+function ConvertTo-SnmpServerPacket {
+    param ($Request, $Session, [byte[]]$Pdu)
+
+    if ($Request.Version -eq 3) {
+        return ,(ConvertTo-SnmpV3Message -Session $Session -MsgId $Request.MsgId -Pdu $Pdu -Reportable $false -MaxSize 8192)
+    }
+    return ,(ConvertTo-SnmpCommunityMessage $Request.Version $Request.Community $Pdu)
+}
+
+function Format-SnmpServerValue {
+    param ($Value, [switch]$Hex)
+
+    # Bound the activity stream and never emit control bytes to a terminal.
+    $text = if ($Value -is [byte[]]) { [Text.Encoding]::UTF8.GetString($Value) } else { [string]$Value }
+    # Preserve significant whitespace and binary data in both old and new values.
+    if ($Hex) { $text = '0x' + ($text -replace '\s','').ToUpperInvariant() }
+    elseif ($text -match '[\p{C}\uFFFD]' -or !$text.Equals((ConvertTo-SnmpDisplayString $text))) {
+        if ($Value -isnot [byte[]]) { $Value = [Text.Encoding]::UTF8.GetBytes($text) }
+        $text = '0x' + [BitConverter]::ToString($Value).Replace('-', '')
+    } elseif ($text -match '^(0x|")') {
+        # Keep literal text distinct from hex, empty strings and other quoted values.
+        $text = ConvertTo-Json -InputObject $text -Compress
+    }
+    if ($text.Length -gt 256) { return $text.Substring(0, 256) + '...' }
+    if (!$text.Length) { return '""' }
+    $text
+}
+
+function Invoke-SnmpServerSet {
+    param ($Request, $Header, $Table, [bool]$AllowWrite, $Session)
+
+    $pdu = $Request.Pdu
+    $v1 = $Request.Version -eq 0
+    $status = $index = 0
+    $pending = @{}
+    $changes = [Collections.Generic.List[object]]::new()
+    $growth = $Table.Growth
+    $created = $Table.Created
+    foreach ($binding in $pdu.Varbinds) {
+        $oid = $binding.Oid
+        $old = $Table.Entries[$oid]
+        $changes.Add([ordered]@{
+            Oid = $oid; Type = $binding.Type
+            OldValue = if ($old) { $old.Display }
+            NewValue = Format-SnmpServerValue $binding.Value
+        })
+        if ($status) { continue }
+        $index = $changes.Count
+        if (!$AllowWrite) { $status = if ($v1) { 4 } else { 17 }; continue }
+        if ($pending.ContainsKey($oid)) { $status = if ($v1) { 3 } else { 18 }; continue }
+        if ($binding.Type -notin 'Integer','OctetString','ObjectIdentifier','IpAddress','Counter32','Gauge32','TimeTicks','Opaque','Counter64' -or
+            ($v1 -and $binding.Type -eq 'Counter64') -or ($old -and $old.Type -ne $binding.Type)) {
+            $status = if ($v1) { 3 } else { 7 }
+            continue
+        }
+        $value = ConvertTo-SnmpValueTlv $binding.Type $binding.Value
+        $pair = Join-SnmpBytes (ConvertTo-SnmpBerOidTlv $oid) $value
+        if ($pair.Length -gt 7800) { $status = if ($v1) { 3 } else { 8 }; continue }
+        $bytes = ConvertTo-SnmpBerTlv -Tag 0x30 -Content $pair
+        if (!$old) { $created++ }
+        $growth += $bytes.Length - $old.Bytes.Length
+        if ($created -gt 10000 -or $growth -gt 8MB) { $status = if ($v1) { 5 } else { 13 }; continue }
+        $pending[$oid] = @{
+            Oid = $oid; Type = $binding.Type; Arcs = ConvertTo-SnmpOidArcs $oid
+            Bytes = $bytes; Display = $changes[-1].NewValue
+        }
+    }
+
+    # Echo the original list, including binary values. A tooBig response also
+    # cancels the transaction. No table changes occur until the packet fits.
+    if (!$status) { $index = 0 }
+    $list = Get-SnmpByteSlice $Header.Source $Header.VarbindsOffset ($Header.VarbindsEnd - $Header.VarbindsOffset)
+    $encoded = ConvertTo-SnmpBerTlv -Tag 0x30 -Content $list
+    $response = ConvertTo-SnmpPduBytes -PduType 0xA2 -RequestId $pdu.RequestId -ErrorStatus $status -ErrorIndex $index -VarbindList $encoded
+    $packet = ConvertTo-SnmpServerPacket $Request $Session $response
+    if ($packet.Length -gt 8192 -or ($Request.Version -eq 3 -and $packet.Length -gt $Request.MsgMaxSize)) {
+        $status = 1
+        $response = ConvertTo-SnmpPduBytes -PduType 0xA2 -RequestId $pdu.RequestId -ErrorStatus 1
+        $packet = ConvertTo-SnmpServerPacket $Request $Session $response
+    }
+    if (!$status) {
+        foreach ($entry in $pending.Values) {
+            $old = $Table.Entries[$entry.Oid]
+            if ($old) {
+                # Both sorted views share the same entry.
+                $old.Bytes = $entry.Bytes
+                $old.Display = $entry.Display
+            } else {
+                $Table.Entries[$entry.Oid] = $entry
+                $Table.Dirty = $true
+            }
+        }
+        $Table.Growth = $growth
+        $Table.Created = $created
+    }
+    foreach ($change in $changes) {
+        $change.Result = if ($status) { Get-SnmpErrorName $status } elseif ($null -eq $change.OldValue) { 'Created' } else { 'Updated' }
+    }
+    @{ Packet = $packet; Changes = $changes }
+}
+
+function New-SnmpServerTable {
+    param ([object[]]$Rows, [Threading.CancellationToken]$StopToken, [switch]$AllowEmpty)
+
+    if (!$Rows.Count -and !$AllowEmpty) { throw 'Custom mode requires at least one OID record.' }
+    $entries = @{}
+    foreach ($row in $Rows) {
+        $StopToken.ThrowIfCancellationRequested()
+        if ($row -isnot [hashtable] -or $row.Keys.Where({ $_ -notin 'Oid','Type','Value','Hex' }).Count) {
+            throw 'Use a hashtable with Oid, Type and either Value or Hex.'
+        }
+        $oid = Resolve-SnmpServerOid $row.Oid
+        if ($entries.ContainsKey($oid)) { throw "Duplicate OID $oid." }
+        if (([string]$row.Value).Length -gt 7500 -or ([string]$row.Hex).Length -gt 22500) {
+            throw "$oid exceeds the single value limit."
+        }
+        $value = ConvertTo-SnmpServerValue $oid $row
+        $pair = Join-SnmpBytes (ConvertTo-SnmpBerOidTlv $oid) $value
+        if ($pair.Length -gt 7800) { throw "$oid is too large for a response." }
+        $entries[$oid] = @{
+            Oid = $oid; Arcs = ConvertTo-SnmpOidArcs $oid; Type = $row.Type
+            Display = if ($row.ContainsKey('Hex')) { Format-SnmpServerValue $row.Hex -Hex }
+                      else { Format-SnmpServerValue $row.Value }
+            Bytes = ConvertTo-SnmpBerTlv -Tag 0x30 -Content $pair
+        }
+    }
+    $table = @{ Entries = $entries; Growth = 0L; Created = 0 }
+    Update-SnmpServerIndex $table
+    $table
+}
+
+function Update-SnmpServerIndex {
+    param ($Table)
+
+    # Rebuild the walk index only after a SET created new names.
+    $Table.Ordered = @($Table.Entries.Values | Sort-Object { ($_.Oid.Split('.').ForEach({ $_.PadLeft(10,'0') })) -join '.' })
+    $Table.V1 = @($Table.Ordered.Where({ $_.Type -ne 'Counter64' }))
+    $Table.Dirty = $false
+}
+
+function Find-SnmpServerSuccessor {
+    param ([object[]]$Rows, [string]$Oid)
+
+    $arcs = ConvertTo-SnmpOidArcs $Oid
+    $left = 0
+    $right = $Rows.Count
+    while ($left -lt $right) {
+        $middle = ($left + $right) -shr 1
+        if ((Compare-SnmpOid $Rows[$middle].Arcs $arcs) -le 0) { $left = $middle + 1 }
+        else { $right = $middle }
+    }
+    $left
+}
+
+function New-SnmpServerReply {
+    param ($Request, $Table, $Session)
+
+    $pdu = $Request.Pdu
+    if ($Table.Dirty -and $pdu.PduType -ne $script:SnmpPduTypes.Get) { Update-SnmpServerIndex $Table }
+    $v3 = $Request.Version -eq 3
+    $budget = if ($v3) { [Math]::Min(8192, [int]$Request.MsgMaxSize) } else { 7900 }
+    $v1 = $Request.Version -eq 0
+    $rows = $Table.Ordered
+    if ($v1) { $rows = $Table.V1 }
+    $get = $pdu.PduType -eq $script:SnmpPduTypes.Get
+    $bulk = $pdu.PduType -eq $script:SnmpPduTypes.GetBulk
+    if ($v3 -and $bulk) { $offsets = [Collections.Generic.Stack[int]]::new() }
+    $count = $pdu.Varbinds.Count
+    # GetBulk answers the non-repeaters once, then cycles through the remaining
+    # columns in request order. Cap repetitions before multiplying.
+    $first = if ($bulk) { [Math]::Min($pdu.ErrorStatus, $count) } else { $count }
+    $repeat = if ($bulk) { [Math]::Min($pdu.ErrorIndex, 64) } else { 0 }
+    $limit = [Math]::Min(64, $first + ($count - $first) * $repeat)
+    $positions = [int[]]::new($count)
+    $last = [string[]]::new($count)
+    $result = [Collections.Generic.List[byte]]::new()
+    $status = $index = 0
+    $allEnded = $true
+    for ($i = 0; $i -lt $limit; $i++) {
+        $column = if ($i -lt $count) { $i } else { $first + ($i - $first) % ($count - $first) }
+        $oid = $pdu.Varbinds[$column].Oid
+        $entry = $null
+        if ($get) {
+            $entry = $Table.Entries[$oid]
+            if ($v1 -and $entry.Type -eq 'Counter64') { $entry = $null }
+        } else {
+            if ($i -lt $count) { $positions[$column] = Find-SnmpServerSuccessor $rows $oid }
+            $position = $positions[$column]
+            if ($position -lt $rows.Count) {
+                $entry = $rows[$position]
+                $positions[$column]++
+                $last[$column] = $entry.Oid
+            } elseif ($last[$column]) {
+                # An exhausted repeater retains its last returned name.
+                $oid = $last[$column]
+            }
+        }
+        if ($entry) {
+            $bytes = $entry.Bytes
+            if ($i -ge $first) { $allEnded = $false }
+        } elseif ($v1) {
+            $status = 2
+            $index = $i + 1
+            break
+        } else {
+            $exception = if ($get) { 'NoSuchInstance' } else { 'EndOfMibView' }
+            $pair = Join-SnmpBytes (ConvertTo-SnmpBerOidTlv $oid) (ConvertTo-SnmpValueTlv $exception)
+            $bytes = ConvertTo-SnmpBerTlv -Tag 0x30 -Content $pair
+        }
+        if ($result.Count + $bytes.Length -gt $budget) {
+            if (!$bulk -or !$result.Count) { $status = 1 }
+            break
+        }
+        if ($v3 -and $bulk) { $offsets.Push($result.Count) }
+        $result.AddRange($bytes)
+        if ($i -ge $first -and $column -eq $count - 1) {
+            if ($allEnded) { break }
+            $allEnded = $true
+        }
+    }
+    while ($true) {
+        if ($status -and $v1) { $list = ConvertTo-SnmpVarbindListTlv $pdu.Varbinds }
+        else {
+            if ($status) { $result.Clear() }
+            $list = ConvertTo-SnmpBerTlv -Tag 0x30 -Content $result.ToArray()
+        }
+        $response = ConvertTo-SnmpPduBytes -PduType $script:SnmpPduTypes.Response -RequestId $pdu.RequestId -ErrorStatus $status -ErrorIndex $index -VarbindList $list
+        $packet = ConvertTo-SnmpServerPacket $Request $Session $response
+        if (!$v3 -or $packet.Length -le $budget -or $status) { return ,$packet }
+        # The USM envelope varies with the user, context and privacy protocol.
+        # Trim only complete trailing bulk bindings, keeping the longest prefix that fits.
+        if (!$bulk -or $offsets.Count -le 1) { $status = 1; continue }
+        $start = $offsets.Pop()
+        $result.RemoveRange($start, $result.Count - $start)
+    }
+}
+
+function Invoke-SnmpServer {
+    <#
+    .SYNOPSIS
+    Run an SNMP v1/v2c or v3 test agent until Ctrl+C (Beta).
+    .DESCRIPTION
+    Host mode reports the host name, OS, agent uptime and local interface statistics.
+    Custom mode serves only your records. Invalid values warn and are sent with
+    the requested type. Use a trusted test network. Communities travel in clear text.
+    .PARAMETER Mode
+    Host by default. Supplying Object, Path or OidJson selects Custom automatically.
+    .PARAMETER Object
+    Hashtables with Oid, Type and Value. Hex replaces Value for unchecked content bytes.
+    .PARAMETER Path
+    UTF-8 JSON array of records. See docs/tools/invoke-snmpserver.md for types and examples.
+    .PARAMETER OidJson
+    The same JSON array as an inline string.
+    .PARAMETER ListenAddress
+    Local IP address. Defaults to 127.0.0.1.
+    .PARAMETER Port
+    UDP port. Defaults to 161. Use 0 to allocate a free port.
+    .PARAMETER Community
+    Case-sensitive community for v1/v2c. Defaults to public.
+    .PARAMETER AllowWrite
+    Permit SET to create or update custom OIDs in memory. Host mode stays read-only.
+    .PARAMETER Version
+    Select 3 for a v3-only listener or 1/2c for both community versions.
+    .PARAMETER V3
+    Select SNMPv3. Specifying UserName also selects v3.
+    .PARAMETER UserName
+    The single USM user allowed to query this listener.
+    .PARAMETER AuthPassword
+    Enable authentication. Accepts a SecureString or string of at least eight characters.
+    .PARAMETER AuthProtocol
+    Authentication algorithm. Defaults to SHA when AuthPassword is set.
+    .PARAMETER PrivPassword
+    Enable encryption. Requires AuthPassword.
+    .PARAMETER PrivProtocol
+    Privacy algorithm. Defaults to AES when PrivPassword is set.
+    .PARAMETER Context
+    Required v3 context name. Defaults to the empty context.
+    .EXAMPLE
+    Invoke-SnmpServer
+    .EXAMPLE
+    Invoke-SnmpServer -Object @{Oid='1.3.6.1.2.1.1.3.0'; Type='TimeTicks'; Value=-1}
+    .EXAMPLE
+    Invoke-SnmpServer -Path ./lab.json -ListenAddress 192.0.2.10 -Port 161
+    .EXAMPLE
+    Invoke-SnmpServer -Mode Custom -AllowWrite -UserName lab -AuthProtocol SHA256 -AuthPassword $auth -PrivPassword $priv
+    #>
+    [CmdletBinding(DefaultParameterSetName='Host')]
+    param (
+        [ValidateSet('Host','Custom')][string]$Mode,
+        [switch]$AllowWrite,
+        [ValidateSet('1/2c','3')][string]$Version,
+        [switch]$V3,
+        [string]$UserName,
+        [string]$AuthProtocol,
+        [object]$AuthPassword,
+        [string]$PrivProtocol,
+        [object]$PrivPassword,
+        [string]$Context,
+        [ipaddress]$ListenAddress = [ipaddress]::Loopback,
+        [ValidateRange(0,65535)][int]$Port = 161,
+        [ValidateNotNullOrEmpty()][string]$Community = 'public',
+        [Parameter(Mandatory,ParameterSetName='Objects')][hashtable[]]$Object,
+        [Parameter(Mandatory,ParameterSetName='File')][string]$Path,
+        [Parameter(Mandatory,ParameterSetName='Json')][string]$OidJson,
+        [Parameter(DontShow)][uint32[]]$BindIdentity,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $custom = $PSCmdlet.ParameterSetName -ne 'Host' -or ($Mode -eq 'Custom' -and $AllowWrite)
+    if ($AllowWrite -and !$custom) { throw 'AllowWrite requires Custom mode. Host data is read-only.' }
+    if (!$Mode) { $Mode = if ($custom) { 'Custom' } else { 'Host' } }
+    if ($custom -ne ($Mode -eq 'Custom')) { throw 'Supply records only in Custom mode. Use Object, Path or OidJson.' }
+    if ([Text.Encoding]::UTF8.GetByteCount($Community) -gt 128) { throw 'Community exceeds 128 UTF-8 bytes.' }
+    $options = Get-SnmpSessionParameter $PSBoundParameters
+    $options.Remove('Port')
+    if ($Version -eq '1/2c') { $options.Version = '2c' }
+    if ([Text.Encoding]::UTF8.GetByteCount($Context) -gt 32) { throw 'Context exceeds 32 UTF-8 bytes.' }
+    $udp = $session = $null
+    try {
+        if ($null -ne $BindIdentity) {
+            # Only the isolated Linux helper binds as root. Drop privileges before
+            # processing records, deriving keys or receiving any network data.
+            $namespace = Initialize-Tftp
+            $serverType = "$namespace.Server" -as [type]
+            $udp = $serverType::BindUdpListener($ListenAddress, $Port, $BindIdentity)
+        }
+        if ($Path) { $OidJson = Get-Content -LiteralPath $Path -Raw -Encoding utf8 }
+        if ($PSCmdlet.ParameterSetName -in 'Json','File') { $Object = @(Read-SnmpServerObjects $OidJson) }
+        $session = New-SnmpSession -ComputerName '127.0.0.1' -NoSocket @options
+        $v3Only = $session.Version -eq 3
+        if ($AllowWrite -and ![ipaddress]::IsLoopback($ListenAddress) -and (!$v3Only -or $session.SecurityLevel -eq 'NoAuthNoPriv')) {
+            Write-Warning 'SET is enabled without authenticated SNMPv3. Use an isolated test network.'
+        }
+        if ($v3Only) {
+            # Fresh engine per temporary listener. Never reuse the same keys and boot counter after a restart.
+            $engineId = [byte[]]::new(21)
+            $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+            try { $random.GetBytes($engineId) } finally { $random.Dispose() }
+            ([byte[]]@(0x80,0,0x7E,0xD9,5)).CopyTo($engineId,0)
+            Set-SnmpV3Engine $session $engineId 1 0
+            $session.Reports = [long[]]::new(7)
+            foreach ($key in 'AuthMasterKey','PrivMasterKey') {
+                Clear-SnmpBytes $session[$key]
+                $session[$key] = $null
+            }
+        }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        if ($custom) { $table = New-SnmpServerTable $Object $StopToken -AllowEmpty:$AllowWrite }
+        else { $table = New-SnmpServerTable @(Get-SnmpServerHostObjects 0) $StopToken }
+        $refresh = $clock.ElapsedMilliseconds + 1000
+        if (!$udp) {
+            try { $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new($ListenAddress, $Port)) }
+            catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause -is [Net.Sockets.SocketException] -and $cause.SocketErrorCode -eq 'AddressAlreadyInUse') {
+                    throw "SNMP could not start because UDP port $Port on $ListenAddress is already in use. Choose another port or use 0 for a free port."
+                }
+                if ($IsLinux -and $cause -is [Net.Sockets.SocketException] -and $cause.SocketErrorCode -eq 'AccessDenied') {
+                    $access = Get-UdpServerBindAccess
+                    if (!$access.available -and $Port -lt $access.firstUnprivilegedPort) {
+                        throw [UnauthorizedAccessException]::new((Get-UdpServerBindMessage $Port $access.firstUnprivilegedPort), $cause)
+                    }
+                }
+                throw
+            }
+        }
+        $local = $udp.Client.LocalEndPoint
+        [pscustomobject]@{
+            Time = [datetime]::UtcNow.ToString('o'); Operation = 'Listen'; Endpoint = $local.ToString()
+            Version = if ($v3Only) { $session.VersionLabel } else { '1, 2c' }
+            Oid = ''; Count = $table.Ordered.Count; Mode = $Mode
+            Result = if ($AllowWrite) { 'SET enabled' } else { 'Read only' }
+        }
+        $peer = $null
+        $operations = @{ 0xA0 = 'Get'; 0xA1 = 'GetNext'; 0xA3 = 'Set'; 0xA5 = 'GetBulk' }
+        while (!$StopToken.IsCancellationRequested) {
+            if (!$udp.Client.Poll(100000, [Net.Sockets.SelectMode]::SelectRead)) { continue }
+            try { $data = $udp.Receive([ref]$peer) }
+            catch [Net.Sockets.SocketException] {
+                if ($_.Exception.SocketErrorCode -in 'ConnectionReset','ConnectionRefused') { continue }
+                throw
+            }
+            if ($data.Length -gt 8192) { continue }
+            try {
+                $request = ConvertFrom-SnmpMessage $data -Envelope
+                if ($v3Only) {
+                    if ($request.Version -ne 3) { continue }
+                    $header = Read-SnmpServerV3Request $session $request $data
+                    if ($header -is [byte[]]) {
+                        [void]$udp.Send($header, $header.Length, $peer)
+                        continue
+                    }
+                    if (!$header) { continue }
+                } else {
+                    if ($request.Version -notin 0,1 -or !(Test-SnmpBytesEqual $session.CommunityBytes $request.CommunityBytes)) { continue }
+                    $header = $request.Pdu
+                }
+                if (!$operations.ContainsKey([int]$header.PduType) -or ($request.Version -eq 0 -and $header.PduType -eq $script:SnmpPduTypes.GetBulk) -or
+                    $header.ErrorStatus -lt 0 -or $header.ErrorIndex -lt 0) { continue }
+                $request.Pdu = Complete-SnmpPdu $header
+                $bindings = $request.Pdu.Varbinds
+                $setRequest = $header.PduType -eq $script:SnmpPduTypes.Set
+                if (!$bindings.Count -or $bindings.Count -gt 64 -or
+                    ($setRequest -and ($header.ErrorStatus -or $header.ErrorIndex)) -or
+                    (!$setRequest -and $bindings.Where({ $_.Type -ne 'Null' }, 'First').Count)) { continue }
+            } catch { continue }
+            if (!$custom -and $clock.ElapsedMilliseconds -ge $refresh) {
+                $table = New-SnmpServerTable @(Get-SnmpServerHostObjects $clock.ElapsedMilliseconds) $StopToken
+                $refresh = $clock.ElapsedMilliseconds + 1000
+            }
+            $activity = [ordered]@{
+                Time = [datetime]::UtcNow.ToString('o'); Endpoint = $peer.ToString()
+                Operation = $operations[[int]$header.PduType]
+                Version = if ($v3Only) { $session.VersionLabel } elseif ($request.Version) { '2c' } else { '1' }
+                Count = $bindings.Count; Mode = $Mode
+            }
+            if ($setRequest) {
+                $transaction = Invoke-SnmpServerSet $request $header $table $AllowWrite $session
+                $reply = $transaction.Packet
+            } else {
+                $reply = New-SnmpServerReply $request $table $session
+                $activity.Oid = $bindings[0].Oid
+            }
+            try { [void]$udp.Send($reply, $reply.Length, $peer) }
+            catch [Net.Sockets.SocketException] { Write-Verbose "Could not reply to $peer. $_" }
+            if ($setRequest) {
+                foreach ($change in $transaction.Changes) { [pscustomobject]($activity + $change) }
+            } else { [pscustomobject]$activity }
+        }
+    } catch [OperationCanceledException] {
+        if (!$StopToken.IsCancellationRequested) { throw }
+    } finally {
+        if ($udp) { $udp.Dispose() }
+        Close-SnmpSession $session
+    }
+}
+#endregion SNMP server
+
 #region DNS server
 
 function New-DnsServerSettings {
@@ -26165,11 +26775,11 @@ namespace __TFTP_NAMESPACE__ {
         internal static void DropBindPrivileges(uint[] identity) {
             if (!Linux || identity.Length < 2 || identity[0] == 0 ||
                 !UInt32.TryParse(Environment.GetEnvironmentVariable("PKEXEC_UID"), out uint caller) || caller != identity[0])
-                throw new UnauthorizedAccessException("The TFTP bind requires authorization from the original Linux user.");
+                throw new UnauthorizedAccessException("The UDP bind requires authorization from the original Linux user.");
             var groups = new uint[identity.Length - 2];
             Array.Copy(identity, 2, groups, 0, groups.Length);
             if (setgroups((UIntPtr)groups.Length, groups) != 0 || setgid(identity[1]) != 0 || setuid(caller) != 0)
-                throw FileError("Cannot return the TFTP server to the original user's permissions.", Marshal.GetLastWin32Error());
+                throw FileError("Cannot return the UDP server to the original user's permissions.", Marshal.GetLastWin32Error());
         }
 
         internal static string PhysicalDirectory(string path) {
@@ -26786,6 +27396,17 @@ namespace __TFTP_NAMESPACE__ {
             worker = Task.Factory.StartNew(Listen, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
 
+        public static UdpClient BindUdpListener(IPAddress address, int port, uint[] identity) {
+            var udp = new UdpClient(new IPEndPoint(address, port));
+            try {
+                LocalFile.DropBindPrivileges(identity);
+                return udp;
+            } catch {
+                udp.Dispose();
+                throw;
+            }
+        }
+
         public static CancellationTokenSource StopWhenInputCloses() {
             var cancellation = new CancellationTokenSource();
             _ = Task.Run(() => {
@@ -26918,7 +27539,7 @@ function Initialize-Tftp {
     $namespace
 }
 
-function Get-TftpBindAccess {
+function Get-UdpServerBindAccess {
     $access = @{ available = $true; firstUnprivilegedPort = 0; launcher = $null }
     if (!$IsLinux) { return $access }
     $access.firstUnprivilegedPort = 1024
@@ -26940,13 +27561,14 @@ function Get-TftpBindAccess {
     $access
 }
 
-function Get-TftpBindMessage {
+function Get-UdpServerBindMessage {
     param([int]$Port, [int]$FirstUnprivilegedPort)
     "UDP port $Port requires CAP_NET_BIND_SERVICE on Linux. Start PowerShell with sudo or use -Port 0 or a port at or above $FirstUnprivilegedPort."
 }
 
-function Start-TftpElevation {
-    param([string]$Launcher, [string]$Manifest, [Collections.IDictionary]$Arguments)
+function Start-UdpServerElevation {
+    param([string]$Launcher, [string]$Manifest, [Collections.IDictionary]$Arguments,
+        [ValidateSet('Start-TftpServer','Invoke-SnmpServer')][string]$Command)
 
     $stopToken = $Arguments.StopToken
     $settings = @{}
@@ -26957,20 +27579,23 @@ function Start-TftpElevation {
     $uid = [regex]::Match($status, '(?m)^Uid:[ \t]+\d+[ \t]+(\d+)').Groups[1].Value
     $gid = [regex]::Match($status, '(?m)^Gid:[ \t]+\d+[ \t]+(\d+)').Groups[1].Value
     $groups = [regex]::Match($status, '(?m)^Groups:[ \t]*([0-9 \t]*)').Groups[1].Value.Trim()
-    if (!$uid -or !$gid -or $uid -eq '0') { throw 'Could not identify the Linux account requesting TFTP elevation.' }
+    if (!$uid -or !$gid -or $uid -eq '0') { throw 'Could not identify the Linux account requesting UDP server elevation.' }
     $settings.BindIdentity = [uint32[]]@($uid, $gid; if ($groups) { $groups -split '\s+' })
     $encodedSettings = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $settings -Compress)))
     $request = @"
 `$ErrorActionPreference = 'Stop'
 try {
     `$module = Import-Module -Name '$($Manifest.Replace("'", "''"))' -PassThru
-    `$settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$encodedSettings')) | ConvertFrom-Json -AsHashtable
+    `$settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::ReadLine())) | ConvertFrom-Json -AsHashtable
     `$namespace = & `$module { Initialize-Tftp }
     `$serverType = "`$namespace.Server" -as [type]
     `$stop = `$serverType::StopWhenInputCloses()
     try {
         `$settings.StopToken = `$stop.Token
-        Start-TftpServer @settings | ForEach-Object { [Console]::WriteLine((ConvertTo-Json -InputObject `$_ -Compress)) }
+        $Command @settings 3>&1 | ForEach-Object {
+            `$row = if (`$_ -is [Management.Automation.WarningRecord]) { @{ BindWarning = `$_.Message } } else { `$_ }
+            [Console]::WriteLine((ConvertTo-Json -InputObject `$row -Compress))
+        }
     } finally { `$stop.Dispose() }
 } catch {
     [Console]::Error.WriteLine(`$_.Exception.Message)
@@ -26989,10 +27614,14 @@ try {
     $process = [Diagnostics.Process]::Start($launch)
     try {
         $errors = $process.StandardError.ReadToEndAsync()
+        # Keep credentials and large OID lists out of argv. Don't block on a
+        # full pipe while the desktop authorization dialog is still open.
+        $write = $process.StandardInput.WriteLineAsync($encodedSettings)
         $stopping = $null
         $record = $process.StandardOutput.ReadLineAsync()
         while ($true) {
             if ($stopToken.IsCancellationRequested -and !$stopping) {
+                if (!$write.IsCompleted) { break }
                 $process.StandardInput.Close()
                 $stopping = [Diagnostics.Stopwatch]::StartNew()
             }
@@ -27000,25 +27629,26 @@ try {
             if (!$record.IsCompleted) { Start-Sleep -Milliseconds 50; continue }
             $line = $record.GetAwaiter().GetResult()
             if ($null -eq $line) { break }
-            $line | ConvertFrom-Json
+            $event = $line | ConvertFrom-Json
+            if ($event.BindWarning) { Write-Warning $event.BindWarning } else { $event }
             $record = $process.StandardOutput.ReadLineAsync()
         }
         if (!$stopToken.IsCancellationRequested) {
-            if (!$process.WaitForExit(1000)) { throw 'The TFTP elevation process did not exit.' }
+            if (!$process.WaitForExit(1000)) { throw 'The UDP server elevation process did not exit.' }
             switch ($process.ExitCode) {
-                0 { }
+                0 { [void]$write.GetAwaiter().GetResult() }
                 126 { throw 'Linux elevation was canceled.' }
                 127 { throw 'Linux elevation was unavailable. Open PowerShell with sudo or choose an unprivileged UDP port.' }
                 default {
                     $message = $errors.GetAwaiter().GetResult().Trim()
-                    if (!$message) { $message = "The elevated TFTP server exited with code $($process.ExitCode)." }
+                    if (!$message) { $message = "The elevated UDP server exited with code $($process.ExitCode)." }
                     throw $message
                 }
             }
         }
     } finally {
-        try { $process.StandardInput.Close() } catch {}
         try { if (!$process.HasExited) { $process.Kill() } } catch {}
+        try { $process.StandardInput.Close() } catch {}
         $process.Dispose()
     }
 }
@@ -27069,9 +27699,9 @@ function Start-TftpServer {
         }
         if ($IsLinux -and $Port -gt 0 -and $cause -is [Net.Sockets.SocketException] -and
             $cause.SocketErrorCode -eq [Net.Sockets.SocketError]::AccessDenied) {
-            $access = Get-TftpBindAccess
+            $access = Get-UdpServerBindAccess
             if (!$access.available -and $Port -lt $access.firstUnprivilegedPort) {
-                throw [UnauthorizedAccessException]::new((Get-TftpBindMessage $Port $access.firstUnprivilegedPort), $cause)
+                throw [UnauthorizedAccessException]::new((Get-UdpServerBindMessage $Port $access.firstUnprivilegedPort), $cause)
             }
         }
         throw
@@ -28070,9 +28700,10 @@ function Start-NetworkToolsWebUI {
     $dhcpAvailable = Test-DhcpPacketPrivileges
     $canElevateDhcp = $IsWindows -and !$dhcpAvailable -and [Environment]::UserInteractive
     $catalog.dhcpAccess = @{ available = $dhcpAvailable; canElevate = $canElevateDhcp; windows = $IsWindows }
-    $tftpBind = Get-TftpBindAccess
-    $catalog.tftpBind = @{ available = $tftpBind.available; firstUnprivilegedPort = $tftpBind.firstUnprivilegedPort
-        canElevate = [bool]$tftpBind.launcher }
+    $udpBind = Get-UdpServerBindAccess
+    $catalog.udpBind = @{ available = $udpBind.available; firstUnprivilegedPort = $udpBind.firstUnprivilegedPort
+        canElevate = [bool]$udpBind.launcher }
+    $catalog.tftpBind = $catalog.udpBind
     $pktmonAvailable = $false
     if ($IsWindows) {
         $dhcpServerTool.hint += ' Allow inbound UDP 67 for PowerShell on the selected adapter.'
@@ -28142,11 +28773,14 @@ function Start-NetworkToolsWebUI {
         }
     }
     $worker = {
-        param ($module, $command, $arguments, $tftpLauncher)
+        param ($module, $command, $arguments, $udpLauncher)
         $ErrorActionPreference = 'Stop'
         $loaded = Import-Module $module -PassThru -ErrorAction Stop
-        if ($tftpLauncher) {
-            & $loaded { param($launcher, $manifest, $settings) Start-TftpElevation $launcher $manifest $settings } $tftpLauncher $module $arguments
+        if ($udpLauncher) {
+            & $loaded {
+                param($launcher, $manifest, $settings, $serverCommand)
+                Start-UdpServerElevation $launcher $manifest $settings $serverCommand
+            } $udpLauncher $module $arguments $command
             return
         }
         if ($command -eq 'Invoke-DhcpClient') {
@@ -28838,10 +29472,10 @@ function Start-NetworkToolsWebUI {
                     # Tab ids are only unique within a tool, so runs are keyed by tool/tab.
                     $runKey = if ($slot -ceq $id) { $id } else { "$id/$slot" }
                     $action = $Matches[3]
-                    $elevateTftp = $action -eq 'elevate'
-                    if ($elevateTftp) {
-                        if ($id -ne 'tftpserver' -or $slot -ne $id) { $response.StatusCode = 404; continue }
-                        if (!$tftpBind.launcher -or $request.Headers['Origin'] -cne $address) { $response.StatusCode = 403; continue }
+                    $elevateUdp = $action -eq 'elevate'
+                    if ($elevateUdp) {
+                        if ($id -notin 'tftpserver','snmpserver' -or $slot -ne $id) { $response.StatusCode = 404; continue }
+                        if (!$udpBind.launcher -or $request.Headers['Origin'] -cne $address) { $response.StatusCode = 403; continue }
                         $action = 'start'
                     }
                     $tool = $catalog.tools.Where({ $_.id -ceq $id }) | Select-Object -First 1
@@ -28961,6 +29595,7 @@ function Start-NetworkToolsWebUI {
                         $bodyLimit = switch ($id) {
                             'dnsserver' { 1600000 }
                             'tls' { 2808000 }
+                            'snmpserver' { 1600000 }
                             default { 16384 }
                         }
                         if ($request.ContentLength64 -lt 2 -or $request.ContentLength64 -gt $bodyLimit) { $response.StatusCode = 400; continue }
@@ -29035,19 +29670,19 @@ function Start-NetworkToolsWebUI {
                             $response.OutputStream.Write($bytes, 0, $bytes.Length)
                             continue
                         }
-                        if ($id -eq 'tftpserver') {
-                            $requestPort = 69
+                        if ($id -in 'tftpserver','snmpserver') {
+                            $requestPort = if ($id -eq 'snmpserver') { 161 } else { 69 }
                             if ($argsMap.Contains('Port') -and (![int]::TryParse([string]$argsMap.Port, [ref]$requestPort) -or
                                 $requestPort -lt 0 -or $requestPort -gt 65535)) { throw 'Enter a UDP port between 0 and 65535.' }
-                            $requiresElevation = !$tftpBind.available -and $requestPort -gt 0 -and $requestPort -lt $tftpBind.firstUnprivilegedPort
-                            if ($requiresElevation -and !$elevateTftp) {
+                            $requiresElevation = !$udpBind.available -and $requestPort -gt 0 -and $requestPort -lt $udpBind.firstUnprivilegedPort
+                            if ($requiresElevation -and !$elevateUdp) {
                                 $response.StatusCode = 403
                                 $response.ContentType = 'text/plain; charset=utf-8'
-                                $bytes = [Text.Encoding]::UTF8.GetBytes((Get-TftpBindMessage $requestPort $tftpBind.firstUnprivilegedPort))
+                                $bytes = [Text.Encoding]::UTF8.GetBytes((Get-UdpServerBindMessage $requestPort $udpBind.firstUnprivilegedPort))
                                 $response.OutputStream.Write($bytes, 0, $bytes.Length)
                                 continue
                             }
-                            if ($elevateTftp -and !$requiresElevation) { $response.StatusCode = 400; continue }
+                            if ($elevateUdp -and !$requiresElevation) { $response.StatusCode = 400; continue }
                         }
                         if ($id -eq 'dnsserver') {
                             $mode = $argsMap.Mode ?? 'Forward'
@@ -29136,7 +29771,14 @@ function Start-NetworkToolsWebUI {
                             [void]$argsMap.Remove('SaveRecordings')
                         }
                         $settings = @{}
-                        if ($tlsFile) { $settings.TlsSource = 'Local file' }
+                        if ($id -eq 'snmpserver') {
+                            # Synchronize the locked tab after a reload without broadcasting credentials or custom data.
+                            $settings.Mode = $argsMap.Mode
+                            $settings.AllowWrite = [bool]$argsMap.AllowWrite
+                            $settings.ListenAddress = $argsMap.ListenAddress
+                            $settings.Port = $requestPort
+                            $settings.Version = $argsMap.Version ?? $(if ($argsMap.UserName) { '3' } else { '1/2c' })
+                        } elseif ($tlsFile) { $settings.TlsSource = 'Local file' }
                         elseif ($null -ne $tabs -or $owner -or $id -in 'discovery','discovery-sender','tls') {
                             foreach ($key in $argsMap.Keys) {
                                 if ($catalog.fields[$key].type -ne 'password') { $settings[$key] = $argsMap[$key] }
@@ -29146,8 +29788,10 @@ function Start-NetworkToolsWebUI {
                             $argsMap.AsObject = $true
                             $argsMap.IncludeBarFractions = $true
                         }
-                        if ($id -eq 'tftpserver') {
-                            $argsMap.Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($argsMap.Path)
+                        if ($id -in 'tftpserver','snmpserver') {
+                            if ($id -eq 'tftpserver') {
+                                $argsMap.Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($argsMap.Path)
+                            }
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
@@ -29172,7 +29816,7 @@ function Start-NetworkToolsWebUI {
                         $reuseBoard = $id -eq 'discovery' -and $null -ne $run.DiscoveryEvidence
                         $resultRows = if ($reuseBoard) { ,$run.View.rows } else { ,[Collections.Generic.Queue[object]]::new() }
                         $workerArgs = @($manifest, $tool.command, $argsMap)
-                        if ($elevateTftp) { $workerArgs += $tftpBind.launcher }
+                        if ($elevateUdp) { $workerArgs += $udpBind.launcher }
                         try { $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $workerArgs -ThrottleLimit $capacity }
                         catch {
                             if ($stopSource) { $stopSource.Dispose() }
@@ -29204,7 +29848,7 @@ function Start-NetworkToolsWebUI {
                                 packetNumber = if ($reuseBoard) { $run.View.packetNumber } elseif ($id -eq 'discovery') { 0 }
                             }
                         }
-                        if ($elevateTftp) { $runs[$runKey].View.elevatedBind = $true }
+                        if ($elevateUdp) { $runs[$runKey].View.elevatedBind = $true }
                         $version++
                     }
                     $response.StatusCode = 202
@@ -29245,7 +29889,7 @@ function Start-NetworkToolsWebUI {
         $tftpShutdown.Dispose()
         if ($elevation) { $elevation.Response.Abort(); $elevation.Process.Dispose() }
         if ($xdpInstall) { $xdpInstall.Response.Abort() }
-        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender','tls') }))
+        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender','tls','snmpserver') }))
         foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }
@@ -29273,5 +29917,6 @@ function Start-NetworkToolsWebUI {
 
 Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Invoke-DnsServer, Update-DnsTxtProviderList, Invoke-DhcpClient, Start-TftpServer, Invoke-TftpClient, Get-LocalSocket, Invoke-DhcpServer -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
 Export-ModuleMember -Function Get-NetworkHostInfo, Invoke-DiscoveryListener, Send-DiscoveryAdvertisement, Install-NetworkToolsXdp, Invoke-SubnetCalculator
+Export-ModuleMember -Function Invoke-SnmpServer
 Export-ModuleMember -Function Get-TlsCertificate
 Export-ModuleMember -Function Convert-Certificate
