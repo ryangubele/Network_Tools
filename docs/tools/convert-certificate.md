@@ -1,6 +1,6 @@
 # Convert certificate files
 
-`Convert-Certificate` converts local certificate and private-key files in PowerShell 7.1 or later. Give it the input and output paths. The command uses the output extension to choose the format and returns the resulting file.
+`Convert-Certificate` converts local certificate and private-key files in PowerShell 7.0 or later. Give it the input and output paths. The command uses the output extension to choose the format and returns the resulting file.
 
 ```powershell
 Convert-Certificate ./server.cer ./server.pem
@@ -29,6 +29,10 @@ Convert-Certificate ./server.pem ./server.pfx -PrivateKeyPath ./server.key -Chai
 ```
 
 Convert a PFX to PEM or PKCS#7 to export its public certificates. DER and base64 DER require one certificate, or a PFX with one certificate paired with a private key. Convert a PFX to another PFX to change its passphrase. Repackaging supports one identity and may drop attributes such as friendly names.
+
+PowerShell 7.0 uses the .NET Core 3.1 PFX collection importer, which takes the input passphrase as a managed string that cannot be cleared explicitly. Keep passing passphrases as `SecureString` values.
+
+On Linux, PowerShell 7.0 requires an OpenSSL 1.1-compatible library. When a PFX contains multiple certificates and multiple private-key entries, use PEM or PKCS#7 to export its public certificates. PowerShell 7.0 on Linux cannot check which keys belong to which certificates for single-identity output.
 
 ```powershell
 Convert-Certificate ./server.pfx ./certificates.pem -InputPassword $pfxPassword

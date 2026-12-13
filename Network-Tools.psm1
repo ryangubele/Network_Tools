@@ -27833,10 +27833,15 @@ function Get-TlsCertificate {
 
 function Initialize-CertificateTools {
     if ($script:CertificateToolsType) { return $script:CertificateToolsType }
-    $sources = foreach ($name in 'CertificateTools', 'CertificateRequests', 'CertificateRequestTemplates') {
+    $legacy = $PSVersionTable.PSVersion -lt [version]'7.1'
+    $names = if ($legacy) { 'CertificateTools', 'CertificateTools.Legacy' }
+        else { 'CertificateTools', 'CertificateRequests', 'CertificateRequestTemplates' }
+    $sources = foreach ($name in $names) {
         [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$name.cs"))
     }
-    $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sources -join "`n")))
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($sources -join "`n"))).Replace('-', '') }
+    finally { $hash.Dispose() }
     $namespace = 'NetworkTools.Certificates.N' + $digest.Substring(0, 16)
     $typeName = "$namespace.CertificateTools"
     [Threading.Monitor]::Enter([string]::Intern($typeName))
@@ -27844,6 +27849,8 @@ function Initialize-CertificateTools {
         if (!($typeName -as [type])) {
             $references = Join-Path $PSHOME 'ref'
             $compiler = @{}
+            # The 7.0 PKCS assembly references an earlier System.Runtime facade.
+            if ($legacy) { $compiler.CompilerOptions = '/nowarn:1702' }
             if (![IO.File]::Exists((Join-Path $references 'System.Security.Cryptography.Pkcs.dll'))) {
                 $compiler.ReferencedAssemblies = [IO.Directory]::GetFiles($references, '*.dll') +
                     [Security.Cryptography.Pkcs.Pkcs12Builder].Assembly.Location
@@ -27852,7 +27859,9 @@ function Initialize-CertificateTools {
             $imports = @($lines | Where-Object { $_ -clike 'using *' } | Sort-Object -Unique)
             $body = $lines | Where-Object { $_ -cnotlike 'using *' }
             $body = $body -creplace '^namespace NetworkTools$', "namespace $namespace"
-            Add-Type -TypeDefinition (($imports + $body) -join "`n") @compiler -ErrorAction Stop
+            $sourceLines = $imports + $body
+            if ($legacy) { $sourceLines = @('#define NETWORK_TOOLS_PS70') + $sourceLines }
+            Add-Type -TypeDefinition ($sourceLines -join "`n") @compiler -ErrorAction Stop
         }
         $script:CertificateToolsType = $typeName -as [type]
         $script:CertificateToolsType
@@ -27875,7 +27884,7 @@ function Convert-Certificate {
     .DESCRIPTION
     Infers the output format from the destination extension. Use -Format to override it.
     Reads the input and writes the output locally. Returns the output file as a FileInfo.
-    Requires PowerShell 7.1 or later.
+    Requires PowerShell 7.0 or later.
     .PARAMETER LiteralPath
     Input certificate, binary PFX, or private key. The path is literal.
     .PARAMETER OutputPath
@@ -27920,7 +27929,6 @@ function Convert-Certificate {
     )
 
     $ErrorActionPreference = 'Stop'
-    if ($PSVersionTable.PSVersion -lt [version]'7.1') { throw 'Convert-Certificate requires PowerShell 7.1 or later.' }
     if (!$Format) {
         $Format = switch -Regex ([IO.Path]::GetExtension($OutputPath)) {
             '^\.(pem|crt)$' { 'Pem' }
