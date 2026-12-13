@@ -7,20 +7,112 @@
       <ListControl>
         <ListEntries>
           <ListEntry>
+            <EntrySelectedBy>
+              <SelectionCondition>
+                <TypeName>NetworkTools.TlsCertificateReport</TypeName>
+                <ScriptBlock>$null -ne $_.File</ScriptBlock>
+              </SelectionCondition>
+            </EntrySelectedBy>
             <ListItems>
-              <ListItem><Label>Target</Label><ScriptBlock>"$($_.ComputerName) port $($_.Port)"</ScriptBlock></ListItem>
-              <ListItem><Label>TLS</Label><ScriptBlock>if ($_.Local) { "$($_.Local.Protocol) / $($_.Local.CipherSuite)" } else { $_.LocalError }</ScriptBlock></ListItem>
-              <ListItem><Label>Name match</Label><ScriptBlock>$_.Local.NameMatches</ScriptBlock></ListItem>
-              <ListItem><Label>Trusted path</Label><ScriptBlock>if ($null -ne $_.Local.Trusted) { "$($_.Local.Trusted) $(($_.Local.ChainStatus -join ', '))".TrimEnd() }</ScriptBlock></ListItem>
-              <ListItem><Label>Expires</Label><ScriptBlock>$_.Local.Leaf.ValidTo</ScriptBlock></ListItem>
-              <ListItem><Label>Certificates</Label><ScriptBlock>($_.Local.Certificates | ForEach-Object { "$($_.Role)  $($_.Name)  [$($_.Source)]" }) -join [Environment]::NewLine</ScriptBlock></ListItem>
-              <ListItem><Label>Findings</Label><ScriptBlock>(@($_.Local.Findings | ForEach-Object { $_.Message }) + @($_.Local.Certificates | ForEach-Object { $name = $_.Name; $_.Issues | ForEach-Object { "$name - $($_.Message)" } })) -join [Environment]::NewLine</ScriptBlock></ListItem>
-              <ListItem><Label>External</Label><ScriptBlock>if ($_.External) { "$($_.External.IssuerName) (Domainee)" } else { $_.ExternalError }</ScriptBlock></ListItem>
-              <ListItem><Label>Leaf comparison</Label><PropertyName>Comparison</PropertyName></ListItem>
+              <ListItem><Label>File</Label><ScriptBlock>$_.File.Name</ScriptBlock></ListItem>
+              <ListItem><Label>Format</Label><ScriptBlock>$_.File.Format</ScriptBlock></ListItem>
+              <ListItem>
+                <Label>Certificates</Label>
+                <ScriptBlock>($_.File.Certificates | ForEach-Object { '{0} (expires {1:yyyy-MM-dd} UTC)' -f $_.Name, $_.ValidTo }) -join [Environment]::NewLine</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Findings</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]($_.File.Certificates | Where-Object Issues)</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>($_.File.Certificates | ForEach-Object { $name = $_.Name; $_.Issues | ForEach-Object { "$name - $($_.Message)" } }) -join [Environment]::NewLine</ScriptBlock>
+              </ListItem>
+            </ListItems>
+          </ListEntry>
+          <ListEntry>
+            <ListItems>
+              <ListItem><Label>Target</Label><ScriptBlock>if ($_.ComputerName.Contains(':')) { "[$($_.ComputerName)]:$($_.Port)" } else { "$($_.ComputerName):$($_.Port)" }</ScriptBlock></ListItem>
+              <ListItem>
+                <Label>Server name</Label>
+                <ItemSelectionCondition><ScriptBlock>$_.ServerName -ne $_.ComputerName</ScriptBlock></ItemSelectionCondition>
+                <PropertyName>ServerName</PropertyName>
+              </ListItem>
+              <ListItem>
+                <Label>Connection error</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]$_.LocalError</ScriptBlock></ItemSelectionCondition>
+                <PropertyName>LocalError</PropertyName>
+              </ListItem>
+              <ListItem>
+                <Label>TLS</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]$_.Local.Protocol</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>"$($_.Local.Protocol) / $($_.Local.CipherSuite)"</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Leaf</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]$_.Local.Leaf</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>$_.Local.Leaf.Name</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Expires</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]$_.Local.Leaf</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>'{0:u} ({1} days left)' -f $_.Local.Leaf.ValidTo, $_.Local.Leaf.DaysUntilExpiry</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Name match</Label>
+                <ItemSelectionCondition><ScriptBlock>$null -ne $_.Local.NameMatches</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>$_.Local.NameMatches</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Trusted path</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]$_.Local</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>if ($null -eq $_.Local.Trusted) { 'Unavailable' } else { "$($_.Local.Trusted) $(($_.Local.ChainStatus -join ', '))".TrimEnd() }</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Certificates</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]$_.Local</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>($_.Local.Certificates | ForEach-Object { "$($_.Role)  $($_.Name)  [$($_.Source)]" }) -join [Environment]::NewLine</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Findings</Label>
+                <ItemSelectionCondition><ScriptBlock>$_.Local.Findings -or ($_.Local.Certificates | Where-Object Issues)</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>(@($_.Local.Findings | ForEach-Object { $_.Message }) + @($_.Local.Certificates | ForEach-Object { $name = $_.Name; $_.Issues | ForEach-Object { "$name - $($_.Message)" } })) -join [Environment]::NewLine</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>External</Label>
+                <ItemSelectionCondition><ScriptBlock>$_.External -or $_.ExternalError</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>if ($_.External) { "$($_.External.IssuerName) (Domainee)" } else { $_.ExternalError }</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Leaf comparison</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]$_.Comparison</ScriptBlock></ItemSelectionCondition>
+                <PropertyName>Comparison</PropertyName>
+              </ListItem>
             </ListItems>
           </ListEntry>
         </ListEntries>
       </ListControl>
+    </View>
+    <View>
+      <Name>NetworkToolsTlsCertificate</Name>
+      <ViewSelectedBy><TypeName>NetworkTools.TlsCertificate</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Name</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Issuer</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Source</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Expires (UTC)</Label><Width>13</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Days left</Label><Width>9</Width><Alignment>Right</Alignment></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+              <TableColumnItem><PropertyName>Name</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>IssuerName</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Source</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>$_.ValidTo.ToString('yyyy-MM-dd')</ScriptBlock></TableColumnItem>
+              <TableColumnItem><PropertyName>DaysUntilExpiry</PropertyName></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
     </View>
     <View>
       <Name>NetworkToolsDiscoveryAdvertisement</Name>

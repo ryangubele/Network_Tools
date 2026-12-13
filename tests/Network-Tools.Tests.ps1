@@ -1019,6 +1019,32 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         $report.Local.Leaf.Name | Should -Be 'tls-fixture.test'
     }
 
+    It 'accepts piped targets and a positional port and displays the effective SNI name' {
+        $reports = @('127.0.0.1', "https://127.0.0.1:$completePort" |
+            Get-TlsCertificate -Port $completePort -Sni tls-fixture.test)
+        $reports.Count | Should -Be 2
+        ($reports.Local.NameMatches -join ',') | Should -Be 'True,True'
+        $reports[0] | Out-String | Should -Match '(?m)^Server name\s+: tls-fixture\.test'
+        $reports[0] | Out-String | Should -Not -Match '(?m)^External\s+:'
+
+        $leaf = Get-TlsCertificate -Target 127.0.0.1 $completePort -Sni tls-fixture.test -As Leaf
+        $leaf.Fingerprint | Should -Be $reports[0].Local.Leaf.Fingerprint
+        Get-TlsCertificate 127.0.0.1 $completePort -Sni tls-fixture.test -As Pem | Should -BeExactly $leaf.Pem
+        $rows = @(Get-TlsCertificate 127.0.0.1 $completePort -Sni tls-fixture.test -As Certificates)
+        ($rows.Fingerprint -join ',') | Should -Be ($reports[0].Local.Certificates.Fingerprint -join ',')
+    }
+
+    It 'reports local connection failures as PowerShell errors in direct output modes' {
+        Mock Get-TlsInspectorLocalView -ModuleName Network-Tools { throw 'Fixture connection failed.' }
+        $errors = @()
+        $pem = 'first.test', 'second.test' | Get-TlsCertificate -As Pem -ErrorAction SilentlyContinue -ErrorVariable errors
+        $pem | Should -BeNullOrEmpty
+        @($errors | Where-Object FullyQualifiedErrorId -Like 'TlsCertificateUnavailable,*').Count | Should -Be 2
+        (Get-TlsCertificate first.test).LocalError | Should -Be 'Fixture connection failed.'
+        { Get-TlsCertificate first.test -As Leaf -ErrorAction Stop } | Should -Throw '*Fixture connection failed*'
+        { Get-TlsCertificate first.test -External -As Pem } | Should -Throw '*requires -As Report*'
+    }
+
     It 'resolves <Address> to <HostName> on port <Port>' -TestCases @(
         @{ Address = 'example.org:8443'; HostName = 'example.org'; Port = 8443 }
         @{ Address = 'ldaps://example.org'; HostName = 'example.org'; Port = 636 }
@@ -1060,6 +1086,27 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
                 $collection.HasPrivateKey | Should -Not -Contain $true
             } finally { foreach ($cert in $collection) { $cert.Dispose() } }
         }
+    }
+
+    It 'accepts piped file objects and displays the file name, format, and certificates' {
+        $path = Join-Path $TestDrive '[chain].pem'
+        Copy-Item -LiteralPath $chain -Destination $path
+        $files = Get-Item -LiteralPath $path, $chain
+        $reports = @($files | Get-TlsCertificate)
+        $reports.Count | Should -Be 2
+        $reports[0].File.Name | Should -Be '[chain].pem'
+        $display = $reports[0] | Out-String
+        $display | Should -Match '(?m)^File\s+: \[chain\]\.pem'
+        $display | Should -Match '(?m)^Format\s+: PEM'
+        $display | Should -Match '(?m)^Certificates\s+: TLS test issuer '
+        $display | Should -Not -Match '(?m)^Target\s+:'
+
+        $certificates = @(Get-Item -LiteralPath $path | Get-TlsCertificate -As Certificates)
+        ($certificates.Fingerprint -join ',') | Should -Be ($reports[0].File.Certificates.Fingerprint -join ',')
+        $pem = @(Get-TlsCertificate -LiteralPath $path -As Pem)
+        ($pem -join '') | Should -BeExactly ($certificates.Pem -join '')
+        $text = @(Get-TlsCertificate -LiteralPath $path -As Text)
+        ($text -join '') | Should -BeExactly ($certificates.CertificateText -join '')
     }
 
     It 'round trips the certificate fingerprints through <Format> export' -TestCases @(

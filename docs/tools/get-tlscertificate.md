@@ -23,12 +23,27 @@ Enable **Compare with an external handshake** to send the effective DNS name and
 ## PowerShell
 
 ```powershell
-Get-TlsCertificate example.org -External
-$report = Get-TlsCertificate 192.0.2.5:8443 -ServerName app.example.org -FetchIssuers
-$report.Local.Certificates | Where-Object Source -eq Presented | Format-Table PresentedPosition, Name, Role
-$report.Local.Certificates | Where-Object PathPosition | Sort-Object PathPosition | Format-Table PathPosition, Name, Source
-$report.Local.Leaf.CertificateText
-(Get-TlsCertificate -LiteralPath ./bundle.pfx -Password (Read-Host -AsSecureString)).File.Certificates
+Get-TlsCertificate example.org
+Get-TlsCertificate 192.0.2.5 8443 -Sni app.example.org
+'example.org', 'example.net' | Get-TlsCertificate
+Get-TlsCertificate -LiteralPath ./bundle.pfx -Password (Read-Host -AsSecureString)
+Get-ChildItem ./certs -File -Filter '*.pem' | Get-TlsCertificate
 ```
 
-Use `-TimeoutMs` to set the connection and handshake deadline, issuer retrieval timeout, and external request timeout. `-ExpiryWarningDays` defaults to 30. Inspect `LocalError` and `ExternalError` for connection or provider failures. A blank `Local.PresentedCount` means the peer list was unavailable. `OpenSslText` is an alias for `CertificateText` in PowerShell reports.
+The default output is a report. Use `-As Leaf` for the server's leaf certificate object or `-As Certificates` for individual certificate objects. For a server, `Certificates` includes the available handshake certificates and any additional certificates used to build the local trust path. For a file, it returns every certificate.
+
+```powershell
+Get-TlsCertificate example.org -As Pem | Set-Content ./leaf.pem
+Get-TlsCertificate -LiteralPath ./bundle.pem -As Text
+Get-TlsCertificate example.org -As Certificates |
+    Where-Object Source -eq Presented |
+    Format-Table PresentedPosition, Name, Role
+Get-TlsCertificate example.org -FetchIssuers -As Certificates |
+    Where-Object PathPosition |
+    Sort-Object PathPosition |
+    Format-Table PathPosition, Name, Source
+```
+
+`-As Pem` and `-As Text` emit the server leaf or each certificate in a file as strings. Use `-External` with the default report to compare the local and public handshakes.
+
+Use `-TimeoutMs` to set the connection and handshake deadline, issuer retrieval timeout, and external request timeout. `-ExpiryWarningDays` defaults to 30. Reports keep failures in `LocalError` and `ExternalError`. The direct output modes write a PowerShell error when the local connection fails. A blank `Local.PresentedCount` means the peer list was unavailable. `OpenSslText` is an alias for `CertificateText` on certificate objects.
