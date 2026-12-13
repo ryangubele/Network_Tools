@@ -37,6 +37,14 @@ Each read of a branch has a 60-second deadline. Sessions cache up to 4,096 nodes
 
 Use **+** to open up to nine SNMP browser tabs. Each tab has its own connection, tree, watches and filters. **Stop** keeps the latest readings visible. **×** closes that tab and its session. Other windows connected to the same server share the running sessions and watches. Search and type filters stay local to each window.
 
+## Watch an interface
+
+1. Expand `mgmt.mib-2 → ifMIB → ifMIBObjects → ifXTable → ifXEntry`. Compact paths may group several of these labels together.
+2. Open `ifName` and find the index for the interface. For example, if `ifName.2` reads `ether1`, use index `2` for both counters.
+3. Open `ifHCInOctets` and `ifHCOutOctets`. Select **Auto** or press **A** on the matching values. Collapse the tree and follow the pinned readings above it or press **Tab** in the terminal.
+
+These counters show cumulative bytes. For transfer rates, use the [bandwidth monitor](invoke-bandwidthmonitor.md). If the device does not expose 64-bit counters, look for `ifInOctets` and `ifOutOctets` under `mgmt.mib-2 → interfaces → ifTable → ifEntry`.
+
 ## MIBs and labels
 
 Common labels work offline. Unresolved arcs stay numeric. The reader extracts named OID assignments from text MIBs and resolves references across files. It does not compile arbitrary ASN.1, interpret every textual convention or load compiled Windows MIB databases.
@@ -58,4 +66,6 @@ To include vendor labels, select **Include LibreNMS vendor MIBs** for that updat
 Update-SnmpMib -IncludeVendorMibs
 ```
 
-This downloads the full [LibreNMS project ZIP](https://github.com/librenms/librenms/tree/master/mibs) from GitHub. Its vendor directories contain over 4,700 files, roughly 400 MiB uncompressed. The updater temporarily needs space for the download and the new cache. It keeps the original module contents and an enterprise OID index in a per-user `librenms.zip`. [Terms vary by file](https://docs.librenms.org/General/Credits/). Network Tools does not bundle the collection. Standard updates leave the vendor cache and your own MIBs in place. Refreshing device readings never downloads MIBs.
+This downloads the full [LibreNMS project ZIP](https://github.com/librenms/librenms/tree/master/mibs) from GitHub. Its vendor directories contain over 4,700 files, roughly 400 MiB uncompressed. The updater temporarily needs space for the download and the new cache. It keeps the original module contents and an enterprise OID index in a per-user `librenms.zip`.
+
+Network Tools does not bundle the collection. You are responsible for reviewing and complying with the [license terms for each vendor's files](https://docs.librenms.org/General/Credits/). Standard updates leave the vendor cache and your own MIBs in place. Refreshing device readings never downloads MIBs.
