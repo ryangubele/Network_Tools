@@ -759,6 +759,50 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
 }
 
 Describe 'IPv4 probe worker' -Tag 'NetworkScan' {
+    It 'starts the real worker for one loopback probe and removes its assembly directory' {
+        # Keep the worker lifecycle independent of explicit target selection.
+        Mock Get-NetworkScanHostRange { [pscustomobject]@{ First = 0x7f000001; Last = 0x7f000001 } } -ModuleName Network-Tools
+        $icmpAvailable = !$IsLinux
+        if ($IsLinux) {
+            foreach ($socketType in 'Raw', 'Dgram') {
+                try {
+                    $socket = [Net.Sockets.Socket]::new('InterNetwork', $socketType, 'Icmp')
+                    $socket.Dispose()
+                    $icmpAvailable = $true
+                    break
+                } catch [Net.Sockets.SocketException] {
+                    # Raw ICMP and unprivileged ICMP echo sockets have separate permissions on Linux.
+                }
+            }
+        }
+
+        $scratch = Join-Path $TestDrive 'scan-worker-temp'
+        [void][IO.Directory]::CreateDirectory($scratch)
+        $savedTmp, $savedTmpDir = $env:TMP, $env:TMPDIR
+        try {
+            $env:TMP = $env:TMPDIR = $scratch
+            $scan = @{ Target = '127.0.0.1/32'; ThrottleLimit = 1; TimeoutMs = 1000; ErrorAction = 'Stop' }
+            if ($icmpAvailable) {
+                # The startup helper must read the worker's ready line before it sends the probe.
+                $results = @(Invoke-NetworkScan @scan | ForEach-Object {
+                    @(Get-ChildItem -LiteralPath $scratch -Filter IPv4ProbeWorker.dll -Recurse).Count | Should -Be 1
+                    $_
+                })
+                $results.Count | Should -Be 1
+                $results[0].PSObject.TypeNames[0] | Should -BeExactly 'NetworkTools.ScanResult'
+                $results[0].IPAddress | Should -Be '127.0.0.1'
+                $results[0].LatencyMs | Should -BeGreaterOrEqual 0
+            } else {
+                { Invoke-NetworkScan @scan } | Should -Throw -ExpectedMessage (
+                    'Linux ICMP sockets are unavailable. Allow the current group in net.ipv4.ping_group_range or run PowerShell with CAP_NET_RAW.')
+            }
+            @(Get-ChildItem -LiteralPath $scratch -Filter 'network-tools-scan-*' -Directory).Count | Should -Be 0
+        } finally {
+            $env:TMP = $savedTmp
+            $env:TMPDIR = $savedTmpDir
+        }
+    }
+
     It 'restarts its probe worker and retries only incomplete addresses once' {
         InModuleScope Network-Tools {
             $script:probeRequests = [System.Collections.Generic.List[string]]::new()
@@ -8931,6 +8975,16 @@ Describe 'DHCP client' -Tag 'Dhcp' {
         $module = Get-Module Network-Tools
         $fixture = @'
 namespace NetworkTools.Dhcp.Tests {
+    public sealed class FailingLink : DhcpLink {
+        public int DisposeCount { get; private set; }
+        public override byte[] Receive() { throw new DhcpTransportException("Fixture DHCP receive failed."); }
+        public override void Send(byte[] frame) { throw new InvalidOperationException("Unexpected DHCP send."); }
+        public override void Dispose() {
+            DisposeCount++;
+            throw new DhcpTransportException("Fixture DHCP disposal failed.");
+        }
+    }
+
     public sealed class Fixture : DhcpLink {
         private readonly System.Collections.Generic.Queue<byte[]> replies = new System.Collections.Generic.Queue<byte[]>();
         private readonly System.Collections.Generic.List<byte[]> requests = new System.Collections.Generic.List<byte[]>();
@@ -9280,6 +9334,21 @@ namespace NetworkTools.Dhcp.Tests {
                 $fixture.LatestFrame | Should -BeNullOrEmpty
                 $fixture.DisposeCount | Should -Be 1
             } finally { $stop.Dispose() }
+        }
+    }
+
+    It 'preserves the session failure when disposing the DHCP client also fails' {
+        InModuleScope Network-Tools {
+            $fixture = [NetworkTools.Dhcp.Tests.FailingLink]::new()
+            Mock Test-DhcpPacketPrivileges { $true }
+            Mock Get-DhcpAdapter { @{ Name = 'fixture' } }
+            Mock Initialize-DhcpClient { 'NetworkTools.Dhcp.Tests' }
+            Mock New-DhcpClientSocketLink { $fixture }
+
+            { Invoke-DhcpClient -InterfaceName fixture -AsObject -ErrorAction Stop } |
+                Should -Throw -ExceptionType ([NetworkTools.Dhcp.Tests.DhcpTransportException]) `
+                    -ExpectedMessage 'Fixture DHCP receive failed.'
+            $fixture.DisposeCount | Should -Be 1
         }
     }
 
@@ -10198,11 +10267,12 @@ namespace NetworkTools.Dhcp.ServerTests {
         public DateTime Time = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         public byte[] Sent { get; private set; }
         public DhcpEvent Status { get; private set; }
+        public int DisposeCount { get; private set; }
         public bool FailNextSend { get; set; }
         public byte EthernetClient { get; set; }
         public ushort UdpChecksum { get; set; }
         public bool CorruptIpChecksum { get; set; }
-        public Fixture(bool largeOptions = false) {
+        public Fixture(bool largeOptions = false, bool drainStartup = true) {
             var options = new Dictionary<byte, byte[]> {
                 { 3, new byte[] { 192, 0, 2, 1 } }, { 6, new byte[] { 192, 0, 2, 53 } },
                 { 42, new byte[] { 192, 0, 2, 123 } }, { 66, Encoding.ASCII.GetBytes("boot.example") },
@@ -10214,7 +10284,7 @@ namespace NetworkTools.Dhcp.ServerTests {
             }
             Server = new Server(this, ServerMac, IPAddress.Parse("192.0.2.1"), IPAddress.Parse("192.0.2.100"),
                 IPAddress.Parse("192.0.2.101"), 24, 60, IPAddress.Parse("192.0.2.10"), 1500, options, () => Time);
-            Server.NextEvent();
+            if (drainStartup) Server.NextEvent();
         }
         public override byte[] Receive() { var frame = incoming; incoming = null; return frame; }
         public override void Send(byte[] frame) {
@@ -10224,8 +10294,8 @@ namespace NetworkTools.Dhcp.ServerTests {
             }
             Sent = frame;
         }
-        public override void Dispose() { }
-        public DhcpEvent Exchange(byte type, byte client, uint transaction, int requested = 0, int selected = 0,
+        public override void Dispose() { DisposeCount++; }
+        public void QueueRequest(byte type, byte client, uint transaction, int requested = 0, int selected = 0,
             int current = 0, bool broadcast = true, bool relay = false, bool foreign = false, bool malformed = false) {
             byte[] mac = { 2, 0, 0, 0, 1, client };
             var request = new Message { Id = transaction, ClientAddress = current == 0 ? 0 : Network + (uint)current };
@@ -10242,6 +10312,10 @@ namespace NetworkTools.Dhcp.ServerTests {
             incoming = Wire.Datagram(source, target, request.ClientAddress, broadcast ? Wire.All : Network + 1, payload);
             Wire.Set16(incoming, 40, UdpChecksum);
             if (CorruptIpChecksum) incoming[24] ^= 1;
+        }
+        public DhcpEvent Exchange(byte type, byte client, uint transaction, int requested = 0, int selected = 0,
+            int current = 0, bool broadcast = true, bool relay = false, bool foreign = false, bool malformed = false) {
+            QueueRequest(type, client, transaction, requested, selected, current, broadcast, relay, foreign, malformed);
             Sent = null;
             Status = null;
             Server.Update();
@@ -10440,6 +10514,60 @@ namespace NetworkTools.Dhcp.ServerTests {
         $offer.Options.Code | Should -Not -Contain 224
         $offer.Detail | Should -Match '67, 224'
         ($fixture.Sent.Length - 14) | Should -BeLessOrEqual 576
+    }
+
+    It 'emits changed lease snapshots once and can restart the DHCP server after cancellation' {
+        InModuleScope Network-Tools {
+            $adapter = [pscustomobject]@{ Id = [guid]::NewGuid().ToString(); Name = 'fixture' }
+            $adapter | Add-Member ScriptMethod GetIPProperties {
+                [pscustomobject]@{
+                    UnicastAddresses = @([pscustomobject]@{ Address = [ipaddress]'192.0.2.1'; PrefixLength = 24 })
+                    GatewayAddresses = @()
+                } | Add-Member ScriptMethod GetIPv4Properties { @{ Mtu = 1500; Index = 1 } } -PassThru
+            }
+            Mock Get-DhcpAdapters { $adapter }
+            Mock Test-DhcpPacketPrivileges { $true }
+            Mock New-DhcpServerEngine { $run.Fixture.Server }
+            Mock Start-Sleep {
+                $run.Tick++
+                if ($run.Restart) { $run.Stop.Cancel(); return }
+                switch ($run.Tick) {
+                    1 { $run.Fixture.QueueRequest(1, 1, 42, 100) }
+                    2 { $run.Fixture.QueueRequest(3, 1, 42, 100, 1); [Threading.Thread]::Sleep(1100) }
+                    # Let an unchanged lease pass the one-second snapshot throttle.
+                    3 { [Threading.Thread]::Sleep(1100) }
+                    4 { $run.Stop.Cancel() }
+                }
+            }
+
+            foreach ($restart in $false, $true) {
+                $run = @{
+                    Fixture = [NetworkTools.Dhcp.ServerTests.Fixture]::new($false, $false)
+                    Stop = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(20))
+                    Tick = 0
+                    Restart = $restart
+                }
+                try {
+                    $events = @(Invoke-DhcpServer -InterfaceName fixture -PoolStart 192.0.2.100 -PoolEnd 192.0.2.101 `
+                        -AsObject -LeaseSnapshot -StopToken $run.Stop.Token -ErrorAction Stop)
+                    $events[0].Message | Should -BeExactly 'Listening'
+                    $snapshots = @($events | Where-Object { $_.PSObject.TypeNames[0] -eq 'NetworkTools.DhcpServerSnapshot' })
+                    if ($restart) {
+                        $run.Tick | Should -Be 1
+                        $snapshots.Count | Should -Be 1
+                    } else {
+                        $run.Tick | Should -Be 4
+                        $snapshots.Count | Should -Be 2
+                        $snapshots[1].Leases.Count | Should -Be 1
+                        $snapshots[1].Leases[0].Address | Should -Be '192.0.2.100'
+                    }
+                    $snapshots[0].Leases.Count | Should -Be 0
+                    $run.Fixture.DisposeCount | Should -Be 1
+                } finally {
+                    $run.Stop.Dispose()
+                }
+            }
+        }
     }
 
     It 'rejects pools containing a known gateway or configured service address' {
