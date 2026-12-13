@@ -27456,6 +27456,7 @@ function Get-TlsInspectorCertificate {
         }
     }
     $row = [pscustomobject]@{
+        PSTypeName = 'NetworkTools.TlsCertificate'
         Name = ConvertTo-TlsInspectorText ($subject ?? $Certificate.Subject)
         IssuerName = ConvertTo-TlsInspectorText ($issuer ?? $Certificate.Issuer)
         Subject = ConvertTo-TlsInspectorText $Certificate.Subject
@@ -27738,53 +27739,11 @@ function Get-TlsInspectorExternalView {
     }
 }
 
-function Get-TlsCertificate {
-    <#
-    .SYNOPSIS
-    Inspects the certificates presented by a TLS server and reconstructs its trust path.
-    .DESCRIPTION
-    Connects to a TLS server and records the server's certificate list positions. Checks the name and
-    builds a path against this machine's trust store. Use the Local.Certificates property
-    for certificate fields, PEM, and readable X.509 details. Revocation is not checked.
-    .PARAMETER ComputerName
-    DNS hostname, IP address, host:port, or direct TLS URL. Use brackets around IPv6 with a port.
-    .PARAMETER Port
-    TCP port for TLS from the first byte. Defaults to the URL scheme's port, or 443.
-    .PARAMETER LiteralPath
-    Inspect certificates in a local PEM, DER, base64 DER, PKCS#7, or PKCS#12 file.
-    .PARAMETER Password
-    Password for a local PKCS#12 file. Supply a SecureString.
-    .PARAMETER ServerName
-    DNS name to send as SNI and use for certificate validation. Defaults to ComputerName.
-    .PARAMETER FetchIssuers
-    Allow the operating system to download missing issuer certificates from URLs in the chain.
-    .PARAMETER External
-    Send the effective DNS name and port to Domainee for a separate public handshake.
-    .EXAMPLE
-    Get-TlsCertificate example.org -External
-    .EXAMPLE
-    (Get-TlsCertificate 192.0.2.5 -Port 8443 -ServerName app.example.org).Local.Certificates[0].CertificateText
-    #>
-    [CmdletBinding(DefaultParameterSetName = 'Server')]
-    param (
-        [Parameter(Mandatory, Position = 0, ParameterSetName = 'Server')][ValidateNotNullOrEmpty()][string]$ComputerName,
-        [Parameter(ParameterSetName = 'Server')][ValidateRange(1, 65535)][int]$Port,
-        [Parameter(ParameterSetName = 'Server')][string]$ServerName,
-        [Parameter(Mandatory, ParameterSetName = 'File')][ValidateNotNullOrEmpty()][string]$LiteralPath,
-        [Parameter(ParameterSetName = 'File')][Security.SecureString]$Password,
-        [ValidateRange(100, 60000)][int]$TimeoutMs = 10000,
-        [ValidateRange(0, 365)][int]$ExpiryWarningDays = 30,
-        [Parameter(ParameterSetName = 'Server')][switch]$FetchIssuers,
-        [Parameter(ParameterSetName = 'Server')][switch]$External,
-        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
-    )
+function Get-TlsInspectorServerReport {
+    param ([string]$ComputerName, [int]$Port, [string]$ServerName, [int]$TimeoutMs,
+        [int]$ExpiryWarningDays, [bool]$FetchIssuers, [bool]$External, [Threading.CancellationToken]$StopToken)
 
     $ErrorActionPreference = 'Stop'
-    if ($PSCmdlet.ParameterSetName -eq 'File') {
-        $item = Get-Item -LiteralPath $LiteralPath
-        if ($item -isnot [IO.FileInfo] -or $item.Length -gt 2MB) { throw 'Choose a certificate file up to 2 MiB.' }
-        return Get-TlsInspectorFileReport ([IO.File]::ReadAllBytes($item.FullName)) $item.Name $Password $ExpiryWarningDays $StopToken
-    }
     $endpoint = Resolve-TlsInspectorEndpoint $ComputerName $Port
     $ComputerName = $endpoint.ComputerName
     $Port = $endpoint.Port
@@ -27805,6 +27764,93 @@ function Get-TlsCertificate {
     }
     $StopToken.ThrowIfCancellationRequested()
     $report
+}
+
+function Get-TlsCertificate {
+    <#
+    .SYNOPSIS
+    Inspects certificates from a TLS server or a local file.
+    .DESCRIPTION
+    For a server, checks the name, records the peer's certificate list, and builds a path against
+    this machine's trust store. Revocation is not checked. For a file, lists the certificates
+    and their validity. Use -As to return certificate objects, PEM, or readable X.509 text.
+    .PARAMETER ComputerName
+    DNS hostname, IP address, host:port, or direct TLS URL. Use brackets around IPv6 with a port.
+    Accepts strings from the pipeline.
+    .PARAMETER Port
+    TCP port for TLS from the first byte. Defaults to the URL scheme's port, or 443.
+    .PARAMETER LiteralPath
+    Inspect certificates in a local PEM, DER, base64 DER, PKCS#7, or PKCS#12 file.
+    Accepts file objects from Get-Item and Get-ChildItem through the pipeline.
+    .PARAMETER Password
+    Password for a local PKCS#12 file. Supply a SecureString.
+    .PARAMETER ServerName
+    DNS name to send as SNI and use for certificate validation. Defaults to ComputerName.
+    .PARAMETER As
+    Report returns the full inspection report and is the default. Leaf returns the server's leaf
+    certificate object. Certificates returns each local handshake or file certificate object.
+    Pem and Text return strings for the server leaf or for each certificate in a file.
+    Use Report to see the external check.
+    .PARAMETER FetchIssuers
+    Allow the operating system to download missing issuer certificates from URLs in the chain.
+    .PARAMETER External
+    Send the effective DNS name and port to Domainee for a separate public handshake.
+    Requires the default Report output.
+    .EXAMPLE
+    Get-TlsCertificate example.org
+    .EXAMPLE
+    Get-TlsCertificate 192.0.2.5 8443 -Sni app.example.org -As Pem
+    .EXAMPLE
+    Get-ChildItem ./certs -File -Filter '*.pem' | Get-TlsCertificate -As Certificates
+    .EXAMPLE
+    'example.org', 'example.net' | Get-TlsCertificate
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'Server')]
+    param (
+        [Parameter(Mandatory, Position = 0, ValueFromPipeline, ValueFromPipelineByPropertyName, ParameterSetName = 'Server')]
+        [Alias('Target', 'HostName')][ValidateNotNullOrEmpty()][string]$ComputerName,
+        [Parameter(Position = 1, ParameterSetName = 'Server')][ValidateRange(1, 65535)][int]$Port,
+        [Parameter(ParameterSetName = 'Server')][Alias('Sni')][string]$ServerName,
+        [Parameter(Mandatory, ValueFromPipelineByPropertyName, ParameterSetName = 'File')]
+        [Alias('PSPath')][ValidateNotNullOrEmpty()][string]$LiteralPath,
+        [Parameter(ParameterSetName = 'File')][Security.SecureString]$Password,
+        [ValidateSet('Report', 'Leaf', 'Certificates', 'Pem', 'Text')][string]$As = 'Report',
+        [ValidateRange(100, 60000)][int]$TimeoutMs = 10000,
+        [ValidateRange(0, 365)][int]$ExpiryWarningDays = 30,
+        [Parameter(ParameterSetName = 'Server')][switch]$FetchIssuers,
+        [Parameter(ParameterSetName = 'Server')][switch]$External,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
+    )
+
+    begin {
+        if ($External -and $As -ne 'Report') { throw '-External requires -As Report.' }
+    }
+
+    process {
+        $fromFile = $PSCmdlet.ParameterSetName -eq 'File'
+        $report = if ($fromFile) {
+            if ($As -eq 'Leaf') { throw '-As Leaf requires a TLS server. Use -As Certificates to inspect a file.' }
+            $item = Get-Item -LiteralPath $LiteralPath -ErrorAction Stop
+            if ($item -isnot [IO.FileInfo] -or $item.Length -gt 2MB) { throw 'Choose a certificate file up to 2 MiB.' }
+            Get-TlsInspectorFileReport ([IO.File]::ReadAllBytes($item.FullName)) $item.Name $Password $ExpiryWarningDays $StopToken
+        } else {
+            Get-TlsInspectorServerReport $ComputerName $Port $ServerName $TimeoutMs $ExpiryWarningDays $FetchIssuers $External $StopToken
+        }
+
+        if ($As -eq 'Report') {
+            $report
+        } elseif ($report.LocalError) {
+            Write-Error -Message $report.LocalError -ErrorId 'TlsCertificateUnavailable' -Category ConnectionError -TargetObject $ComputerName
+        } else {
+            $certificates = if ($fromFile) { $report.File.Certificates } else { $report.Local.Leaf }
+            switch ($As) {
+                'Leaf' { $certificates }
+                'Certificates' { if ($fromFile) { $certificates } else { $report.Local.Certificates } }
+                'Pem' { $certificates.Pem }
+                'Text' { $certificates.CertificateText }
+            }
+        }
+    }
 }
 
 #endregion TLS certificate inspector
