@@ -2286,6 +2286,73 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
         }
     }
 
+    It 'keeps index zero alongside its siblings and pages large tables over authenticated v3' {
+        $data = @{}
+        foreach ($i in 0..66) { $data["1.3.6.1.4.1.99999.7.$i"] = @{ Type = 'Integer'; Value = $i } }
+        $user = @{ UserName = 'browser'; AuthPassword = 'fixture-password'; AuthProtocol = 'SHA256' }
+        $paged = Start-SnmpTestAgent -ModulePath $modulePath -Mib $data -V3User $user
+        try {
+            InModuleScope Network-Tools -Parameters @{ TestPort = $paged.Port; Credentials = $user } {
+                param ($TestPort,$Credentials)
+                $session = New-SnmpSession 127.0.0.1 -Port $TestPort @Credentials
+                try {
+                    $state = New-SnmpBrowserState $session (Get-SnmpBrowserLabels -Files @() -SkipVendors)
+                    Request-SnmpBrowserRead $state '1' -Follow
+                    while ($state.Active -or $state.Queue.Count) { Update-SnmpBrowser $state }
+                    $oid = '1.3.6.1.4.1.99999.7'
+                    $state.Nodes[$oid].Children.Count | Should -Be 64
+                    $state.Nodes["$oid.0"].Value | Should -BeExactly '0'
+                    Invoke-SnmpBrowserAction $state @{ kind = 'more'; oid = $oid }
+                    while ($state.Active -or $state.Queue.Count) { Update-SnmpBrowser $state }
+                    $state.Nodes[$oid].Children.Count | Should -Be 67
+                    $state.Nodes["$oid.66"].Value | Should -BeExactly '66'
+                    $state.Nodes[$oid].More | Should -BeNullOrEmpty
+                } finally { Close-SnmpSession $session }
+            }
+        } finally { Stop-SnmpTestAgent $paged }
+    }
+
+    It 'builds an offline vendor index with independent names and no extracted paths' {
+        InModuleScope Network-Tools -Parameters @{ Directory = $TestDrive } {
+            param ($Directory)
+            $type = Get-SnmpMibCatalogType
+            $inputPath = Join-Path $Directory 'source.zip'
+            $outputPath = Join-Path $Directory 'vendors.zip'
+            $archive = [IO.Compression.ZipFile]::Open($inputPath,'Create')
+            try {
+                foreach ($number in 12345,23456) {
+                    $writer = [IO.StreamWriter]::new($archive.CreateEntry("librenms-master/mibs/$number/TEST-MIB").Open())
+                    $writer.Write("TEST-MIB DEFINITIONS ::= BEGIN metric$number OBJECT IDENTIFIER ::= { product 7 } product OBJECT IDENTIFIER ::= { enterprises $number } END")
+                    $writer.Dispose()
+                }
+                [void]$archive.CreateEntry('librenms-master/README.md')
+            } finally { $archive.Dispose() }
+            $labels = Get-SnmpBrowserLabels -Files @() -SkipVendors
+            $type::BuildArchive($inputPath,$outputPath,$labels,[Threading.CancellationToken]::None) | Should -Be 2
+            $type::LoadArchive($outputPath,$labels)
+            $labels['1.3.6.1.4.1.12345.7'] | Should -Be 'metric12345'
+            $labels['1.3.6.1.4.1.23456.7'] | Should -Be 'metric23456'
+        }
+    }
+
+    It 'handles terminal navigation, inline filtering and watching' {
+        InModuleScope Network-Tools {
+            $state = New-SnmpBrowserState $null @{ '1' = 'iso' }
+            $screen = @{ Index = 0; Rows = @(Get-SnmpBrowserRows $state); Type = ''; Filter = '' }
+            Invoke-SnmpBrowserKey $state $screen @{ Key='A' }
+            $state.Watch.ContainsKey('1') | Should -BeTrue
+            Invoke-SnmpBrowserKey $state $screen @{ Key='LeftArrow' }
+            $state.Nodes['1'].Open | Should -BeFalse
+            Invoke-SnmpBrowserKey $state $screen @{ Key='Oem2'; KeyChar='/' }
+            Invoke-SnmpBrowserKey $state $screen @{ Key='Q'; KeyChar='q' }
+            $screen.Filter | Should -Be 'q'
+            $screen.Quit | Should -BeNullOrEmpty
+            Invoke-SnmpBrowserKey $state $screen @{ Key='Escape' }
+            Invoke-SnmpBrowserKey $state $screen @{ Key='T' }
+            $screen.Type | Should -Be 'Counter32'
+        }
+    }
+
     It 'preserves counter precision and renders binary data safely' {
         InModuleScope Network-Tools {
             $state = New-SnmpBrowserState $null @{}

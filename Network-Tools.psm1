@@ -5396,37 +5396,24 @@ function Get-SnmpMibSources {
     }
 }
 
-function Read-SnmpMibText {
-    # Only extract symbolic assignments. Never evaluate module contents or follow file references.
-    param ([string]$Text)
-    $timeout = [timespan]::FromSeconds(1)
-    $clean = [regex]::Replace($Text, '"[^"]*"|--[^\r\n]*', ' ', 'None', $timeout)
-    $header = [regex]::Match($clean, '\b([A-Za-z][\w-]{0,126})\s+DEFINITIONS\s*::=\s*BEGIN\b', 'None', $timeout)
-    if (!$header.Success -or $clean -cnotmatch '\bEND\b') { throw 'Expected a text MIB module with DEFINITIONS ::= BEGIN and END.' }
-    $pattern = '\b([A-Za-z][\w-]{0,126})\s+(?:OBJECT\s+IDENTIFIER|OBJECT-TYPE|MODULE-IDENTITY|OBJECT-IDENTITY|NOTIFICATION-TYPE|OBJECT-GROUP|NOTIFICATION-GROUP|MODULE-COMPLIANCE|AGENT-CAPABILITIES)\b|::=\s*\{([^{}]{1,2048})\}'
-    $name = $null
-    $definitions = foreach ($token in [regex]::Matches($clean, $pattern, 'None', $timeout)) {
-        if ($token.Groups[1].Success) {
-            # SYNTAX OBJECT IDENTIFIER inside an OBJECT-TYPE is not another definition.
-            if ($token.Groups[1].Value -cne 'SYNTAX') { $name = $token.Groups[1].Value }
-        } elseif ($name) {
-            $parts = $token.Groups[2].Value.Trim() -split '\s+' -replace '^[\w-]+\((\d+)\)$','$1'
-            $parent = ''
-            if ($parts[0] -notmatch '^\d+$') {
-                $parent = $parts[0]
-                $parts = @($parts | Select-Object -Skip 1)
-            }
-            if ($parts.Count -and $parts.Count -le 128 -and !($parts -notmatch '^\d{1,10}$')) {
-                @{ Name = $name; Parent = $parent; Suffix = $parts -join '.' }
-            }
-            $name = $null
-        }
-    }
-    @{ Name = $header.Groups[1].Value; Definitions = @($definitions) }
+function Get-SnmpMibCatalogType {
+    if ($script:SnmpMibCatalogType) { return $script:SnmpMibCatalogType }
+    $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/SnmpMibCatalog.cs'))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($source))).Replace('-', '') }
+    finally { $sha.Dispose() }
+    $namespace = 'NetworkTools.Snmp.N' + $digest.Substring(0,16)
+    $typeName = "$namespace.MibCatalog"
+    [Threading.Monitor]::Enter([string]::Intern($typeName))
+    try {
+        if (!($typeName -as [type])) { Add-Type -TypeDefinition ($source.Replace('__NAMESPACE__',$namespace)) -ErrorAction Stop }
+        $script:SnmpMibCatalogType = $typeName -as [type]
+    } finally { [Threading.Monitor]::Exit([string]::Intern($typeName)) }
+    $script:SnmpMibCatalogType
 }
 
 function Get-SnmpBrowserLabels {
-    param ([IO.FileInfo[]]$Files = @(Get-SnmpMibSources))
+    param ([IO.FileInfo[]]$Files = @(Get-SnmpMibSources), [switch]$SkipVendors)
     $labels = @{
         '1'='iso'; '1.3'='org'; '1.3.6'='dod'; '1.3.6.1'='internet'
         '1.3.6.1.1'='directory'; '1.3.6.1.2'='mgmt'; '1.3.6.1.2.1'='mib-2'
@@ -5447,33 +5434,21 @@ function Get-SnmpBrowserLabels {
         $index = 0
         foreach ($name in $groups[$root].Split(' ')) { $index++; $labels["$root.$index"] = $name }
     }
-    $symbols = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
-    foreach ($oid in $labels.Keys) { $symbols[$labels[$oid]] = $oid }
-    $pending = [Collections.Generic.List[object]]::new()
+    $type = Get-SnmpMibCatalogType
+    $catalog = $type::new()
     $bytes = 0
     foreach ($file in $Files) {
-        if ($file.Length -gt 2MB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        if ($file.Length -gt 64MB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
         $bytes += $file.Length
-        if ($bytes -gt 64MB -or $pending.Count -gt 100000) { break }
-        try { $module = Read-SnmpMibText ([IO.File]::ReadAllText($file.FullName)) }
+        if ($bytes -gt 512MB) { break }
+        try { [void]$catalog.Add([IO.File]::ReadAllText($file.FullName)) }
         catch { continue }
-        $pending.AddRange([object[]]$module.Definitions)
     }
-    # Resolve forward references and dependencies across modules in any file order.
-    for ($pass = 0; $pass -lt 128 -and $pending.Count; $pass++) {
-        $next = [Collections.Generic.List[object]]::new()
-        foreach ($entry in $pending) {
-            $oid = $entry.Suffix
-            if ($entry.Parent) {
-                if (!$symbols.ContainsKey($entry.Parent)) { $next.Add($entry); continue }
-                $oid = $symbols[$entry.Parent] + '.' + $oid
-            }
-            if ($oid.Length -gt 1407) { continue }
-            $symbols[$entry.Name] = $oid
-            $labels[$oid] = $entry.Name
-        }
-        if ($pending.Count -eq $next.Count) { break }
-        $pending = $next
+    $catalog.Resolve($labels)
+    $archive = Join-Path (Get-SnmpMibDirectory) 'librenms.zip'
+    if (!$SkipVendors -and [IO.File]::Exists($archive)) {
+        try { $type::LoadArchive($archive,$labels) }
+        catch { Write-Warning 'Could not read the LibreNMS index. Use Update-SnmpMib -IncludeVendorMibs to rebuild it.' }
     }
     $labels
 }
@@ -5481,17 +5456,55 @@ function Get-SnmpBrowserLabels {
 function Save-SnmpMib {
     param ([string]$Text, [switch]$Registry)
     if ([Text.Encoding]::UTF8.GetByteCount($Text) -gt 2MB -or $Text.Contains([char]0)) { throw 'Choose a text MIB up to 2 MiB.' }
-    $module = Read-SnmpMibText $Text
+    $type = Get-SnmpMibCatalogType
+    $name = $type::new().Add($Text)
     $directory = Get-SnmpMibDirectory
     if ($Registry) { $directory = Join-Path $directory 'registry' }
     [void][IO.Directory]::CreateDirectory($directory)
-    $path = Join-Path $directory "module-$($module.Name).mib"
+    $path = Join-Path $directory "module-$name.mib"
     $temp = Join-Path $directory ([IO.Path]::GetRandomFileName())
     try {
         [IO.File]::WriteAllText($temp, $Text)
         [IO.File]::Move($temp, $path, $true)
     } finally { [IO.File]::Delete($temp) }
-    $module.Name
+    $name
+}
+
+function Save-SnmpVendorMibs {
+    param ([Threading.CancellationToken]$StopToken)
+    $directory = Get-SnmpMibDirectory
+    [void][IO.Directory]::CreateDirectory($directory)
+    $inputPath = Join-Path $directory ([IO.Path]::GetRandomFileName())
+    $outputPath = Join-Path $directory ([IO.Path]::GetRandomFileName())
+    $client = [Net.Http.HttpClient]::new()
+    $limit = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
+    $limit.CancelAfter([timespan]::FromMinutes(10))
+    try {
+        $url = 'https://codeload.github.com/librenms/librenms/zip/refs/heads/master'
+        $response = $client.GetAsync($url, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $limit.Token).GetAwaiter().GetResult()
+        try {
+            [void]$response.EnsureSuccessStatusCode()
+            $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+            $file = [IO.File]::Open($inputPath, 'CreateNew', 'Write')
+            try {
+                $buffer = [byte[]]::new(128KB)
+                while (($n = $stream.ReadAsync($buffer, 0, $buffer.Length, $limit.Token).GetAwaiter().GetResult()) -gt 0) {
+                    if ($file.Length + $n -gt 512MB) { throw 'LibreNMS download exceeded 512 MiB.' }
+                    $file.Write($buffer, 0, $n)
+                }
+            } finally { $file.Dispose() }
+        } finally { $response.Dispose() }
+        $type = Get-SnmpMibCatalogType
+        $seeds = Get-SnmpBrowserLabels -Files @() -SkipVendors
+        $count = $type::BuildArchive($inputPath, $outputPath, $seeds, $StopToken)
+        [IO.File]::Move($outputPath, (Join-Path $directory 'librenms.zip'), $true)
+        "LibreNMS ($count vendor files)"
+    } finally {
+        $client.Dispose()
+        $limit.Dispose()
+        [IO.File]::Delete($inputPath)
+        [IO.File]::Delete($outputPath)
+    }
 }
 
 function Update-SnmpMib {
@@ -5502,11 +5515,22 @@ function Update-SnmpMib {
     Updates the registry subfolder under %LOCALAPPDATA%\Network-Tools\mibs on Windows
     or $XDG_DATA_HOME/Network-Tools/mibs (default ~/.local/share/Network-Tools/mibs)
     on Linux. Manually added text MIBs in the parent folder are preserved.
+    .PARAMETER IncludeVendorMibs
+    Also download the LibreNMS project archive and index thousands of vendor MIBs
+    (about 400 MiB uncompressed). Each file retains its own license terms.
     .EXAMPLE
     Update-SnmpMib
+    .EXAMPLE
+    Update-SnmpMib -IncludeVendorMibs
     #>
     [CmdletBinding()]
-    param ()
+    param (
+        [switch]$IncludeVendorMibs,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
+    )
+    if (!$IncludeVendorMibs) {
+        Write-Information 'Vendor download skipped. Run Update-SnmpMib -IncludeVendorMibs to download LibreNMS and index 4,700+ vendor files (about 400 MiB uncompressed). Vendor license terms vary.' -InformationAction Continue
+    }
     $client = [Net.Http.HttpClient]::new()
     $client.MaxResponseContentBufferSize = 2MB
     $client.Timeout = [timespan]::FromSeconds(15)
@@ -5523,9 +5547,11 @@ function Update-SnmpMib {
         )
         $failures = @()
         foreach ($url in $urls) {
+            $StopToken.ThrowIfCancellationRequested()
             try { Save-SnmpMib -Registry -Text ($client.GetStringAsync($url).GetAwaiter().GetResult()) }
             catch { $failures += $url.Split('/')[-1] }
         }
+        if ($IncludeVendorMibs) { Save-SnmpVendorMibs $StopToken }
         if ($failures.Count) { throw "Could not update these MIBs: $($failures -join ', '). Previous copies were retained." }
     } finally { $client.Dispose() }
 }
@@ -5601,8 +5627,15 @@ function Invoke-SnmpBrowserAction {
             $State.Message = "Loaded $name."
         }
         'update' {
-            try { $names = @(Update-SnmpMib); $State.Message = "Updated $($names.Count) MIBs." }
-            finally { $State.Labels = Get-SnmpBrowserLabels }
+            if ($State.Updater) { return }
+            $worker = [powershell]::Create()
+            try {
+                [void]$worker.AddCommand('Import-Module').AddParameter('Name',(Join-Path $PSScriptRoot 'Network-Tools.psd1')).AddStatement()
+                [void]$worker.AddCommand('Update-SnmpMib').AddParameter('StopToken',$State.StopToken).
+                    AddParameter('IncludeVendorMibs',[bool]$Action.vendors)
+                $State.Updater = @{ Worker = $worker; Result = $worker.BeginInvoke() }
+                $State.Message = 'Updating MIBs…'
+            } catch { $worker.Dispose(); throw }
         }
     }
 }
@@ -5764,7 +5797,7 @@ function Get-SnmpBrowserFrame {
     @{
         Rows = @(Get-SnmpBrowserRows $State); Message = $State.Message
         Busy = [bool]($State.Active -or $State.Queue.Count); Compact = $State.Compact
-        Interval = $State.Interval; Watches = $State.Watch.Count
+        Interval = $State.Interval; Watches = $State.Watch.Count; Updating = [bool]$State.Updater
     }
 }
 
@@ -5905,6 +5938,7 @@ function Invoke-SnmpBrowser {
     $session = New-SnmpSession @parameters
     try {
         $state = New-SnmpBrowserState $session (Get-SnmpBrowserLabels) $IntervalSeconds
+        $state.StopToken = $StopToken
         Request-SnmpBrowserRead $state '1' -Follow
         $screen = @{ Index = 0; Top = 0; Filter = ''; Type = ''; Editing = $false; Quit = $false }
         if (!$web) { [Console]::Clear() }
@@ -5912,7 +5946,19 @@ function Invoke-SnmpBrowser {
         while (!$StopToken.IsCancellationRequested -and !$screen.Quit) {
             try {
                 $action = $null
-                if ($web -and $BrowserActions.TryDequeue([ref]$action)) {
+                if ($state.Updater.Result.IsCompleted) {
+                    $update = $state.Updater
+                    $state.Updater = $null
+                    $state.Dirty = $true
+                    try {
+                        $names = $update.Worker.EndInvoke($update.Result)
+                        if ($update.Worker.HadErrors) { throw $update.Worker.Streams.Error[0] }
+                        $state.Message = "Updated $($names.Count) MIB sources."
+                    } finally {
+                        $update.Worker.Dispose()
+                        $state.Labels = Get-SnmpBrowserLabels
+                    }
+                } elseif ($web -and $BrowserActions.TryDequeue([ref]$action)) {
                     Invoke-SnmpBrowserAction $state $action
                 } elseif (!$web -and $screen.Rows -and [Console]::KeyAvailable) {
                     Invoke-SnmpBrowserKey $state $screen ([Console]::ReadKey($true))
@@ -5937,6 +5983,7 @@ function Invoke-SnmpBrowser {
         }
     } finally {
         Close-SnmpSession $session
+        if ($state.Updater) { $state.Updater.Worker.Dispose() }
         if (!$web) { [Console]::WriteLine() }
     }
 }
@@ -30207,6 +30254,10 @@ function Start-NetworkToolsWebUI {
                                 throw 'Invalid SNMP browser action.'
                             }
                             $command = @{ kind = $argsMap.kind; oid = $argsMap.oid }
+                            if ($argsMap.kind -eq 'update') {
+                                if ($argsMap.Contains('vendors') -and $argsMap.vendors -isnot [bool]) { throw 'Invalid vendor opt-in.' }
+                                $command.vendors = $argsMap.vendors -eq $true
+                            }
                             if ($argsMap.kind -eq 'import') {
                                 if ($argsMap.text -isnot [string] -or $argsMap.text.Length -gt 2MB) { throw 'Choose a text MIB up to 2 MiB.' }
                                 $command.text = $argsMap.text

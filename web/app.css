@@ -25,6 +25,7 @@
 .snmp-browser .snmp-mibs{padding:0 16px 10px;font-size:13px;color:var(--sub);border-bottom:1px solid var(--line)}
 .snmp-mibs summary{width:fit-content;color:var(--accent);cursor:pointer}
 .snmp-mibs p{margin:10px 0}
+.snmp-mibs label{display:block;margin:10px 0;line-height:1.5;color:#ffd392}
 .snmp-mibs input{max-width:100%;margin:4px 0}
 .snmp-mibs button{margin-right:14px}
 .snmp-browser td{padding:6px 10px}

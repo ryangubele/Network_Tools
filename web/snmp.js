@@ -24,7 +24,11 @@ function createSnmpView() {
     upload.type = 'file';
     upload.setAttribute('aria-label','Add a text MIB');
     const hint = el('p','Update IANA and common Net-SNMP modules, or add a text MIB up to 2 MiB for this user. Adding the same module again replaces your copy.');
-    tools.append(el('summary','MIBs'),hint,update,upload);
+    const vendors = el('input');
+    vendors.type = 'checkbox';
+    const optIn = el('label');
+    optIn.append(vendors,' Include LibreNMS vendor MIBs (large project download, 4,700+ files, about 400 MiB uncompressed). Vendor license terms vary.');
+    tools.append(el('summary','MIBs'),hint,optIn,update,upload);
     bar.append(search,types,paths);
     const scroll = el('div',undefined,'scroll');
     const table = el('table');
@@ -36,10 +40,10 @@ function createSnmpView() {
     const view = {panel,run:null};
     const entries = new Map();
 
-    async function act(kind,oid = '1',text) {
+    async function act(kind,oid = '1',text,includeVendors) {
         const id = view.run?.id;
         try {
-            const response = await fetch('/tools/snmp/browse',toolRequest('snmp',{id,kind,oid,text}));
+            const response = await fetch('/tools/snmp/browse',toolRequest('snmp',{id,kind,oid,text,vendors:includeVendors}));
             if (!response.ok) throw Error(await response.text() || 'Could not queue this action. Check the active session.');
         } catch (error) {
             if (view.run?.id === id) info.textContent = error.message;
@@ -47,7 +51,8 @@ function createSnmpView() {
     }
     update.onclick = () => {
         info.textContent = 'Updating MIBs…';
-        act('update');
+        act('update','1',undefined,vendors.checked);
+        vendors.checked = false;
     };
     upload.onchange = async () => {
         const file = upload.files[0], id = view.run?.id;
@@ -101,6 +106,8 @@ function createSnmpView() {
         const rows = frame?.Rows || [];
         compact.checked = frame?.Compact ?? true;
         compact.disabled = update.disabled = upload.disabled = !live || !frame;
+        update.disabled ||= Boolean(frame?.Updating);
+        vendors.disabled = update.disabled;
         const filter = search.value.trim().toLowerCase();
         const keep = new Set();
         for (let i = rows.length - 1; i >= 0; i--) {
@@ -147,6 +154,7 @@ function createSnmpView() {
     }
     view.show = run => {
         if (view.run?.id !== run?.id) {
+            vendors.checked = false;
             search.value = '';
             types.length = 1;
             scroll.scrollTop = 0;

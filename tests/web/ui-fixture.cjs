@@ -32,7 +32,12 @@ async function exerciseUi() {
         const truncationError = 'Certificate 2 of the bundle starts but has no matching END CERTIFICATE line. ' +
             'The file may have been cut off or copied only partly. Re-export or recopy the full certificate chain.';
         window.TextEncoder = TextEncoder;
-        window.fetch = async path => {
+        const snmpActions = [];
+        window.fetch = async (path,options) => {
+            if (path === '/tools/snmp/browse') {
+                snmpActions.push(JSON.parse(options.body));
+                return {ok:true};
+            }
             if (path === '/tools.json') return {ok:true,json:async () => catalog};
             if (path === '/host-info') return {ok:false,status:503};
             if (path === '/certificate-tools/convert') return {ok:false,status:400,text:async () => truncationError};
@@ -211,7 +216,7 @@ async function exerciseUi() {
 
         await navigate('snmp');
         const oid = '1.3.6.1.2.1.1.5.0';
-        const snapshot = {id:'session',tool:'snmp',status:'Running',browser:{Compact:true,Interval:5,Watches:0,Rows:[
+        const snapshot = {id:'session',slot:'snmp',tool:'snmp',status:'Running',browser:{Compact:true,Interval:5,Watches:0,Rows:[
             {Oid:'1',Depth:0,Label:'iso',Open:true},
             {Oid:oid,Depth:1,Parent:'1',Label:'sysName.0',Type:'OctetString',Value:'<router>'},
             {Oid:'1.3.6.1.2.1.1.3.0',Depth:1,Parent:'1',Label:'sysUpTime.0',Type:'TimeTicks',Value:'123'}
@@ -229,6 +234,18 @@ async function exerciseUi() {
         type.dispatchEvent(new window.Event('change'));
         assert.equal(find('.snmp-browser tbody').rows.length,2);
         assert.ok(!find('.snmp-browser tbody').textContent.includes('sysName'));
+        const vendors = find('.snmp-mibs input[type=checkbox]');
+        assert.equal(vendors.checked,false);
+        find('.snmp-mibs button').click();
+        assert.equal(snmpActions.at(-1).vendors,false);
+        vendors.click();
+        find('.snmp-mibs button').click();
+        assert.equal(snmpActions.at(-1).vendors,true);
+        assert.equal(vendors.checked,false);
+        find('.snmp-browser tbody .snmp-refresh').click();
+        assert.deepEqual(snmpActions.at(-1),{id:'session',kind:'refresh',oid:'1'});
+        find('.snmp-browser tbody input[type=checkbox]').click();
+        assert.deepEqual(snmpActions.at(-1),{id:'session',kind:'watch',oid:'1'});
         await navigate('monitor');
         assert.equal(find('input[name=Community]').closest('.field').querySelector('.copy-button'),null);
         await navigate('snmpserver');
