@@ -103,6 +103,13 @@ async function exerciseUi() {
             assert.equal(find('header #tool-description').textContent,tool.description ?? '');
             assert.equal(find('header #command').textContent,tool.command ?? '');
             assert.equal(find('#command').parentElement.hidden,!tool.command);
+            if (tool.command) {
+                const copy = find('header .tool-command .copy-button');
+                assert.equal(copy.getAttribute('aria-label'),'Copy PowerShell command ' + tool.command);
+                copy.click();
+                await flush();
+                assert.equal(copied,tool.command);
+            }
         }
 
         await navigate('certificate-tools');

@@ -138,16 +138,19 @@ main{min-width:0;padding:26px var(--workspace-inset) 48px}
 h1,h2,p{margin:0}
 .heading{padding-inline:var(--workspace-inset);overflow-wrap:anywhere}
 .heading-top,.tool-command,.section-head,.actions,.downloads,.filterbar{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
-.heading-top{row-gap:5px}
+.heading-top{flex-wrap:nowrap;gap:clamp(6px,1vw,10px)}
 .heading h1{font-size:clamp(19px,2vw,26px);line-height:1.15;letter-spacing:-.04em;font-weight:650}
 #tool-description{margin-top:4px;color:var(--sub);font-size:14px}
-@media(max-width:960px){
+@media(max-width:900px){
     header{grid-template-columns:minmax(0,1fr) minmax(0,auto);gap:10px 12px}
     .heading{grid-area:2/1/auto/-1;padding-right:0}
 }
 @media(max-width:680px){.heading{padding:0}}
-.tool-command{gap:4px;width:fit-content;max-width:100%;padding:1px 4px 1px 9px;border:1px solid var(--line);border-radius:5px;color:var(--sub);background:var(--rail)}
-.tool-command code{font:12px var(--mono);overflow-wrap:anywhere}
+.tool-command{container-type:inline-size;flex:1 0 28px;flex-wrap:nowrap;gap:6px;color:var(--sub)}
+.tool-command code{display:none;font:12px var(--mono)}
+.tool-command .copy-button{width:28px;height:28px;border:1px solid var(--line)}
+/* Reserve room for the longest command and its copy button. */
+@container (min-width:240px){.tool-command code{display:block}}
 .tool-hint{margin-bottom:14px;padding:9px 12px;border-inline-start:2px solid var(--line);background:var(--rail);color:var(--sub);font-size:13px;overflow-wrap:anywhere}
 #state{border:1px solid var(--line);border-radius:20px;padding:3px 10px;white-space:nowrap}
 #state:empty{display:none}

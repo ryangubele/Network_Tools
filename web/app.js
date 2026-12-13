@@ -1238,8 +1238,10 @@ function openTool() {
     byId('title').textContent = tool.title;
     setText(byId('tool-description'),tool.description);
     document.title = tool.title + ' · Network Tools';
-    byId('command').textContent = tool.command || '';
-    byId('command').parentElement.hidden = !tool.command;
+    const command = byId('command');
+    command.textContent = tool.command || '';
+    command.parentElement.hidden = !tool.command;
+    if (tool.command) labelCopyButton(command.nextElementSibling,'PowerShell command ' + tool.command);
     byId('state').hidden = certificates;
     if (certificates) {
         byId('tool-hint').hidden = true;
