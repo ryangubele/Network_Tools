@@ -2354,17 +2354,23 @@ function appendTlsHandshakeReport(panel,report,runId) {
     panel.append(views);
     if (local) {
         const chain = el('section',undefined,'tls-chain');
+        const hasPresentedList = local.PresentedCount != null;
         chain.append(el('h3','Peer certificates'));
-        if (local.PresentedCount != null) {
+        if (hasPresentedList) {
             chain.append(el('p',`${local.PresentedCount} sent by the server.`,'tls-endpoint'));
+        } else {
+            chain.append(el('p','The server’s certificate list was unavailable from the local TLS provider. ' +
+                'Try inspecting the same endpoint from a machine with a different TLS provider.','tls-endpoint'));
         }
         if (local.ChainStatus?.length) chain.append(tlsFields([['Path checks',local.ChainStatus.join(', ')]]));
         if (local.Findings?.length) chain.append(tlsFindings(local.Findings));
-        if (local.Certificates.length > 1) chain.append(tlsDownloads(runId,'all',true));
+        if (local.PresentedCount > 1) chain.append(tlsDownloads(runId,'all',true));
         const path = [];
         for (const [index,cert] of local.Certificates.entries()) {
             if (cert.Source === 'Presented' || cert.Source === 'Peer leaf') {
                 chain.append(tlsCertificate(cert,index === 0,runId,index));
+            } else if (!hasPresentedList && cert.Role === 'Leaf') {
+                chain.append(tlsCertificate({...cert,Source:'Peer leaf'},true,runId,index));
             }
             if (cert.PathPosition != null) path.push({index,cert});
         }
@@ -2372,13 +2378,14 @@ function appendTlsHandshakeReport(panel,report,runId) {
         if (path.length) {
             const trust = el('details',undefined,'tls-chain');
             trust.dataset.detail = 'local-trust-path';
+            trust.open = !hasPresentedList && path.length > 1;
             trust.append(el('summary','Trust path'),
-                el('p','Trust uses this machine’s certificate store. Revocation checks are off.','tls-endpoint'));
+                el('p','Trust uses this machine’s certificate store. Revocation checks are off.','tls-endpoint'),
+                tlsDownloads(runId,'path',true));
             path.sort((a,b) => a.cert.PathPosition - b.cert.PathPosition);
             for (const {index,cert} of path) trust.append(tlsCertificate(cert,false,runId,index,'path-'));
             panel.append(trust);
         }
-    }
     }
     if (external?.Certificates?.length) {
         const chain = el('details',undefined,'tls-external-chain');
@@ -2391,6 +2398,7 @@ function appendTlsHandshakeReport(panel,report,runId) {
             ]));
         }
         panel.append(chain);
+    }
 }
 
 function render() {

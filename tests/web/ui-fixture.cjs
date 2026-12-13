@@ -52,6 +52,49 @@ async function exerciseUi() {
             window.dispatchEvent(new window.Event('hashchange'));
             await flush();
         };
+        const tlsCase = process.argv[2];
+        if (tlsCase) {
+            await navigate('tls');
+            const leaf = {Name:'Loopback leaf',Fingerprint:'AA',Role:'Leaf',Source:'Trust path',PathPosition:1};
+            const issuer = {Name:'Local issuer',Fingerprint:'BB',Source:'Trust path',PathPosition:2};
+            const external = {Name:'External leaf',Endpoint:'tls-fixture.test:443',Certificates:[
+                {Name:'External leaf',Fingerprint:'CC'}, {Name:'External issuer',Fingerprint:'DD'}
+            ]};
+            const local = {Leaf:leaf,PresentedCount:null,Certificates:[leaf,issuer]};
+            if (tlsCase === 'bundles') {
+                local.PresentedCount = 2;
+                Object.assign(leaf,{Source:'Presented',PresentedPosition:[1]});
+                issuer.Source = 'Missing from handshake';
+                local.Certificates.push({Name:'Extra peer certificate',Fingerprint:'EE',Source:'Presented',PresentedPosition:[2]});
+            }
+            events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[
+                {id:'a'.repeat(32),slot:'tls',tool:'tls',status:'Completed',tls:{Local:local,External:external}}
+            ]})});
+            if (tlsCase === 'external') {
+                const chain = find('.tls-external-chain');
+                assert.ok(chain,'Expected the chain section for the external report');
+                assert.equal(chain.querySelector('summary').textContent,'Certificate chain reported by Domainee');
+                assert.match(chain.textContent,/External leaf.*External issuer/);
+            } else if (tlsCase === 'leaf') {
+                const peer = find('.tls-chain');
+                assert.deepEqual(Array.from(peer.querySelectorAll('.tls-cert strong'),name => name.textContent),['Loopback leaf']);
+                assert.match(peer.textContent,/server.s certificate list was unavailable/i);
+                assert.match(peer.textContent,/local TLS provider/i);
+                assert.match(peer.textContent,/different TLS provider/i);
+                assert.ok(peer.querySelector('a[href$="/0/pem"]'));
+                assert.equal(peer.querySelector('a[href$="/1/pem"]'),null);
+                assert.equal(peer.querySelector('a[href$="/all/pem"]'),null);
+                const trust = find('[data-detail="local-trust-path"]');
+                assert.ok(trust.open,'Expected other known certificates to be visible in the trust path');
+                assert.deepEqual(Array.from(trust.querySelectorAll('.tls-cert strong'),name => name.textContent),
+                    ['Loopback leaf','Local issuer']);
+            } else {
+                assert.ok(find('section.tls-chain > .tls-downloads a[href$="/all/pem"]'));
+                assert.ok(find('[data-detail="local-trust-path"] > .tls-downloads a[href$="/path/pem"]'),
+                    'Expected a separate trust path download');
+            }
+            return;
+        }
         for (const tool of catalog.tools) {
             await navigate(tool.id);
             assert.equal(find('main h1').textContent,tool.title);
