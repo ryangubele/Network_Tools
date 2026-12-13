@@ -784,6 +784,28 @@ Describe 'IPv4 probe worker' -Tag 'NetworkScan' {
 }
 
 Describe 'Test-TcpPort' {
+    Context 'Mixed loopback port results' {
+        It 'distinguishes a listening TCP port from a bound port without a listener in both output modes' {
+            $open = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0)
+            $closed = [Net.Sockets.TcpClient]::new()
+            try {
+                $open.Start()
+                $closed.Client.Bind([Net.IPEndPoint]::new([ipaddress]::Loopback, 0))
+                $ports = @($open.LocalEndpoint.Port, $closed.Client.LocalEndPoint.Port)
+                $rows = @(Test-TcpPort 127.0.0.1 -Port $ports -TimeoutMs 500 -ResolveDns -ErrorAction Stop)
+                $rows.Port | Should -Be $ports
+                $rows.Reachable | Should -Be @($true, $false)
+                $rows[0].ResolvedAddress | Should -Be '127.0.0.1'
+                $rows[0].Error | Should -BeNullOrEmpty
+                $rows[1].Error | Should -Not -BeNullOrEmpty
+                @(Test-TcpPort 127.0.0.1 -Port $ports -TimeoutMs 500 -Quiet -ErrorAction Stop) | Should -Be @($true, $false)
+            } finally {
+                $closed.Dispose()
+                $open.Stop()
+            }
+        }
+    }
+
     It 'returns Reachable true for an open local listener port' {
         $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
         try {
@@ -1159,6 +1181,29 @@ Describe 'Resolve-MacVendor' {
         $result.Source | Should -Be 'OnlineApi'
     }
 
+    It 'prefers the most specific MAC vendor prefix and falls back through shorter matches' {
+        $map = Join-Path $TestDrive 'vendors.csv'
+        'Prefix,Vendor', '001122,Broad', '0011223,Mid', '001122334,Narrow' | Set-Content -LiteralPath $map
+        $macs = '00:11:22:33:44:55', '00:11:22:30:00:00', '00:11:22:40:00:00', '00:11:FF:40:00:00'
+        $rows = @(Resolve-MacVendor -MacAddress $macs -OuiMapPath $map)
+        $rows.Vendor | Should -Be @('Narrow', 'Mid', 'Broad', 'Unknown')
+    }
+
+    It 'reloads a changed custom OUI map at the same path without calling the online API' {
+        Mock Invoke-RestMethod -ModuleName Network-Tools { 'Online fixture vendor' }
+
+        $map = Join-Path $TestDrive 'reload-vendors.csv'
+        $lookup = @{ MacAddress = '00:11:22:33:44:55'; OuiMapPath = $map; UseOnlineApi = $true }
+        'Prefix,Vendor', '001122,Original vendor' | Set-Content -LiteralPath $map
+        $originalWriteTime = [IO.File]::GetLastWriteTimeUtc($map)
+        (Resolve-MacVendor @lookup).Vendor | Should -Be 'Original vendor'
+
+        'Prefix,Vendor', '001122,Updated vendor' | Set-Content -LiteralPath $map
+        [IO.File]::SetLastWriteTimeUtc($map, $originalWriteTime.AddMinutes(1))
+        (Resolve-MacVendor @lookup).Vendor | Should -Be 'Updated vendor'
+        Should -Invoke Invoke-RestMethod -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
     It 'rejects invalid MAC address formats' {
         $thrown = $false
         try {
@@ -1512,6 +1557,73 @@ Describe 'Bandwidth monitor state' {
             (Format-BandwidthMonitorFrame -State $state -Width 100 -Height 10 -NoColor) -join "`n" | Should -Match '50/0 Gi1/0/1 0/0'
             $state.View = 'List'
             (Format-BandwidthMonitorFrame -State $state -Width 120 -Height 10 -NoColor) -join "`n" | Should -Match 'InErr'
+        }
+    }
+
+    It 'resets counters, peaks, and flash state for every row while preserving monitor settings' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture } {
+            . $fixture
+            $secondInterface = $interface.PSObject.Copy()
+            $secondInterface.Index = 2
+            $secondInterface.Name = 'GigabitEthernet1/0/2'
+            $state = & $newState @($interface, $secondInterface)
+            $state.View = 'Errors'
+            $state.IntervalSeconds = 2
+            $state.LastError = 'Fixture poll error'
+            $counterFields = 'InErrors', 'OutErrors', 'InDiscards', 'OutDiscards'
+            foreach ($row in $state.Rows) {
+                foreach ($field in $counterFields) { $row.$field = [uint64]$row.Index }
+                $row.PeakInBps = 1000.0 * $row.Index
+                $row.PeakOutBps = 2000.0 * $row.Index
+                $row.ErrorFlash = @{ InErrors = 10.0; OutDiscards = 10.0 }
+            }
+
+            $key = [ConsoleKeyInfo]::new('R', [ConsoleKey]::R, $true, $false, $false)
+            Invoke-BandwidthMonitorKey -State $state -Key $key | Should -BeTrue
+
+            $state.Rows.Count | Should -Be 2
+            foreach ($row in $state.Rows) {
+                foreach ($field in $counterFields) { $row.$field | Should -Be 0 -Because "R clears $field on row $($row.Index)" }
+                $row.PeakInBps | Should -Be 0
+                $row.PeakOutBps | Should -Be 0
+                $row.ErrorFlash.Count | Should -Be 0
+            }
+            $state.LastError | Should -BeNullOrEmpty
+            $state.View | Should -Be 'Errors'
+            $state.IntervalSeconds | Should -Be 2
+        }
+    }
+
+    It 'renders the visible rows after navigation and exits on Escape or Ctrl+C' {
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture } {
+            . $fixture
+            $ports = foreach ($index in 1..7) {
+                $port = $interface.PSObject.Copy()
+                $port.Index = $index
+                $port.Name = "port-$index"
+                $port
+            }
+            $state = & $newState $ports
+            $state.View = 'List'
+            $state.Scroll = 3
+            $steps = @(
+                @{ Key = [ConsoleKey]::Home; Visible = @('port-1', 'port-2') }
+                @{ Key = [ConsoleKey]::PageDown; Visible = @('port-3', 'port-4') }
+                @{ Key = [ConsoleKey]::End; Visible = @('port-6', 'port-7') }
+                @{ Key = [ConsoleKey]::UpArrow; Visible = @('port-5', 'port-6') }
+            )
+            foreach ($step in $steps) {
+                $key = [ConsoleKeyInfo]::new([char]0, $step.Key, $false, $false, $false)
+                Invoke-BandwidthMonitorKey -State $state -Key $key | Should -BeTrue
+                $frame = Format-BandwidthMonitorFrame -State $state -Width 120 -Height 6 -NoColor
+                $visible = @([regex]::Matches(($frame -join "`n"), '(?m)^\s+(port-\d+)\s') | ForEach-Object { $_.Groups[1].Value })
+                $visible | Should -Be $step.Visible -Because "$($step.Key) moves to these rows"
+            }
+
+            $escape = [ConsoleKeyInfo]::new([char]27, [ConsoleKey]::Escape, $false, $false, $false)
+            $ctrlC = [ConsoleKeyInfo]::new([char]3, [ConsoleKey]::C, $false, $false, $true)
+            Invoke-BandwidthMonitorKey -State $state -Key $escape | Should -BeFalse
+            Invoke-BandwidthMonitorKey -State $state -Key $ctrlC | Should -BeFalse
         }
     }
 
@@ -11235,6 +11347,20 @@ namespace NetworkTools.Tests {
         $result.state | Should -Be 'Canceled'
         Should -Invoke Save-NetworkToolsXdpDriver -ModuleName Network-Tools -Times 1 -Exactly
         Should -Invoke Start-NetworkToolsXdpInstall -ModuleName Network-Tools -Times 1 -Exactly
+    }
+
+    It 'avoids staging and process startup with WhatIf for <operation>' -ForEach @(
+        @{ operation = 'install'; fixtureStatus = @{ installed = $false; canInstall = $true }; enableAccess = $false }
+        @{ operation = 'current-user access'; fixtureStatus = @{ installed = $true; canEnableForCurrentUser = $true }; enableAccess = $true }
+    ) {
+        Mock Get-NetworkToolsXdpStatus { $fixtureStatus } -ModuleName Network-Tools
+        Mock Save-NetworkToolsXdpDriver {} -ModuleName Network-Tools
+        Mock Start-NetworkToolsXdpInstall { throw 'Unexpected installer launch' } -ModuleName Network-Tools
+
+        Install-NetworkToolsXdp -EnableForCurrentUser:$enableAccess -WhatIf -ErrorAction Stop | Out-Null
+
+        Should -Invoke Save-NetworkToolsXdpDriver -ModuleName Network-Tools -Times 0 -Exactly
+        Should -Invoke Start-NetworkToolsXdpInstall -ModuleName Network-Tools -Times 0 -Exactly
     }
 
     It 'never requests elevation if package verification fails' {
