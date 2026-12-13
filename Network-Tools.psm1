@@ -28413,22 +28413,34 @@ function Start-NetworkToolsWebUI {
                     continue
                 }
                 if ($request.HttpMethod -eq 'GET') {
-                    if ($path -cmatch '^/tools/tls/export/([a-f0-9]{32})/(all|[0-9]{1,3})/(pem|der|base64|pkcs7|pkcs12)$') {
+                    if ($path -cmatch '^/tools/tls/export/([a-f0-9]{32})/(all|path|[0-9]{1,3})/(pem|der|base64|pkcs7|pkcs12)$') {
                         $run = $runs['tls']
                         if ($run.View.id -cne $Matches[1] -or !$run.View.tls) { $response.StatusCode = 404; continue }
                         $selection = $Matches[2]
                         $format = $Matches[3]
-                        $source = $run.View.tls.File ?? $run.View.tls.Local
+                        $fileReport = $run.View.tls.File
+                        $source = $fileReport ?? $run.View.tls.Local
                         $certificates = @($source.Certificates)
-                        if (!$certificates.Count -or !$certificates[0]) { $response.StatusCode = 404; continue }
-                        if ($selection -ne 'all') {
+                        if ($selection -eq 'all') {
+                            $name = 'certificates'
+                            if (!$fileReport) {
+                                $name = 'peer-certificates'
+                                $certificates = @($certificates | Where-Object { $_.PresentedPosition } |
+                                    Sort-Object { $_.PresentedPosition[0] })
+                            }
+                        } elseif ($selection -eq 'path') {
+                            if ($fileReport) { $response.StatusCode = 404; continue }
+                            $name = 'trust-path'
+                            $certificates = @($certificates | Where-Object { $null -ne $_.PathPosition } | Sort-Object PathPosition)
+                        } else {
                             $index = [int]$selection
                             if ($index -ge $certificates.Count) { $response.StatusCode = 404; continue }
                             $certificates = @($certificates[$index])
+                            $name = "certificate-$($index + 1)"
                         }
+                        if (!$certificates.Count -or !$certificates[0]) { $response.StatusCode = 404; continue }
                         $payload = Export-TlsInspectorCertificates $certificates $format
                         $extension = @{ pem = 'pem'; der = 'der'; base64 = 'b64'; pkcs7 = 'p7b'; pkcs12 = 'p12' }[$format]
-                        $name = if ($selection -eq 'all') { 'certificates' } else { "certificate-$($index + 1)" }
                         $response.ContentType = 'application/octet-stream'
                         $response.Headers['Content-Disposition'] = "attachment; filename=$name.$extension"
                         $response.ContentLength64 = $payload.Length
@@ -29163,7 +29175,7 @@ function Start-NetworkToolsWebUI {
         $tftpShutdown.Dispose()
         if ($elevation) { $elevation.Response.Abort(); $elevation.Process.Dispose() }
         if ($xdpInstall) { $xdpInstall.Response.Abort() }
-        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender') }))
+        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender','tls') }))
         foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }

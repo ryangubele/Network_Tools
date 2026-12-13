@@ -877,6 +877,25 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         $tls13Peer = [TlsInspectorPeer]::new($leaf, $issuers, 'Tls13')
         $unusualList = [Security.Cryptography.X509Certificates.X509Certificate2[]]@($leafPublic, $extra, $root, $issuerPublic, $extra)
         $unusualPeer = [TlsInspectorPeer]::new($unusualList)
+
+        function Start-TlsIssuerFixture {
+            Start-ThreadJob -ArgumentList $http, $issuerDer -ScriptBlock {
+                param ($listener, $path)
+                $accept = $listener.AcceptTcpClientAsync()
+                if (!$accept.Wait(15000)) { throw 'Timed out waiting for the issuer request.' }
+                $client = $accept.Result
+                try {
+                    $client.ReceiveTimeout = 5000
+                    $stream = $client.GetStream()
+                    $reader = [IO.StreamReader]::new($stream)
+                    while ($reader.ReadLine()) { }
+                    $payload = [IO.File]::ReadAllBytes($path)
+                    $header = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: application/pkix-cert`r`nContent-Length: $($payload.Length)`r`nConnection: close`r`n`r`n")
+                    $stream.Write($header, 0, $header.Length)
+                    $stream.Write($payload, 0, $payload.Length)
+                } finally { $client.Dispose() }
+            }
+        }
     }
 
     AfterAll {
@@ -931,20 +950,7 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
     }
 
     It 'marks a recovered intermediate as omitted without trusting an incomplete path' {
-        $httpJob = Start-ThreadJob -ArgumentList $http, $issuerDer -ScriptBlock {
-            param ($listener, $path)
-            $client = $listener.AcceptTcpClient()
-            try {
-                $client.ReceiveTimeout = 5000
-                $stream = $client.GetStream()
-                $reader = [IO.StreamReader]::new($stream)
-                while ($reader.ReadLine()) { }
-                $payload = [IO.File]::ReadAllBytes($path)
-                $header = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: application/pkix-cert`r`nContent-Length: $($payload.Length)`r`nConnection: close`r`n`r`n")
-                $stream.Write($header, 0, $header.Length)
-                $stream.Write($payload, 0, $payload.Length)
-            } finally { $client.Dispose() }
-        }
+        $httpJob = Start-TlsIssuerFixture
         try {
             $report = Get-TlsCertificate 127.0.0.1 -Port $incompletePort -ServerName tls-fixture.test -FetchIssuers
             $report.LocalError | Should -BeNullOrEmpty
@@ -954,8 +960,80 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             $report.Local.Certificates[1].PresentedPosition | Should -BeNullOrEmpty
             $report.Local.Trusted | Should -BeFalse
         } finally {
-            $http.Stop()
             Remove-Job $httpJob -Force
+        }
+    }
+
+    It 'downloads peer certificates in sent order, the trust path separately, and a complete file bundle' -Tag 'WebTlsExport' {
+        function Complete-TlsReport($request) {
+            $start = Invoke-WebRequest "$base/tools/tls/start" -Method Post -Headers @{'X-Network-Tools'='1'} `
+                -ContentType application/json -Body (ConvertTo-Json $request) -SkipHttpErrorCheck -TimeoutSec 10
+            $start.StatusCode | Should -Be 202 -Because $start.Content
+            $deadline = [datetime]::UtcNow.AddSeconds(25)
+            while ([datetime]::UtcNow -lt $deadline) {
+                $line = $events.ReadLineAsync()
+                if (!$line.Wait(10000) -or $null -eq $line.Result) { throw 'TLS event stream stopped.' }
+                if (!$line.Result.StartsWith('data: ')) { continue }
+                $event = $line.Result.Substring(6) | ConvertFrom-Json
+                foreach ($run in $event.runs) {
+                    if ($run.slot -eq 'tls' -and $run.id -ne $oldId -and $run.status -in 'Completed','Failed') {
+                        $run.status | Should -Be 'Completed' -Because $run.message
+                        return $run
+                    }
+                }
+            }
+            throw 'Timed out waiting for the TLS report.'
+        }
+
+        $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $probe.Start()
+        $port = $probe.LocalEndpoint.Port
+        $probe.Stop()
+        $base = "http://127.0.0.1:$port"
+        $web = Start-ThreadJob -ArgumentList (Resolve-Path $modulePath).Path, $port, $TestDrive {
+            param ($manifest, $port, $folder)
+            Import-Module $manifest -ErrorAction Stop
+            Start-NetworkToolsWebUI -Port $port -NoBrowser -OutputPath $folder
+        }
+        $peer = [TlsInspectorPeer]::new([Security.Cryptography.X509Certificates.X509Certificate2[]]@($missingLeaf, $extra, $extra))
+        $client = [Net.Http.HttpClient]::new()
+        try {
+            for ($i = 0; $i -lt 60; $i++) {
+                try { $null = Invoke-WebRequest "$base/tools.json" -TimeoutSec 2; break }
+                catch { if ($web.State -eq 'Failed') { Receive-Job $web -ErrorAction Stop }; Start-Sleep -Milliseconds 100 }
+            }
+            $events = [IO.StreamReader]::new($client.GetStreamAsync("$base/events").GetAwaiter().GetResult())
+            $httpJob = Start-TlsIssuerFixture
+            $handshake = Complete-TlsReport @{ ComputerName = "127.0.0.1:$($peer.Port)"; ServerName = 'tls-fixture.test'; FetchIssuers = $true }
+            $local = $handshake.tls.Local
+            $handshake.tls.LocalError | Should -BeNullOrEmpty
+            $local.PresentedCount | Should -Be 3
+            $local.Certificates.Source | Should -Contain 'Missing from handshake'
+            $export = "$base/tools/tls/export/$($handshake.id)"
+            $peerRows = @($local.Certificates | Where-Object Source -eq Presented)
+            $pathRows = @($local.Certificates | Where-Object PathPosition -ne $null | Sort-Object PathPosition)
+            $peerPem = $client.GetStringAsync("$export/all/pem").GetAwaiter().GetResult()
+            $peerPem | Should -BeExactly ($peerRows.Pem -join '') -Because 'the peer bundle contains only the sent list, including duplicates' -ErrorAction Continue
+            $pathResponse = Invoke-WebRequest "$export/path/pem" -SkipHttpErrorCheck -TimeoutSec 5
+            $pathResponse.StatusCode | Should -Be 200 -Because 'the trust path has its own export' -ErrorAction Continue
+            if ($pathResponse.StatusCode -eq 200) {
+                [Text.Encoding]::ASCII.GetString($pathResponse.Content) | Should -BeExactly ($pathRows.Pem -join '')
+            }
+
+            $oldId = $handshake.id
+            $file = Complete-TlsReport @{ TlsSource = 'Local file'; FileName = 'chain.pem'
+                CertificateData = [Convert]::ToBase64String([IO.File]::ReadAllBytes($chain)) }
+            $file.tls.File.Certificates.Count | Should -Be 2
+            $fileExport = "$base/tools/tls/export/$($file.id)"
+            $client.GetStringAsync("$fileExport/all/pem").GetAwaiter().GetResult() | Should -BeExactly ($file.tls.File.Certificates.Pem -join '')
+            [Convert]::ToBase64String($client.GetByteArrayAsync("$fileExport/0/der").GetAwaiter().GetResult()) |
+                Should -BeExactly ([Convert]::ToBase64String($issuerPublic.RawData))
+        } finally {
+            if ($events) { $events.Dispose() }
+            $client.Dispose()
+            $peer.Dispose()
+            if ($httpJob) { Remove-Job $httpJob -Force }
+            Remove-Job $web -Force
         }
     }
 
@@ -11573,7 +11651,11 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         }
     }
 
-    It 'shuts down when the web UI requests it from the local origin' -Tag 'WebShutdown' {
+    It 'shuts down from the local origin <Scenario>' -Tag 'WebShutdown' -TestCases @(
+        @{ Scenario = 'with no active inspection'; InspectTls = $false }
+        @{ Scenario = 'with a TLS handshake awaiting a response'; InspectTls = $true }
+    ) {
+        param ($Scenario, $InspectTls)
         $shutdownPort = Get-WebTestPort
         $shutdownBase = "http://127.0.0.1:$shutdownPort"
         $shutdownServer = Start-ThreadJob -ArgumentList $manifest,$shutdownPort,$TestDrive {
@@ -11590,13 +11672,29 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             (Invoke-WebRequest "$shutdownBase/shutdown" -Method Post -Headers @{'X-Network-Tools'='1'; Origin='http://other.invalid'} -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
             (Invoke-WebRequest "$shutdownBase/shutdown" -Method Post -Headers @{Origin=$shutdownBase} -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
             $shutdownServer.State | Should -Be 'Running'
+            if ($InspectTls) {
+                $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+                $listener.Start()
+                $request = @{ ComputerName = "127.0.0.1:$($listener.LocalEndpoint.Port)"; TimeoutMs = 60000 }
+                $start = Invoke-WebRequest "$shutdownBase/tools/tls/start" -Method Post -Headers @{'X-Network-Tools'='1'} `
+                    -ContentType application/json -Body (ConvertTo-Json $request) -SkipHttpErrorCheck -TimeoutSec 5
+                $start.StatusCode | Should -Be 202 -Because $start.Content
+                $accept = $listener.AcceptTcpClientAsync()
+                $accept.Wait(15000) | Should -BeTrue -Because 'the TLS inspector must connect before shutdown'
+                $peer = $accept.Result
+                $peer.ReceiveTimeout = 5000
+                $peer.GetStream().ReadByte() | Should -Be 22 -Because 'the client sent a TLS handshake record'
+                # Leave the connection open and silent until shutdown completes.
+            }
             (Invoke-WebRequest "$shutdownBase/shutdown" -Method Post -Headers @{'X-Network-Tools'='1'; Origin=$shutdownBase} -TimeoutSec 5).StatusCode | Should -Be 202
-            $null = Wait-Job $shutdownServer -Timeout 10
-            $shutdownServer.State | Should -Be 'Completed'
+            $null = Wait-Job $shutdownServer -Timeout 5
+            $shutdownServer.State | Should -Be 'Completed' -Because 'shutdown should finish within five seconds'
             $messages = @()
             Receive-Job $shutdownServer -InformationVariable messages -InformationAction SilentlyContinue -ErrorAction Stop
             ($messages -join ' ') | Should -Match 'shut down from the web UI'
         } finally {
+            if ($peer) { $peer.Dispose() }
+            if ($listener) { $listener.Stop() }
             Remove-Job $shutdownServer -Force
         }
     }

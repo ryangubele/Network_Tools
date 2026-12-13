@@ -17,3 +17,15 @@ Describe 'Web UI shared controls' -Tag 'WebUi' {
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
     }
 }
+
+Describe 'Web UI TLS inspection' -Tag 'WebUi', 'WebTls' {
+    It 'renders <Report>' -TestCases @(
+        @{ Case = 'external'; Report = 'the external certificate chain' }
+        @{ Case = 'leaf'; Report = 'the peer leaf when the sent list is unavailable' }
+        @{ Case = 'bundles'; Report = 'separate peer and trust path downloads' }
+    ) {
+        param ($Case, $Report)
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') $Case 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+}
