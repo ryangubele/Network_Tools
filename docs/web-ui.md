@@ -111,9 +111,11 @@ Use **Stop** to cancel a running transfer. Transfers can continue after you clos
 
 See [TFTP](tools/tftp.md) for CLI examples and share settings.
 
-### SNMP server
+### SNMP server (Beta)
 
-Open **Servers ? SNMP** to serve host counters or a custom list of OIDs. Edit individual rows or import JSON. The activity table shows incoming queries. See [SNMP server](tools/invoke-snmpserver.md) for the file format and how to return invalid values.
+Open **Servers → SNMP server (Beta)** to serve host counters or a custom list of OIDs. Choose a local interface address from the dropdown or type an address. The default is `127.0.0.1` on UDP port `161`. If Linux requires permission, use **Start as administrator** when available or enter a higher port. Choose community access or a v3 user.
+
+Select **Host** or **Custom** above the activity log. Stop the server to switch tabs. In **Custom**, edit individual rows or import JSON. Enable SET in Custom mode to let clients update and create OIDs in memory. The activity table shows previous and requested values and whether each request succeeded. See [SNMP server (Beta)](tools/invoke-snmpserver.md) for the file format and how to return invalid values.
 
 ### DNS server
 

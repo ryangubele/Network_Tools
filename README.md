@@ -27,7 +27,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [Network scan](docs/tools/invoke-networkscan.md) | `Invoke-NetworkScan` |
 | [Discovery](docs/tools/discovery.md) | `Invoke-DiscoveryListener`, `Send-DiscoveryAdvertisement` |
 | [DNS client](docs/tools/invoke-dnsquery.md) | `Invoke-DnsQuery` |
-| [SNMP server](docs/tools/invoke-snmpserver.md) | `Invoke-SnmpServer` |
+| [SNMP server (Beta)](docs/tools/invoke-snmpserver.md) | `Invoke-SnmpServer` |
 | [DNS server](docs/tools/invoke-dnsserver.md) | `Invoke-DnsServer` |
 | [DHCP client](docs/tools/invoke-dhcpclient.md) | `Invoke-DhcpClient` |
 | [TFTP](docs/tools/tftp.md) | `Start-TftpServer` and `Invoke-TftpClient` |
