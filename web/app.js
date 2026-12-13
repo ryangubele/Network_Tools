@@ -37,7 +37,6 @@ const emptyMessages = {
     sockets:'Refresh sockets to read the local socket table.',
     tcp:'Run a port test to see reachability and connection times.',
     tls:'Enter a hostname, IP address, or direct TLS URL.',
-    cidr:'Enter an IPv4 prefix to see its subnet mask.',
     subnetcalc:'Enter an IPv4 address and prefix or subnet mask to see its subnet details.',
     vendor:'Enter MAC addresses to look up their vendors.',
     stimulus:'Send packets to see the broadcast summary.',
@@ -2493,10 +2492,7 @@ function render() {
         }
         if (run?.rows?.length) {
             byId('updated').textContent = countLabel(run.rows.length + run.omitted,'result');
-            if (tool.id === 'cidr') {
-                const row = run.rows[0];
-                nodes.push(tiles(tool.columns.map(c => [labels[c] || c,printable(c,row[c]),row[c]])));
-            } else if (tool.id === 'subnetcalc') {
+            if (tool.id === 'subnetcalc') {
                 const row = run.rows[0];
                 nodes.push(subnetResults(tool.columns,row));
                 if (row.Subnets?.length) {

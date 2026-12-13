@@ -11,7 +11,7 @@ Measure network bandwidth with Invoke-BandwidthTest (Invoke-BWTest), including b
 
 Use Invoke-BandwidthMonitor (Invoke-BwMon) for live SNMP interface monitoring with bandwidth meters, error and discard counters, alerts, and grid, errors, and list views. Get-SnmpInterface provides interface inventory, sampled traffic rates, and error deltas for scripts. Both support SNMP v1, v2c, and v3.
 
-Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams results and can resolve DNS names and MAC vendors. Test TCP connectivity with Test-TcpPort, identify MAC vendors with Resolve-MacVendor, convert CIDR prefixes with Convert-FromCidr, and send UDP broadcast stimulus from a selected local IPv4 address and source port with Send-Stimulus.
+Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams results and can resolve DNS names and MAC vendors. Test TCP connectivity with Test-TcpPort, identify MAC vendors with Resolve-MacVendor, and send UDP broadcast stimulus from a selected local IPv4 address and source port with Send-Stimulus.
 
 Find local devices and services with Invoke-DiscoveryListener. Announce this host with Send-DiscoveryAdvertisement.
 
@@ -33,7 +33,6 @@ Inspect TLS certificates with Get-TlsCertificate and calculate IPv4 subnet detai
         'Send-Stimulus',
         'Test-TcpPort',
         'Resolve-MacVendor',
-        'Convert-FromCidr',
         'Invoke-NetworkScan',
         'Get-SnmpInterface',
         'Invoke-BandwidthMonitor',

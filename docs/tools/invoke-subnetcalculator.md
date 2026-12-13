@@ -1,6 +1,6 @@
 # Invoke-SubnetCalculator
 
-Calculates IPv4 subnet details for an address and prefix length: the network, broadcast, and usable host addresses, the masks, the address class and type, and other notations of the address. For a mask conversion only, [Convert-FromCidr](convert-fromcidr.md) returns a shorter object.
+Calculates IPv4 subnet details for an address and prefix length: the network, broadcast, and usable host addresses, the masks, the address class and type, and other notations of the address.
 
 ## Parameters
 
@@ -51,6 +51,10 @@ A /31 network has two usable addresses for point-to-point links (RFC 3021), and 
 
 ```powershell
 Invoke-SubnetCalculator 192.168.1.10/24
+```
+
+```powershell
+(Invoke-SubnetCalculator 192.168.1.10/24).SubnetMask
 ```
 
 ```powershell
