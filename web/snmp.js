@@ -1,6 +1,7 @@
 'use strict';
 
-let snmpView;
+// Each tab already owns a form. Release its tree when the form is discarded.
+const snmpViews = new WeakMap();
 
 function createSnmpView() {
     const panel = el('section',undefined,'snmp-browser');
@@ -26,24 +27,33 @@ function createSnmpView() {
     const hint = el('p','Update IANA and common Net-SNMP modules, or add a text MIB up to 2 MiB for this user. Adding the same module again replaces your copy.');
     const vendors = el('input');
     vendors.type = 'checkbox';
-    const optIn = el('label');
-    optIn.append(vendors,' Include LibreNMS vendor MIBs (large project download, 4,700+ files, about 400 MiB uncompressed). Vendor license terms vary.');
-    tools.append(el('summary','MIBs'),hint,optIn,update,upload);
+    const optIn = el('label',undefined,'check');
+    optIn.append(vendors,'Include LibreNMS vendor MIBs');
+    const help = createLicenseHelp('LibreNMS download and licensing help',
+        'This downloads the full LibreNMS project archive. The 4,700+ vendor MIB files total about 400 MiB uncompressed.',
+        'License terms vary by file. You are responsible for reviewing and complying with each vendor’s licensing terms.',
+        'LibreNMS licensing information','https://docs.librenms.org/General/Credits/');
+    const row = el('div',undefined,'license-row');
+    row.append(optIn,help);
+    tools.addEventListener('toggle',() => { if (!tools.open) help.open = false; });
+    tools.append(el('summary','MIBs'),hint,row,update,upload);
     bar.append(search,types,paths);
     const scroll = el('div',undefined,'scroll');
     const table = el('table');
     const head = table.createTHead().insertRow();
-    for (const label of ['Object / OID','Type','Value','Read','Refresh','Auto']) head.append(el('th',label));
+    for (const label of ['Object','Type','Value','Read','Refresh','Auto']) head.append(el('th',label));
     const body = table.createTBody();
     scroll.append(table);
     panel.append(bar,tools,info,scroll);
     const view = {panel,run:null};
     const entries = new Map();
 
-    async function act(kind,oid = '1',text,includeVendors) {
+    async function act(kind,oid = view.run?.browser?.Rows[0]?.Oid,text,includeVendors) {
         const id = view.run?.id;
         try {
-            const response = await fetch('/tools/snmp/browse',toolRequest('snmp',{id,kind,oid,text,vendors:includeVendors}));
+            const slot = view.run.slot;
+            const path = slot === 'snmp' ? 'snmp' : 'snmp/' + slot;
+            const response = await fetch('/tools/' + path + '/browse',toolRequest('snmp',{id,kind,oid,text,vendors:includeVendors}));
             if (!response.ok) throw Error(await response.text() || 'Could not queue this action. Check the active session.');
         } catch (error) {
             if (view.run?.id === id) info.textContent = error.message;
@@ -51,7 +61,7 @@ function createSnmpView() {
     }
     update.onclick = () => {
         info.textContent = 'Updating MIBs…';
-        act('update','1',undefined,vendors.checked);
+        act('update',undefined,undefined,vendors.checked);
         vendors.checked = false;
     };
     upload.onchange = async () => {
@@ -64,7 +74,7 @@ function createSnmpView() {
         }
         try {
             const text = await file.text();
-            if (view.run?.id === id) await act('import','1',text);
+            if (view.run?.id === id) await act('import',undefined,text);
         } catch (error) { info.textContent = error.message; }
     };
     compact.onchange = () => act('compact');
@@ -82,15 +92,16 @@ function createSnmpView() {
         const auto = el('input');
         auto.type = 'checkbox';
         auto.setAttribute('aria-label','Auto refresh ' + oid);
-        const numeric = createCopyValue(oid,'OID',oid,undefined,'code');
         const reading = el('code');
         const entry = {tr,object,type,time,toggle,name,more,reload,auto,reading,data:null};
+        entry.symbolic = createCopyButton('symbolic OID',() => entry.path);
+        const numeric = createCopyButton('numeric OID ' + oid,() => oid);
         const copy = createCopyButton('value for ' + oid,() => entry.data.Value);
         toggle.onclick = () => act(entry.data.Open ? 'close' : 'open',oid);
         reload.onclick = () => act('refresh',oid);
         more.onclick = () => act('more',oid);
         auto.onchange = () => act('watch',oid);
-        object.append(toggle,name,more,numeric);
+        object.append(toggle,name,entry.symbolic,numeric,more);
         const pair = el('span',undefined,'copy-value');
         pair.append(reading,copy);
         value.append(pair);
@@ -121,12 +132,18 @@ function createSnmpView() {
         const seen = new Set();
         let cursor = body.firstChild;
         for (const row of rows) {
-            if (!keep.has(row.Oid) && row.Oid !== '1') continue;
+            if (!keep.has(row.Oid) && row.Depth !== 0) continue;
             const oid = row.Oid;
             seen.add(oid);
             if (!entries.has(oid)) entries.set(oid,createRow(oid));
             const item = entries.get(oid);
             item.data = row;
+            // Rows arrive parent-first, with any compacted arcs already in Label.
+            const path = row.Parent ? entries.get(row.Parent).path + '.' + row.Label : row.Label;
+            if (item.path !== path) {
+                item.path = path;
+                labelCopyButton(item.symbolic,'symbolic OID ' + path);
+            }
             if (item.tr !== cursor) body.insertBefore(item.tr,cursor);
             cursor = item.tr.nextSibling;
             item.object.style.paddingLeft = 12 + Math.min(12,row.Depth) * 15 + 'px';
@@ -147,7 +164,7 @@ function createSnmpView() {
             if (!seen.has(oid)) { item.tr.remove(); entries.delete(oid); }
         }
         scroll.hidden = !rows.length;
-        const status = !frame ? (live ? 'Loading labels…' : 'Select Browse to start at iso.') :
+        const status = !frame ? (live ? 'Loading labels…' : 'Select Browse to start at iso.org.dod.internet (1.3.6.1).') :
             (live && frame.Busy ? 'Reading…' : (seen.size - 1) + ' objects') +
             ' · ' + frame.Watches + ' on auto refresh every ' + frame.Interval + 's';
         setText(info,[status,frame?.Message].filter(Boolean).join(' · '));
@@ -172,8 +189,9 @@ function createSnmpView() {
     return view;
 }
 
-function renderSnmpBrowser(box,run) {
-    if (!snmpView) snmpView = createSnmpView();
+function renderSnmpBrowser(box,run,form) {
+    if (!snmpViews.has(form)) snmpViews.set(form,createSnmpView());
+    const snmpView = snmpViews.get(form);
     if (box.firstChild !== snmpView.panel) box.replaceChildren(snmpView.panel);
     snmpView.show(run);
 }

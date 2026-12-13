@@ -2236,14 +2236,16 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
             $session = New-SnmpSession 127.0.0.1 -Port $TestPort -Version $Protocol
             try {
                 $state = New-SnmpBrowserState $session (Get-SnmpBrowserLabels -Files @())
-                Request-SnmpBrowserRead $state '1' -Follow
+                Request-SnmpBrowserRead $state $state.Root -Follow
                 $steps = 0
                 while ($state.Active -or $state.Queue.Count) {
                     Update-SnmpBrowser $state
                     if (++$steps -gt 20) { throw 'Initial expansion walked past the fork.' }
                 }
                 $rows = (Get-SnmpBrowserFrame $state).Rows
-                $rows.Label | Should -Contain 'org.dod.internet.mgmt.mib-2'
+                $rows[0].Oid | Should -BeExactly '1.3.6.1'
+                $rows[0].Label | Should -BeExactly 'iso.org.dod.internet'
+                $rows.Label | Should -Contain 'mgmt.mib-2'
                 $rows.Label | Should -Contain 'interfaces'
                 $rows.Label | Should -Not -Contain 'sysName.0'
                 $branch = '1.3.6.1.2.1.1'
@@ -2251,7 +2253,7 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
                 while ($state.Active -or $state.Queue.Count) { Update-SnmpBrowser $state }
                 $rows = (Get-SnmpBrowserFrame $state).Rows
                 $filtered = @(Select-SnmpBrowserRows $rows 'test-agent' 'OctetString')
-                $filtered.Label | Should -Be @('iso','org.dod.internet.mgmt.mib-2','system','sysName.0')
+                $filtered.Label | Should -Be @('iso.org.dod.internet','mgmt.mib-2','system','sysName.0')
                 $filtered[-1].Oid | Should -Be "$branch.5.0"
                 $state.Nodes["$branch.5.0"].Value = 'old'
                 Invoke-SnmpBrowserAction $state @{ kind = 'refresh'; oid = "$branch.5.0" }
@@ -2264,6 +2266,14 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
                 Update-SnmpBrowser $state
                 $state.Active.Oid | Should -Be $branch
                 $state.Queue.Count | Should -Be 0
+                $state.Nodes["$branch.5.0"].Value = 'old'
+                while ($state.Active -or $state.Queue.Count) { Update-SnmpBrowser $state }
+                $state.Nodes["$branch.5.0"].Value | Should -Be 'test-agent'
+                $state.Nodes["$branch.5.0"].Value = 'old'
+                Invoke-SnmpBrowserAction $state @{ kind = 'refresh'; oid = $state.Root }
+                while ($state.Active -or $state.Queue.Count) { Update-SnmpBrowser $state }
+                $state.Nodes["$branch.5.0"].Value | Should -Be 'test-agent'
+                $state.Nodes['1.3.6.1.2.1.2'].Loaded | Should -BeNullOrEmpty
             } finally { Close-SnmpSession $session }
         }
     }
@@ -2286,6 +2296,26 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
         }
     }
 
+    It 'starts GETNEXT at internet and accepts a v2c noSuchName after the last subtree' {
+        InModuleScope Network-Tools {
+            Mock Invoke-SnmpExchange {
+                param ($Session,$Requests)
+                $cursor = $Requests[0].Oids[0]
+                if ($cursor -eq '1.3.6.1') {
+                    return ,@(@{ ErrorStatus=0; Varbinds=@(@{ Oid='1.3.6.1.2.1.1.1.0'; Type='OctetString'; Value='fixture' }) })
+                }
+                return ,@(@{ ErrorStatus=2; Varbinds=@() })
+            }
+            $state = New-SnmpBrowserState @{ Version=1; Clock=[Diagnostics.Stopwatch]::StartNew() } @{}
+            Request-SnmpBrowserRead $state $state.Root
+            Update-SnmpBrowser $state
+            Update-SnmpBrowser $state
+            $state.Nodes['1.3.6.1'].Children | Should -Be @('1.3.6.1.2')
+            $state.Nodes['1.3.6.1'].Loaded | Should -BeTrue
+            Should -Invoke Invoke-SnmpExchange -Exactly -Times 2
+        }
+    }
+
     It 'keeps index zero alongside its siblings and pages large tables over authenticated v3' {
         $data = @{}
         foreach ($i in 0..66) { $data["1.3.6.1.4.1.99999.7.$i"] = @{ Type = 'Integer'; Value = $i } }
@@ -2297,7 +2327,7 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
                 $session = New-SnmpSession 127.0.0.1 -Port $TestPort @Credentials
                 try {
                     $state = New-SnmpBrowserState $session (Get-SnmpBrowserLabels -Files @() -SkipVendors)
-                    Request-SnmpBrowserRead $state '1' -Follow
+                    Request-SnmpBrowserRead $state $state.Root -Follow
                     while ($state.Active -or $state.Queue.Count) { Update-SnmpBrowser $state }
                     $oid = '1.3.6.1.4.1.99999.7'
                     $state.Nodes[$oid].Children.Count | Should -Be 64
@@ -2337,12 +2367,12 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
 
     It 'handles terminal navigation, inline filtering and watching' {
         InModuleScope Network-Tools {
-            $state = New-SnmpBrowserState $null @{ '1' = 'iso' }
+            $state = New-SnmpBrowserState $null @{}
             $screen = @{ Index = 0; Rows = @(Get-SnmpBrowserRows $state); Type = ''; Filter = '' }
             Invoke-SnmpBrowserKey $state $screen @{ Key='A' }
-            $state.Watch.ContainsKey('1') | Should -BeTrue
+            $state.Watch.ContainsKey('1.3.6.1') | Should -BeTrue
             Invoke-SnmpBrowserKey $state $screen @{ Key='LeftArrow' }
-            $state.Nodes['1'].Open | Should -BeFalse
+            $state.Nodes['1.3.6.1'].Open | Should -BeFalse
             Invoke-SnmpBrowserKey $state $screen @{ Key='Oem2'; KeyChar='/' }
             Invoke-SnmpBrowserKey $state $screen @{ Key='Q'; KeyChar='q' }
             $screen.Filter | Should -Be 'q'
@@ -12728,6 +12758,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             (Invoke-WebRequest "$base/snmp.js").StatusCode | Should -Be 200
             Send-WebToolRequest snmp/start @{ ComputerName='127.0.0.1'; Port=$agent.Port; Community='public' }
             $run = Wait-WebTool snmp { param($r) $r.browser -and !$r.browser.Busy }
+            $run.browser.Rows[0].Oid | Should -BeExactly '1.3.6.1'
             $run.settings.PSObject.Properties.Name | Should -Not -Contain 'Community'
             $run.browser.Rows.Oid | Should -Not -Contain '1.3.6.1.2.1.1.5.0'
             $headers = @{ 'X-Network-Tools'='1'; Origin=$base }
@@ -12738,6 +12769,31 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             (Invoke-WebRequest $url -Method Post -ContentType application/json -Headers $headers -Body ($action | ConvertTo-Json)).StatusCode | Should -Be 202
             $run = Wait-WebTool snmp { param($r) $r.browser.Rows.Oid -contains '1.3.6.1.2.1.1.5.0' }
             $run.browser.Rows.Value | Should -Contain 'test-agent'
+            $action.kind = 'watch'
+            (Invoke-WebRequest $url -Method Post -ContentType application/json -Headers $headers -Body ($action | ConvertTo-Json)).StatusCode | Should -Be 202
+            $run = Wait-WebTool snmp { param($r) $r.browser.Watches -eq 1 }
+            $run.browser.Rows.Where({ $_.Watch }).Oid | Should -Be $action.oid
+            $action.kind = 'update'
+            $action.vendors = 'false'
+            (Invoke-WebRequest $url -Method Post -ContentType application/json -Headers $headers -Body ($action | ConvertTo-Json) -SkipHttpErrorCheck).StatusCode | Should -Be 400
+            $slot = (Send-WebToolRequest snmp/add @{}).slot
+            try {
+                Send-WebToolRequest "snmp/$slot/start" @{ ComputerName='127.0.0.1'; Port=$agent.Port }
+                $other = Wait-WebTool $slot { param($r) $r.browser -and !$r.browser.Busy }
+                $other.browser.Watches | Should -Be 0
+                $other.browser.Rows.Oid | Should -Not -Contain '1.3.6.1.2.1.1.5.0'
+                $otherUrl = "$base/tools/snmp/$slot/browse"
+                $action = @{ id=$run.id; kind='close'; oid='1.3.6.1' }
+                (Invoke-WebRequest $otherUrl -Method Post -ContentType application/json -Headers $headers -Body ($action | ConvertTo-Json) -SkipHttpErrorCheck).StatusCode | Should -Be 409
+                $action.id = $other.id
+                (Invoke-WebRequest $otherUrl -Method Post -ContentType application/json -Headers $headers -Body ($action | ConvertTo-Json)).StatusCode | Should -Be 202
+                $null = Wait-WebTool $slot { param($r) $r.browser.Rows.Count -eq 1 }
+            } finally { Send-WebToolRequest "snmp/$slot/close" @{} }
+            $action = @{ id=$run.id; kind='compact'; oid='1.3.6.1' }
+            (Invoke-WebRequest $url -Method Post -ContentType application/json -Headers $headers -Body ($action | ConvertTo-Json)).StatusCode | Should -Be 202
+            $first = Wait-WebTool snmp { param($r) !$r.browser.Compact }
+            $first.browser.Watches | Should -Be 1
+            $first.browser.Rows.Value | Should -Contain 'test-agent'
         } finally {
             Stop-SnmpTestAgent $agent
             Send-WebToolRequest snmp/stop @{}

@@ -17,6 +17,8 @@ The module provides network tools, local host information, and a browser UI.
 | `Invoke-DnsQuery` | | Discover | Compares answers across DNS resolvers and traces delegations from the root servers. | [DNS client](tools/invoke-dnsquery.md) |
 | `Invoke-DhcpClient` | | Discover | Runs a DHCPv4 exchange with a temporary client identity and shows each packet and its options. | [DHCP client](tools/invoke-dhcpclient.md) |
 | `Invoke-DhcpServer` | | Servers | Assigns DHCPv4 leases and advertises network and boot settings on a selected adapter. | [DHCP server](tools/invoke-dhcpserver.md) |
+| `Invoke-SnmpBrowser` | | Discover | Browse a device's SNMP tree and watch selected OIDs. | [SNMP browser](tools/invoke-snmpbrowser.md) |
+| `Update-SnmpMib` | | Discover | Refresh standard MIBs and optionally download vendor modules. | [MIB updates](tools/invoke-snmpbrowser.md#update-snmpmib) |
 | `Test-TcpPort` | | Discover | Tests TCP connectivity to one or more ports with timeout and latency details. | [TCP ports](tools/test-tcpport.md) |
 | `Get-TlsCertificate` | | Discover | Inspects a server's TLS certificates and compares local and optional public handshakes. | [TLS certificate inspector](tools/get-tlscertificate.md) |
 | `Convert-Certificate` | | Utilities | Converts local certificates, bundles, and private keys between formats. | [Certificate conversion](tools/convert-certificate.md) |
@@ -50,7 +52,7 @@ The groups match the sections of the web UI's tool menu.
 ## How it fits together
 
 - Diagnostic tools that return objects can be filtered, sorted, and exported with standard PowerShell cmdlets. The DNS server runs in the foreground until stopped.
-- The SNMP tools (`Get-SnmpInterface`, `Invoke-BandwidthMonitor`) use a built-in SNMP v1/v2c/v3 client; no external SNMP library is required.
+- The SNMP browser, interface inventory and bandwidth monitor use the built-in SNMP v1/v2c/v3 client.
 - `Invoke-BandwidthTest` runs on both endpoints and talks to its peers over TCP and UDP (port 5301 by default).
 - `Start-NetworkToolsWebUI` serves the `web/` folder on IPv4 loopback and runs the same commands in the PowerShell process, streaming results to the browser.
 

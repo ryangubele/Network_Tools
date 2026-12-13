@@ -5559,9 +5559,9 @@ function Update-SnmpMib {
 
 function New-SnmpBrowserState {
     param ($Session, $Labels, [int]$IntervalSeconds = 5)
-    $root = @{ Oid = '1'; Open = $true; Children = [Collections.Generic.List[string]]::new() }
+    $root = @{ Oid = '1.3.6.1'; Open = $true; Children = [Collections.Generic.List[string]]::new() }
     @{
-        Session = $Session; Labels = $Labels; Nodes = @{ '1' = $root }; Interval = $IntervalSeconds
+        Session = $Session; Labels = $Labels; Root = $root.Oid; Nodes = @{ ($root.Oid) = $root }; Interval = $IntervalSeconds
         Queue = [Collections.Generic.Queue[object]]::new(); Active = $null; Message = ''
         Watch = @{}; NextPoll = 0; Dirty = $true; ValueBytes = 0; Compact = $true
     }
@@ -5603,7 +5603,7 @@ function Request-SnmpBrowserRead {
 function Invoke-SnmpBrowserAction {
     param ($State, $Action)
     $State.Dirty = $true
-    $oid = $Action.oid
+    $oid = if ($Action.kind -in 'compact','import','update') { $State.Root } else { $Action.oid }
     $node = $State.Nodes[$oid]
     if (!$node) { throw 'That OID is no longer in the tree.' }
     switch ($Action.kind) {
@@ -5615,7 +5615,11 @@ function Invoke-SnmpBrowserAction {
         }
         'close' { $node.Open = $false }
         'more' { if ($node.More) { Request-SnmpBrowserRead $State $oid -More } }
-        'refresh' { Request-SnmpBrowserRead $State $oid }
+        'refresh' {
+            $first = !$node.Type -and !$node.Loaded
+            if ($first) { $node.Open = $true }
+            Request-SnmpBrowserRead $State $oid -Follow:$first
+        }
         'watch' {
             if ($State.Watch.ContainsKey($oid)) { $State.Watch.Remove($oid) }
             else { $State.Watch[$oid] = $true }
@@ -5658,7 +5662,16 @@ function Add-SnmpBrowserChild {
         $node.Children.Add($oid)
     }
     $task.Seen.Add($oid)
-    if ($leaf) { Set-SnmpBrowserValue $State $child $binding }
+    if ($leaf) {
+        try { Set-SnmpBrowserValue $State $child $binding }
+        catch {
+            if (!$child.Type) {
+                [void]$node.Children.Remove($oid)
+                Remove-SnmpBrowserNode $State $oid
+            }
+            throw
+        }
+    }
 }
 
 function Update-SnmpBrowser {
@@ -5683,18 +5696,20 @@ function Update-SnmpBrowser {
         $task = $State.Queue.Dequeue()
         $node = $State.Nodes[$task.Oid]
         if (!$node) { return }
+        if ($State.FailedOid -eq $task.Oid) { $State.Message = ''; $State.FailedOid = $null }
+        $State.Active = $task
         if ($node.Type) {
             $result = Invoke-SnmpGet $session @($node.Oid)
             Set-SnmpBrowserValue $State $node $result[$node.Oid]
+            $State.Active = $null
             return
         }
-        if ($task.More -and !$node.More) { return }
-        $task.Cursor = if ($task.More) { $node.More } elseif ($node.Oid -eq '1') { '0.39' } else { $node.Oid }
+        if ($task.More -and !$node.More) { $State.Active = $null; return }
+        $task.Cursor = if ($task.More) { $node.More } else { $node.Oid }
         $task.Seen = [Collections.Generic.List[string]]::new()
         if ($task.More) { $task.Seen.AddRange($node.Children) }
         $task.Limit = if ($task.More) { $node.Children.Count + 64 } else { [math]::Max(64, $node.Children.Count) }
         $task.Deadline = @{ AtMs = $session.Clock.ElapsedMilliseconds + 60000; Message = 'Branch read timed out. Refresh to retry.' }
-        $State.Active = $task
     }
     $task = $State.Active
     $root = $task.Oid
@@ -5702,8 +5717,11 @@ function Update-SnmpBrowser {
     $request = @{ PduType = $script:SnmpPduTypes.GetNext; Oids = @($task.Cursor) }
     $reply = (Invoke-SnmpExchange $session @($request) -Deadline $task.Deadline)[0]
     $binding = $reply.Varbinds[0]
-    if ($reply.ErrorStatus -and !($session.Version -eq 0 -and $reply.ErrorStatus -eq 2)) {
-        throw "SNMP agent returned $(Get-SnmpErrorName $reply.ErrorStatus)."
+    # Some agents send the v1 noSuchName status instead of endOfMibView
+    # after the last subtree, even in a v2c response.
+    $atEnd = $reply.ErrorStatus -eq 2 -and ($session.Version -eq 0 -or $task.Seen.Count -or $task.Scalar)
+    if ($reply.ErrorStatus -and !$atEnd) {
+        throw "SNMP agent returned $(Get-SnmpErrorName $reply.ErrorStatus) after $($task.Cursor)."
     }
     $end = $reply.ErrorStatus -or $binding.Type -in 'EndOfMibView','NoSuchObject','NoSuchInstance'
     if (!$end -and (!$binding -or (Compare-SnmpOid (ConvertTo-SnmpOidArcs $binding.Oid) (ConvertTo-SnmpOidArcs $task.Cursor)) -le 0)) {
@@ -5732,6 +5750,10 @@ function Update-SnmpBrowser {
         }
         $node.Children = $task.Seen
         $node.Loaded = $true
+        if ($root -eq $State.Root -and !$node.Children.Count) {
+            $State.Message = 'No readable objects under iso.org.dod.internet (1.3.6.1).'
+            $State.FailedOid = $root
+        }
         $State.Active = $null
         foreach ($child in $node.Children) {
             $item = $State.Nodes[$child]
@@ -5763,11 +5785,11 @@ function Update-SnmpBrowser {
 
 
 function Get-SnmpBrowserRows {
-    param ($State, [string]$Oid = '1', [int]$Depth = 0, [string]$Parent = '')
+    param ($State, [string]$Oid = $State.Root, [int]$Depth = 0, [string]$Parent = '')
     $node = $State.Nodes[$Oid]
     $parts = @()
     do {
-        $label = $State.Labels[$node.Oid]
+        $label = if ($node.Oid -eq $State.Root) { 'iso.org.dod.internet' } else { $State.Labels[$node.Oid] }
         if (!$label) {
             $suffix = $node.Oid.Substring($node.Parent.Length + 1)
             $label = if ($suffix.EndsWith('.0') -and $State.Labels[$node.Oid.Substring(0,$node.Oid.Length-2)]) {
@@ -5775,7 +5797,7 @@ function Get-SnmpBrowserRows {
             } else { $suffix }
         }
         $parts += $label
-        if (!$State.Compact -or $node.Oid -eq '1' -or !$node.Open -or !$node.Loaded -or
+        if (!$State.Compact -or $node.Oid -eq $State.Root -or !$node.Open -or !$node.Loaded -or
             $node.More -or $node.Children.Count -ne 1 -or $State.Watch.ContainsKey($node.Oid)) { break }
         $next = $State.Nodes[$node.Children[0]]
         if ($next.Type) { break }
@@ -5804,7 +5826,7 @@ function Get-SnmpBrowserFrame {
 function Select-SnmpBrowserRows {
     param ($Rows, [string]$Filter, [string]$Type)
     if (!$Filter -and !$Type) { return $Rows }
-    $keep = @{ '1' = $true }
+    $keep = @{ ($Rows[0].Oid) = $true }
     for ($i = $Rows.Count - 1; $i -ge 0; $i--) {
         $row = $Rows[$i]
         if ($keep[$row.Oid] -or ((!$Type -or $Type -eq $row.Type) -and
@@ -5820,6 +5842,8 @@ function Show-SnmpBrowserFrame {
     param ($State, $Screen)
     $width = [math]::Max(1, [Console]::WindowWidth - 1)
     $height = [math]::Max(1, [Console]::WindowHeight - 6)
+    $Screen.Width = $width
+    $Screen.Height = $height
     $frame = Get-SnmpBrowserFrame $State
     $rows = @(Select-SnmpBrowserRows $frame.Rows $Screen.Filter $Screen.Type)
     $Screen.Rows = $rows
@@ -5898,7 +5922,7 @@ function Invoke-SnmpBrowserKey {
 function Invoke-SnmpBrowser {
     <#
     .SYNOPSIS
-    Browse a device's readable SNMP tree from iso in an interactive terminal.
+    Browse a device's readable SNMP tree from iso.org.dod.internet (1.3.6.1) in an interactive terminal.
     .DESCRIPTION
     Uses the same v1, v2c and v3 credentials as Get-SnmpInterface. Use arrows
     to navigate, Enter to expand or collapse, R to refresh, A to toggle periodic
@@ -5939,12 +5963,13 @@ function Invoke-SnmpBrowser {
     try {
         $state = New-SnmpBrowserState $session (Get-SnmpBrowserLabels) $IntervalSeconds
         $state.StopToken = $StopToken
-        Request-SnmpBrowserRead $state '1' -Follow
+        Request-SnmpBrowserRead $state $state.Root -Follow
         $screen = @{ Index = 0; Top = 0; Filter = ''; Type = ''; Editing = $false; Quit = $false }
         if (!$web) { [Console]::Clear() }
         $nextFrame = 0
         while (!$StopToken.IsCancellationRequested -and !$screen.Quit) {
             try {
+                $reading = $false
                 $action = $null
                 if ($state.Updater.Result.IsCompleted) {
                     $update = $state.Updater
@@ -5964,15 +5989,21 @@ function Invoke-SnmpBrowser {
                     Invoke-SnmpBrowserKey $state $screen ([Console]::ReadKey($true))
                     $nextFrame = 0
                 } else {
+                    $reading = $true
                     Update-SnmpBrowser $state
                 }
             } catch {
-                $state.Active = $null
-                $state.Queue.Clear()
+                if ($reading -and $state.Active) {
+                    $state.FailedOid = $state.Active.Oid
+                    $state.Active = $null
+                }
                 $state.Message = $_.Exception.Message
                 $state.Dirty = $true
             }
             $idle = !$state.Active -and !$state.Queue.Count
+            if (!$web -and ($screen.Width -ne [Console]::WindowWidth - 1 -or $screen.Height -ne [Console]::WindowHeight - 6)) {
+                $state.Dirty = $true
+            }
             if ($state.Dirty -and ($idle -or $session.Clock.ElapsedMilliseconds -ge $nextFrame)) {
                 if ($web) { Get-SnmpBrowserFrame $state }
                 else { Show-SnmpBrowserFrame $state $screen }
@@ -29358,7 +29389,8 @@ function Start-NetworkToolsWebUI {
     $hostCollectedAt = [datetime]::MinValue
     $clients = [Collections.Generic.List[object]]::new()
     $runs = @{}
-    $tabLists = @{ monitor = [Collections.Generic.List[string]]::new(); dns = [Collections.Generic.List[string]]::new()
+    $tabLists = @{ monitor = [Collections.Generic.List[string]]::new(); snmp = [Collections.Generic.List[string]]::new()
+        dns = [Collections.Generic.List[string]]::new()
         dnsserver = [Collections.Generic.List[string]]::new() }
     foreach ($key in $tabLists.Keys) { $tabLists[$key].Add($key) }
     $version = 0L
@@ -29692,7 +29724,7 @@ function Start-NetworkToolsWebUI {
                         })
                         $json = ConvertTo-Json -InputObject @{
                             reset = ($client.Version -lt 0); monitors = $tabLists.monitor.ToArray(); dnsTabs = $tabLists.dns.ToArray()
-                            dnsServers = $tabLists.dnsserver.ToArray(); runs = $views
+                            dnsServers = $tabLists.dnsserver.ToArray(); snmpTabs = $tabLists.snmp.ToArray(); runs = $views
                             tftp = @(foreach ($transfer in $tftpTransfers.Values) { $transfer.View })
                             dhcpSlotsAvailable = $dhcpTabLimit - $runs.Values.Where({ $_.Owner }).Count
                         } -Depth 10 -Compress
@@ -30435,7 +30467,7 @@ function Start-NetworkToolsWebUI {
                             $settings.Port = $requestPort
                             $settings.Version = $argsMap.Version ?? $(if ($argsMap.UserName) { '3' } else { '1/2c' })
                         } elseif ($tlsFile) { $settings.TlsSource = 'Local file' }
-                        elseif ($null -ne $tabs -or $owner -or $id -in 'discovery','discovery-sender','tls','snmp') {
+                        elseif ($null -ne $tabs -or $owner -or $id -in 'discovery','discovery-sender','tls') {
                             foreach ($key in $argsMap.Keys) {
                                 if ($catalog.fields[$key].type -ne 'password') { $settings[$key] = $argsMap[$key] }
                             }

@@ -1,0 +1,54 @@
+# SNMP browser
+
+Open **Discover → SNMP browser** in `Start-NetworkToolsWebUI`, enter one device and select **Browse**. For the same tree in a terminal, run the following in PowerShell 7.
+
+```powershell
+Invoke-SnmpBrowser router.example.net -Version 2c
+Invoke-SnmpBrowser router.example.net -V3 -UserName observer -AuthProtocol SHA256 -AuthPassword (Read-Host -AsSecureString)
+```
+
+The browser uses the [SNMP connection options](get-snmpinterface.md#parameters) from `Get-SnmpInterface`. It reads only the objects visible to that user or community. The first GETNEXT starts at `iso.org.dod.internet` (`1.3.6.1`). The browser skips unopened subtrees, follows single-child paths to the first fork and displays results as they arrive. **Compact paths** joins those paths into one label. Turn it off to select an intermediate OID below the root.
+
+## Controls
+
+| Web | Terminal | Effect |
+|---|---|---|
+| Select a branch | ↑ ↓ to move, Enter to toggle, → to open, ← to close or move to the parent | Expand or collapse a branch |
+| Compact paths | C | Toggle path compression |
+| More | M on the branch | Read up to 64 more children |
+| Refresh arrow | R | Read one metric or enumerate a branch again, including its previously loaded subtrees |
+| Auto | A | Toggle repeated refresh for the selected branch or metric |
+| Filter field | / then type, Enter to finish | Match visible names, numeric OIDs, types and values, retaining ancestors |
+| Type menu | T to cycle, Esc to clear | Filter by SNMP data type |
+| Copy icons beside the object | O for numeric | Copy the full symbolic path with the first icon or the numeric OID with the second. Hover to preview each path. |
+| Copy beside the value | V | Copy the displayed value |
+| Stop | Q | Close the session |
+
+Automatic refresh defaults to five seconds. Set **Auto refresh (s)** or `-IntervalSeconds` before starting. Watches remain active when collapsed. An ancestor watch covers watched descendants in the same cycle. Filtering makes no SNMP requests. Binary values appear in hexadecimal, and large counters retain all their digits. The terminal needs a clipboard provider for `Set-Clipboard`.
+
+Each read of a branch has a 60-second deadline. Sessions cache up to 4,096 nodes and 4 MiB of value text. Restart to clear the cache.
+
+Use **+** to open up to nine SNMP browser tabs. Each tab has its own connection, tree, watches and filters. **Stop** keeps the latest readings visible. **×** closes that tab and its session. Other windows connected to the same server share the running sessions and watches. Search and type filters stay local to each window.
+
+## MIBs and labels
+
+Common labels work offline. Unresolved arcs stay numeric. The reader extracts named OID assignments from text MIBs and resolves references across files. It does not compile arbitrary ASN.1, interpret every textual convention or load compiled Windows MIB databases.
+
+Open **MIBs** during a web session to add a text module up to 2 MiB. The module name determines the filename. Adding the same module again replaces your copy. You can also put text files in the following per-user directory and reopen the browser.
+
+- Windows uses `%LOCALAPPDATA%\Network-Tools\mibs`.
+- Linux uses `$XDG_DATA_HOME/Network-Tools/mibs`, normally `~/.local/share/Network-Tools/mibs`.
+
+The reader also checks `MIBDIRS`, `~/.snmp/mibs`, [Windows SNMP files](https://learn.microsoft.com/en-us/windows/win32/snmp/the-snmp-management-information-base-mib-) in System32 and System32\wbem\snmp, and common Linux locations under `/usr/share/snmp/mibs`, `/usr/local/share/snmp/mibs` and `/var/lib/snmp/mibs`.
+
+## Update-SnmpMib
+
+Use **Update MIBs** or run `Update-SnmpMib` to download [IANA-maintained modules](https://www.iana.org/assignments/mib-modules) and selected [Net-SNMP MIBs](https://github.com/net-snmp/net-snmp/tree/master/mibs) into the per-user `registry` subdirectory. The web tree reloads labels when the update finishes. Reopen a running terminal browser to pick up file changes.
+
+To include vendor labels, select **Include LibreNMS vendor MIBs** for that update or explicitly run the following command.
+
+```powershell
+Update-SnmpMib -IncludeVendorMibs
+```
+
+This downloads the full [LibreNMS project ZIP](https://github.com/librenms/librenms/tree/master/mibs) from GitHub. Its vendor directories contain over 4,700 files, roughly 400 MiB uncompressed. The updater temporarily needs space for the download and the new cache. It keeps the original module contents and an enterprise OID index in a per-user `librenms.zip`. [Terms vary by file](https://docs.librenms.org/General/Credits/). Network Tools does not bundle the collection. Standard updates leave the vendor cache and your own MIBs in place. Refreshing device readings never downloads MIBs.
