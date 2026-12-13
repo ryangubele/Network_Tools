@@ -179,6 +179,64 @@ Describe 'Send-Stimulus' {
         $result.LocalPort | Should -Be 45000
     }
 
+    It 'reports the assigned local source port when LocalPort is zero' {
+        $result = Send-Stimulus -InterfaceIP '127.0.0.1' -LocalPort 0 -Count 1 -DelayMs 0
+
+        $result.LocalPort | Should -BeGreaterThan 0
+    }
+
+    It 'lists local IPv4 addresses when the interface address is not assigned' {
+        $output = @(Send-Stimulus -InterfaceIP '192.0.2.1' -Count 3 -DelayMs 0 -ErrorAction Continue 2>&1)
+
+        $output.Count | Should -Be 1
+        $output[0] | Should -BeOfType ([System.Management.Automation.ErrorRecord])
+        $output[0].ToString() | Should -Match "'192\.0\.2\.1' is not assigned as an IPv4 address to any local interface"
+        $output[0].ToString() | Should -Match 'Choose a local IPv4 address for -InterfaceIP from .*127\.0\.0\.1'
+    }
+
+    It 'reports zero frames on bind failure and preserves the socket exception' {
+        $listener = [System.Net.Sockets.UdpClient]::new([System.Net.IPEndPoint]::new([ipaddress]::Loopback, 0))
+        try {
+            $port = $listener.Client.LocalEndPoint.Port
+            $output = @(Send-Stimulus -InterfaceIP '127.0.0.1' -LocalPort $port -Count 3 -DelayMs 0 -ErrorAction Continue 2>&1)
+        }
+        finally {
+            $listener.Dispose()
+        }
+
+        $output.Count | Should -Be 1
+        $output[0] | Should -BeOfType ([System.Management.Automation.ErrorRecord])
+        $output[0].ToString() | Should -Match '0 of 3 frames'
+        $output[0].Exception.InnerException | Should -BeOfType ([System.Net.Sockets.SocketException])
+    }
+
+    It 'does not silently substitute another port when the requested UDP port is in use' {
+        $holder = [System.Net.Sockets.UdpClient]::new()
+        try {
+            $holder.ExclusiveAddressUse = $true
+            $holder.Client.Bind([System.Net.IPEndPoint]::new([ipaddress]::Loopback, 0))
+            $port = $holder.Client.LocalEndPoint.Port
+            $output = @(Send-Stimulus -InterfaceIP '127.0.0.1' -LocalPort $port -Count 1 -DelayMs 0 -ErrorAction Continue 2>&1)
+
+            $output.Count | Should -Be 1
+            $output[0] | Should -BeOfType ([System.Management.Automation.ErrorRecord])
+            $output[0].Exception.InnerException | Should -BeOfType ([System.Net.Sockets.SocketException])
+            $output[0].ToString() | Should -Match '0 of 1 frames'
+        }
+        finally {
+            $holder.Dispose()
+        }
+    }
+
+    It 'reports the frames sent before an interruption between sends' {
+        Mock Start-Sleep -ModuleName Network-Tools { throw 'Stimulus delay interrupted' }
+
+        $output = @(Send-Stimulus -InterfaceIP '127.0.0.1' -Count 3 -DelayMs 1 -ErrorAction Continue 2>&1)
+
+        $output.Count | Should -Be 1
+        $output[0].ToString() | Should -Match '1 of 3 frames'
+    }
+
     It 'validates LocalPort lower bound' {
         $thrown = $false
         try {
