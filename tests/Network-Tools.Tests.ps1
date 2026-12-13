@@ -2240,11 +2240,15 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
                 $steps = 0
                 while ($state.Active -or $state.Queue.Count) {
                     Update-SnmpBrowser $state
-                    if (++$steps -gt 20) { throw 'Initial expansion walked past the fork.' }
+                    if (++$steps -gt 25) { throw 'Initial expansion walked past the fork.' }
                 }
                 $rows = (Get-SnmpBrowserFrame $state).Rows
                 $rows[0].Oid | Should -BeExactly '1.3.6.1'
                 $rows[0].Label | Should -BeExactly 'iso.org.dod.internet'
+                $state.Root | Should -BeExactly '1'
+                $state.Compact = $false
+                (Get-SnmpBrowserFrame $state).Rows[0..3].Label | Should -Be @('iso','org','dod','internet')
+                $state.Compact = $true
                 $rows.Label | Should -Contain 'mgmt.mib-2'
                 $rows.Label | Should -Contain 'interfaces'
                 $rows.Label | Should -Not -Contain 'sysName.0'
@@ -2309,7 +2313,7 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
         InModuleScope Network-Tools {
             Mock Invoke-SnmpExchange {
                 param ($Session,$Requests)
-                $oid = if ($Session.Wrap) { '1.3.6.0' } else { '1.3.6.1.5.0' }
+                $oid = if ($Session.Wrap) { '0.39' } else { '1.5.0' }
                 return ,@(@{ ErrorStatus=0; Varbinds=@(@{ Oid=$oid; Type='Integer'; Value=77 }) })
             }
             $state = New-SnmpBrowserState @{ Version=1; Clock=[Diagnostics.Stopwatch]::StartNew() } @{}
@@ -2317,7 +2321,7 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
             Update-SnmpBrowser $state
             Update-SnmpBrowser $state
             $state.Active | Should -BeNullOrEmpty
-            Invoke-SnmpBrowserAction $state @{ kind='watch'; oid='1.3.6.1.5.0' }
+            Invoke-SnmpBrowserAction $state @{ kind='watch'; oid='1.5.0' }
             $state.Session.Wrap = $true
             Request-SnmpBrowserRead $state $state.Root
             Update-SnmpBrowser $state
@@ -2335,8 +2339,8 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
                 param ($Session,$Requests)
                 if ($Session.Fail) { throw [TimeoutException]::new('No response from fixture.') }
                 $binding = switch ($Requests[0].Oids[0]) {
-                    '1.3.6.1' { @{ Oid='1.3.6.1.2'; Type='Integer'; Value=1 } }
-                    '1.3.6.1.2' { @{ Oid='1.3.6.1.4.0'; Type='Integer'; Value=$Session.Sample } }
+                    '1.0' { @{ Oid='1.2'; Type='Integer'; Value=1 } }
+                    '1.2' { @{ Oid='1.4.0'; Type='Integer'; Value=$Session.Sample } }
                     default { @{ Type='EndOfMibView' } }
                 }
                 return ,@(@{ ErrorStatus=0; Varbinds=@($binding) })
@@ -2345,7 +2349,9 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
             $state = New-SnmpBrowserState @{ Version=1; Clock=[Diagnostics.Stopwatch]::StartNew(); Fail=$true; Sample=7 } @{}
             Request-SnmpBrowserRead $state $state.Root
             Update-SnmpBrowser $state
-            (Get-SnmpBrowserFrame $state).Message | Should -Be 'Timed out reading 1.3.6.1.'
+            $state.Active.Cursor | Should -Be '1.3.6.1'
+            Update-SnmpBrowser $state
+            (Get-SnmpBrowserFrame $state).Message | Should -Be 'Timed out reading 1.'
             $state.Session.Fail = $false
             Request-SnmpBrowserRead $state $state.Root
             Update-SnmpBrowser $state
@@ -2353,7 +2359,7 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
             while ($state.Active) { Update-SnmpBrowser $state }
             (Get-SnmpBrowserFrame $state).Rows[0].ReadError | Should -BeNullOrEmpty
 
-            $oid = '1.3.6.1.4.0'
+            $oid = '1.4.0'
             Invoke-SnmpBrowserAction $state @{ kind='watch'; oid=$oid }
             Request-SnmpBrowserRead $state $oid
             Update-SnmpBrowser $state
@@ -2406,23 +2412,72 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
         }
     }
 
-    It 'starts GETNEXT at internet and accepts a v2c noSuchName after the last subtree' {
+    It 'falls back to internet on v2c noSuchName and reuses the first reply down the compact path' {
         InModuleScope Network-Tools {
             Mock Invoke-SnmpExchange {
                 param ($Session,$Requests)
                 $cursor = $Requests[0].Oids[0]
+                $Session.Cursors.Add($cursor)
+                if ($cursor -eq '1.0') { return ,@(@{ ErrorStatus=2; Varbinds=@() }) }
+                if ($cursor -notmatch '^1\.3\.6\.1(\.|$)') { throw [TimeoutException]::new('Outside internet.') }
                 if ($cursor -eq '1.3.6.1') {
                     return ,@(@{ ErrorStatus=0; Varbinds=@(@{ Oid='1.3.6.1.2.1.1.1.0'; Type='OctetString'; Value='fixture' }) })
                 }
                 return ,@(@{ ErrorStatus=2; Varbinds=@() })
             }
-            $state = New-SnmpBrowserState @{ Version=1; Clock=[Diagnostics.Stopwatch]::StartNew() } @{}
-            Request-SnmpBrowserRead $state $state.Root
+            $state = New-SnmpBrowserState @{ Version=1; Clock=[Diagnostics.Stopwatch]::StartNew(); Cursors=[Collections.Generic.List[string]]::new() } @{}
+            Request-SnmpBrowserRead $state $state.Root -Follow
             while ($state.Active -or $state.Queue.Count) { Update-SnmpBrowser $state }
+            $state.Session.Cursors[0..1] | Should -Be @('1.0','1.3.6.1')
+            $state.Session.Cursors.Where({ $_ -eq '1.3.6.1' }).Count | Should -Be 1
+            $state.ReadMessage | Should -BeNullOrEmpty
             $state.Nodes['1.3.6.1'].Children | Should -Be @('1.3.6.1.2')
             $state.Nodes['1.3.6.1'].Loaded | Should -BeTrue
-            Should -Invoke Invoke-SnmpExchange -Exactly -Times 3
+            $state.Nodes['1.3.6.1.2.1.1.1.0'].Value | Should -Be 'fixture'
         }
+    }
+
+    It 'finds LLDP and IEEE alongside internet without loading unopened subtrees' {
+        $data = @{
+            '1.0.8802.1.1.2.1.4.1.1.9.1.2.3' = @{ Type='OctetString'; Value='neighbor' }
+            '1.3.6.1.2.1.1.5.0' = @{ Type='OctetString'; Value='router' }
+            '1.3.111.2.802.1.1.2.1.1.1.1.2.1' = @{ Type='Integer'; Value=7 }
+            '1.39.1.0' = @{ Type='Integer'; Value=39 }
+            '2.0.1.0' = @{ Type='Integer'; Value=40 }
+        }
+        $mixed = Start-SnmpTestAgent -ModulePath $modulePath -Mib $data
+        try {
+            InModuleScope Network-Tools -Parameters @{ TestPort=$mixed.Port } {
+                param ($TestPort)
+                $session = New-SnmpSession 127.0.0.1 -Port $TestPort -Version 2c
+                try {
+                    $state = New-SnmpBrowserState $session (Get-SnmpBrowserLabels -Files @() -SkipVendors)
+                    Request-SnmpBrowserRead $state $state.Root -Follow
+                    while ($state.Active -or $state.Queue.Count) { Update-SnmpBrowser $state }
+                    $state.ReadMessage | Should -BeNullOrEmpty
+                    $state.Nodes.Count | Should -Be 4
+                    (Get-SnmpBrowserFrame $state).Rows.Label | Should -Be @('iso','standard','org','39')
+                    Invoke-SnmpBrowserAction $state @{ kind='open'; oid='1.3' }
+                    while ($state.Active -or $state.Queue.Count) { Update-SnmpBrowser $state }
+                    $state.Nodes['1.3'].Children | Should -Be @('1.3.6','1.3.111')
+                    $state.Nodes.ContainsKey('1.3.6.1') | Should -BeFalse
+                    foreach ($oid in '1.0','1.3.111') {
+                        Invoke-SnmpBrowserAction $state @{ kind='open'; oid=$oid }
+                        while ($state.Active -or $state.Queue.Count) { Update-SnmpBrowser $state }
+                    }
+                    $state.ReadMessage | Should -BeNullOrEmpty
+                    $frame = Get-SnmpBrowserFrame $state
+                    $frame.Rows.Value | Should -Contain 'neighbor'
+                    $frame.Rows.Value | Should -Contain '7'
+                    $frame.Rows.Value | Should -Not -Contain 'router'
+                    Invoke-SnmpBrowserAction $state @{ kind='watch'; oid='1.0.8802.1.1.2.1.4.1.1.9.1.2.3' }
+                    Invoke-SnmpBrowserAction $state @{ kind='close'; oid='1' }
+                    $frame = Get-SnmpBrowserFrame $state
+                    $frame.Rows.Count | Should -Be 1
+                    $frame.Pins[0].Path | Should -Be 'iso.standard.iso8802.ieee802dot1.ieee802dot1mibs.lldpMIB.1.4.1.1.9.1.2.3'
+                } finally { Close-SnmpSession $session }
+            }
+        } finally { Stop-SnmpTestAgent $mixed }
     }
 
     It 'skips unopened interface columns on agents that wrap at a maximum index' {
@@ -2468,12 +2523,12 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
                 $session = New-SnmpSession 127.0.0.1 -Port $TestPort -Version $Protocol
                 try {
                     $state = New-SnmpBrowserState $session @{}
-                    Request-SnmpBrowserRead $state $state.Root
+                    Request-SnmpBrowserRead $state $state.Root -Follow
                     while ($state.Active -or $state.Queue.Count) { Update-SnmpBrowser $state }
-                    $root = $state.Nodes[$state.Root]
+                    $root = $state.Nodes['1.3.6.1']
                     $root.Children.Count | Should -Be 64
                     $root.More | Should -Not -BeNullOrEmpty
-                    Invoke-SnmpBrowserAction $state @{ kind='more'; oid=$state.Root }
+                    Invoke-SnmpBrowserAction $state @{ kind='more'; oid=$root.Oid }
                     while ($state.Active -or $state.Queue.Count) { Update-SnmpBrowser $state }
                     $root.Children.Count | Should -Be 65
                     $state.Nodes['1.3.6.1.65'].Value | Should -Be '65'
@@ -2563,9 +2618,9 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
             $state = New-SnmpBrowserState $null @{}
             $screen = @{ Index = 0; Rows = @(Get-SnmpBrowserRows $state); Type = ''; Filter = '' }
             Invoke-SnmpBrowserKey $state $screen @{ Key='A' }
-            $state.Watch.Contains('1.3.6.1') | Should -BeTrue
+            $state.Watch.Contains('1') | Should -BeTrue
             Invoke-SnmpBrowserKey $state $screen @{ Key='LeftArrow' }
-            $state.Nodes['1.3.6.1'].Open | Should -BeFalse
+            $state.Nodes['1'].Open | Should -BeFalse
             Invoke-SnmpBrowserKey $state $screen @{ Key='Oem2'; KeyChar='/' }
             Invoke-SnmpBrowserKey $state $screen @{ Key='Q'; KeyChar='q' }
             $screen.Filter | Should -Be 'q'
@@ -2629,14 +2684,14 @@ Describe 'SNMP browser' -Tag 'SnmpBrowser' {
             Invoke-SnmpBrowserKey $state $screen @{ Key='Add'; KeyChar='+' }
             $lines = Format-SnmpBrowserFrame $state $screen 100 10 -NoColor
             $lines[0] | Should -Match 'pins  auto 1 / 10s'
-            $lines[3] | Should -Match 'internet.*\*'
+            $lines[3] | Should -Match 'iso.*\*'
             $lines[-1] | Should -Match 'Tab tree.*a unpin'
             Invoke-SnmpBrowserKey $state $screen @{ Key='Subtract'; KeyChar='-' }
             $state.Interval | Should -Be 5
             Invoke-SnmpBrowserKey $state $screen @{ Key='A' }
             $lines = Format-SnmpBrowserFrame $state $screen 100 10 -NoColor
             $lines[0] | Should -Match 'compact  auto 0'
-            $lines[3] | Should -Match 'iso.org.dod.internet'
+            $lines[3] | Should -Match 'iso'
             Invoke-SnmpBrowserKey $state $screen ([ConsoleKeyInfo]::new([char]3,'C',$false,$false,$true))
             $screen.Quit | Should -BeTrue
         }
@@ -13051,6 +13106,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $action = @{ id=$run.id; kind='compact'; oid='1.3.6.1' }
             (Invoke-WebRequest $url -Method Post -ContentType application/json -Headers $headers -Body ($action | ConvertTo-Json)).StatusCode | Should -Be 202
             $first = Wait-WebTool snmp { param($r) !$r.browser.Compact }
+            $first.browser.Rows[0].Oid | Should -Be '1'
             $first.browser.Watches | Should -Be 1
             $first.browser.Rows.Value | Should -Contain 'test-agent'
             $first.browser.Pins[0].Oid | Should -Be '1.3.6.1.2.1.1'

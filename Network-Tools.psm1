@@ -5427,6 +5427,10 @@ function Get-SnmpBrowserLabels {
     param ([IO.FileInfo[]]$Files = @(Get-SnmpMibSources), [switch]$SkipVendors)
     $labels = @{
         '1'='iso'; '1.3'='org'; '1.3.6'='dod'; '1.3.6.1'='internet'
+        '1.0'='standard'; '1.0.8802'='iso8802'; '1.0.8802.1.1.2'='lldpMIB'
+        '1.3.111'='ieee'
+        '1.3.111.2.802'='lan-man-stds'; '1.3.111.2.802.1'='ieee802dot1'
+        '1.3.111.2.802.1.1'='ieee802dot1mibs'; '1.3.111.2.802.1.1.2'='ieee8021BridgeMib'
         '1.3.6.1.1'='directory'; '1.3.6.1.2'='mgmt'; '1.3.6.1.2.1'='mib-2'
         '1.3.6.1.3'='experimental'; '1.3.6.1.4'='private'; '1.3.6.1.4.1'='enterprises'
         '1.3.6.1.5'='security'; '1.3.6.1.6'='snmpV2'; '1.3.6.1.6.3'='snmpModules'
@@ -5456,6 +5460,10 @@ function Get-SnmpBrowserLabels {
         catch { continue }
     }
     $catalog.Resolve($labels)
+    # The legacy LLDP hierarchy reuses the IEEE names. Add its display
+    # labels after resolving imports so each seed symbol has just one OID.
+    $labels['1.0.8802.1'] ??= 'ieee802dot1'
+    $labels['1.0.8802.1.1'] ??= 'ieee802dot1mibs'
     $archive = Join-Path (Get-SnmpMibDirectory) 'librenms.zip'
     if (!$SkipVendors -and [IO.File]::Exists($archive)) {
         try { $type::LoadArchive($archive,$labels) }
@@ -5570,7 +5578,7 @@ function Update-SnmpMib {
 
 function New-SnmpBrowserState {
     param ($Session, $Labels, [int]$IntervalSeconds = 5)
-    $root = @{ Oid = '1.3.6.1'; Open = $true; Children = [Collections.Generic.List[string]]::new() }
+    $root = @{ Oid = '1'; Open = $true; Children = [Collections.Generic.List[string]]::new() }
     @{
         Session = $Session; Labels = $Labels; Root = $root.Oid; Nodes = @{ ($root.Oid) = $root }; Interval = $IntervalSeconds
         Queue = [Collections.Generic.Queue[object]]::new(); Active = $null; Message = ''; ReadMessage = ''
@@ -5607,9 +5615,9 @@ function Remove-SnmpBrowserNode {
 }
 
 function Request-SnmpBrowserRead {
-    param ($State, [string]$Oid, [switch]$More, [switch]$Follow, [string]$AutoRoot)
+    param ($State, [string]$Oid, [switch]$More, [switch]$Follow, [string]$AutoRoot, $FirstBinding)
     if ($State.Queue.Count -ge 4096) { throw 'Too many pending reads.' }
-    $State.Queue.Enqueue(@{ Oid = $Oid; More = $More.IsPresent; Follow = $Follow.IsPresent; AutoRoot = $AutoRoot })
+    $State.Queue.Enqueue(@{ Oid = $Oid; More = $More.IsPresent; Follow = $Follow.IsPresent; AutoRoot = $AutoRoot; FirstBinding = $FirstBinding })
     $State.Dirty = $true
 }
 
@@ -5708,8 +5716,14 @@ function Move-SnmpBrowserPastChild {
     # Start GETNEXT at the next sibling. A synthetic index of 4294967295
     # can make an agent wrap to the first row or prematurely end the table.
     param ($Task, [string]$Child)
+    if ($Task.InternetOnly) {
+        # The ISO probe failed. Skip the siblings of org, dod and internet.
+        $Task.Cursor = $null
+        return
+    }
     $arc = [long]$Child.Substring($Task.Oid.Length + 1)
-    $Task.Boundary = $arc -lt [uint32]::MaxValue
+    # The first two arcs share a BER subidentifier. 1.40 would encode as 2.0.
+    $Task.Boundary = if ($Task.Oid -eq '1') { $arc -lt 39 } else { $arc -lt [uint32]::MaxValue }
     $Task.Cursor = if ($Task.Boundary) { "$($Task.Oid).$($arc + 1)" }
 }
 
@@ -5750,7 +5764,12 @@ function Step-SnmpBrowserRead {
             return
         }
         if ($task.More -and !$node.More) { $State.Active = $null; return }
-        $task.Cursor = if ($task.More) { $node.More.Cursor } else { $node.Oid }
+        # iso is a logical root. A wire OID needs at least two arcs.
+        $task.InternetOnly = $State.InternetOnly -and $node.Oid -in '1.3','1.3.6'
+        $task.Cursor = if ($task.More) { $node.More.Cursor }
+            elseif ($node.Oid -eq '1') { '1.0' }
+            elseif ($task.InternetOnly) { '1.3.6.1' }
+            else { $node.Oid }
         $task.Boundary = $task.More -and $node.More.Boundary
         $task.Seen = [Collections.Generic.List[string]]::new()
         if ($task.More) { $task.Seen.AddRange($node.Children) }
@@ -5777,9 +5796,24 @@ function Step-SnmpBrowserRead {
         $reply = $task.Pending
         $task.Pending = $null
         $task.Boundary = $false
+    } elseif ($task.FirstBinding -and !$task.Seen.Count -and !$task.Scalar) {
+        # The parent's first reply also starts its only child. Reuse it as
+        # we follow a single path instead of requesting the same OID again.
+        $reply = @{ ErrorStatus = 0; Varbinds = @($task.FirstBinding) }
     } elseif ($task.Cursor) {
         $request = @{ PduType = $script:SnmpPduTypes.GetNext; Oids = @($task.Cursor) }
-        $reply = (Invoke-SnmpExchange $session @($request) -Deadline $task.Deadline)[0]
+        $startIso = $root -eq '1' -and $task.Cursor -eq '1.0'
+        try { $reply = (Invoke-SnmpExchange $session @($request) -Deadline $task.Deadline)[0] }
+        catch [TimeoutException] {
+            if (!$startIso) { throw }
+            $reply = $null
+        }
+        # Some agents only answer when GETNEXT begins in the internet subtree.
+        if ($startIso -and (!$reply -or $reply.ErrorStatus -eq 2 -or $reply.Varbinds[0].Type -in 'EndOfMibView','NoSuchObject','NoSuchInstance')) {
+            $task.InternetOnly = $true
+            $task.Cursor = '1.3.6.1'
+            return
+        }
     } else {
         # A child with the maximum subidentifier has no possible sibling.
         $reply = @{ ErrorStatus = 0; Varbinds = @(@{ Type = 'EndOfMibView' }) }
@@ -5800,6 +5834,10 @@ function Step-SnmpBrowserRead {
     if (!$stalled) { $State.ReadMessage = '' }
     if ($stalled) { $end = $true }
     if (!$end -and !$binding.Oid.StartsWith("$root.")) { $end = $true }
+    if (!$end -and $root -eq '1' -and !$task.Seen.Count) {
+        $State.InternetOnly = $task.InternetOnly -and $binding.Oid.StartsWith('1.3.6.1.')
+        $task.InternetOnly = $State.InternetOnly
+    }
     if ($task.Boundary -and ($end -or !$binding.Oid.StartsWith("$($task.Cursor)."))) {
         $task.Pending = $reply
         return
@@ -5827,7 +5865,7 @@ function Step-SnmpBrowserRead {
         $node.Loaded = $true
         $node.LastRead = [datetime]::Now.ToString('HH:mm:ss')
         if (!$stalled -and $root -eq $State.Root -and !$node.Children.Count) {
-            $State.ReadMessage = 'No readable objects under iso.org.dod.internet (1.3.6.1).'
+            $State.ReadMessage = 'No readable objects under iso (1).'
         }
         $State.Active = $null
         foreach ($child in $node.Children) {
@@ -5835,11 +5873,12 @@ function Step-SnmpBrowserRead {
             if ($item.Type -or $task.More) { continue }
             if ($task.Follow -and $node.Children.Count -eq 1) {
                 $item.Open = $true
-                Request-SnmpBrowserRead $State $child -Follow
+                Request-SnmpBrowserRead $State $child -Follow -FirstBinding $task.FirstBinding
             } elseif ($item.Loaded) { Request-SnmpBrowserRead $State $child -AutoRoot $task.AutoRoot }
         }
         return
     }
+    if ($task.Follow -and !$task.FirstBinding) { $task.FirstBinding = $binding }
     $part = $binding.Oid.Substring($root.Length + 1).Split('.')[0]
     $oid = "$root.$part"
     if ($binding.Oid -eq "$oid.0") {
@@ -5862,7 +5901,7 @@ function Get-SnmpBrowserRows {
     $node = $State.Nodes[$Oid]
     $parts = @()
     do {
-        $label = if ($node.Oid -eq $State.Root) { 'iso.org.dod.internet' } else { $State.Labels[$node.Oid] }
+        $label = if ($node.Oid -eq $State.Root) { 'iso' } else { $State.Labels[$node.Oid] }
         if (!$label) {
             $suffix = $node.Oid.Substring($node.Parent.Length + 1)
             $label = if ($suffix.EndsWith('.0') -and $State.Labels[$node.Oid.Substring(0,$node.Oid.Length-2)]) {
@@ -5870,7 +5909,7 @@ function Get-SnmpBrowserRows {
             } else { $suffix }
         }
         $parts += $label
-        if (!$State.Compact -or $node.ReadError -or $node.Oid -eq $State.Root -or !$node.Open -or !$node.Loaded -or
+        if (!$State.Compact -or $node.ReadError -or $node.Oid -eq '1.3.6.1' -or !$node.Open -or !$node.Loaded -or
             $node.More -or $node.Children.Count -ne 1 -or $State.Watch.Contains($node.Oid)) { break }
         $next = $State.Nodes[$node.Children[0]]
         if ($next.Type) { break }
@@ -5905,7 +5944,7 @@ function Get-SnmpBrowserPins {
             $prefix = $prefix.Substring(0,$dot)
         }
         [pscustomobject]@{
-            Oid = $oid; Label = $label ?? "internet$path"; Path = "iso.org.dod.internet$path"
+            Oid = $oid; Label = $label ?? "iso$path"; Path = "iso$path"
             Type = $node.Type; Value = $node.Value; Time = $node.Time ?? $node.LastRead; ReadError = $node.ReadError
         }
     }
@@ -6127,7 +6166,7 @@ function Invoke-SnmpBrowserKey {
 function Invoke-SnmpBrowser {
     <#
     .SYNOPSIS
-    Browse a device's readable SNMP tree from iso.org.dod.internet (1.3.6.1) in an interactive terminal (Beta).
+    Browse a device's readable SNMP tree from iso (1) in an interactive terminal (Beta).
     .DESCRIPTION
     Uses the same v1, v2c and v3 credentials as Get-SnmpInterface. Use arrows
     to navigate, Enter to expand or collapse, R to refresh, A to toggle periodic

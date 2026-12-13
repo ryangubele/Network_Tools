@@ -7,7 +7,9 @@ Invoke-SnmpBrowser router.example.net -Version 2c
 Invoke-SnmpBrowser router.example.net -V3 -UserName observer -AuthProtocol SHA256 -AuthPassword (Read-Host -AsSecureString)
 ```
 
-The browser uses the [SNMP connection options](get-snmpinterface.md#parameters) from `Get-SnmpInterface`. It reads only the objects visible to that user or community. The first GETNEXT starts at `iso.org.dod.internet` (`1.3.6.1`). The browser skips unopened subtrees, follows single-child paths to the first fork and displays results as they arrive. **Compact paths** joins those paths into one label. Turn it off to select an intermediate OID below the root.
+The browser uses the [SNMP connection options](get-snmpinterface.md#parameters) from `Get-SnmpInterface`. It reads only the objects visible to that user or community. The tree starts at `iso` (`1`) so you can also discover LLDP (`1.0.8802.1.1.2`) and IEEE (`1.3.111`) objects. If the agent rejects the initial GETNEXT at `1.0` or returns no data, the browser retries under `internet` (`1.3.6.1`).
+
+The browser skips unopened subtrees, follows single-child paths to the first fork and displays results as they arrive. When only the internet subtree is visible, **Compact paths** shows `iso.org.dod.internet` as the first row. Turn it off to select intermediate OIDs.
 
 ## Controls
 
@@ -39,7 +41,7 @@ Use **+** to open up to nine SNMP browser tabs. Each tab has its own connection,
 
 ## Watch an interface
 
-1. Expand `mgmt.mib-2 → ifMIB → ifMIBObjects → ifXTable → ifXEntry`. Compact paths may group several of these labels together.
+1. Under `iso.org.dod.internet`, expand `mgmt.mib-2 → ifMIB → ifMIBObjects → ifXTable → ifXEntry`. Compact paths may group several of these labels together.
 2. Open `ifName` and find the index for the interface. For example, if `ifName.2` reads `ether1`, use index `2` for both counters.
 3. Open `ifHCInOctets` and `ifHCOutOctets`. Select **Auto** or press **A** on the matching values. Collapse the tree and follow the pinned readings above it or press **Tab** in the terminal.
 

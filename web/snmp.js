@@ -240,7 +240,7 @@ function createSnmpView() {
             if (!seen.has(oid)) { item.tr.remove(); entries.delete(oid); }
         }
         scroll.hidden = !rows.length;
-        const status = !frame ? (live ? 'Loading labels…' : 'Select Browse to start at iso.org.dod.internet (1.3.6.1).') :
+        const status = !frame ? (live ? 'Loading labels…' : 'Select Browse to start at iso (1).') :
             (live && frame.Busy ? 'Reading…' : (seen.size - 1) + ' objects') +
             (frame.Watches ? ' · ' + frame.Watches + ' pinned' : '');
         setText(info,[status,frame?.Message].filter(Boolean).join(' · '));
