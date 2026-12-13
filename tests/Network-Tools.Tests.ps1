@@ -421,6 +421,7 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
     It 'accepts an explicit mask with <Name> without discovering subnets' -TestCases @(
         @{ Name = 'a space'; Target = '127.0.0.1 255.255.255.252' }
         @{ Name = 'a comma'; Target = '127.0.0.1,255.255.255.252' }
+        @{ Name = 'a comma and a space'; Target = '127.0.0.1, 255.255.255.252' }
     ) {
         param ($Target)
         $result = @(Invoke-NetworkScan $Target -ThrottleLimit 4)
@@ -543,6 +544,7 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
         @{ Prefix = '-1' }
         @{ Prefix = 'bad' }
         @{ Prefix = '24/1' }
+        @{ Prefix = '255.255.255.0' }
     ) {
         param ($Prefix)
         { Invoke-NetworkScan -Target "127.0.0.1/$Prefix" } | Should -Throw '*Invalid IPv4 prefix length*'
@@ -583,19 +585,33 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
         $tool.hint | Should -BeNullOrEmpty
     }
 
-    It 'runs without platform-specific command failures on a /32 target' {
-        $thrown = $false
-        $result = $null
+    It 'rejects a noncontiguous explicit mask before starting a worker or probing' {
+        Mock Get-NetworkScanAddressBatch -ModuleName Network-Tools { ,@('127.0.0.1') }
+        Mock Start-NetworkScanWorker -ModuleName Network-Tools { throw 'Unexpected scan worker start.' }
 
-        try {
-            $result = Invoke-NetworkScan -Target '127.0.0.1/32' -TimeoutMs 50 -ThrottleLimit 4
-        }
-        catch {
-            $thrown = $true
+        { Invoke-NetworkScan '127.1.2.3 255.0.255.0' -ThrottleLimit 4 -ResolveMacVendor -ErrorAction Stop } |
+            Should -Throw '*one bits must be contiguous*'
+        Should -Invoke New-NetworkScanLookupReader -ModuleName Network-Tools -Times 0 -Exactly
+        Should -Invoke Start-NetworkScanWorker -ModuleName Network-Tools -Times 0 -Exactly
+        Should -Invoke Invoke-NetworkScanProbe -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
+    It 'probes the expected hosts for explicit target <Target>' -TestCases @(
+        @{ Target = '127.0.0.5/32'; Expected = @('127.0.0.5') }
+        @{ Target = '127.0.0.5 255.255.255.255'; Expected = @('127.0.0.5') }
+        @{ Target = '127.0.0.0/31'; Expected = @('127.0.0.0', '127.0.0.1') }
+        @{ Target = '127.0.0.1 255.255.255.254'; Expected = @('127.0.0.0', '127.0.0.1') }
+        @{ Target = '127.0.0.5'; Expected = @('127.0.0.5') }
+    ) {
+        param ($Target, $Expected)
+        Mock Invoke-NetworkScanProbe -ModuleName Network-Tools {
+            foreach ($address in $Addresses) {
+                [pscustomobject]@{ IPAddress = $address; LatencyMs = 0 }
+            }
         }
 
-        $thrown | Should -Be $false
-        @($result).Count | Should -Be 0
+        $result = @(Invoke-NetworkScan -Target $Target -ThrottleLimit 4 -ErrorAction Stop)
+        $result.IPAddress | Sort-Object | Should -Be $Expected
     }
 
     It 'accepts ResolveMacVendor flag without errors' {
