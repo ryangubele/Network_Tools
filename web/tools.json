@@ -796,6 +796,23 @@
       ]
     },
     {
+      "id": "snmpserver",
+      "title": "SNMP server",
+      "navTitle": "SNMP",
+      "command": "Invoke-SnmpServer",
+      "description": "Answer read-only SNMP v1 and v2c queries with host data or custom OID values.",
+      "group": "Servers",
+      "action": "Start server",
+      "fields": ["ListenAddress", "Port", "Community", "Mode", "OidJson"],
+      "required": ["ListenAddress", "Mode"],
+      "overrides": {
+        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "placeholder": "1161"},
+        "Mode": {"label": "Data source", "type": "select", "defaultValue": "Host", "options": ["Host", "Custom"]},
+        "OidJson": {"label": "OID records (JSON)", "type": "textarea"}
+      },
+      "columns": ["Time", "Operation", "Endpoint", "Version", "Mode", "Oid", "Count"]
+    },
+    {
       "id": "tftpserver",
       "title": "TFTP server",
       "navTitle": "TFTP",

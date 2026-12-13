@@ -20,7 +20,7 @@ const labels = {
     TotalInDiscards:'In discards', TotalOutDiscards:'Out discards', InBps:'Inbound', OutBps:'Outbound',
     InRate:'Inbound', OutRate:'Outbound', SpeedMbps:'Speed (Mbps)', InAvgBps:'Average in', OutAvgBps:'Average out',
     InLossPct:'In loss (%)', OutLossPct:'Out loss (%)', RttMsAvg:'RTT (ms)', PayloadSize:'Payload (bytes)',
-    RemoteFile:'File', Time:'Time', LastSend:'Last send', NextSend:'Next send', InterfaceName:'Adapter',
+    Oid:'First OID', Endpoint:'Endpoint', RemoteFile:'File', Time:'Time', LastSend:'Last send', NextSend:'Next send', InterfaceName:'Adapter',
     AddressFamily:'Family', LocalAddress:'Local address', LocalPort:'Local port', RemoteAddress:'Remote address',
     RemotePort:'Remote port', ProcessId:'PID', ProcessName:'Process'
 };
@@ -40,6 +40,7 @@ const emptyMessages = {
     subnetcalc:'Enter an IPv4 address and prefix or subnet mask to see its subnet details.',
     vendor:'Enter MAC addresses to look up their vendors.',
     stimulus:'Send packets to see the broadcast summary.',
+    snmpserver:'Start the server to see its listening address and incoming queries.',
     tftpserver:'Start the server to see its listening address and transfers.',
     tftpclient:'Enter a server and remote file path.'
 };
@@ -656,6 +657,97 @@ function configureDiscoverySender(form,picker) {
     form.refreshDiscoverySender = refresh;
 }
 
+function configureSnmpServer(form,setHint) {
+    const {Mode,OidJson} = form.elements;
+    const editor = OidJson.closest('.field');
+    editor.classList.add('snmp-editor');
+    OidJson.setAttribute('aria-label','OID records (JSON)');
+    OidJson.spellcheck = false;
+    OidJson.rows = 12;
+    const records = el('div');
+    const bar = el('div',undefined,'snmp-actions');
+    const button = (label,action) => {
+        const control = el('button',label);
+        control.type = 'button';
+        control.onclick = action;
+        return control;
+    };
+    const add = (name = '',text = '') => {
+        const row = el('div',undefined,'snmp-record');
+        const oid = el('input'), type = el('select'), value = el('textarea');
+        oid.value = name;
+        oid.placeholder = '1.3.6.1.2.1.1.5.0';
+        oid.setAttribute('aria-label','OID');
+        type.setAttribute('aria-label','SNMP type');
+        for (const label of ['OctetString','Integer','Counter32','Counter64','Gauge32','TimeTicks',
+            'IpAddress','ObjectIdentifier','Opaque','Null','NoSuchInstance','NoSuchObject','EndOfMibView']) {
+            type.append(new Option(label,label));
+        }
+        value.rows = 2;
+        value.placeholder = 'Value';
+        value.value = text;
+        value.setAttribute('aria-label','Value');
+        const remove = button('Remove',() => {
+            row.remove();
+            if (!records.children.length) add();
+        });
+        row.append(oid,type,remove,value);
+        row.read = () => ({Oid:oid.value.trim(),Type:type.value,Value:value.value});
+        records.append(row);
+        return oid;
+    };
+    add('1.3.6.1.2.1.1.5.0','lab-switch');
+    const addRow = button('Add OID',() => add().focus());
+    const serializeRows = () => JSON.stringify(Array.from(records.children,row => row.read()),null,2);
+    const useJson = button('Edit JSON',() => {
+        if (!records.hidden) OidJson.value = serializeRows();
+        else if (OidJson.value !== serializeRows()) {
+            if (!confirm('Discard your JSON edits and return to the previous OID rows?')) return;
+        }
+        records.hidden = !records.hidden;
+        update();
+    });
+    const file = el('input');
+    file.type = 'file';
+    file.accept = '.json,application/json';
+    file.hidden = true;
+    file.onchange = async () => {
+        const source = file.files[0];
+        file.value = '';
+        if (!source) return;
+        try {
+            if (source.size > 1048576) throw Error('Choose a JSON file up to 1 MiB.');
+            OidJson.value = new TextDecoder('utf-8',{fatal:true}).decode(await source.arrayBuffer());
+            records.hidden = true;
+            update();
+            if (form.isConnected) byId('problem').textContent = '';
+        } catch (error) {
+            if (form.isConnected) byId('problem').textContent = error.message;
+        }
+    };
+    const read = () => records.hidden ? OidJson.value : serializeRows();
+    const save = button('Download',() => {
+        const url = URL.createObjectURL(new Blob([read()],{type:'application/json'}));
+        link('Download',url,'snmp-server.json').click();
+        setTimeout(() => URL.revokeObjectURL(url),1000);
+    });
+    bar.append(addRow,useJson,button('Import JSON',() => file.click()),save,file);
+    const update = () => {
+        editor.hidden = Mode.value !== 'Custom';
+        OidJson.hidden = !records.hidden;
+        addRow.hidden = records.hidden;
+        useJson.textContent = records.hidden ? 'Back to rows' : 'Edit JSON';
+        setHint((editor.hidden ? 'Shares host name, OS, agent uptime and live interface counters.' :
+            'Only these OIDs are served. Invalid values are sent with a warning. Use JSON for exact Hex bytes.') +
+            ' Communities travel in clear text. Use a trusted test network.');
+    };
+    editor.querySelector('.field-heading').replaceWith(el('strong','OID records'));
+    editor.append(records,bar);
+    form.readSnmpRecords = read;
+    Mode.addEventListener('change',update);
+    update();
+}
+
 function buildForm(t,slot) {
     const form = el('form');
     form.id = 'settings';
@@ -868,6 +960,7 @@ function buildForm(t,slot) {
         form.addEventListener('change',update);
         update();
     }
+    if (t.id === 'snmpserver') configureSnmpServer(form,setHint);
     if (t.id === 'dnsserver') {
         const {ListenAddress,Port,Mode,Forwarder,ZoneText} = form.elements;
         const listenerFields = el('div',undefined,'dns-listener-fields');
@@ -1000,6 +1093,7 @@ function buildForm(t,slot) {
                 else args[key] = type === 'password' ? input.value : input.value.trim();
             }
         }
+        if (t.id === 'snmpserver' && args.Mode === 'Custom') args.OidJson = form.readSnmpRecords();
         if (t.id === 'bandwidth') {
             if (args.Interop && !args.InteropArgs) {
                 byId('problem').textContent = 'Enter the protocol arguments.';
@@ -1186,6 +1280,7 @@ function controls() {
         stop.disabled = !online || pending || run?.status === 'Stopping';
         if (tool.id === 'discovery') extra.disabled = !online || pending || !(run?.packetCount || run?.discovery?.length || run?.rows?.length);
         state = tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status;
+        if (tool.id === 'snmpserver' && run?.status === 'Running') state = run.rows.length ? 'Listening' : 'Starting';
         if (tool.id === 'tftpserver') {
             const needsElevation = tftpNeedsElevation(form);
             const notice = form.querySelector('[data-tftp-bind-notice]');
@@ -1255,7 +1350,7 @@ function openTool() {
     (dnsServer ? byId('settings') : byId('results')).before(byId('problem'));
     showForm();
     renderTabs();
-    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices'})[tool.id] || 'Results';
+    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',snmpserver:'SNMP activity',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices'})[tool.id] || 'Results';
     renderNav(); render(); controls();
 }
 function showForm() {
@@ -1465,7 +1560,8 @@ function createTable(columns,download = true) {
 const resultCopyColumns = new Set([
     'IPAddress','Hostname','MACAddress','MACVendor','ResolvedAddress','Port','InputMac','NormalizedMac','OuiPrefix',
     'Vendor','SubnetMask','LocalAddress','LocalPort','RemoteAddress','RemotePort','ProcessId','ProcessName',
-    'InterfaceIP','InterfaceName','Target','Name','Alias','Index','Description','Peer','RemoteFile','Source','Summary','Error'
+    'InterfaceIP','InterfaceName','Target','Name','Alias','Index','Description','Peer','RemoteFile','Source','Summary','Error',
+    'Endpoint','Oid'
 ]);
 
 function updateResultCell(cell,key,value,canCopy = true) {

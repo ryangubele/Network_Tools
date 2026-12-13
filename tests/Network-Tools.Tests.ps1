@@ -2362,6 +2362,129 @@ Describe 'Get-SnmpInterface over SNMPv3' {
     }
 }
 
+Describe 'Invoke-SnmpServer' -Tag SnmpServer {
+    BeforeAll {
+        function Get-TestServerReply($Table, $Names, $Operation = 0xA0, $First = 0, $Repeat = 0, $Version = 1) {
+            & (Get-Module Network-Tools) {
+                param($Table,$Names,$Operation,$First,$Repeat,$Version)
+                $pdu = ConvertTo-SnmpPduBytes -PduType $Operation -RequestId -37 -ErrorStatus $First -ErrorIndex $Repeat -Varbinds $Names
+                $request = ConvertFrom-SnmpMessage (ConvertTo-SnmpCommunityMessage $Version 'test' $pdu)
+                $reply = New-SnmpServerReply $request $Table
+                (ConvertFrom-SnmpMessage $reply).Pdu
+            } $Table $Names $Operation $First $Repeat $Version
+        }
+        $rows = @(
+            @{Oid='1.3.10'; Type='Counter64'; Value='18446744073709551615'}
+            @{Oid='1.3.2'; Type='Integer'; Value=-7}
+            @{Oid='1.3.11'; Type='IpAddress'; Value='192.0.2.1'}
+        )
+        function New-TestServerTable($Records) {
+            & (Get-Module Network-Tools) { param($data) New-SnmpServerTable $data ([Threading.CancellationToken]::None) } $Records
+        }
+        $table = New-TestServerTable $rows
+    }
+
+    It 'walks numeric successors, respects non-repeaters and ends each bulk column independently' {
+        $reply = Get-TestServerReply $table @('1.3','1.3.2','1.3.11') 0xA5 1 2147483647
+        $reply.RequestId | Should -Be -37
+        $reply.Varbinds.Oid | Should -Be @('1.3.2','1.3.10','1.3.11','1.3.11','1.3.11','1.3.11','1.3.11')
+        $reply.Varbinds.Type | Should -Be @('Integer','Counter64','EndOfMibView','IpAddress','EndOfMibView','EndOfMibView','EndOfMibView')
+        $reply.Varbinds[1].Value | Should -Be ([uint64]::MaxValue)
+        (Get-TestServerReply $table @('1.3','1.3.2') 0xA5 1 0).Varbinds.Count | Should -Be 1
+        (Get-TestServerReply $table '1.3.1').Varbinds[0].Type | Should -Be 'NoSuchInstance'
+    }
+
+    It 'skips Counter64 on v1 and returns the first missing binding index' {
+        (Get-TestServerReply $table '1.3.2' 0xA1 -Version 0).Varbinds[0].Oid | Should -Be '1.3.11'
+        $reply = Get-TestServerReply $table @('1.3.2','1.3.10') -Version 0
+        $reply.ErrorStatus | Should -Be 2
+        $reply.ErrorIndex | Should -Be 2
+        $reply.Varbinds.Type | Should -Be @('Null','Null')
+    }
+
+    It 'preserves invalid content and the requested tag with a warning for each record' {
+        $cases = @(
+            @{Type='TimeTicks'; Value='-1'; Expected='43-01-FF'}
+            @{Type='Counter32'; Value='4294967296'; Expected='41-05-01-00-00-00-00'}
+            @{Type='Integer'; Value='bad'; Expected='02-03-62-61-64'}
+            @{Type='IpAddress'; Hex='00 01 FF'; Expected='40-03-00-01-FF'}
+            @{Type='ObjectIdentifier'; Value='x'; Expected='06-01-78'}
+        )
+        foreach ($case in $cases) {
+            $bytes = & (Get-Module Network-Tools) {
+                [CmdletBinding()]param($row)
+                ConvertTo-SnmpServerValue '1.3.2' $row
+            } $case -WarningVariable notices -WarningAction SilentlyContinue
+            [BitConverter]::ToString($bytes) | Should -Be $case.Expected
+            $notices | Should -Match '1\.3\.2'
+        }
+    }
+
+    It 'bounds bulk replies and uses tooBig for oversized Get responses' {
+        $large = New-TestServerTable @(@{Oid='1.3.2';Type='OctetString';Value=('a' * 5000)})
+        (Get-TestServerReply $large @('1.3.2','1.3.2')).ErrorStatus | Should -Be 1
+        (Get-TestServerReply $large @('1.3','1.3') 0xA5 0 1000).Varbinds.Count | Should -Be 1
+    }
+
+    It 'rejects ambiguous identities and invalid input before binding' {
+        { Invoke-SnmpServer -Port 0 -Object @($rows[0],@{Oid='.1.3.010';Type='Integer';Value=0}) } | Should -Throw '*Duplicate*'
+        { Invoke-SnmpServer -Port 0 -Object @{Oid='1.40';Type='Integer';Value=0} } | Should -Throw '*Invalid OID*'
+        { Invoke-SnmpServer -Port 0 -OidJson '[]' } | Should -Throw '*at least one*'
+        { Invoke-SnmpServer -Port 0 -Mode Custom } | Should -Throw '*records*'
+        { Invoke-SnmpServer -Port 0 -Object @{Oid='1.3';Type='Integer';Hex='abc'} } | Should -Throw '*pairs*'
+    }
+    It 'serves only the selected file or host data and releases its socket on cancellation' -ForEach @(
+        @{ Source = 'Host' }
+        @{ Source = 'File' }
+    ) {
+        $settings = @{ Port = 0 }
+        if ($Source -eq 'File') {
+            $settings.Path = Join-Path $TestDrive 'oids.json'
+            '[{"Oid":"1.3.6.1.2.1.1.5.0","Type":"OctetString","Value":"2026-01-01T00:00:00Z"}]' |
+                Set-Content -LiteralPath $settings.Path -Encoding utf8
+        }
+        $stop = [Threading.CancellationTokenSource]::new()
+        $job = Start-ThreadJob -ArgumentList $modulePath,$settings,$stop.Token -ScriptBlock {
+            param($module,$options,$token)
+            Import-Module $module -Force
+            Invoke-SnmpServer @options -StopToken $token
+        }
+        try {
+            $deadline = [datetime]::UtcNow.AddSeconds(10)
+            while (!$job.Output.Count -and $job.State -in 'NotStarted','Running' -and [datetime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 30
+            }
+            if (!$job.Output.Count) { Receive-Job $job -ErrorAction Stop; throw 'No Listen event.' }
+            $endpoint = [Net.IPEndPoint]::Parse($job.Output[0].Endpoint)
+            $endpoint.Address | Should -Be ([ipaddress]::Loopback)
+            InModuleScope Network-Tools -Parameters @{Port=$endpoint.Port; Source=$Source} {
+                param($Port,$Source)
+                $session = New-SnmpSession 127.0.0.1 -Port $Port -Retries 0
+                try {
+                    $values = Invoke-SnmpGet $session @($script:IfMib.SysName,$script:IfMib.SysUpTime)
+                    $name = ConvertTo-SnmpDisplayString $values[$script:IfMib.SysName].Value
+                    if ($Source -eq 'Host') {
+                        $name | Should -Be ([Net.Dns]::GetHostName())
+                        $values[$script:IfMib.SysUpTime].Type | Should -Be 'TimeTicks'
+                        @(Get-SnmpInterface 127.0.0.1 -Port $Port).Count | Should -BeGreaterThan 0
+                    } else {
+                        $name | Should -BeExactly '2026-01-01T00:00:00Z'
+                        $values[$script:IfMib.SysUpTime].Type | Should -Be 'NoSuchInstance'
+                    }
+                } finally { Close-SnmpSession $session }
+            }
+            $stop.Cancel()
+            (Wait-Job $job -Timeout 5).State | Should -Be 'Completed'
+            $probe = [Net.Sockets.UdpClient]::new($endpoint)
+            $probe.Dispose()
+        } finally {
+            $stop.Cancel()
+            Remove-Job $job -Force
+            $stop.Dispose()
+        }
+    }
+}
+
 Describe 'Invoke-BandwidthMonitor' {
     It 'is exported with the Invoke-BwMon alias' {
         (Get-Command Invoke-BwMon).ResolvedCommand.Name | Should -Be 'Invoke-BandwidthMonitor'
@@ -12070,6 +12193,44 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             if ($peer) { $peer.Dispose() }
             if ($listener) { $listener.Stop() }
             Remove-Job $shutdownServer -Force
+        }
+    }
+
+    It 'runs a custom SNMP server with visible warnings and no community in events' -Tag SnmpServer {
+        $catalog.tools.Where({ $_.id -eq 'snmpserver' })[0].group | Should -Be 'Servers'
+        $settings = @{
+            Mode = 'Custom'; Community = 'fixture-only'; ListenAddress = '127.0.0.1'; Port = 0
+            OidJson = '[{"Oid":"1.3.6.1.2.1.1.3.0","Type":"TimeTicks","Value":-1}]'
+        }
+        Send-WebToolRequest 'snmpserver/start' $settings
+        try {
+            $run = Wait-WebTool snmpserver { param($r) $r.rows.Count -or $r.status -eq 'Failed' }
+            $run.status | Should -Be 'Running' -Because $run.message
+            $run.message | Should -Match 'TimeTicks'
+            ($run | ConvertTo-Json -Depth 6) | Should -Not -Match 'fixture-only'
+            $endpoint = [Net.IPEndPoint]::Parse($run.rows[0].Endpoint)
+            InModuleScope Network-Tools -Parameters @{Endpoint=$endpoint} {
+                param($Endpoint)
+                $client = [Net.Sockets.UdpClient]::new()
+                try {
+                    $client.Connect($Endpoint)
+                    $client.Client.ReceiveTimeout = 2000
+                    $peer = $null
+                    $pdu = ConvertTo-SnmpPduBytes -PduType 0xA0 -RequestId 123 -Varbinds $script:IfMib.SysUpTime
+                    foreach ($community in 'wrong','fixture-only') {
+                        $bytes = ConvertTo-SnmpCommunityMessage 1 $community $pdu
+                        [void]$client.Send($bytes,$bytes.Length)
+                    }
+                    $reply = $client.Receive([ref]$peer)
+                    (ConvertFrom-SnmpMessage $reply -Envelope).Community | Should -Be 'fixture-only'
+                    [BitConverter]::ToString($reply) | Should -Match '43-01-FF$'
+                } finally { $client.Dispose() }
+            }
+            $query = Wait-WebTool snmpserver { param($r) $r.rows.Count -gt 1 }
+            $query.rows[1].Operation | Should -Be 'Get'
+        } finally {
+            Send-WebToolRequest 'snmpserver/stop' @{}
+            $null = Wait-WebTool snmpserver { param($r) $r.status -in 'Stopped','Failed' }
         }
     }
 

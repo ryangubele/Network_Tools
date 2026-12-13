@@ -166,6 +166,38 @@ async function exerciseUi() {
 
         await navigate('monitor');
         assert.equal(find('input[name=Community]').closest('.field').querySelector('.copy-button'),null);
+        await navigate('snmpserver');
+        const snmp = find('#settings');
+        const originalFetch = window.fetch;
+        let submitted;
+        window.fetch = async (path,options) => {
+            assert.equal(path,'/tools/snmpserver/start');
+            submitted = JSON.parse(options.body);
+            return {ok:true};
+        };
+        assert.equal(snmp.elements.Mode.value,'Host');
+        snmp.requestSubmit();
+        await flush();
+        assert.deepEqual(submitted,{ListenAddress:'127.0.0.1',Mode:'Host'});
+        assert.equal(find('.snmp-editor').hidden,true);
+        snmp.elements.Mode.value = 'Custom';
+        snmp.elements.Mode.dispatchEvent(new window.Event('change'));
+        assert.equal(find('.snmp-editor').hidden,false);
+        find('.snmp-actions button').click();
+        const added = find('.snmp-record:last-child');
+        added.querySelector('input').value = '1.3.6.1.2.1.1.3.0';
+        added.querySelector('select').value = 'TimeTicks';
+        added.querySelector('textarea').value = '-1';
+        assert.deepEqual(JSON.parse(snmp.readSnmpRecords())[1],{Oid:'1.3.6.1.2.1.1.3.0',Type:'TimeTicks',Value:'-1'});
+        find('.snmp-actions button:nth-child(2)').click();
+        assert.equal(snmp.elements.OidJson.hidden,false);
+        assert.equal(JSON.parse(snmp.elements.OidJson.value).length,2);
+        snmp.elements.OidJson.value = '[{"Oid":"1.3.2","Type":"Counter64","Value":18446744073709551615}]';
+        snmp.requestSubmit();
+        await flush();
+        assert.equal(submitted.OidJson,snmp.elements.OidJson.value);
+        window.fetch = originalFetch;
+
         await navigate('subnetcalc');
         const subnet = find('#settings');
         assert.deepEqual(Array.from(subnet.querySelectorAll('input:not([type=checkbox])'),input => input.name),['SubnetAddress']);

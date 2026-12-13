@@ -40,6 +40,7 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
         'Invoke-BandwidthTest',
         'Start-NetworkToolsWebUI',
         'Invoke-DnsQuery',
+        'Invoke-SnmpServer',
         'Invoke-DnsServer',
         'Update-DnsTxtProviderList',
         'Invoke-DhcpClient',

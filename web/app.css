@@ -205,6 +205,11 @@ button:disabled{opacity:.48;cursor:default}
 .dns-listener-fields .field{flex:1 1 11rem;min-width:0;margin:0}
 .dns-listener-fields .field:nth-child(2){flex:0 1 7rem}
 .dns-listener-fields .field:last-child{flex:2 1 18rem}
+.snmp-editor{grid-column:1/-1}
+.snmp-record{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;padding-block:10px;border-top:1px solid var(--line)}
+.snmp-record input,.snmp-record textarea{grid-column:1/-1}
+.snmp-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.snmp-actions button,.snmp-record button{font-size:12px;padding:6px 9px}
 .zone-editor{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
 .zone-bar,.zone-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .zone-bar{justify-content:space-between}

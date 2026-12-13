@@ -19894,6 +19894,344 @@ function Invoke-DnsQuery {
 
 #endregion DNS client
 
+#region SNMP server
+function Read-SnmpServerObjects {
+    param ([string]$Json)
+
+    # Preserve integer precision and literal strings (including ISO timestamps).
+    $document = [Text.Json.JsonDocument]::Parse($Json, [Text.Json.JsonDocumentOptions]@{ MaxDepth = 3 })
+    try {
+        if ($document.RootElement.ValueKind -ne 'Array') { throw 'Expected a JSON array of OID records.' }
+        foreach ($item in $document.RootElement.EnumerateArray()) {
+            if ($item.ValueKind -ne 'Object') { throw 'Each OID record must be an object.' }
+            $row = @{}
+            foreach ($field in $item.EnumerateObject()) {
+                if ($field.Name -notin 'Oid','Type','Value','Hex' -or $row.ContainsKey($field.Name)) {
+                    throw 'Unknown or repeated field. Use Oid, Type and either Value or Hex.'
+                }
+                if ($field.Value.ValueKind -eq 'String') { $row[$field.Name] = $field.Value.GetString() }
+                elseif ($field.Name -eq 'Value' -and $field.Value.ValueKind -eq 'Number') { $row.Value = $field.Value.GetRawText() }
+                else { throw 'Use strings for Oid, Type and Hex, and a string or number for Value.' }
+            }
+            $row
+        }
+    } finally { $document.Dispose() }
+}
+
+function Resolve-SnmpServerOid {
+    param ([string]$Oid)
+
+    if ($Oid -notmatch '\A\.?[0-2](?:\.[0-9]{1,10}){1,127}\z') { throw "Invalid OID '$Oid'." }
+    [uint32[]]$arcs = $Oid.TrimStart('.').Split('.')
+    if ($arcs[0] -lt 2 -and $arcs[1] -gt 39) { throw "Invalid OID '$Oid'." }
+    $arcs -join '.'
+}
+
+function ConvertTo-SnmpServerValue {
+    param ([string]$Oid, [hashtable]$Row)
+
+    $type = [string]$Row.Type
+    if (!$script:SnmpTypeTags.ContainsKey($type) -or $type -eq 'Sequence') { throw "$Oid has an unsupported SNMP type." }
+    $tag = $script:SnmpTypeTags[$type]
+    if ($Row.ContainsKey('Hex')) {
+        $hex = [string]$Row.Hex -replace '\s',''
+        if ($Row.ContainsKey('Value') -or $hex -notmatch '\A(?:[0-9a-f]{2})*\z') {
+            throw "$Oid requires even pairs of hex digits and no Value when using Hex."
+        }
+        Write-Warning "$Oid uses unchecked $type content bytes from Hex."
+        $bytes = [byte[]]::new($hex.Length / 2)
+        for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($hex.Substring(2 * $i, 2), 16) }
+        return ,(ConvertTo-SnmpBerTlv -Tag $tag -Content $bytes)
+    }
+
+    $empty = $type -in 'Null','NoSuchObject','NoSuchInstance','EndOfMibView'
+    if (!$empty -and !$Row.ContainsKey('Value')) { throw "$Oid needs a Value or Hex." }
+    $value = [string]$Row.Value
+    if ($type -in 'Integer','Counter32','Gauge32','TimeTicks','Counter64') {
+        if ($value -match '\A[+-]?[0-9]+\z') {
+            $number = [bigint]::Parse($value, [cultureinfo]::InvariantCulture)
+            $low = if ($type -eq 'Integer') { [int]::MinValue } else { 0 }
+            $high = switch ($type) {
+                Integer { [int]::MaxValue }
+                Counter64 { [uint64]::MaxValue }
+                default { [uint32]::MaxValue }
+            }
+            if ($number -lt $low -or $number -gt $high) {
+                Write-Warning "$Oid is outside the $type range. Sending the supplied integer without clipping."
+            }
+            return ,(ConvertTo-SnmpBerIntegerTlv -Tag $tag -Value $number)
+        }
+    } elseif ($type -eq 'ObjectIdentifier') {
+        $resolved = try { Resolve-SnmpServerOid $value } catch { $null }
+        if ($resolved) { return ,(ConvertTo-SnmpBerOidTlv $resolved) }
+    } elseif ($type -eq 'IpAddress') {
+        $ip = $null
+        if ([ipaddress]::TryParse($value, [ref]$ip) -and $ip.AddressFamily -eq 'InterNetwork' -and $ip.ToString() -ceq $value) {
+            return ,(ConvertTo-SnmpValueTlv $type $value)
+        }
+    } elseif ($type -in 'OctetString','Opaque' -or ($empty -and !$value.Length)) {
+        return ,(ConvertTo-SnmpBerTlv -Tag $tag -Content ([Text.Encoding]::UTF8.GetBytes($value)))
+    }
+    Write-Warning "$Oid has an invalid $type value. Sending the literal UTF-8 bytes with that type tag."
+    return ,(ConvertTo-SnmpBerTlv -Tag $tag -Content ([Text.Encoding]::UTF8.GetBytes($value)))
+}
+
+function Get-SnmpServerHostObjects {
+    # Use the same local sources as Get-NetworkHostInfo without collecting routes, DNS or leases.
+    param ([long]$ElapsedMs)
+
+    $add = { param ($Oid, $Type, $Value) @{ Oid = $Oid; Type = $Type; Value = $Value } }
+    & $add $script:IfMib.SysName OctetString ([Net.Dns]::GetHostName())
+    & $add $script:IfMib.SysDescr OctetString ([Runtime.InteropServices.RuntimeInformation]::OSDescription)
+    & $add $script:IfMib.SysUpTime TimeTicks ([long][Math]::Floor($ElapsedMs / 10) % 4294967296)
+    $seen = [Collections.Generic.HashSet[int]]::new()
+    foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        $index = try { $nic.GetIPProperties().GetIPv4Properties().Index } catch { $null }
+        if (!$index) { $index = try { $nic.GetIPProperties().GetIPv6Properties().Index } catch { $null } }
+        if (!$index -or !$seen.Add($index)) { continue }
+        & $add "1.3.6.1.2.1.2.2.1.1.$index" Integer $index
+        & $add "$($script:IfMib.IfName).$index" OctetString $nic.Name
+        & $add "$($script:IfMib.IfDescr).$index" OctetString $nic.Description
+        & $add "$($script:IfMib.IfType).$index" Integer ([int]$nic.NetworkInterfaceType)
+        & $add "$($script:IfMib.IfOper).$index" Integer ([int]$nic.OperationalStatus)
+        $speed = try { $nic.Speed } catch { 0 }
+        if ($speed -gt 0) {
+            & $add "$($script:IfMib.IfSpeed).$index" Gauge32 ([Math]::Min([long][uint32]::MaxValue, $speed))
+            & $add "$($script:IfMib.IfHighSpeed).$index" Gauge32 ([long]($speed / 1e6))
+        }
+        $stats = try { $nic.GetIPStatistics() } catch { continue }
+        $fields = @{
+            InOctets = 'BytesReceived'; OutOctets = 'BytesSent'
+            InErrors = 'IncomingPacketsWithErrors'; OutErrors = 'OutgoingPacketsWithErrors'
+            InDiscards = 'IncomingPacketsDiscarded'; OutDiscards = 'OutgoingPacketsDiscarded'
+        }
+        foreach ($field in $fields.Keys) {
+            $value = try { $stats.($fields[$field]) } catch { $null }
+            if ($null -eq $value -or $value -lt 0) { continue }
+            & $add "$($script:IfMib[$field]).$index" Counter32 ($value % 4294967296)
+            if ($field.EndsWith('Octets')) { & $add "$($script:IfMib["HC$field"]).$index" Counter64 $value }
+        }
+    }
+    & $add '1.3.6.1.2.1.2.1.0' Integer $seen.Count
+}
+
+function New-SnmpServerTable {
+    param ([object[]]$Rows, [Threading.CancellationToken]$StopToken)
+
+    if (!$Rows.Count) { throw 'Custom mode requires at least one OID record.' }
+    $entries = @{}
+    foreach ($row in $Rows) {
+        $StopToken.ThrowIfCancellationRequested()
+        if ($row -isnot [hashtable] -or $row.Keys.Where({ $_ -notin 'Oid','Type','Value','Hex' }).Count) {
+            throw 'Use a hashtable with Oid, Type and either Value or Hex.'
+        }
+        $oid = Resolve-SnmpServerOid $row.Oid
+        if ($entries.ContainsKey($oid)) { throw "Duplicate OID $oid." }
+        if (([string]$row.Value).Length -gt 7500 -or ([string]$row.Hex).Length -gt 22500) {
+            throw "$oid exceeds the single value limit."
+        }
+        $value = ConvertTo-SnmpServerValue $oid $row
+        $pair = Join-SnmpBytes (ConvertTo-SnmpBerOidTlv $oid) $value
+        if ($pair.Length -gt 7800) { throw "$oid is too large for a response." }
+        $entries[$oid] = @{
+            Oid = $oid; Arcs = ConvertTo-SnmpOidArcs $oid; Type = $row.Type
+            Bytes = ConvertTo-SnmpBerTlv -Tag 0x30 -Content $pair
+        }
+    }
+    # Sort once, then binary search for the first successor of each walk cursor.
+    $ordered = @($entries.Values | Sort-Object { ($_.Oid.Split('.').ForEach({ $_.PadLeft(10,'0') })) -join '.' })
+    @{ Entries = $entries; Ordered = $ordered; V1 = @($ordered.Where({ $_.Type -ne 'Counter64' })) }
+}
+
+function Find-SnmpServerSuccessor {
+    param ([object[]]$Rows, [string]$Oid)
+
+    $arcs = ConvertTo-SnmpOidArcs $Oid
+    $left = 0
+    $right = $Rows.Count
+    while ($left -lt $right) {
+        $middle = ($left + $right) -shr 1
+        if ((Compare-SnmpOid $Rows[$middle].Arcs $arcs) -le 0) { $left = $middle + 1 }
+        else { $right = $middle }
+    }
+    $left
+}
+
+function New-SnmpServerReply {
+    param ($Request, $Table)
+
+    $pdu = $Request.Pdu
+    $v1 = $Request.Version -eq 0
+    $rows = $Table.Ordered
+    if ($v1) { $rows = $Table.V1 }
+    $get = $pdu.PduType -eq $script:SnmpPduTypes.Get
+    $bulk = $pdu.PduType -eq $script:SnmpPduTypes.GetBulk
+    $count = $pdu.Varbinds.Count
+    # GetBulk answers the non-repeaters once, then cycles through the remaining
+    # columns in request order. Cap repetitions before multiplying.
+    $first = if ($bulk) { [Math]::Min($pdu.ErrorStatus, $count) } else { $count }
+    $repeat = if ($bulk) { [Math]::Min($pdu.ErrorIndex, 64) } else { 0 }
+    $limit = [Math]::Min(64, $first + ($count - $first) * $repeat)
+    $positions = [int[]]::new($count)
+    $last = [string[]]::new($count)
+    $result = [Collections.Generic.List[byte]]::new()
+    $status = $index = 0
+    $allEnded = $true
+    for ($i = 0; $i -lt $limit; $i++) {
+        $column = if ($i -lt $count) { $i } else { $first + ($i - $first) % ($count - $first) }
+        $oid = $pdu.Varbinds[$column].Oid
+        $entry = $null
+        if ($get) {
+            $entry = $Table.Entries[$oid]
+            if ($v1 -and $entry.Type -eq 'Counter64') { $entry = $null }
+        } else {
+            if ($i -lt $count) { $positions[$column] = Find-SnmpServerSuccessor $rows $oid }
+            $position = $positions[$column]
+            if ($position -lt $rows.Count) {
+                $entry = $rows[$position]
+                $positions[$column]++
+                $last[$column] = $entry.Oid
+            } elseif ($last[$column]) {
+                # An exhausted repeater retains its last returned name.
+                $oid = $last[$column]
+            }
+        }
+        if ($entry) {
+            $bytes = $entry.Bytes
+            if ($i -ge $first) { $allEnded = $false }
+        } elseif ($v1) {
+            $status = 2
+            $index = $i + 1
+            break
+        } else {
+            $exception = if ($get) { 'NoSuchInstance' } else { 'EndOfMibView' }
+            $pair = Join-SnmpBytes (ConvertTo-SnmpBerOidTlv $oid) (ConvertTo-SnmpValueTlv $exception)
+            $bytes = ConvertTo-SnmpBerTlv -Tag 0x30 -Content $pair
+        }
+        # Leave room for the request ID, community (up to 128 bytes) and BER headers.
+        if ($result.Count + $bytes.Length -gt 7900) {
+            if (!$bulk) { $status = 1 }
+            break
+        }
+        $result.AddRange($bytes)
+        if ($i -ge $first -and $column -eq $count - 1) {
+            if ($allEnded) { break }
+            $allEnded = $true
+        }
+    }
+    if ($status -and $v1) { $list = ConvertTo-SnmpVarbindListTlv $pdu.Varbinds }
+    else {
+        if ($status) { $result.Clear() }
+        $list = ConvertTo-SnmpBerTlv -Tag 0x30 -Content $result.ToArray()
+    }
+    $response = ConvertTo-SnmpPduBytes -PduType $script:SnmpPduTypes.Response -RequestId $pdu.RequestId -ErrorStatus $status -ErrorIndex $index -VarbindList $list
+    return ,(ConvertTo-SnmpCommunityMessage $Request.Version $Request.Community $response)
+}
+
+function Invoke-SnmpServer {
+    <#
+    .SYNOPSIS
+    Run a read-only SNMP v1/v2c test agent until Ctrl+C.
+    .DESCRIPTION
+    Host mode reports the host name, OS, agent uptime and local interface statistics.
+    Custom mode serves only your records. Invalid values warn and are sent with
+    the requested type. Use a trusted test network. Communities travel in clear text.
+    .PARAMETER Mode
+    Host by default. Supplying Object, Path or OidJson selects Custom automatically.
+    .PARAMETER Object
+    Hashtables with Oid, Type and Value. Hex replaces Value for unchecked content bytes.
+    .PARAMETER Path
+    UTF-8 JSON array of records. See docs/tools/invoke-snmpserver.md for types and examples.
+    .PARAMETER OidJson
+    The same JSON array as an inline string.
+    .PARAMETER ListenAddress
+    Local IP address. Defaults to 127.0.0.1.
+    .PARAMETER Port
+    UDP port. Defaults to 1161. Use 0 to allocate a free port.
+    .PARAMETER Community
+    Case-sensitive community. Defaults to public.
+    .EXAMPLE
+    Invoke-SnmpServer
+    .EXAMPLE
+    Invoke-SnmpServer -Object @{Oid='1.3.6.1.2.1.1.3.0'; Type='TimeTicks'; Value=-1}
+    .EXAMPLE
+    Invoke-SnmpServer -Path ./lab.json -ListenAddress 192.0.2.10 -Port 161
+    #>
+    [CmdletBinding(DefaultParameterSetName='Host')]
+    param (
+        [ValidateSet('Host','Custom')][string]$Mode,
+        [ipaddress]$ListenAddress = [ipaddress]::Loopback,
+        [ValidateRange(0,65535)][int]$Port = 1161,
+        [ValidateNotNullOrEmpty()][string]$Community = 'public',
+        [Parameter(Mandatory,ParameterSetName='Objects')][hashtable[]]$Object,
+        [Parameter(Mandatory,ParameterSetName='File')][string]$Path,
+        [Parameter(Mandatory,ParameterSetName='Json')][string]$OidJson,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $custom = $PSCmdlet.ParameterSetName -ne 'Host'
+    if (!$Mode) { $Mode = if ($custom) { 'Custom' } else { 'Host' } }
+    if ($custom -ne ($Mode -eq 'Custom')) { throw 'Supply records only in Custom mode. Use Object, Path or OidJson.' }
+    if ($Path) { $OidJson = Get-Content -LiteralPath $Path -Raw -Encoding utf8 }
+    if ($custom -and $PSCmdlet.ParameterSetName -ne 'Objects') { $Object = @(Read-SnmpServerObjects $OidJson) }
+    if ([Text.Encoding]::UTF8.GetByteCount($Community) -gt 128) { throw 'Community exceeds 128 UTF-8 bytes.' }
+    $secret = [Text.Encoding]::UTF8.GetBytes($Community)
+    $udp = $null
+    try {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        if ($custom) { $table = New-SnmpServerTable $Object $StopToken }
+        else { $table = New-SnmpServerTable @(Get-SnmpServerHostObjects 0) $StopToken }
+        $refresh = $clock.ElapsedMilliseconds + 1000
+        $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new($ListenAddress, $Port))
+        $local = $udp.Client.LocalEndPoint
+        [pscustomobject]@{
+            Time = [datetime]::Now.ToString('HH:mm:ss'); Operation = 'Listen'; Endpoint = $local.ToString()
+            Version = '1, 2c'; Oid = ''; Count = $table.Ordered.Count; Mode = $Mode
+        }
+        $peer = $null
+        $operations = @{ 0xA0 = 'Get'; 0xA1 = 'GetNext'; 0xA5 = 'GetBulk' }
+        while (!$StopToken.IsCancellationRequested) {
+            if (!$udp.Client.Poll(100000, [Net.Sockets.SelectMode]::SelectRead)) { continue }
+            try { $data = $udp.Receive([ref]$peer) }
+            catch [Net.Sockets.SocketException] {
+                if ($_.Exception.SocketErrorCode -in 'ConnectionReset','ConnectionRefused') { continue }
+                throw
+            }
+            if ($data.Length -gt 8192) { continue }
+            try {
+                $request = ConvertFrom-SnmpMessage $data -Envelope
+                if ($request.Version -notin 0,1 -or !(Test-SnmpBytesEqual $secret $request.CommunityBytes)) { continue }
+                $header = $request.Pdu
+                if (!$operations.ContainsKey([int]$header.PduType) -or ($request.Version -eq 0 -and $header.PduType -eq $script:SnmpPduTypes.GetBulk) -or
+                    $header.ErrorStatus -lt 0 -or $header.ErrorIndex -lt 0) { continue }
+                $request.Pdu = Complete-SnmpPdu $header
+                $bindings = $request.Pdu.Varbinds
+                if (!$bindings.Count -or $bindings.Count -gt 64 -or $bindings.Where({ $_.Type -ne 'Null' }, 'First').Count) { continue }
+            } catch { continue }
+            if (!$custom -and $clock.ElapsedMilliseconds -ge $refresh) {
+                $table = New-SnmpServerTable @(Get-SnmpServerHostObjects $clock.ElapsedMilliseconds) $StopToken
+                $refresh = $clock.ElapsedMilliseconds + 1000
+            }
+            $reply = New-SnmpServerReply $request $table
+            try { [void]$udp.Send($reply, $reply.Length, $peer) }
+            catch [Net.Sockets.SocketException] { Write-Verbose "Could not reply to $peer. $_"; continue }
+            [pscustomobject]@{
+                Time = [datetime]::Now.ToString('HH:mm:ss'); Endpoint = $peer.ToString()
+                Operation = $operations[[int]$header.PduType]
+                Version = if ($request.Version) { '2c' } else { '1' }
+                Oid = $bindings[0].Oid; Count = $bindings.Count; Mode = $Mode
+            }
+        }
+    } catch [OperationCanceledException] {
+        if (!$StopToken.IsCancellationRequested) { throw }
+    } finally {
+        if ($udp) { $udp.Dispose() }
+        Clear-SnmpBytes $secret
+    }
+}
+#endregion SNMP server
+
 #region DNS server
 
 function New-DnsServerSettings {
@@ -28942,6 +29280,7 @@ function Start-NetworkToolsWebUI {
                         $bodyLimit = switch ($id) {
                             'dnsserver' { 1600000 }
                             'tls' { 2808000 }
+                            'snmpserver' { 1600000 }
                             default { 16384 }
                         }
                         if ($request.ContentLength64 -lt 2 -or $request.ContentLength64 -gt $bodyLimit) { $response.StatusCode = 400; continue }
@@ -29127,8 +29466,10 @@ function Start-NetworkToolsWebUI {
                             $argsMap.AsObject = $true
                             $argsMap.IncludeBarFractions = $true
                         }
-                        if ($id -eq 'tftpserver') {
-                            $argsMap.Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($argsMap.Path)
+                        if ($id -in 'tftpserver','snmpserver') {
+                            if ($id -eq 'tftpserver') {
+                                $argsMap.Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($argsMap.Path)
+                            }
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
@@ -29226,7 +29567,7 @@ function Start-NetworkToolsWebUI {
         $tftpShutdown.Dispose()
         if ($elevation) { $elevation.Response.Abort(); $elevation.Process.Dispose() }
         if ($xdpInstall) { $xdpInstall.Response.Abort() }
-        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender','tls') }))
+        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender','tls','snmpserver') }))
         foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }
@@ -29254,5 +29595,6 @@ function Start-NetworkToolsWebUI {
 
 Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Invoke-DnsServer, Update-DnsTxtProviderList, Invoke-DhcpClient, Start-TftpServer, Invoke-TftpClient, Get-LocalSocket, Invoke-DhcpServer -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
 Export-ModuleMember -Function Get-NetworkHostInfo, Invoke-DiscoveryListener, Send-DiscoveryAdvertisement, Install-NetworkToolsXdp, Invoke-SubnetCalculator
+Export-ModuleMember -Function Invoke-SnmpServer
 Export-ModuleMember -Function Get-TlsCertificate
 Export-ModuleMember -Function Convert-Certificate
