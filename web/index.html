@@ -23,6 +23,10 @@
 </div>
 <div class="header-status">
 <span id="connection" role="status">Connecting…</span>
+<div class="agent-status">
+<span id="agent-light" role="status">No agent</span>
+<label class="agent-block" title="Block agents from everything except stopping runs"><input id="agent-block" type="checkbox"><span>Block agents</span></label>
+</div>
 <div class="host-summary">
 <div class="host-summary-line">
 <button id="host-open" type="button" aria-haspopup="dialog" aria-controls="host-dialog" title="Show local host details">
@@ -54,7 +58,7 @@
 <section id="host-links" class="host-section" hidden><h3>Link neighbors</h3></section>
 <div id="host-details"></div>
 </dialog>
-<div class="layout"><aside><nav id="nav" aria-label="Tools"></nav><button id="shutdown" type="button" title="Stop the web UI server and all running tools">Shut down</button></aside>
+<div class="layout"><aside><nav id="nav" aria-label="Tools"></nav><button id="agent-connect" type="button" aria-haspopup="dialog" aria-controls="agent-dialog" title="Get a prompt that connects an AI agent to this web UI">Connect an agent (Alpha)</button><button id="shutdown" type="button" title="Stop the web UI server and all running tools">Shut down</button></aside>
 <main aria-labelledby="title">
 <div class="tool-panel">
 <div id="tool-content">
@@ -108,6 +112,16 @@
 <button id="xdp-setup-apply" value="apply" class="primary">Install</button>
 </div>
 </form>
+</dialog>
+<dialog id="agent-dialog" aria-labelledby="agent-dialog-title">
+<h2 id="agent-dialog-title">Connect an agent (Alpha)</h2>
+<p class="field-note">Paste this prompt into an AI agent that runs on this computer. Agents can read results, fill in forms for you to review, and stop runs. Only you can start a run. Agent access is an early alpha, so its tools and prompts may change.</p>
+<textarea id="agent-prompt" readonly rows="12" aria-label="Agent prompt"></textarea>
+<div class="path-nav">
+<span id="agent-copy-status" class="copy-notice" role="status"></span>
+<button id="agent-copy" type="button" class="primary">Copy prompt</button>
+<form method="dialog"><button type="submit" autofocus>Close</button></form>
+</div>
 </dialog>
 <noscript>Enable JavaScript to use the web UI.</noscript>
 </body></html>

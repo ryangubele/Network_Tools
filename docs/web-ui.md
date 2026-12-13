@@ -11,7 +11,7 @@ Start-NetworkToolsWebUI
 
 | Parameter | Default | Description |
 |---|---|---|
-| `-Port` | `8080` | Use this exact TCP port. Without `-Port`, the web UI tries 8080 and looks for another port if it is busy. The command prints the URL it uses. |
+| `-Port` | `13579` | Use this exact TCP port. Without `-Port`, the web UI uses 13579, then 17080 if that port is busy, then a port the operating system assigns. The command prints the URL it uses. |
 | `-OutputPath` | `.` | Directory for bandwidth recordings. Each test with disk saving enabled gets a new folder. |
 | `-NoBrowser` | | Print the URL without opening the default browser. |
 
@@ -145,6 +145,43 @@ Open **Discovery listener** under **Discover** to watch an adapter. The inventor
 
 Open **Discovery sender** under **Servers** to advertise the host on one adapter. **Automatic** uses the available protocols, or you can choose them in the checkboxes. **Send early** sends scheduled announcements immediately. Ubiquiti Discovery waits for a probe. On Windows, LLDP and CDP use XDP when it can open the selected adapter. The form offers XDP setup or access help when needed and lets you choose an existing, usable Npcap installation. [Sender setup and CLI examples](tools/discovery.md#advertise-this-host)
 
+## Agent access (Alpha)
+
+An AI agent on the same computer can help you use the web UI through the Network Tools MCP server. Agents can read tools and results, fill in forms for you to review, and stop runs. Only you can start a run.
+
+Agent access is an early alpha. Its tools, commands and connection prompt may change between releases.
+
+### Connect an agent
+
+Select **Connect an agent (Alpha)** at the bottom of the tool menu and paste the prompt into your agent. The prompt asks the agent to add a stdio MCP server named `network-tools` that runs `Start-NetworkToolsMcpBridge`, or to keep the entry it already has. Agents that only support HTTP MCP servers can use `http://127.0.0.1:<port>/mcp` instead.
+
+If the agent can't add an MCP server at all, the prompt points it to `Invoke-NetworkToolsMcpClient`, which calls the same tools from PowerShell. Run it without a tool name to list the tools and their arguments.
+
+The bridge starts even when the web UI isn't running. It looks for the web UI on ports 13579 and 17080. When the web UI uses another port, the prompt asks the agent to call the bridge's `connect` tool with that port.
+
+### Forms that an agent fills in
+
+When an agent fills in a form, the web UI opens that tool and shows **Review agent changes before you start** under the form. The start button stays disabled for 3 seconds after each change, and the web server turns down a start for that form in that time, even from another browser window. Fields that the agent didn't set keep their values. Agents can't fill in passwords or pick a file to upload.
+
+### Agent light and Block agents
+
+The header shows **Agent connected** while an agent has contacted the web UI in the last 90 seconds. Hover over it to see the agent's recent actions.
+
+Turn on **Block agents** to refuse every agent request except stopping runs. Agents can always stop a run, or stop everything at once, so an agent can still help when something needs to stop quickly. While agents are blocked, nothing you do in the web UI is added to the agent event stream.
+
+### Waiting for results
+
+Agents can wait in the background for a run to finish with `Wait-NetworkToolsRun`, which writes the run's final event as one line of JSON and exits. `Watch-NetworkToolsEvent` writes a line for every event until the web UI stops. The MCP server gives the agent the exact commands.
+
+```powershell
+Wait-NetworkToolsRun -Port 13579 -Run <ticket or run ID>
+Watch-NetworkToolsEvent -Port 13579
+```
+
+The instructions for agents are in [`web/agent-skill.md`](../web/agent-skill.md). The web UI also serves them at `/agents/skill.md`.
+
 ## Security
 
 The HTTP dashboard binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the web UI's origin can control the same runs. Each DNS server tab opens separate UDP and TCP sockets on the address and port in its form. Clients that can reach those sockets can query the DNS listener.
+
+The agent endpoints (`/mcp` and the `/agent/` paths) use the same protections as the rest of the web UI. The server listens only on 127.0.0.1 and rejects requests whose Host or Origin header doesn't match the loopback address it is running on. Like the rest of the web UI, the agent endpoints have no authentication. A local process could already control the web UI, so a token wouldn't restrict anything further. Only the web UI page can change **Block agents** or confirm a prefill. **Block agents** controls what agents that use the MCP server can do, but it doesn't stop other local processes.

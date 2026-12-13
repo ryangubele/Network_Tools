@@ -153,6 +153,10 @@ function printable(key, value) {
         ? value.toLocaleString(undefined, {maximumFractionDigits:3}) : String(value);
 }
 let catalog, tool, online = false, runs = {}, pending = false;
+let agentState = {blocked:false,lastSeen:null,recent:[],prefills:[]};
+const appliedPrefills = new Set();
+// After an agent changes a form, its start button waits this long so the user sees the change first.
+const agentHoldMs = 3000, agentReviewMs = 9000;
 let elevating = false;
 let dhcpSlotsAvailable;
 let xdpInstalling = false;
@@ -579,6 +583,9 @@ function configureDiscoverySender(form,picker) {
     actions.append(check,actionStatus);
     note.after(actions);
     let revision = 0, checking = false, installing = false, access;
+    // Resolves once the latest capability check finishes; a newer check keeps it waiting.
+    const settledWaiters = [];
+    form.discoverySenderSettled = () => checking ? new Promise(resolve => settledWaiters.push(resolve)) : Promise.resolve();
     let restartAttempted = false;
     const syncButtons = () => {
         const busy = !online || pending || installing || checking || elevating || Boolean(running(runs['discovery-sender']));
@@ -657,6 +664,7 @@ function configureDiscoverySender(form,picker) {
                 checking = false;
                 if (form.isConnected) controls();
                 else syncButtons();
+                for (const resolve of settledWaiters.splice(0)) resolve();
             }
         }
     };
@@ -925,6 +933,13 @@ function configureSnmpServer(form,setHint) {
     update();
 }
 
+function addAgentReview(form,protocolPickers) {
+    const review = el('p','Review agent changes before you start.','field-note agent-review');
+    review.setAttribute('role','status');
+    review.hidden = true;
+    form.append(review);
+    form.protocolPickers = protocolPickers;
+}
 function buildForm(t,slot) {
     const form = el('form');
     form.id = 'settings';
@@ -1133,6 +1148,7 @@ function buildForm(t,slot) {
         form.addEventListener('input',checkAddresses);
         form.addEventListener('change',checkAddresses);
         checkAddresses();
+        addAgentReview(form,protocolPickers);
         return form;
     }
     if (t.id === 'scan') {
@@ -1293,6 +1309,7 @@ function buildForm(t,slot) {
     form.addEventListener('input',checkAddresses);
     form.addEventListener('change',checkAddresses);
     checkAddresses();
+    addAgentReview(form,protocolPickers);
     form.onsubmit = async e => {
         e.preventDefault();
         checkAddresses();
@@ -1397,8 +1414,14 @@ async function send(t,slot,action,args) {
     controls();
     try {
         const path = slot && slot !== t.id ? t.id + '/' + slot : t.id;
-        const response = await fetch('/tools/' + path + '/' + action,toolRequest(t.id,args));
+        const request = toolRequest(t.id,args);
+        // Tell the server which agent prefill the user is starting, so the agent can follow this run.
+        const form = forms.get(slot || t.id);
+        const ticket = ['start','apply','elevate'].includes(action) ? form?.dataset.agentTicket : null;
+        if (ticket) request.headers['X-Network-Tools-Ticket'] = ticket;
+        const response = await fetch('/tools/' + path + '/' + action,request);
         if (!response.ok) throw Error(await response.text() || 'Request failed (' + response.status + ')');
+        if (ticket && form.dataset.agentTicket === ticket) delete form.dataset.agentTicket;
         if (t === tool && activeSlot() === slot) byId('problem').textContent = '';
         if (action === 'add') return (await response.json()).slot;
         if (t.id === 'dnsserver' && (action === 'apply' || action === 'start')) return response.headers.get('X-Network-Tools-Revision');
@@ -1440,8 +1463,11 @@ async function sendTftpTransfer(form,action) {
         if (!upload && overwrite?.checked) query.set('overwrite',overwrite.value);
         const headers = {'X-Network-Tools':'1'};
         if (streamUpload) headers['Content-Type'] = 'application/octet-stream';
+        const ticket = form.dataset.agentTicket;
+        if (ticket) headers['X-Network-Tools-Ticket'] = ticket;
         const response = await fetch('/tftp/client/' + action + '?' + query,{method:'POST',headers,body:streamUpload ? file : undefined});
         if (!response.ok) throw Error(await response.text() || 'Transfer failed (' + response.status + ')');
+        if (ticket && form.dataset.agentTicket === ticket) delete form.dataset.agentTicket;
         tftpClient.awaiting = !activeTftpTransfer();
     } catch (error) {
         if (!activeTftpTransfer()) tftpClient.error = error.message;
@@ -1542,6 +1568,11 @@ function controls() {
         }
         state = locked ? 'Locked' : state || 'Idle';
     }
+    if (Number(form.dataset.agentHold || 0) > Date.now()) {
+        for (const button of form.querySelectorAll('button[type=submit]')) button.disabled = true;
+    }
+    const review = form.querySelector('.agent-review');
+    if (review) review.hidden = !(Number(form.dataset.agentReview || 0) > Date.now());
     const status = byId('state');
     setText(status,state);
     status.dataset.tone = ['Running','Watching','Listening','Downloading','Uploading','Completed'].includes(state) ? 'positive' :
@@ -2910,8 +2941,120 @@ function refreshDhcpAccess(id) {
     byId('dhcp-elevate').hidden = server || !access.canElevate;
 }
 
-async function init() {
-    const response = await fetch('/tools.json');
+function prefillSlot(t,prefill) {
+    if (ownsDhcpTabs(t.id)) {
+        const list = tabs[t.id];
+        const idle = [selected[t.id],...list].find(slot => list.includes(slot) && !running(runs[slot]));
+        if (idle) return idle;
+        if (tabs.dhcp.length + tabs.dhcpserver.length >= catalog.dhcpTabLimit) return null;
+        const slot = randomId();
+        list.push(slot);
+        return slot;
+    }
+    if (tabs[t.id]) return tabs[t.id].includes(prefill.tab) ? prefill.tab : null;
+    return t.id;
+}
+async function applyAgentPrefill(prefill) {
+    const t = catalog.tools.find(item => item.id === prefill.tool);
+    const slot = t && prefillSlot(t,prefill);
+    if (!slot) return;
+    appliedPrefills.add(prefill.ticket);
+    let form = forms.get(slot);
+    if (!form) {
+        form = buildForm(t,slot);
+        if (t.id === 'dnsserver') syncDnsServer(form,runs[slot]);
+        else fillForm(form,runs[slot]?.settings,t.id === 'monitor');
+        forms.set(slot,form);
+    }
+    // Apply fields in the form's own order and run each field's listeners before the next one, so a field
+    // that depends on an earlier one (for example, Npcap after the adapter) keeps the agent's value.
+    const keys = [...t.fields.filter(key => Object.hasOwn(prefill.values,key)),
+        ...Object.keys(prefill.values).filter(key => !t.fields.includes(key))];
+    const changed = [];
+    for (const key of keys) {
+        const picker = form.protocolPickers?.get(key);
+        const field = picker?.field || form.elements.namedItem(key);
+        if (!field) continue;
+        // The discovery sender holds its protocol selection until its capability check finishes.
+        if (picker && !form.refreshDiscoverySender) picker.select(prefill.values[key]);
+        else fillForm(form,{[key]:prefill.values[key]});
+        field.dispatchEvent(new Event('input',{bubbles:true}));
+        field.dispatchEvent(new Event('change',{bubbles:true}));
+        changed.push(field);
+    }
+    form.dataset.agentTicket = prefill.ticket;
+    holdAgentStart(form);
+    form.dataset.agentReview = String(Date.now() + agentReviewMs);
+    setTimeout(controls,agentReviewMs + 50);
+    if (tabs[t.id]) {
+        selected[t.id] = slot;
+        if (!ownsDhcpTabs(t.id)) sessionStorage.setItem('network-tools.' + t.id,slot);
+    }
+    if (tool !== t) location.hash = '#' + t.id;
+    else if (tabs[t.id]) selectTab(t.id,slot);
+    else controls();
+    // Let adapter-dependent capabilities settle before deciding what is hidden.
+    if (form.refreshDiscoverySender) {
+        form.refreshDiscoverySender();
+        await form.discoverySenderSettled();
+    }
+    for (const field of changed) {
+        for (let section = field.parentElement?.closest('details'); section && form.contains(section); section = section.parentElement?.closest('details')) {
+            section.open = true;
+        }
+    }
+    // Fields that other settings hide stay invisible and aren't submitted, so tell the agent about them.
+    const hidden = Object.keys(prefill.values).filter(key => {
+        const field = form.protocolPickers?.get(key)?.field || form.elements.namedItem(key);
+        return field && (field.disabled || field.closest('[hidden]'));
+    });
+    const firstVisible = changed.find(field => !field.disabled && !field.closest('[hidden]'));
+    if (t.id === 'dnsserver') form.dataset.dirty = 'true';
+    setTimeout(() => firstVisible?.scrollIntoView?.({block:'nearest'}),50);
+    // The server holds starts from when this confirmation arrives, so the button waits that long too.
+    fetch('/agent/prefill/' + prefill.ticket,{method:'POST',headers:{'Content-Type':'application/json','X-Network-Tools':'1'},
+        body:JSON.stringify({tab:slot,hidden})}).then(response => {
+        if (!response.ok || form.dataset.agentTicket !== prefill.ticket) return;
+        holdAgentStart(form);
+        controls();
+    }).catch(() => {});
+}
+function holdAgentStart(form) {
+    form.dataset.agentHold = String(Date.now() + agentHoldMs);
+    setTimeout(controls,agentHoldMs + 50);
+}
+function renderAgent() {
+    const light = byId('agent-light'), block = byId('agent-block');
+    const connected = Boolean(agentState.lastSeen) && Date.now() - Date.parse(agentState.lastSeen) < 90000;
+    setText(light,agentState.blocked ? 'Agents blocked' : connected ? 'Agent connected' : 'No agent');
+    light.className = agentState.blocked ? 'blocked' : connected ? 'live' : '';
+    const recent = (agentState.recent || []).map(item => new Date(item.time).toLocaleTimeString() + '  ' + item.text);
+    light.title = recent.length ? 'Recent agent actions:\n' + recent.join('\n') : 'No recent agent actions';
+    block.checked = agentState.blocked;
+    block.disabled = !online;
+}
+function agentPrompt() {
+    const info = catalog.agent || {};
+    const port = Number(location.port) || info.port;
+    const lines = [
+        'Help me use Network Tools, which is running on this computer at ' + location.origin + '/.',
+        '',
+        'Connect to its MCP server:',
+        '- If an MCP server named network-tools is already set up, use it. Don\'t add a second one.',
+        '- Otherwise, add a stdio MCP server named network-tools that runs this command:',
+        '  ' + info.bridgeCommand,
+        '- If you can only add HTTP MCP servers, use ' + location.origin + '/mcp with the same name. If a network-tools entry already points at another port, change its URL instead of adding another entry.',
+        '- If your environment only loads new MCP servers after a restart, tell me.',
+        '- If you can\'t add an MCP server at all, use the same tools from the command line. This command lists them with their arguments. If your shell is already PowerShell 7, run the part inside the double quotes directly:',
+        '  ' + info.clientCommand
+    ];
+    // Name the port even when it's a default one: another web UI may be running on the other default port.
+    lines.push('- This web UI is on port ' + port + '. If you use the stdio server, call its connect tool with port ' + port + ' first. If you use the command line, add -Port ' + port + '.');
+    lines.push('','Before you help me with a test, read the network-tools://skill resource, or ' + location.origin + '/agents/skill.md.');
+    return lines.join('\n');
+}
+
+async function init() {    const response = await fetch('/tools.json');
     if (!response.ok) throw Error('Could not load tool definitions.');
     catalog = await response.json();
     catalog.dhcpAccess ??= {available:false};
@@ -2939,6 +3082,24 @@ async function init() {
     });
     setInterval(updateDnsClock, 500);
     setInterval(() => { if (discoveryView?.panel.isConnected) updateDiscoveryClock(discoveryView); },1000);
+    byId('agent-connect').onclick = () => {
+        byId('agent-prompt').value = agentPrompt();
+        byId('agent-dialog').showModal();
+    };
+    byId('agent-copy').onclick = () => copyToClipboard(byId('agent-copy'),agentPrompt(),byId('agent-copy-status'));
+    byId('agent-block').onchange = async event => {
+        const blocked = event.target.checked;
+        event.target.disabled = true;
+        try {
+            const response = await fetch('/agent/block',{method:'POST',headers:{'Content-Type':'application/json','X-Network-Tools':'1'},
+                body:JSON.stringify({blocked})});
+            if (!response.ok) throw Error();
+            agentState.blocked = blocked;
+        } catch {
+            event.target.checked = agentState.blocked;
+        } finally { renderAgent(); }
+    };
+    setInterval(renderAgent,5000);
     byId('shutdown').onclick = async () => {
         if (!confirm('Shut down Network Tools? Running tools will stop.')) return;
         byId('shutdown').disabled = true;
@@ -2954,18 +3115,21 @@ async function init() {
         byId('connection').textContent = 'Server stopped';
         byId('connection').className = '';
         controls();
+        renderAgent();
     };
     events.onopen = () => {
         online = true;
         byId('connection').textContent = 'Connected';
         byId('connection').className = 'live';
         controls();
+        renderAgent();
     };
     events.onerror = () => {
         online = false;
         byId('connection').textContent = 'Reconnecting…';
         byId('connection').className = '';
         controls();
+        renderAgent();
     };
     events.onmessage = e => {
         const change = JSON.parse(e.data);
@@ -2999,6 +3163,13 @@ async function init() {
             tabs[id] = next;
             if (!next.includes(selected[id])) selectTab(id,next[0]);
             else if (change.reset && tool.id === id) showForm();
+        }
+        if (change.agent) {
+            agentState = change.agent;
+            for (const prefill of agentState.prefills) {
+                if (!appliedPrefills.has(prefill.ticket)) applyAgentPrefill(prefill);
+            }
+            renderAgent();
         }
         const transfer = activeTftpTransfer();
         if (tool.id === 'tftpclient' && transfer?.operation === 'get' && oldTftp?.status !== transfer.status &&

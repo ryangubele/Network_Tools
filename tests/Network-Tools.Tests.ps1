@@ -13095,7 +13095,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $blockers = @()
         $fallbackServer = $null
         try {
-            foreach ($blockedPort in 8080..8090) {
+            foreach ($blockedPort in 13579, 17080) {
                 $blocker = [Net.HttpListener]::new()
                 $blockers += $blocker
                 $blocker.Prefixes.Add("http://127.0.0.1:$blockedPort/")
@@ -13119,8 +13119,9 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             }
             $startup.Success | Should -BeTrue
             $fallbackBase = [uri]$startup.Groups[1].Value
-            ($fallbackBase.Port -in 8080..8090) | Should -BeFalse
+            ($fallbackBase.Port -in 13579, 17080) | Should -BeFalse
             $fallbackCatalog = Invoke-RestMethod ([uri]::new($fallbackBase, 'tools.json')) -TimeoutSec 5
+            $fallbackCatalog.agent.port | Should -Be $fallbackBase.Port
             $fallbackCatalog.tools.Count | Should -Be $catalog.tools.Count
             $request = Invoke-WebRequest ([uri]::new($fallbackBase, 'tools/subnetcalc/start')) -Method Post -ContentType application/json `
                 -Headers @{'X-Network-Tools'='1'; Origin=$fallbackBase.GetLeftPart([UriPartial]::Authority)} -Body '{"SubnetAddress":"10.2.3.4/20"}' -TimeoutSec 5
@@ -13301,6 +13302,245 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         }
     }
 
+    It 'lets an agent read tools, fill in a form and follow the run the user starts' -Tag 'Agent' {
+        $script:mcpId = 0
+        $invokeMcp = {
+            param ($method, $params)
+            $script:mcpId++
+            $body = ConvertTo-Json -InputObject ([ordered]@{ jsonrpc = '2.0'; id = $script:mcpId; method = $method; params = $params }) -Depth 10 -Compress
+            Invoke-RestMethod "$base/mcp" -Method Post -ContentType application/json -Body $body -TimeoutSec 15
+        }
+        $callTool = { param ($name, $arguments = @{}) (& $invokeMcp 'tools/call' @{ name = $name; arguments = $arguments }).result }
+        $readTool = { param ($name, $arguments = @{}) (& $callTool $name $arguments).content[0].text | ConvertFrom-Json }
+
+        $init = & $invokeMcp 'initialize' @{ protocolVersion = '2025-03-26'; capabilities = @{}; clientInfo = @{ name = 'pester'; version = '1' } }
+        $init.result.protocolVersion | Should -Be '2025-03-26'
+        $init.result.serverInfo.name | Should -Be 'network-tools'
+        (& $invokeMcp 'tools/list' @{}).result.tools.name |
+            Should -Be @('get_status', 'list_tools', 'describe_tool', 'read_doc', 'get_run', 'prefill_form', 'wait_for_run', 'get_events', 'stop_run', 'stop_all')
+        (Invoke-RestMethod "$base/agent/info").name | Should -Be 'network-tools'
+        (Invoke-WebRequest "$base/agents/skill.md").Content | Should -Match 'Security model'
+        (& $invokeMcp 'resources/read' @{ uri = 'network-tools://skill' }).result.contents[0].text | Should -Match 'Never run'
+        (Invoke-WebRequest "$base/mcp" -SkipHttpErrorCheck).StatusCode | Should -Be 405
+        (Invoke-WebRequest "$base/mcp" -Method Post -ContentType application/json -Body '{"jsonrpc":"2.0","method":"notifications/initialized"}').StatusCode |
+            Should -Be 202
+
+        $description = & $readTool describe_tool @{ tool = 'subnetcalc' }
+        $description.fields.name | Should -Contain 'SubnetAddress'
+        $description.document | Should -Be 'tools/invoke-subnetcalculator'
+        $rejected = & $callTool prefill_form @{ tool = 'monitor'; values = @{ ComputerName = '192.0.2.1'; AuthPassword = 'secret' } }
+        $rejected.isError | Should -BeTrue
+        $rejected.content[0].text | Should -Match 'Leave AuthPassword for the user'
+        (& $callTool prefill_form @{ tool = 'subnetcalc'; values = @{ subnetaddress = '10.0.0.0/8' } }).content[0].text | Should -Match 'case-sensitive'
+        $numericPorts = & $readTool prefill_form @{ tool = 'tcp'; values = @{ ComputerName = '127.0.0.1'; Port = @(13579, 17080) } }
+        $numericPorts.ticket | Should -Match '^t[a-f0-9]{32}$'
+        # The browser reports fields its settings hide, and the agent sees them before the user starts.
+        Invoke-WebRequest "$base/agent/prefill/$($numericPorts.ticket)" -Method Post -ContentType application/json `
+            -Headers @{ 'X-Network-Tools' = '1'; Origin = $base } -Body '{"tab":"tcp","hidden":["Port","NotSet"]}' -TimeoutSec 5 | Out-Null
+        $hiddenState = & $readTool get_run @{ run = $numericPorts.ticket }
+        $hiddenState.hiddenFields | Should -Be @('Port')
+        $hiddenState.summary | Should -Match 'hides Port'
+        # A newer prefill of the same form retires the older one, which ends its waits.
+        $newer = & $readTool prefill_form @{ tool = 'tcp'; values = @{ ComputerName = '127.0.0.1'; Port = @(13579) } }
+        $replaced = & $readTool wait_for_run @{ run = $numericPorts.ticket; seconds = 0 }
+        $replaced.status | Should -Be 'Replaced'
+        $replaced.summary | Should -Match $newer.ticket
+
+        $prefill = & $readTool prefill_form @{ tool = 'subnetcalc'; values = @{ SubnetAddress = '10.9.8.7/16' } }
+        $prefill.ticket | Should -Match '^t[a-f0-9]{32}$'
+        $prefill.waitCommand | Should -Match "Wait-NetworkToolsRun -Port $port -Run $($prefill.ticket)"
+        $prefill.watchCommand | Should -Match "Watch-NetworkToolsEvent -Port $port"
+        $prefill.waiting | Should -Match 'start watchCommand once'
+        $prefill.waitUrl | Should -Be "$base/agent/wait?run=$($prefill.ticket)"
+        (& $readTool wait_for_run @{ run = $prefill.ticket; seconds = 0 }).status | Should -Be 'Pending'
+
+        $applied = Invoke-WebRequest "$base/agent/prefill/$($prefill.ticket)" -Method Post -ContentType application/json `
+            -Headers @{ 'X-Network-Tools' = '1'; Origin = $base } -Body '{}' -TimeoutSec 5
+        $applied.StatusCode | Should -Be 204
+        # The server holds starts for a moment after the browser applies a prefill, whoever sends them.
+        $held = Invoke-WebRequest "$base/tools/subnetcalc/start" -Method Post -ContentType application/json -Body '{"SubnetAddress":"10.9.8.7/16"}' `
+            -Headers @{ 'X-Network-Tools' = '1' } -SkipHttpErrorCheck -TimeoutSec 5
+        $held.StatusCode | Should -Be 409
+        $held.Content | Should -Match 'An agent just changed this form'
+        $holdEnds = [datetime]::UtcNow.AddSeconds(3.2)
+        while ([datetime]::UtcNow -lt $holdEnds) { Start-Sleep -Milliseconds 100 }
+        $waiter = Start-ThreadJob -ArgumentList $manifest, $port, $prefill.ticket {
+            param ($manifest, $port, $ticket)
+            Import-Module $manifest -ErrorAction Stop
+            Wait-NetworkToolsRun -Port $port -Run $ticket
+        }
+        try {
+            # The browser sends the ticket of the prefill the user starts.
+            Invoke-RestMethod "$base/tools/subnetcalc/start" -Method Post -ContentType application/json -Body '{"SubnetAddress":"10.9.8.7/16"}' `
+                -Headers @{ 'X-Network-Tools' = '1'; 'X-Network-Tools-Ticket' = $prefill.ticket } | Out-Null
+            $finished = & $readTool wait_for_run @{ run = $prefill.ticket }
+            $finished.status | Should -Be 'Completed'
+            $finished.ticket | Should -Be $prefill.ticket
+            # Read this run off the shared event stream and forget it, so later tests that wait for a subnetcalc run see only their own.
+            (Wait-WebTool subnetcalc { param($r) $r.id -eq $finished.run -and $r.status -eq 'Completed' }).rows[0].SubnetMask | Should -Be '255.255.0.0'
+            $observed.Remove('subnetcalc')
+            $null = Wait-Job $waiter -Timeout 20
+            $line = Receive-Job $waiter -ErrorAction Stop
+            @($line).Count | Should -Be 1
+            ($line | ConvertFrom-Json).run | Should -Be $finished.run
+        } finally { Remove-Job $waiter -Force }
+        # The curl-friendly wait endpoint answers at once for a finished run.
+        $waited = $http.GetStringAsync($prefill.waitUrl).GetAwaiter().GetResult() | ConvertFrom-Json
+        # A wait with a timeout ends with a wait-timeout line while the run is still pending.
+        $pendingTicket = (& $readTool prefill_form @{ tool = 'subnetcalc'; values = @{ SubnetAddress = '10.1.0.0/16' } }).ticket
+        $expired = $http.GetStringAsync("$base/agent/wait?run=$pendingTicket&timeout=1").GetAwaiter().GetResult() | ConvertFrom-Json
+        $expired.type | Should -Be 'wait-timeout'
+        $expired.status | Should -Be 'Pending'
+        (Wait-NetworkToolsRun -Port $port -Run $pendingTicket -TimeoutSeconds 1 | ConvertFrom-Json).type | Should -Be 'wait-timeout'
+        $waited.type | Should -Be 'run-finished'
+        $waited.run | Should -Be $finished.run
+        $detail = & $readTool get_run @{ run = $prefill.ticket }
+        $detail.rows[0].SubnetMask | Should -Be '255.255.0.0'
+        $detail.settings.SubnetAddress | Should -Be '10.9.8.7/16'
+        $events = (& $readTool get_events @{ since = 0 }).events
+        @($events.Where({ $_.ticket -eq $prefill.ticket }).type) | Should -Be @('prefill-applied', 'run-started', 'run-finished')
+        (& $readTool get_status).runs.Where({ $_.run -eq $finished.run }).ticket | Should -Be $prefill.ticket
+
+        # The command-line client reaches the same tools.
+        $listing = Invoke-NetworkToolsMcpClient -Port $port
+        $listing | Should -Match "Network Tools MCP tools at $([regex]::Escape($base))/"
+        $listing | Should -Match '(?m)^prefill_form\r?$'
+        $listing | Should -Match 'tool \(string, required\)'
+        (Invoke-NetworkToolsMcpClient get_run @{ run = $prefill.ticket } -Port $port | ConvertFrom-Json).run | Should -Be $finished.run
+        (Invoke-NetworkToolsMcpClient describe_tool '{"tool":"subnetcalc"}' -Port $port | ConvertFrom-Json).fields.name | Should -Contain 'SubnetAddress'
+        { Invoke-NetworkToolsMcpClient prefill_form @{ tool = 'subnetcalc'; values = @{ subnetaddress = 'x' } } -Port $port } | Should -Throw '*case-sensitive*'
+        { Invoke-NetworkToolsMcpClient bogus -Port $port } | Should -Throw '*Unknown tool: bogus. Run Invoke-NetworkToolsMcpClient without a tool name*'
+    }
+
+    It 'blocks agents except for stopping, and only the page can change the block' -Tag 'Agent' {
+        $script:mcpId = 100
+        $callTool = {
+            param ($name, $arguments = @{})
+            $script:mcpId++
+            $body = ConvertTo-Json -InputObject ([ordered]@{ jsonrpc = '2.0'; id = $script:mcpId; method = 'tools/call'; params = @{ name = $name; arguments = $arguments } }) -Depth 10 -Compress
+            (Invoke-RestMethod "$base/mcp" -Method Post -ContentType application/json -Body $body -TimeoutSec 15).result
+        }
+        $setBlocked = {
+            param ([bool]$blocked)
+            Invoke-WebRequest "$base/agent/block" -Method Post -ContentType application/json -Headers @{ 'X-Network-Tools' = '1'; Origin = $base } `
+                -Body (ConvertTo-Json @{ blocked = $blocked } -Compress) -TimeoutSec 5
+        }
+        $share = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'agent-block-tftp')).FullName
+        (Invoke-WebRequest "$base/agent/block" -Method Post -ContentType application/json -Headers @{ 'X-Network-Tools' = '1' } `
+            -Body '{"blocked":true}' -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
+        $since = ((& $callTool get_status).content[0].text | ConvertFrom-Json).lastEvent
+        $watcher = Start-ThreadJob -ArgumentList $manifest, $port, $since {
+            param ($manifest, $port, $since)
+            Import-Module $manifest -ErrorAction Stop
+            Watch-NetworkToolsEvent -Port $port -Since $since
+        }
+        Send-WebToolRequest 'tftpserver/start' @{ Path = $share; Port = 0 }
+        try {
+            $running = Wait-WebTool tftpserver { param($r) $r.status -eq 'Running' -and $r.rows.Count -and $r.rows[0].Operation -eq 'Listen' }
+            for ($i = 0; $i -lt 100 -and !(@(Receive-Job $watcher -Keep) -match 'run-started'); $i++) { Start-Sleep -Milliseconds 100 }
+            (& $setBlocked $true).StatusCode | Should -Be 204
+            $blocked = & $callTool get_status
+            $blocked.isError | Should -BeTrue
+            $blocked.content[0].text | Should -Match 'Block agents switch'
+            $blocked.content[0].text | Should -Match 'stop_run and stop_all still work'
+            (Invoke-WebRequest "$base/agent/wait?run=$($running.id)" -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
+            $stopped = (& $callTool stop_run @{ tool = 'tftpserver' }).content[0].text | ConvertFrom-Json
+            $stopped.message | Should -Match 'Stopping'
+            Wait-WebTool tftpserver { param($r) $r.status -eq 'Stopped' } | Out-Null
+            for ($i = 0; $i -lt 50 -and !(@(Receive-Job $watcher -Keep) -match 'agent-blocked'); $i++) { Start-Sleep -Milliseconds 100 }
+            $lines = @(Receive-Job $watcher -Keep)
+            ($lines -match '"type":"run-started"').Count | Should -BeGreaterThan 0
+            ($lines -match '"type":"agent-blocked"').Count | Should -Be 1
+            # Nothing the user does while agents are blocked reaches the event stream.
+            ($lines -match '"type":"run-finished"').Count | Should -Be 0
+        } finally {
+            & $setBlocked $false | Out-Null
+            Remove-Job $watcher -Force
+            Send-WebToolRequest 'tftpserver/stop' @{}
+        }
+        (& $callTool get_status).isError | Should -BeFalse
+    }
+
+    It 'follows a TFTP client transfer that the user starts from an agent prefill' -Tag 'Agent' {
+        $callTool = {
+            param ($name, $arguments = @{})
+            $body = ConvertTo-Json -InputObject ([ordered]@{ jsonrpc = '2.0'; id = 1; method = 'tools/call'; params = @{ name = $name; arguments = $arguments } }) -Depth 10 -Compress
+            (Invoke-RestMethod "$base/mcp" -Method Post -ContentType application/json -Body $body -TimeoutSec 15).result.content[0].text | ConvertFrom-Json
+        }
+        $share = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'agent-tftp-share')).FullName
+        $folder = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'agent-tftp-local')).FullName
+        [IO.File]::WriteAllText((Join-Path $share 'agent.txt'), 'agent transfer')
+        Send-WebToolRequest 'tftpserver/start' @{ Path = $share; Port = 0 }
+        try {
+            $listening = Wait-WebTool tftpserver { param($r) $r.status -eq 'Running' -and $r.rows.Count -and $r.rows[0].Operation -eq 'Listen' }
+            $tftpPort = $listening.rows[0].Port
+            $prefill = & $callTool prefill_form @{ tool = 'tftpclient'; values = @{ TftpHost = '127.0.0.1'; Port = $tftpPort; TftpRemoteFile = 'agent.txt'; TftpFolder = $folder } }
+            $transferId = [guid]::NewGuid().ToString('N')
+            $query = "server=127.0.0.1&port=$tftpPort&folder=$([uri]::EscapeDataString($folder))&id=$transferId&file=agent.txt"
+            (Invoke-WebRequest "$base/tftp/client/get?$query" -Method Post -Headers @{ 'X-Network-Tools' = '1'; 'X-Network-Tools-Ticket' = $prefill.ticket } -TimeoutSec 10).StatusCode |
+                Should -Be 202
+            $finished = & $callTool wait_for_run @{ run = $prefill.ticket }
+            $finished.status | Should -Be 'Completed'
+            $finished.run | Should -Be $transferId
+            Wait-WebTool $transferId { param($r) $r.status -eq 'Completed' } | Out-Null
+            $transfer = & $callTool get_run @{ run = $prefill.ticket }
+            $transfer.tool | Should -Be 'tftpclient'
+            $transfer.rowsTotal | Should -Be 0
+            $transfer.bytes | Should -Be 14
+            $transfer.operation | Should -Be 'get'
+        } finally {
+            Send-WebToolRequest 'tftpserver/stop' @{}
+            Wait-WebTool tftpserver { param($r) $r.status -eq 'Stopped' } | Out-Null
+        }
+    }
+
+    It 'connects an MCP client through the stdio bridge' -Tag 'Agent' {
+        $startBridge = {
+            param ([string]$arguments)
+            $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')))
+            foreach ($value in '-NoProfile', '-NonInteractive', '-Command', "Import-Module '$manifest'; Start-NetworkToolsMcpBridge $arguments") {
+                $info.ArgumentList.Add($value)
+            }
+            $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+            $info.UseShellExecute = $false
+            [Diagnostics.Process]::Start($info)
+        }
+        $exchange = {
+            param ($process, [string]$json)
+            $process.StandardInput.WriteLine($json)
+            $process.StandardInput.Flush()
+            $line = $process.StandardOutput.ReadLineAsync()
+            if (!$line.Wait(60000)) { throw 'The bridge did not reply.' }
+            $line.Result | ConvertFrom-Json
+        }
+        $unused = Get-WebTestPort
+        $bridge = & $startBridge "-Port $unused -SearchPort $unused"
+        try {
+            $init = & $exchange $bridge '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"pester","version":"1"}}}'
+            $init.result.serverInfo.name | Should -Be 'network-tools'
+            $bridge.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+            (& $exchange $bridge '{"jsonrpc":"2.0","id":2,"method":"tools/list"}').result.tools.name | Should -Contain 'connect'
+            $missing = & $exchange $bridge '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_status","arguments":{}}}'
+            $missing.result.isError | Should -BeTrue
+            $missing.result.content[0].text | Should -Match "port $unused"
+            $missing.result.content[0].text | Should -Match 'call connect'
+            (& $exchange $bridge '{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"network-tools://skill"}}').result.contents[0].text |
+                Should -Match 'Working with Network Tools'
+            (& $exchange $bridge '{not json').error.code | Should -Be -32700
+            $connected = & $exchange $bridge "{`"jsonrpc`":`"2.0`",`"id`":5,`"method`":`"tools/call`",`"params`":{`"name`":`"connect`",`"arguments`":{`"port`":$port}}}"
+            $connected.result.isError | Should -BeFalse
+            $status = & $exchange $bridge '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_status","arguments":{}}}'
+            $status.id | Should -Be 6
+            ($status.result.content[0].text | ConvertFrom-Json).url | Should -Be "$base/"
+            $bridge.StandardInput.Close()
+            $bridge.WaitForExit(15000) | Should -BeTrue
+            $bridge.ExitCode | Should -Be 0
+        } finally {
+            if (!$bridge.HasExited) { $bridge.Kill() }
+            $bridge.Dispose()
+        }
+    }
+
     It 'serves the tool catalog and refuses cross-origin starts and unknown arguments' {
         $catalog.tools.command | Should -Contain 'Invoke-DhcpClient'
         $catalog.tools.id | Should -Contain 'certificate-tools'
@@ -13308,7 +13548,8 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $catalog.tools.Where({ $_.navTitle -eq 'DHCP' -and $_.group -eq 'Discover' }).id | Should -Be 'dhcp'
         $webCommands = @(Get-Command -Module Network-Tools -CommandType Function).Name.Where({
             $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Update-SnmpMib', 'Get-NetworkHostInfo',
-                'Install-NetworkToolsXdp', 'Convert-Certificate'
+                'Install-NetworkToolsXdp', 'Convert-Certificate', 'Start-NetworkToolsMcpBridge', 'Wait-NetworkToolsRun',
+                'Watch-NetworkToolsEvent', 'Invoke-NetworkToolsMcpClient'
         })
         $catalogCommands = @($catalog.tools | Where-Object command | ForEach-Object command)
         $catalogCommands.Count | Should -Be $webCommands.Count
