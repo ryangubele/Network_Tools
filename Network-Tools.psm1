@@ -142,13 +142,36 @@ function Send-Stimulus {
     $payload = [System.Text.Encoding]::ASCII.GetBytes("STIMULUS")
 
     $client = $null
+    $sent = 0
     try {
-        $localEndPoint = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Parse($InterfaceIP), $LocalPort)
+        $sourceAddress = [System.Net.IPAddress]::Parse($InterfaceIP)
+        $linuxLoopback = $IsLinux -and $sourceAddress.AddressFamily -eq 'InterNetwork' -and
+            [System.Net.IPAddress]::IsLoopback($sourceAddress)
+        if ($sourceAddress -ne [System.Net.IPAddress]::Any -and !$linuxLoopback) {
+            $localAddresses = @(
+                foreach ($adapter in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+                    foreach ($unicast in $adapter.GetIPProperties().UnicastAddresses) {
+                        if ($unicast.Address.AddressFamily -eq 'InterNetwork') { $unicast.Address.IPAddressToString }
+                    }
+                }
+            )
+            if ($sourceAddress.IPAddressToString -notin $localAddresses) {
+                $guidance = if ($localAddresses.Count) {
+                    "Choose a local IPv4 address for -InterfaceIP from $($localAddresses | Sort-Object -Unique | Join-String -Separator ', ')."
+                } else {
+                    'Assign an IPv4 address to a local interface and try again.'
+                }
+                throw [System.ArgumentException]::new("'$InterfaceIP' is not assigned as an IPv4 address to any local interface. $guidance")
+            }
+        }
+
+        $localEndPoint = [System.Net.IPEndPoint]::new($sourceAddress, $LocalPort)
         $client = [System.Net.Sockets.UdpClient]::new($localEndPoint)
         $targetEndPoint = [System.Net.IPEndPoint]::new($target, $port)
 
         1..$Count | ForEach-Object {
             [void]$client.Send($payload, $payload.Length, $targetEndPoint)
+            $sent++
             Write-Verbose "Frame $_ sent from $InterfaceIP"
             if ($DelayMs -gt 0) {
                 Start-Sleep -Milliseconds $DelayMs
@@ -157,7 +180,7 @@ function Send-Stimulus {
 
         [PSCustomObject]@{
             InterfaceIP = $InterfaceIP
-            LocalPort   = $localEndPoint.Port
+            LocalPort   = $client.Client.LocalEndPoint.Port
             Count       = $Count
             Target      = $target.IPAddressToString
             Port        = $port
@@ -165,7 +188,10 @@ function Send-Stimulus {
         }
     }
     catch {
-        Write-Error $_.Exception.Message
+        $_.ErrorDetails = [System.Management.Automation.ErrorDetails]::new(
+            "Send-Stimulus failed after sending $sent of $Count frames. $($_.Exception.Message)"
+        )
+        $PSCmdlet.WriteError($_)
     }
     finally {
         if ($null -ne $client) {
