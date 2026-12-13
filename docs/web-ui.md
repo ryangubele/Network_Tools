@@ -111,6 +111,10 @@ Use **Stop** to cancel a running transfer. Transfers can continue after you clos
 
 See [TFTP](tools/tftp.md) for CLI examples and share settings.
 
+### SNMP server
+
+Open **Servers ? SNMP** to serve host counters or a custom list of OIDs. Edit individual rows or import JSON. The activity table shows incoming queries. See [SNMP server](tools/invoke-snmpserver.md) for the file format and how to return invalid values.
+
 ### DNS server
 
 Open **Servers → DNS server**. Use **+** to create a listener tab with its own address, port, resolution mode, and zone. **Import zone** opens a file in the editor. **Apply changes** updates a running listener, and **Download zone** saves the editor text for reuse. Stop a listener before changing its address or port. Closing its tab stops that listener. [DNS server examples and zone syntax](tools/invoke-dnsserver.md)
