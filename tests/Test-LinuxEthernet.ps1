@@ -1,5 +1,6 @@
 [CmdletBinding()]
 param (
+    [ValidateSet('All', 'Discovery', 'DHCP')][string]$Scenario = 'All',
     [ValidateSet('Run', 'Listen', 'Advertise', 'Server', 'Client')][string]$Role = 'Run',
     [string]$Namespace
 )
@@ -53,6 +54,7 @@ if ($Role -ne 'Run') {
             try {
                 $release = Invoke-DhcpServer -InterfaceName $peerInterface -ServerAddress $serverAddress `
                     -PoolStart $leaseAddress -PoolEnd $leaseAddress -AsObject -StopToken $stop.Token | ForEach-Object {
+                    Write-Host "DHCP server $($_.Direction) $($_.Message) $($_.Source) -> $($_.Destination) $($_.Detail)"
                     if ($_.Direction -eq 'Received' -and $_.Message -eq 'DHCPRELEASE' -and
                         $_.Source -eq $leaseAddress -and $_.Destination -eq $serverAddress) {
                         $_
@@ -64,13 +66,13 @@ if ($Role -ne 'Run') {
             } finally { $stop.Dispose() }
         }
         Client {
-            $rows = Invoke-DhcpClient -InterfaceName $clientInterface -QuietSeconds 3 -AsObject
+            $rows = Invoke-DhcpClient -InterfaceName $clientInterface -QuietSeconds 6 -AsObject
             $replies = @($rows | Where-Object {
                 $_.Direction -eq 'Received' -and $_.Address -eq $leaseAddress -and $_.Server -eq $serverAddress -and
                     $_.EthernetSourceMac -eq $peerMac
             })
             if ('DHCPOFFER' -notin $replies.Message -or 'DHCPACK' -notin $replies.Message) {
-                $details = $rows | Format-Table Direction, Message, Address, Server, EthernetSourceMac, Detail | Out-String
+                $details = $rows | Format-Table Direction, Message, Address, Server, EthernetSourceMac, Detail | Out-String -Width 160
                 throw "The DHCP client did not receive an offer and ACK for $leaseAddress from $serverAddress.$details"
             }
             Write-Host "DHCP client received an offer and ACK for $leaseAddress over the veth link."
@@ -92,22 +94,19 @@ function Start-EthernetPeer ($Name, $Netns) {
     $info.UseShellExecute = $false
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
-    foreach ($argument in 'netns', 'exec', $Netns, 'pwsh', '-NoProfile', '-NonInteractive', '-File', $PSCommandPath,
+    foreach ($argument in 'netns', 'exec', $Netns, $pwsh, '-NoProfile', '-NonInteractive', '-File', $PSCommandPath,
         '-Role', $Name, '-Namespace', $Netns) {
         $info.ArgumentList.Add($argument)
     }
     $process = [Diagnostics.Process]::Start($info)
-    $processes.Add($process)
-    @{ Name = $Name; Process = $process; Output = $process.StandardOutput.ReadToEndAsync(); Error = $process.StandardError.ReadToEndAsync() }
+    $peer = @{ Name = $Name; Process = $process; Output = $process.StandardOutput.ReadToEndAsync(); Error = $process.StandardError.ReadToEndAsync() }
+    $peers.Add($peer)
+    $peer
 }
 
 function Complete-EthernetPeer ($Peer) {
     if (!$Peer.Process.WaitForExit(40000)) { throw "Ethernet peer $($Peer.Name) timed out." }
-    $output = $Peer.Output.GetAwaiter().GetResult().Trim()
-    $errors = $Peer.Error.GetAwaiter().GetResult().Trim()
-    if ($Peer.Process.ExitCode -ne 0) { throw "Ethernet peer $($Peer.Name) exited with $($Peer.Process.ExitCode). $output $errors" }
-    if ($output) { Write-Host $output }
-    if ($errors) { Write-Host $errors }
+    if ($Peer.Process.ExitCode -ne 0) { throw "Ethernet peer $($Peer.Name) exited with $($Peer.Process.ExitCode)." }
 }
 
 function Wait-EthernetCapture ($Peer, $InterfaceIndex) {
@@ -129,7 +128,8 @@ function Wait-EthernetCapture ($Peer, $InterfaceIndex) {
 $clientNamespace = "nt-ethernet-client-$PID"
 $peerNamespace = "nt-ethernet-peer-$PID"
 $namespaces = [Collections.Generic.List[string]]::new()
-$processes = [Collections.Generic.List[Diagnostics.Process]]::new()
+$peers = [Collections.Generic.List[hashtable]]::new()
+$pwsh = (Get-Process -Id $PID).Path
 try {
     foreach ($ns in $clientNamespace, $peerNamespace) {
         Invoke-TestIp netns add $ns
@@ -142,27 +142,36 @@ try {
     Invoke-TestIp -n $peerNamespace addr add "$serverAddress/24" dev $peerInterface
     $peerIndex = (Invoke-TestIp -j -n $peerNamespace link show dev $peerInterface | ConvertFrom-Json).ifindex
 
-    $listener = Start-EthernetPeer Listen $peerNamespace
-    Wait-EthernetCapture $listener $peerIndex
-    Complete-EthernetPeer (Start-EthernetPeer Advertise $clientNamespace)
-    Complete-EthernetPeer $listener
+    if ($Scenario -in 'All', 'Discovery') {
+        $listener = Start-EthernetPeer Listen $peerNamespace
+        Wait-EthernetCapture $listener $peerIndex
+        Complete-EthernetPeer (Start-EthernetPeer Advertise $clientNamespace)
+        Complete-EthernetPeer $listener
+    }
 
-    $server = Start-EthernetPeer Server $peerNamespace
-    Wait-EthernetCapture $server $peerIndex
-    Complete-EthernetPeer (Start-EthernetPeer Client $clientNamespace)
-    Complete-EthernetPeer $server
-    if (Invoke-TestIp -n $clientNamespace -o -4 addr show dev $clientInterface) {
-        throw 'The DHCP client applied an IPv4 address to the test adapter.'
+    if ($Scenario -in 'All', 'DHCP') {
+        $server = Start-EthernetPeer Server $peerNamespace
+        Wait-EthernetCapture $server $peerIndex
+        Complete-EthernetPeer (Start-EthernetPeer Client $clientNamespace)
+        Complete-EthernetPeer $server
+        if (Invoke-TestIp -n $clientNamespace -o -4 addr show dev $clientInterface) {
+            throw 'The DHCP client applied an IPv4 address to the test adapter.'
+        }
     }
 } finally {
     try {
-        foreach ($process in $processes) {
+        foreach ($peer in $peers) {
+            $process = $peer.Process
             try {
                 if (!$process.HasExited) {
                     try { $process.Kill($true) }
                     catch [InvalidOperationException] { if (!$process.HasExited) { throw } }
                     $process.WaitForExit()
                 }
+                $output = $peer.Output.GetAwaiter().GetResult().Trim()
+                $errors = $peer.Error.GetAwaiter().GetResult().Trim()
+                if ($output) { Write-Host $output }
+                if ($errors) { Write-Host $errors }
             } finally { $process.Dispose() }
         }
     } finally {

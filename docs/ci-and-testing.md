@@ -17,6 +17,13 @@ Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1
 
 Point `Invoke-Pester` at this file, as CI does, rather than at the whole `tests/` folder. The other scripts in `tests/` are helpers and link tests, not Pester test files.
 
+On Linux, set `NETWORK_TOOLS_TEST_LINUX_ETHERNET=1` to run the Discovery and DHCP cases over virtual Ethernet links in temporary network namespaces. The cases require `ip` and passwordless `sudo`. CI enables them in its existing Ubuntu Pester job. To run just these cases locally:
+
+```powershell
+$env:NETWORK_TOOLS_TEST_LINUX_ETHERNET = '1'
+Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1 -Tag LinuxEthernet
+```
+
 ## Loopback SNMP test agent
 
 `tests/SnmpTestAgent.ps1` is a loopback SNMP agent used by the Pester tests. It answers Get, GetNext, and GetBulk for v1, v2c, and v3 from an in-memory MIB, using the module's own BER and USM helpers. It is also handy for trying the monitor without a device:
@@ -54,7 +61,7 @@ Job `test` runs on a matrix of `ubuntu-latest` and `windows-latest` (`fail-fast:
 
 ```powershell
 Import-Module Pester -RequiredVersion 5.9.1
-Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1 -CI
+Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/web -CI
 ```
 
 ### Bandwidth smoke tests (`.github/workflows/bandwidth-smoke.yml`)

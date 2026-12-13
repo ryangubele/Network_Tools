@@ -28,6 +28,8 @@ jobs:
 
       - name: Run tests
         shell: pwsh
+        env:
+          NETWORK_TOOLS_TEST_LINUX_ETHERNET: '1'
         run: |
           Import-Module Pester -RequiredVersion 5.9.1
           Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/web -CI
@@ -53,11 +55,3 @@ jobs:
             Invoke-Pester -Configuration $config
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-  linux-ethernet:
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    steps:
-      - uses: actions/checkout@v7
-      - name: Test Discovery and DHCP over an isolated Ethernet link
-        run: sudo env "PATH=$PATH" pwsh -NoProfile -File tests/Test-LinuxEthernet.ps1
