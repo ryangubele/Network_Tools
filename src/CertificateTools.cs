@@ -570,18 +570,39 @@ namespace NetworkTools
                 if (!pem.IsEmpty && pem[0] == '\uFEFF') pem = pem.Slice(1).TrimStart();
                 var rest = pem;
                 bool hasPem = false;
+                int certificateNumber = 1;
                 while (PemEncoding.TryFind(rest, out PemFields block))
                 {
+                    RejectIncompleteCertificate(rest[..block.Location.Start], certificateNumber);
                     hasPem = true;
                     var label = rest[block.Label];
-                    if (!label.SequenceEqual("CERTIFICATE".AsSpan()) && !label.SequenceEqual("PKCS7".AsSpan()))
+                    bool isCertificate = label.SequenceEqual("CERTIFICATE".AsSpan());
+                    if (!isCertificate && !label.SequenceEqual("PKCS7".AsSpan()))
                         throw new InputError("Supply a certificate-only file for public conversion or PFX assembly.");
                     ImportPublicBase64(certificates, rest[block.Base64Data]);
+                    if (isCertificate) certificateNumber++;
                     rest = rest[block.Location.End..];
                 }
+                RejectIncompleteCertificate(rest, certificateNumber);
                 if (!hasPem) ImportPublicBase64(certificates, pem);
             }
             finally { Array.Clear(text, 0, text.Length); }
+        }
+
+        private static void RejectIncompleteCertificate(ReadOnlySpan<char> text, int certificateNumber)
+        {
+            var beginMarker = "-----BEGIN CERTIFICATE-----".AsSpan();
+            int begin = text.IndexOf(beginMarker);
+            if (begin < 0) return;
+
+            var remainder = text.Slice(begin + beginMarker.Length);
+            int end = remainder.IndexOf("-----END CERTIFICATE-----".AsSpan());
+            int nextBegin = remainder.IndexOf(beginMarker);
+            string problem = end < 0 || (nextBegin >= 0 && nextBegin < end)
+                ? "starts but has no matching END CERTIFICATE line."
+                : "contains invalid PEM encoding.";
+            throw new InputError($"Certificate {certificateNumber} of the bundle {problem} " +
+                "The file may have been cut off or copied only partly. Re-export or recopy the full certificate chain.");
         }
 
         private static void ImportPublicBase64(X509Certificate2Collection certificates, ReadOnlySpan<char> text)

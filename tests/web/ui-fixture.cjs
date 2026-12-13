@@ -27,9 +27,13 @@ async function exerciseUi() {
                 copied = value;
             }}
         });
+        const truncationError = 'Certificate 2 of the bundle starts but has no matching END CERTIFICATE line. ' +
+            'The file may have been cut off or copied only partly. Re-export or recopy the full certificate chain.';
+        window.TextEncoder = TextEncoder;
         window.fetch = async path => {
             if (path === '/tools.json') return {ok:true,json:async () => catalog};
             if (path === '/host-info') return {ok:false,status:503};
+            if (path === '/certificate-tools/convert') return {ok:false,status:400,text:async () => truncationError};
             if (path.startsWith('/tools/discovery-sender/capabilities?')) {
                 const usable = path.includes('XDP+adapter');
                 return {ok:true,json:async () => ({
@@ -116,9 +120,34 @@ async function exerciseUi() {
             input.dispatchEvent(new window.Event('change'));
             assert.deepEqual(Array.from(format.options,option => option.value).slice(1),outputs);
         }
+        const source = find('#certificate-source');
+        Object.defineProperty(source,'files',{value:[new window.File(['test certificate'],'bundle.cer')]});
+        source.dispatchEvent(new window.Event('change'));
+        format.value = 'pem';
+        format.dispatchEvent(new window.Event('change'));
+        await find('#certificate-converter').onsubmit(new window.Event('submit'));
+        const converterStatus = find('#certificate-status');
+        assert.equal(converterStatus.textContent,truncationError);
+        assert.equal(source.getAttribute('aria-describedby'),converterStatus.id);
+        assert.equal(converterStatus.previousElementSibling.querySelector('input').id,'certificate-chain');
         find('#certificate-show-csr').click();
         assert.equal(find('#certificate-csr').hidden,false);
         assert.equal(find('#certificate-converter').hidden,true);
+
+        await navigate('tls');
+        const inspectorForm = find('#settings');
+        inspectorForm.elements.TlsSource.value = 'Local file';
+        inspectorForm.elements.TlsSource.dispatchEvent(new window.Event('change',{bubbles:true}));
+        const fileInput = inspectorForm.elements.CertificateData;
+        const failedUpload = {runs:[{id:'failed-file',tool:'tls',slot:'tls',status:'Failed',rows:[],
+            settings:{TlsSource:'Local file'},message:truncationError}],monitors:[],dnsTabs:[]};
+        events.onmessage({data:JSON.stringify(failedUpload)});
+        const inspectorStatus = fileInput.closest('.field').querySelector('[role=status]');
+        assert.equal(inspectorStatus?.textContent,truncationError);
+        assert.equal(find('#problem').textContent,'');
+        fileInput.dispatchEvent(new window.Event('change'));
+        events.onmessage({data:JSON.stringify(failedUpload)});
+        assert.equal(inspectorStatus.textContent,'');
 
         await navigate('dnsserver');
         assert.equal(find('.workspace').classList.contains('dns-server-workspace'),true);

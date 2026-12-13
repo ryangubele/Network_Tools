@@ -757,6 +757,11 @@ function buildForm(t,slot) {
     if (advanced.children.length > 1) form.append(advanced);
     if (t.id === 'tls') {
         const {TlsSource,ComputerName,CertificateData,Password} = form.elements;
+        const fileProblem = el('p',undefined,'field-note');
+        fileProblem.id = 'tls-file-problem';
+        fileProblem.setAttribute('role','status');
+        CertificateData.setAttribute('aria-describedby',fileProblem.id);
+        CertificateData.after(fileProblem);
         const showSource = () => {
             const fromFile = TlsSource.value === 'Local file';
             for (const input of [ComputerName,form.elements.External,CertificateData,Password]) {
@@ -773,7 +778,11 @@ function buildForm(t,slot) {
             setHint(fromFile ? 'PEM, DER, base64 DER, PKCS#7, or PKCS#12. Up to 2 MiB.' :
                 'Enter a hostname, IP address, or direct TLS URL. Put brackets around an IPv6 address with a port.');
         };
-        CertificateData.onchange = () => { Password.value = ''; };
+        CertificateData.onchange = () => {
+            Password.value = '';
+            fileProblem.dataset.dismissedRun = runs.tls?.id ?? '';
+            setText(fileProblem,'');
+        };
         form.addEventListener('change',event => { if (event.target === TlsSource || event.target === form) showSource(); });
         showSource();
     }
@@ -2406,7 +2415,10 @@ function render() {
     const scanProgress = byId('scan-progress');
     const progress = tool.id !== 'scan' || !running(run) ? '' : run.status === 'Stopping' ? 'Stopping…' : 'Scanning…';
     if (scanProgress.textContent !== progress) scanProgress.textContent = progress;
-    setText(byId('problem'),run?.monitor?.Error || run?.live?.Error || run?.message);
+    const fileProblem = tool.id === 'tls' && byId('tls-file-problem');
+    const fileFailure = fileProblem && run?.settings?.TlsSource === 'Local file' && run.status === 'Failed';
+    if (fileProblem) setText(fileProblem,fileFailure && fileProblem.dataset.dismissedRun !== run.id ? run.message : '');
+    setText(byId('problem'),run?.monitor?.Error || run?.live?.Error || (fileFailure ? '' : run?.message));
     if (run?.monitor) {
         renderMonitor(box,run.monitor);
         return;
