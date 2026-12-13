@@ -23562,6 +23562,23 @@ function Format-DhcpEvent {
     $text.ToString()
 }
 
+function New-DhcpClientSocketLink {
+    param ($Adapter, [string]$Namespace)
+
+    if ($IsWindows) {
+        $local = $Adapter.GetIPProperties().UnicastAddresses.Where({
+            $_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address -ne [ipaddress]::Any
+        }) | Sort-Object { $_.PrefixOrigin -ne 'Dhcp' } | Select-Object -First 1
+        if (!$local) {
+            throw "Windows sockets require an IPv4 address on '$($Adapter.Name)'. Select an adapter with IPv4 configured, or use -UseXdp or -UseNpcap if available."
+        }
+        $linkType = "$Namespace.WindowsSocketLink" -as [type]
+        return $linkType::new($local.Address)
+    }
+    $linkType = "$Namespace.LinuxPacketLink" -as [type]
+    $linkType::new($Adapter.Name)
+}
+
 function Invoke-DhcpClientSession {
     param ([string]$InterfaceName, [double]$QuietSeconds, [switch]$UseEthernet, [switch]$UseXdp, [switch]$UseNpcap,
         [switch]$AsObject, [switch]$XdpPendingRestart, [Threading.CancellationToken]$StopToken)
@@ -23599,18 +23616,8 @@ function Invoke-DhcpClientSession {
             }
         } elseif ($UseNpcap) {
             $link = New-DhcpNpcapLink $adapter $namespace
-        } elseif ($IsWindows) {
-            $local = $adapter.GetIPProperties().UnicastAddresses.Where({
-                $_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address -ne [ipaddress]::Any
-            }) | Sort-Object { $_.PrefixOrigin -ne 'Dhcp' } | Select-Object -First 1
-            if (!$local) {
-                throw "Windows sockets require an IPv4 address on '$($adapter.Name)'. Select an adapter with IPv4 configured, or use -UseXdp or -UseNpcap if available."
-            }
-            $linkType = "$namespace.WindowsSocketLink" -as [type]
-            $link = $linkType::new($local.Address)
         } else {
-            $linkType = "$namespace.LinuxPacketLink" -as [type]
-            $link = $linkType::new($adapter.Name)
+            $link = New-DhcpClientSocketLink $adapter $namespace
         }
         $client = $clientType::new($link, $QuietSeconds)
         while (!$client.Finished -and !$StopToken.IsCancellationRequested) {
@@ -23732,6 +23739,35 @@ function ConvertTo-DhcpOptionData {
     }
     if ($data.Length -gt 255) { throw "$Field exceeds the 255-byte limit for one option." }
     return ,($data ?? [byte[]]::new(0))
+}
+
+function New-DhcpServerEngine {
+    param ($Adapter, [string]$Namespace, $Local, $IPv4Properties, $First, $Last, $Prefix, $LeaseSeconds,
+        $Next, $Mtu, $Options, [ref]$Port, [ref]$Link)
+
+    $serverType = "$Namespace.Server" -as [type]
+    if ($IsWindows) {
+        $linkType = "$Namespace.WindowsDhcpServerLink" -as [type]
+        $Link.Value = $linkType::new($Local, $IPv4Properties.Index)
+        return $serverType::new($Link.Value, $Local, $First, $Last, $Prefix, $LeaseSeconds, $Next, $Mtu, $Options)
+    }
+    $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork, [Net.Sockets.SocketType]::Dgram,
+        [Net.Sockets.ProtocolType]::Udp)
+    $Port.Value = $socket
+    # The raw link processes requests. This socket reserves the port and absorbs unicast datagrams.
+    $socket.ReceiveBufferSize = 4096
+    try { $socket.Bind([Net.IPEndPoint]::new($Local, 67)) }
+    catch [Net.Sockets.SocketException] {
+        $detail = $_.Exception.GetBaseException()
+        $hint = if ($detail.SocketErrorCode -eq 'AccessDenied') {
+            ' Run as root or grant CAP_NET_BIND_SERVICE as well as CAP_NET_RAW.'
+        }
+        throw "Could not bind UDP port 67 on $Local. $($detail.Message)$hint"
+    }
+    $mac = $Adapter.GetPhysicalAddress().GetAddressBytes()
+    $linkType = "$Namespace.LinuxPacketLink" -as [type]
+    $Link.Value = $linkType::new($Adapter.Name, $true)
+    $serverType::new($Link.Value, $mac, $Local, $First, $Last, $Prefix, $LeaseSeconds, $Next, $Mtu, $Options)
 }
 
 function Invoke-DhcpServer {
@@ -23900,7 +23936,6 @@ function Invoke-DhcpServer {
     }
 
     $namespace = Initialize-DhcpClient
-    $serverType = "$namespace.Server" -as [type]
 
     $adapterId = if ($IsWindows) { $adapter.Id.ToUpperInvariant() } else { $adapter.Id }
     $encodedId = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($adapterId)).Replace('/', '_')
@@ -23917,28 +23952,8 @@ function Invoke-DhcpServer {
         catch [Threading.AbandonedMutexException] { $locked = $true }
         if (!$locked) { throw "A Network Tools DHCP server is already running on '$($adapter.Name)'." }
         if ($StopToken.IsCancellationRequested) { return }
-        if ($IsWindows) {
-            $linkType = "$namespace.WindowsDhcpServerLink" -as [type]
-            $link = $linkType::new($local, $ipv4Properties.Index)
-            $server = $serverType::new($link, $local, $first, $last, $prefix, $LeaseSeconds, $next, $mtu, $options)
-        } else {
-            $port = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork, [Net.Sockets.SocketType]::Dgram,
-                [Net.Sockets.ProtocolType]::Udp)
-            # The raw link processes requests. This socket reserves the port and absorbs unicast datagrams.
-            $port.ReceiveBufferSize = 4096
-            try { $port.Bind([Net.IPEndPoint]::new($local, 67)) }
-            catch [Net.Sockets.SocketException] {
-                $detail = $_.Exception.GetBaseException()
-                $hint = if ($detail.SocketErrorCode -eq 'AccessDenied') {
-                    ' Run as root or grant CAP_NET_BIND_SERVICE as well as CAP_NET_RAW.'
-                }
-                throw "Could not bind UDP port 67 on $local. $($detail.Message)$hint"
-            }
-            $mac = $adapter.GetPhysicalAddress().GetAddressBytes()
-            $linkType = "$namespace.LinuxPacketLink" -as [type]
-            $link = $linkType::new($adapter.Name, $true)
-            $server = $serverType::new($link, $mac, $local, $first, $last, $prefix, $LeaseSeconds, $next, $mtu, $options)
-        }
+        $server = New-DhcpServerEngine $adapter $namespace $local $ipv4Properties $first $last $prefix $LeaseSeconds `
+            $next $mtu $options ([ref]$port) ([ref]$link)
         $leaseVersion = -1L
         $snapshotAt = [datetime]::MinValue
         while (!$StopToken.IsCancellationRequested) {
