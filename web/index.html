@@ -13,6 +13,13 @@
 <body>
 <header>
 <a href="#bandwidth" class="brand"><span class="brandmark" aria-hidden="true">⇄</span>Network Tools</a>
+<div class="heading">
+<div class="heading-top">
+<h1 id="title"></h1><span id="state" role="status"></span>
+<div class="tool-command"><code id="command"></code></div>
+</div>
+<p id="tool-description"></p>
+</div>
 <div class="header-status">
 <span id="connection" role="status">Connecting…</span>
 <div class="host-summary">
@@ -47,12 +54,7 @@
 <div id="host-details"></div>
 </dialog>
 <div class="layout"><aside><nav id="nav" aria-label="Tools"></nav><button id="shutdown" type="button" title="Stop the web UI server and all running tools">Shut down</button></aside>
-<main>
-<section class="heading" aria-labelledby="title">
-<div class="heading-top"><h1 id="title"></h1><span id="state" role="status"></span></div>
-<p id="tool-description"></p>
-<div class="tool-command"><code id="command"></code></div>
-</section>
+<main aria-labelledby="title">
 <div class="tool-panel">
 <div id="tool-content">
 <p id="tool-hint" class="tool-hint" hidden></p>
