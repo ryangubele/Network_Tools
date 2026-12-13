@@ -20,7 +20,7 @@ const labels = {
     TotalInDiscards:'In discards', TotalOutDiscards:'Out discards', InBps:'Inbound', OutBps:'Outbound',
     InRate:'Inbound', OutRate:'Outbound', SpeedMbps:'Speed (Mbps)', InAvgBps:'Average in', OutAvgBps:'Average out',
     InLossPct:'In loss (%)', OutLossPct:'Out loss (%)', RttMsAvg:'RTT (ms)', PayloadSize:'Payload (bytes)',
-    RemoteFile:'File', Time:'Time', LastSend:'Last send', NextSend:'Next send', InterfaceName:'Adapter',
+    Oid:'OID', OldValue:'Previous value', NewValue:'Requested value', Endpoint:'Endpoint', RemoteFile:'File', Time:'Time', LastSend:'Last send', NextSend:'Next send', InterfaceName:'Adapter',
     AddressFamily:'Family', LocalAddress:'Local address', LocalPort:'Local port', RemoteAddress:'Remote address',
     RemotePort:'Remote port', ProcessId:'PID', ProcessName:'Process'
 };
@@ -40,6 +40,7 @@ const emptyMessages = {
     subnetcalc:'Enter an IPv4 address and prefix or subnet mask to see its subnet details.',
     vendor:'Enter MAC addresses to look up their vendors.',
     stimulus:'Send packets to see the broadcast summary.',
+    snmpserver:'Start the server to see its listening address and incoming queries.',
     tftpserver:'Start the server to see its listening address and transfers.',
     tftpclient:'Enter a server and remote file path.'
 };
@@ -97,9 +98,10 @@ const activeTftp = transfer => transfer && ['Uploading','Downloading','Stopping'
 const running = run => run && ['Running','Stopping'].includes(run.status);
 const dhcpLocked = id => ownsDhcpTabs(id) && !(id === 'dhcp' ? catalog.dhcpAccess : catalog.dhcpServerAccess)?.available;
 const dhcpCapacityReached = (id,slot) => ownsDhcpTabs(id) && !runs[slot] && dhcpSlotsAvailable === 0;
-function tftpNeedsElevation(form) {
-    const port = Number(form.elements.Port.value || 69);
-    return catalog.tftpBind && !catalog.tftpBind.available && port > 0 && port < catalog.tftpBind.firstUnprivilegedPort;
+const usesUdpBind = id => id === 'tftpserver' || id === 'snmpserver';
+function udpNeedsElevation(form) {
+    const port = Number(form.elements.Port.value || form.elements.Port.placeholder);
+    return catalog.udpBind && !catalog.udpBind.available && port > 0 && port < catalog.udpBind.firstUnprivilegedPort;
 }
 function buildNav() {
     const nav = byId('nav');
@@ -656,6 +658,188 @@ function configureDiscoverySender(form,picker) {
     form.refreshDiscoverySender = refresh;
 }
 
+function configureSnmpServer(form,setHint) {
+    const {Mode,OidJson,AllowWrite,Version,Community,UserName,AuthProtocol,AuthPassword,PrivProtocol,PrivPassword,Context} = form.elements;
+    AuthProtocol.options[0].text = 'No authentication';
+    PrivProtocol.options[0].text = 'No encryption';
+    AuthProtocol.value = 'SHA256';
+    PrivProtocol.value = 'AES';
+    const show = (control,visible) => {
+        control.disabled = !visible;
+        control.closest('.field,.check').hidden = !visible;
+    };
+    const editor = OidJson.closest('.field');
+    editor.classList.add('snmp-editor');
+    OidJson.setAttribute('aria-label','OID records (JSON)');
+    OidJson.spellcheck = false;
+    OidJson.rows = 12;
+    const records = el('div');
+    const bar = el('div',undefined,'snmp-actions');
+    const button = (label,action) => {
+        const control = el('button',label);
+        control.type = 'button';
+        control.onclick = action;
+        return control;
+    };
+    const source = el('section',undefined,'snmp-source');
+    const head = el('div',undefined,'section-head');
+    const tabs = el('div',undefined,'snmp-tabs');
+    tabs.setAttribute('role','tablist');
+    tabs.setAttribute('aria-label','Data source');
+    const host = el('p','Read-only host name, operating system, agent uptime and live interface counters.','snmp-host');
+    const custom = el('div',undefined,'snmp-custom');
+    const locked = el('span','Stop the server to change the data source.','field-note');
+    const panels = {Host:host,Custom:custom};
+    Mode.closest('.field').hidden = true;
+    for (const [mode,panel] of Object.entries(panels)) {
+        const tab = button(mode,() => {
+            Mode.value = mode;
+            update();
+        });
+        tab.id = 'snmp-tab-' + mode;
+        panel.id = 'snmp-panel-' + mode;
+        tab.setAttribute('role','tab');
+        tab.setAttribute('aria-controls',panel.id);
+        panel.setAttribute('role','tabpanel');
+        panel.setAttribute('aria-labelledby',tab.id);
+        tab.onkeydown = event => {
+            if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
+            event.preventDefault();
+            const next = event.key === 'Home' ? tabs.firstChild : event.key === 'End' ? tabs.lastChild :
+                tab === tabs.firstChild ? tabs.lastChild : tabs.firstChild;
+            next.click();
+            next.focus();
+        };
+        tabs.append(tab);
+    }
+    head.append(el('h2','Data source'),tabs,locked);
+    custom.append(AllowWrite.closest('.check'),editor);
+    source.append(head,host,custom);
+    form.append(source);
+    form.snmpSource = source;
+    const add = (name = '',text = '') => {
+        const row = el('div',undefined,'snmp-record');
+        const oid = el('input'), type = el('select'), value = el('textarea');
+        oid.value = name;
+        oid.placeholder = '1.3.6.1.2.1.1.5.0';
+        oid.setAttribute('aria-label','OID');
+        type.setAttribute('aria-label','SNMP type');
+        for (const label of ['OctetString','Integer','Counter32','Counter64','Gauge32','TimeTicks',
+            'IpAddress','ObjectIdentifier','Opaque','Null','NoSuchInstance','NoSuchObject','EndOfMibView']) {
+            type.append(new Option(label,label));
+        }
+        value.rows = 2;
+        value.placeholder = 'Value';
+        value.value = text;
+        value.setAttribute('aria-label','Value');
+        const remove = button('Remove',() => {
+            row.remove();
+            if (!records.children.length) add();
+        });
+        row.append(oid,type,value,remove);
+        row.read = () => ({Oid:oid.value.trim(),Type:type.value,Value:value.value});
+        records.append(row);
+        return oid;
+    };
+    add('1.3.6.1.2.1.1.5.0','lab-switch');
+    const addRow = button('Add OID',() => add().focus());
+    const serializeRows = () => JSON.stringify(Array.from(records.children,row => row.read()),null,2);
+    const useJson = button('Edit JSON',() => {
+        if (!records.hidden) OidJson.value = serializeRows();
+        else if (OidJson.value !== serializeRows()) {
+            if (!confirm('Discard your JSON edits and return to the previous OID rows?')) return;
+        }
+        records.hidden = !records.hidden;
+        update();
+    });
+    const file = el('input');
+    file.type = 'file';
+    file.accept = '.json,application/json';
+    file.hidden = true;
+    file.onchange = async () => {
+        const source = file.files[0];
+        file.value = '';
+        if (!source) return;
+        try {
+            if (source.size > 1048576) throw Error('Choose a JSON file up to 1 MiB.');
+            OidJson.value = new TextDecoder('utf-8',{fatal:true}).decode(await source.arrayBuffer());
+            records.hidden = true;
+            update();
+            if (form.isConnected) byId('problem').textContent = '';
+        } catch (error) {
+            if (form.isConnected) byId('problem').textContent = error.message;
+        }
+    };
+    const read = () => records.hidden ? OidJson.value : serializeRows();
+    const save = button('Download',() => {
+        const url = URL.createObjectURL(new Blob([read()],{type:'application/json'}));
+        link('Download',url,'snmp-server.json').click();
+        setTimeout(() => URL.revokeObjectURL(url),1000);
+    });
+    bar.append(addRow,useJson,button('Import JSON',() => file.click()),save,file);
+    const update = () => {
+        const v3 = Version.value === '3';
+        const auth = v3 && Boolean(AuthProtocol.value);
+        const privacy = auth && Boolean(PrivProtocol.value);
+        show(Community,!v3);
+        for (const field of [UserName,AuthProtocol,Context]) show(field,v3);
+        show(AuthPassword,auth);
+        show(PrivProtocol,auth);
+        show(PrivPassword,privacy);
+        UserName.required = v3;
+        AuthPassword.required = auth;
+        PrivPassword.required = privacy;
+        for (const tab of tabs.children) {
+            const selected = tab.textContent === Mode.value;
+            tab.setAttribute('aria-selected',String(selected));
+            tab.tabIndex = selected ? 0 : -1;
+            panels[tab.textContent].hidden = !selected;
+        }
+        editor.hidden = custom.hidden;
+        show(AllowWrite,!editor.hidden);
+        if (editor.hidden) AllowWrite.checked = false;
+        OidJson.hidden = !records.hidden;
+        addRow.hidden = records.hidden;
+        useJson.textContent = records.hidden ? 'Back to rows' : 'Edit JSON';
+        const access = !v3 ? 'Communities travel in clear text.' : !auth ? 'This user has no authentication.' :
+            privacy ? 'Authenticated and encrypted.' : 'Authenticated without encryption.';
+        const hint = editor.hidden ? '' : AllowWrite.checked ?
+            'SET can change or create OIDs in memory until stopped. The log shows submitted values. ' :
+            'Invalid values are sent with a warning. Use JSON for exact Hex bytes. ';
+        setHint(hint + access + ' Use a trusted test network.');
+    };
+    editor.querySelector('.field-heading').replaceWith(el('strong','OID records'));
+    editor.append(records,bar);
+    form.readSnmpRecords = read;
+    let activeId, draft;
+    form.syncSnmpRun = run => {
+        const active = Boolean(running(run));
+        const id = active ? run.id : null;
+        if (activeId === id) return;
+        activeId = id;
+        // Live settings omit credentials and OIDs. Never reuse them to start a new listener.
+        if (active) {
+            draft ??= {ListenAddress:form.elements.ListenAddress.value,Port:form.elements.Port.value,
+                Mode:Mode.value,Version:Version.value,AllowWrite:AllowWrite.checked};
+            fillForm(form,run.settings);
+        } else if (draft) {
+            fillForm(form,draft);
+            draft = null;
+        }
+        update();
+        locked.hidden = !active;
+        for (const tab of tabs.children) tab.disabled = active;
+        // A draft may differ from the live table after SET or a page reload.
+        editor.hidden = active || custom.hidden;
+        AllowWrite.disabled = active || custom.hidden;
+        for (const input of form.querySelectorAll('.field input,.field select')) {
+            input.disabled = active || input.closest('.field').hidden;
+        }
+    };
+    for (const field of [Mode,AllowWrite,Version,AuthProtocol,PrivProtocol]) field.addEventListener('change',update);
+    update();
+}
+
 function buildForm(t,slot) {
     const form = el('form');
     form.id = 'settings';
@@ -740,7 +924,27 @@ function buildForm(t,slot) {
             if (option.hidden) input.disabled = true;
             section.append(option);
         } else section.append(field);
-        if (f.suggestions?.length) {
+        if (t.id === 'snmpserver' && key === 'ListenAddress') {
+            const address = el('div',undefined,'snmp-address');
+            const choices = el('select');
+            choices.setAttribute('aria-label','Choose a listen address');
+            choices.append(new Option('Choose an address',''));
+            const addresses = new Map([['127.0.0.1','Loopback'],['::1','Loopback'],
+                ['0.0.0.0','All IPv4 interfaces'],['::','All IPv6 interfaces']]);
+            for (const item of f.suggestions || []) {
+                if (!addresses.has(item.value)) addresses.set(item.value,item.label);
+            }
+            for (const [ip,label] of addresses) choices.append(new Option(ip + ' — ' + label,ip));
+            choices.onchange = () => {
+                if (!choices.value) return;
+                input.value = choices.value;
+                choices.selectedIndex = 0;
+                input.dispatchEvent(new Event('input',{bubbles:true}));
+                input.focus();
+            };
+            address.append(input,choices);
+            field.append(address);
+        } else if (f.suggestions?.length) {
             const list = el('datalist');
             list.id = `${slot || t.id}-${key}-choices`;
             for (const item of f.suggestions) list.append(new Option(item.label,item.value));
@@ -868,6 +1072,7 @@ function buildForm(t,slot) {
         form.addEventListener('change',update);
         update();
     }
+    if (t.id === 'snmpserver') configureSnmpServer(form,setHint);
     if (t.id === 'dnsserver') {
         const {ListenAddress,Port,Mode,Forwarder,ZoneText} = form.elements;
         const listenerFields = el('div',undefined,'dns-listener-fields');
@@ -946,13 +1151,13 @@ function buildForm(t,slot) {
     stop.name = 'stop';
     stop.onclick = () => send(t,slot,'stop',{});
     buttons.append(start,stop);
-    if (t.id === 'tftpserver') {
+    if (usesUdpBind(t.id)) {
         const elevate = el('button','Start as administrator','primary');
         elevate.type = 'submit';
-        elevate.name = 'TftpElevate';
+        elevate.name = 'UdpElevate';
         elevate.hidden = true;
         const access = el('p',undefined,'field-note');
-        access.dataset.tftpBindNotice = '';
+        access.dataset.udpBindNotice = '';
         access.hidden = true;
         buttons.append(elevate);
         form.append(access);
@@ -968,8 +1173,8 @@ function buildForm(t,slot) {
     form.onsubmit = async e => {
         e.preventDefault();
         if (dhcpLocked(t.id) || dhcpCapacityReached(t.id,slot)) return;
-        const elevate = e.submitter?.name === 'TftpElevate';
-        if (t.id === 'tftpserver' && Boolean(tftpNeedsElevation(form)) !== elevate) return;
+        const elevate = e.submitter?.name === 'UdpElevate';
+        if (usesUdpBind(t.id) && Boolean(udpNeedsElevation(form)) !== elevate) return;
         if (t.id === 'tls' && form.elements.TlsSource.value === 'Local file') {
             await submitTlsFile(t,slot,form);
             return;
@@ -999,6 +1204,10 @@ function buildForm(t,slot) {
                 else if (type === 'number') args[key] = Number(input.value);
                 else args[key] = type === 'password' ? input.value : input.value.trim();
             }
+        }
+        if (t.id === 'snmpserver') {
+            args.Mode = form.elements.Mode.value;
+            if (args.Mode === 'Custom') args.OidJson = form.readSnmpRecords();
         }
         if (t.id === 'bandwidth') {
             if (args.Interop && !args.InteropArgs) {
@@ -1186,17 +1395,23 @@ function controls() {
         stop.disabled = !online || pending || run?.status === 'Stopping';
         if (tool.id === 'discovery') extra.disabled = !online || pending || !(run?.packetCount || run?.discovery?.length || run?.rows?.length);
         state = tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status;
-        if (tool.id === 'tftpserver') {
-            const needsElevation = tftpNeedsElevation(form);
-            const notice = form.querySelector('[data-tftp-bind-notice]');
+        if (tool.id === 'snmpserver') {
+            form.syncSnmpRun(run);
+            if (run?.status === 'Running') state = run.rows.length ? 'Listening' : 'Starting';
+        }
+        if (usesUdpBind(tool.id)) {
+            const needsElevation = udpNeedsElevation(form);
+            const notice = form.querySelector('[data-udp-bind-notice]');
             const showNotice = needsElevation && !running(run);
-            const limit = catalog.tftpBind?.firstUnprivilegedPort;
+            const limit = catalog.udpBind?.firstUnprivilegedPort;
             notice.hidden = !showNotice;
             notice.textContent = showNotice ? 'This UDP port requires permission on Linux. Use port 0 or ' + limit + ' or higher for a regular start.' +
-                (catalog.tftpBind.canElevate ? '' : ' For this port, open PowerShell with sudo and restart the web UI.') : '';
+                (catalog.udpBind.canElevate ? '' : ' For this port, open PowerShell with sudo and restart the web UI.') : '';
             extra.disabled = start.disabled || !showNotice;
-            extra.hidden = !showNotice || !catalog.tftpBind?.canElevate;
+            extra.hidden = !showNotice || !catalog.udpBind?.canElevate;
             start.disabled ||= needsElevation;
+            start.hidden = !extra.hidden;
+            if (showNotice) state = 'Locked';
             if (run?.status === 'Running') state = run.rows.length ? 'Listening' : run.elevatedBind ? 'Waiting for approval' : state;
         }
         state = locked ? 'Locked' : state || 'Idle';
@@ -1255,7 +1470,7 @@ function openTool() {
     (dnsServer ? byId('settings') : byId('results')).before(byId('problem'));
     showForm();
     renderTabs();
-    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices'})[tool.id] || 'Results';
+    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',snmpserver:'SNMP activity',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices'})[tool.id] || 'Results';
     renderNav(); render(); controls();
 }
 function showForm() {
@@ -1264,13 +1479,20 @@ function showForm() {
     if (!forms.has(key)) {
         const form = buildForm(tool,slot);
         if (tool.id === 'dnsserver') syncDnsServer(form,runs[slot]);
-        else fillForm(form,runs[slot]?.settings,tool.id === 'monitor');
+        else if (tool.id !== 'snmpserver') fillForm(form,runs[slot]?.settings,tool.id === 'monitor');
         forms.set(key,form);
     }
     const form = forms.get(key);
     hideCopyNotices();
     for (const help of byId('settings').querySelectorAll('.npcap-license-help[open]')) help.open = false;
+    const output = byId('results').closest('.output');
+    output.querySelector('.snmp-source')?.remove();
     byId('settings').replaceWith(form);
+    if (form.snmpSource) {
+        // Keep the right-hand editor associated with this form across tool switches.
+        for (const input of form.snmpSource.querySelectorAll('[name]')) input.setAttribute('form',form.id);
+        output.prepend(form.snmpSource);
+    }
     form.refreshTftpOverwrite?.();
     if (!form.discoverySenderReady && !running(runs[slot])) form.refreshDiscoverySender?.();
     renderToolHint(form);
@@ -1465,7 +1687,8 @@ function createTable(columns,download = true) {
 const resultCopyColumns = new Set([
     'IPAddress','Hostname','MACAddress','MACVendor','ResolvedAddress','Port','InputMac','NormalizedMac','OuiPrefix',
     'Vendor','SubnetMask','LocalAddress','LocalPort','RemoteAddress','RemotePort','ProcessId','ProcessName',
-    'InterfaceIP','InterfaceName','Target','Name','Alias','Index','Description','Peer','RemoteFile','Source','Summary','Error'
+    'InterfaceIP','InterfaceName','Target','Name','Alias','Index','Description','Peer','RemoteFile','Source','Summary','Error',
+    'Endpoint','Oid'
 ]);
 
 function updateResultCell(cell,key,value,canCopy = true) {
@@ -2514,9 +2737,11 @@ function render() {
             } else {
                 if (tool.id === 'tcp') nodes.push(tiles([['Open',run.rows.filter(r => r.Reachable).length],['Unreachable',run.rows.filter(r => !r.Reachable).length]]));
                 if (tool.id === 'bandwidth') nodes.push(el('h3','Run summary','subheading'));
-                const columns = tool.id === 'bandwidth'
-                    ? tool.columns.filter(key => !key.startsWith('Remote') || run.rows.some(row => row[key] != null))
-                    : tool.columns;
+                let columns = tool.columns;
+                if (tool.id === 'bandwidth') columns = columns.filter(key => !key.startsWith('Remote') || run.rows.some(row => row[key] != null));
+                if (tool.id === 'snmpserver' && !run.rows.some(row => row.Operation === 'Set')) {
+                    columns = columns.filter(key => !['Type','OldValue','NewValue'].includes(key));
+                }
                 nodes.push(table(columns,run.rows));
             }
         }

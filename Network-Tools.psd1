@@ -17,6 +17,8 @@ Find local devices and services with Invoke-DiscoveryListener. Announce this hos
 
 Compare DNS and DNS-over-HTTPS answers with Invoke-DnsQuery, trace delegations from the roots, and check mail policy records. Domain-verification TXT records are labeled from a schema-versioned vendor list that refreshes itself (opt out with NETWORK_TOOLS_NO_AUTO_UPDATE=1; refresh on demand with Update-DnsTxtProviderList). Start-NetworkToolsWebUI runs independent DNS watches alongside the other tools.
 
+Serve host counters or custom OIDs over SNMP v1, v2c and v3 with Invoke-SnmpServer (Beta). Optionally accept SET requests in custom mode.
+
 Run a temporary DNS server with Invoke-DnsServer. Serve authoritative zones or individual overrides, forward queries to existing resolvers, or resolve them from the public roots. The web UI can run and edit multiple DNS listeners.
 
 Inspect DHCPv4 exchanges with Invoke-DhcpClient. Run Invoke-DhcpServer on a local interface to assign leases and advertise network and PXE boot settings.
@@ -40,6 +42,7 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
         'Invoke-BandwidthTest',
         'Start-NetworkToolsWebUI',
         'Invoke-DnsQuery',
+        'Invoke-SnmpServer',
         'Invoke-DnsServer',
         'Update-DnsTxtProviderList',
         'Invoke-DhcpClient',

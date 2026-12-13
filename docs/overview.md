@@ -25,6 +25,7 @@ The module provides network tools, local host information, and a browser UI.
 | `Send-Stimulus` | `Send-InterfaceStimulus` | Utilities | Sends UDP broadcast traffic from a chosen local interface and source port. | [UDP stimulus](tools/send-stimulus.md) |
 | `Start-TftpServer` | | Servers | Shares a file or folder over TFTP, with optional uploads to folders. | [TFTP](tools/tftp.md) |
 | `Invoke-TftpClient` | | Discover | Downloads and uploads files by remote path, with a one-shot command or an interactive prompt. | [TFTP](tools/tftp.md) |
+| `Invoke-SnmpServer` | | Servers | Serves host data or custom OIDs over SNMP v1, v2c and v3 with optional writes to custom OIDs. | [SNMP server (Beta)](tools/invoke-snmpserver.md) |
 | `Invoke-DnsServer` | | Servers | Listens on UDP and TCP, serves local zones and overrides, and can forward or resolve queries recursively. | [DNS server](tools/invoke-dnsserver.md) |
 | `Get-NetworkHostInfo` | | | Reports local interfaces, addresses, routes, and system information. | [Host information](tools/get-networkhostinfo.md) |
 | `Start-NetworkToolsWebUI` | | | Opens the network tools in a browser. | [Web UI](web-ui.md) |
