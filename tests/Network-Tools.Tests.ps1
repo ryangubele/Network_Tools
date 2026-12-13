@@ -274,6 +274,24 @@ Describe 'Send-Stimulus' {
         $output[0].Exception.InnerException | Should -BeOfType ([System.Net.Sockets.SocketException])
     }
 
+    It 'does not silently substitute another port when the requested UDP port is in use' {
+        $holder = [System.Net.Sockets.UdpClient]::new()
+        try {
+            $holder.ExclusiveAddressUse = $true
+            $holder.Client.Bind([System.Net.IPEndPoint]::new([ipaddress]::Loopback, 0))
+            $port = $holder.Client.LocalEndPoint.Port
+            $output = @(Send-Stimulus -InterfaceIP '127.0.0.1' -LocalPort $port -Count 1 -DelayMs 0 -ErrorAction Continue 2>&1)
+
+            $output.Count | Should -Be 1
+            $output[0] | Should -BeOfType ([System.Management.Automation.ErrorRecord])
+            $output[0].Exception.InnerException | Should -BeOfType ([System.Net.Sockets.SocketException])
+            $output[0].ToString() | Should -Match '0 of 1 frames'
+        }
+        finally {
+            $holder.Dispose()
+        }
+    }
+
     It 'reports the frames sent before an interruption between sends' {
         Mock Start-Sleep -ModuleName Network-Tools { throw 'Stimulus delay interrupted' }
 
