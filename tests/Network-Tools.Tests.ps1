@@ -4,6 +4,8 @@ BeforeAll {
     Remove-Module Network-Tools -ErrorAction SilentlyContinue
     Import-Module $modulePath -Force
     . $testAgentPath
+    $testPortsPath = Join-Path $PSScriptRoot 'TestPorts.ps1'
+    . $testPortsPath
     function Send-PktmonTestFrame($Link, [byte[]]$Frame, [int16]$PacketType) {
         $type = $Link.GetType()
         $dataType = $type.GetNestedType('StreamData', [Reflection.BindingFlags]::NonPublic)
@@ -6721,21 +6723,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
         InModuleScope Network-Tools { [void](Initialize-BandwidthTestEngine) }
 
         function Get-FreeTestPort {
-            while ($true) {
-                $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-                $listener.Start()
-                $port = $listener.LocalEndpoint.Port
-                $listener.Stop()
-                $udp = [System.Net.Sockets.UdpClient]::new()
-                try {
-                    $udp.Client.Bind([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Any, $port))
-                    if ($fixturePorts.Add($port)) { return $port }
-                } catch {
-                    continue
-                } finally {
-                    $udp.Dispose()
-                }
-            }
+            Get-TestDualProtocolPort -UsedPorts $fixturePorts
         }
 
         function Start-TestInstance ([hashtable]$Parameters, [switch]$DropUdp, [int]$FlowBitsPerSecond, [switch]$TrackStreams,
@@ -6752,9 +6740,10 @@ Describe 'Invoke-BandwidthTest on loopback' {
             $latest = [hashtable]::Synchronized(@{})
             [void]$shell.AddScript({
                     param ($ModulePath, $Parameters, $DropUdp, $FlowBitsPerSecond, $Metrics, $TrackStreams, $Latest,
-                        $ResolvedAddresses, $InboundControlOnly, $RejectTcpDataSeconds, $FailedDirectPort, $FailedReversePort, $LegacyTcp)
+                        $ResolvedAddresses, $InboundControlOnly, $RejectTcpDataSeconds, $FailedDirectPort, $FailedReversePort, $LegacyTcp, $TestPortsPath)
                     $ErrorActionPreference = 'Stop'
                     $module = Import-Module $ModulePath -Force -PassThru
+                    . $TestPortsPath
                     if ($FailedDirectPort -or $FailedReversePort -or $LegacyTcp) {
                         & $module {
                             param ($DirectPort, $ReversePort, $Legacy)
@@ -6877,11 +6866,11 @@ Describe 'Invoke-BandwidthTest on loopback' {
                             }
                         } $FlowBitsPerSecond $Metrics
                     }
-                    Invoke-BandwidthTest @Parameters -NoDisplay
+                    Invoke-TestBandwidthInstance $Parameters
                 }).AddArgument($modulePath).AddArgument($Parameters).AddArgument([bool]$DropUdp).
                     AddArgument($FlowBitsPerSecond).AddArgument($metrics).AddArgument([bool]$TrackStreams).AddArgument($latest).
                     AddArgument($ResolvedAddresses).AddArgument([bool]$InboundControlOnly).AddArgument($RejectTcpDataSeconds).
-                    AddArgument($FailedDirectPort).AddArgument($FailedReversePort).AddArgument([bool]$LegacyTcp)
+                    AddArgument($FailedDirectPort).AddArgument($FailedReversePort).AddArgument([bool]$LegacyTcp).AddArgument($testPortsPath)
             $inputBuffer = [Management.Automation.PSDataCollection[psobject]]::new()
             $inputBuffer.Complete()
             $output = [Management.Automation.PSDataCollection[psobject]]::new()
@@ -8374,6 +8363,13 @@ Describe 'DNS client' -Tag 'Dns' {
     }
     AfterAll { if ($dns) { $dns.Dispose() } }
 
+    It 'starts DNS fixtures on ports shared by UDP and TCP' {
+        for ($i = 0; $i -lt 2048; $i++) {
+            $fixture = [NetworkTools.Tests.DnsServer]::new()
+            $fixture.Dispose()
+        }
+    }
+
     It 'decodes <Type> records from the loopback server' -ForEach @(
         @{ Type='A'; Expected='192.0.2.7' }
         @{ Type='AAAA'; Expected='2001:db8::7' }
@@ -9672,15 +9668,19 @@ node.branch IN A 192.0.2.11
 child IN NS ns.child
 ns.child IN A 192.0.2.30
 '@ | Set-Content -LiteralPath $zonePath -Encoding utf8
-        $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
-        $probe.Start()
-        $dnsPort = $probe.LocalEndpoint.Port
-        $probe.Stop()
-        $endpoint = "127.0.0.1:$dnsPort"
-        $job = Start-ThreadJob -ArgumentList (Resolve-Path $modulePath).Path,$dnsPort,$zonePath {
-            param ($manifest, $port, $zone)
+        $job = Start-ThreadJob -ArgumentList (Resolve-Path $modulePath).Path,$zonePath,$testPortsPath {
+            param ($manifest, $zone, $portHelpers)
             Import-Module $manifest -ErrorAction Stop
-            Invoke-DnsServer -Mode Authoritative -Port $port -ZoneFile $zone -ErrorAction Stop
+            . $portHelpers
+            for ($attempt = 1; ; $attempt++) {
+                $port = Get-TestDualProtocolPort
+                try {
+                    Invoke-DnsServer -Mode Authoritative -Port $port -ZoneFile $zone -ErrorAction Stop
+                    break
+                } catch {
+                    if ($attempt -ge 3 -or $_.Exception.Message -notlike 'Could not bind DNS over UDP and TCP at *') { throw }
+                }
+            }
         }
         try {
             $startup = @()
@@ -9688,7 +9688,10 @@ ns.child IN A 192.0.2.30
                 Receive-Job $job -InformationVariable startup -InformationAction Ignore -ErrorAction Stop
                 if (!$startup) { Start-Sleep -Milliseconds 100 }
             }
-            $startup | Should -Match 'DNS is listening'
+            $address = [regex]::Match(($startup -join "`n"), 'DNS is listening on (127\.0\.0\.1:(\d+))')
+            $address.Success | Should -BeTrue
+            $endpoint = $address.Groups[1].Value
+            $dnsPort = [int]$address.Groups[2].Value
             $a = Read-DnsServerAnswer $endpoint adopt.lab.test A
             $a.Answer.Data | Should -Be '192.0.2.10'
             $a.Answer.Ttl | Should -Be 300
@@ -11528,18 +11531,21 @@ namespace NetworkTools.Tests {
 
 Describe 'Network Tools web UI' -Tag 'WebUI' {
     BeforeAll {
+        $webFixturePorts = [Collections.Generic.HashSet[int]]::new()
         function Get-WebTestPort {
-            $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
-            $probe.Start()
-            try { $probe.LocalEndpoint.Port } finally { $probe.Stop() }
+            Get-TestDualProtocolPort -UsedPorts $webFixturePorts
         }
         function Send-WebToolRequest($path,$values) {
             Invoke-RestMethod "$base/tools/$path" -Method Post -ContentType application/json -Headers @{'X-Network-Tools'='1'} -Body (ConvertTo-Json -InputObject $values)
         }
-        function Wait-WebTool($id,$condition,$timeoutSeconds = 25) {
+        function Wait-WebTool($id,$condition,$timeoutSeconds = 25,[int]$FailOnPort) {
             $deadline = [datetime]::UtcNow.AddSeconds($timeoutSeconds)
             while ([datetime]::UtcNow -lt $deadline) {
-                if ($observed.ContainsKey($id) -and (& $condition $observed[$id])) { return $observed[$id] }
+                $run = $observed[$id]
+                if ($run -and (& $condition $run)) { return $run }
+                if ($FailOnPort -and $run.status -eq 'Failed' -and $run.settings.Port -eq $FailOnPort) {
+                    throw "Web tool '$id' failed on port ${FailOnPort}: $($run.message)"
+                }
                 $line = $reader.ReadLineAsync()
                 if (!$line.Wait([timespan]::FromSeconds(12)) -or $null -eq $line.Result) { throw 'Event stream stopped.' }
                 if (!$line.Result.StartsWith('data: ')) { continue }
@@ -11569,6 +11575,18 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         if ($reader) { $reader.Dispose() }
         if ($http) { $http.Dispose() }
         if ($server) { Stop-Job $server; Remove-Job $server -Force }
+    }
+
+    It 'selects web bandwidth ports that accept UDP as well as TCP' {
+        for ($i = 0; $i -lt 256; $i++) {
+            $port = Get-WebTestPort
+            try {
+                $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, $port))
+                $udp.Dispose()
+            } catch {
+                throw "Web fixture port $port rejected UDP: $($_.Exception.GetBaseException().Message)"
+            }
+        }
     }
 
     It 'serves and refreshes the local socket table' -Tag 'LocalSockets' {
@@ -12406,16 +12424,17 @@ function Get-OuiLookupData {
     ) {
         $a = Get-WebTestPort
         $b = Get-WebTestPort
-        $other = Start-ThreadJob { param($manifest,$a,$b)
+        $other = Start-ThreadJob { param($manifest,$a,$b,$portHelpers)
             Import-Module $manifest
-            Invoke-BandwidthTest -LocalAddress 127.0.0.1 -Port $b -Peer "127.0.0.1:$a" -PacketRate 10 -NoPlot -NoDisplay -Duration 20
-        } -ArgumentList $manifest,$a,$b
+            . $portHelpers
+            Invoke-TestBandwidthInstance @{ LocalAddress='127.0.0.1'; Port=$b; Peer="127.0.0.1:$a"; PacketRate=10; NoPlot=$true; Duration=20 }
+        } -ArgumentList $manifest,$a,$b,$testPortsPath
         try {
             [void]$observed.Remove('bandwidth')
             $arguments = @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10 }
             if (!$stopRun) { $arguments.Duration = 12 }
             Send-WebToolRequest 'bandwidth/start' $arguments
-            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 }).Count }
+            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 }).Count } -FailOnPort $a
             $live.status | Should -Be 'Running'
             $first = Wait-WebTool bandwidth {param($r) $r.plot}
             $firstSvg = [xml]$http.GetStringAsync("$base$($first.plot)").GetAwaiter().GetResult()
@@ -12448,14 +12467,15 @@ function Get-OuiLookupData {
     It 'publishes successive valid bandwidth SVG checkpoints and a downloadable CSV when saving is enabled' {
         $a = Get-WebTestPort
         $b = Get-WebTestPort
-        $other = Start-ThreadJob { param($manifest,$a,$b)
+        $other = Start-ThreadJob { param($manifest,$a,$b,$portHelpers)
             Import-Module $manifest
-            Invoke-BandwidthTest -LocalAddress 127.0.0.1 -Port $b -Peer "127.0.0.1:$a" -PacketRate 10 -NoPlot -NoDisplay -Duration 25
-        } -ArgumentList $manifest,$a,$b
+            . $portHelpers
+            Invoke-TestBandwidthInstance @{ LocalAddress='127.0.0.1'; Port=$b; Peer="127.0.0.1:$a"; PacketRate=10; NoPlot=$true; Duration=25 }
+        } -ArgumentList $manifest,$a,$b,$testPortsPath
         try {
             [void]$observed.Remove('bandwidth')
             Send-WebToolRequest 'bandwidth/start' @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10; Duration=18; SaveRecordings=$true }
-            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 -and $_.OutBps -gt 0 }).Count }
+            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 -and $_.OutBps -gt 0 }).Count } -FailOnPort $a
             $live.rows.Count | Should -Be 0
             $live.live.Rows.Where({ $_.Kind -eq 'Peer' })[0].Status | Should -Be 'Up'
             $first = Wait-WebTool bandwidth {param($r) $r.plot}
