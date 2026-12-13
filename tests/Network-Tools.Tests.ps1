@@ -999,6 +999,15 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         { Get-TlsCertificate 'smtp://example.org' } | Should -Throw '*STARTTLS*'
     }
 
+    It 'reports the underlying TLS handshake timeout' {
+        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        try {
+            $report = Get-TlsCertificate 127.0.0.1 -Port $listener.LocalEndpoint.Port -TimeoutMs 500
+            $report.LocalError | Should -Be 'TLS handshake timed out after 500 ms.'
+        } finally { $listener.Stop() }
+    }
+
     It 'inspects a protected PKCS#12 file and keeps its key out of the report and downloads' {
         $inputFile = Join-Path $TestDrive 'protected.p12'
         $bundle = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
@@ -1091,6 +1100,17 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         $report.Local.Leaf.Name | Should -Be 'tls-fixture.test'
         $report.ExternalError | Should -Match 'requires a public DNS hostname'
         Should -Invoke Invoke-RestMethod -ModuleName Network-Tools -Exactly 0
+    }
+
+    It 'reports an external certificate as expired when only the expired flag is present' {
+        InModuleScope Network-Tools {
+            Mock Invoke-RestMethod {
+                @{ ok = $true; data = @{ host = 'public.example.org'; port = 443
+                    fingerprint256 = 'AB' * 32; expired = $true; daysUntilExpiry = $null } }
+            }
+            $view = Get-TlsInspectorExternalView 'public.example.org' 443 500 30
+            $view.ValidityStatus | Should -Be 'Expired'
+        }
     }
 }
 
