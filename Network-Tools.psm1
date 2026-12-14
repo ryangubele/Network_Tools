@@ -31815,8 +31815,8 @@ function Start-NetworkToolsWebUI {
                         }
                     }
                     if (!$streamUpload -and $request.HasEntityBody) { $response.StatusCode = 400; continue }
-                    $namespace = Initialize-Tftp
-                    $tftpClient = "$namespace.Client" -as [type]
+                    $tftpNamespace = Initialize-Tftp
+                    $tftpClient = "$tftpNamespace.Client" -as [type]
                     $staged = if ($streamUpload) { [Threading.Tasks.TaskCompletionSource[bool]]::new() }
                     $bodyStream = if ($streamUpload) { $request.InputStream }
                     $transferStop = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($tftpShutdown.Token)

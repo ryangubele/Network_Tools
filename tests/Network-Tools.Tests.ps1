@@ -13867,6 +13867,11 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $saved = Wait-WebTool $downloadId { param($r) $r.status -eq 'Completed' }
             $saved.localFile | Should -Be (Join-Path $folder 'browser upload.bin')
             [IO.File]::ReadAllBytes($saved.localFile) | Should -Be $payload
+            if ($IsWindows) {
+                $xdp = (Invoke-RestMethod "$base/tools.json" -TimeoutSec 5).dhcpAccess.xdp
+                $xdp.reason | Should -Be $catalog.dhcpAccess.xdp.reason
+                $xdp.available | Should -Be $catalog.dhcpAccess.xdp.available
+            }
             $rejected = Invoke-WebRequest "$base/tftp/client/get?$query&id=$downloadId&file=browser%20upload.bin" -Method Post -SkipHttpErrorCheck -TimeoutSec 5
             $rejected.StatusCode | Should -Be 403
             $missingId = [guid]::NewGuid().ToString('N')
