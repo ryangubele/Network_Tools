@@ -1,6 +1,10 @@
 Describe 'Web network scan' -Tag 'WebScan' {
     BeforeAll {
-        $output = & node (Join-Path $PSScriptRoot 'scan-fixture.cjs')
+        $module = Import-Module (Join-Path $PSScriptRoot '../../Network-Tools.psd1') -PassThru
+        $target = '192.0.2.1, 255.0.255.0'
+        $reply = & $module { param($value) Test-NetworkToolsWebInput 'scan-target' $value } $target
+        $validation = @{ target = $target; reply = $reply } | ConvertTo-Json -Compress
+        $output = $validation | & node (Join-Path $PSScriptRoot 'scan-fixture.cjs')
         if ($LASTEXITCODE -ne 0) { throw "Scan browser fixture exited with code $LASTEXITCODE." }
         $scan = $output | ConvertFrom-Json
     }
@@ -104,6 +108,17 @@ Describe 'Web network scan' -Tag 'WebScan' {
         $scan.limits.prefixOnly | Should -BeExactly 'Auto selection capped at /22'
         $scan.limits.totalOnly | Should -BeExactly 'Auto scan list capped at 4096'
         $scan.limits.none | Should -BeNullOrEmpty
+    }
+
+    It 'disables Run and shows the server mask error beside the target' {
+        $scan.invalidMask.runDisabled | Should -BeTrue
+        $scan.invalidMask.errorVisible | Should -BeTrue
+        $scan.invalidMask.message | Should -Match '255\.0\.255\.0.*one bits must be contiguous'
+    }
+
+    It 'allows Run and clears the field error when the target is emptied' {
+        $scan.blankTarget.runDisabled | Should -BeFalse
+        $scan.blankTarget.errorVisible | Should -BeFalse
     }
 
     It 'breaks case-insensitive hostname ties by numeric IP in the selected direction' {

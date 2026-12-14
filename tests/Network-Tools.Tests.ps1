@@ -13067,6 +13067,24 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         }
     }
 
+    It 'rejects a noncontiguous scan target mask on the loopback endpoint' {
+        $reply = Send-WebToolRequest 'validate' @{ kind = 'scan-target'; value = '127.0.0.1, 255.0.255.0' }
+        $reply.ok | Should -BeFalse
+        $reply.message | Should -Match '255\.0\.255\.0.*one bits must be contiguous'
+    }
+
+    It 'accepts a scan target in <Form> form on the loopback endpoint' -ForEach @(
+        @{ Form = 'blank'; Target = '' }
+        @{ Form = 'whitespace'; Target = '  ' }
+        @{ Form = 'single address'; Target = '127.0.0.1' }
+        @{ Form = '/31 CIDR'; Target = '127.0.0.0/31' }
+        @{ Form = '/32 CIDR'; Target = '127.0.0.1/32' }
+        @{ Form = 'comma and spaced mask'; Target = '127.0.0.1, 255.255.255.254' }
+    ) {
+        $reply = Send-WebToolRequest 'validate' @{ kind = 'scan-target'; value = $Target }
+        $reply.ok | Should -BeTrue -Because $reply.message
+    }
+
     It 'serves and refreshes the local socket table' -Tag 'LocalSockets' {
         $tool = $catalog.tools | Where-Object id -eq sockets
         $tool.group | Should -Be 'Measure'

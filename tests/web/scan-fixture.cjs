@@ -15,7 +15,7 @@ async function waitFor(condition) {
     }
 }
 
-async function exerciseScan() {
+async function exerciseScan(maskValidation) {
     const { window } = new JSDOM(readAsset('index.html'), {
         url: 'http://127.0.0.1/#scan',
         runScripts: 'outside-only'
@@ -211,13 +211,26 @@ async function exerciseScan() {
             headerHidden: document.querySelector('#tool-hint').hidden,
             underTarget: notes.parentElement === Target.closest('.field')
         };
+
+        scanEvent('Completed',[]);
+        editTarget(maskValidation.target);
+        await waitFor(() => validations.has(maskValidation.target));
+        validations.get(maskValidation.target)(maskValidation.reply);
+        await waitFor(() => Target.dataset.networkValidation !== 'pending');
+        results.invalidMask = {
+            runDisabled: start.disabled,
+            errorVisible: !errorNote.hidden && errorNote.parentElement === Target.closest('.field'),
+            message: errorNote.textContent
+        };
+        editTarget('');
+        results.blankTarget = { runDisabled: start.disabled, errorVisible: !errorNote.hidden };
         return results;
     } finally {
         window.close();
     }
 }
 
-exerciseScan().then(result => {
+exerciseScan(JSON.parse(readFileSync(0,'utf8'))).then(result => {
     process.stdout.write(JSON.stringify(result));
 }).catch(error => {
     process.stderr.write(error.stack + '\n');
