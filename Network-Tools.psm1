@@ -22992,8 +22992,11 @@ namespace __NAMESPACE__ {
         private const int SocketLevel = 1, AttachFilter = 26, PacketLevel = 263, AddMembership = 1;
         private const ushort PromiscuousMembership = 1;
         private const int PermissionDenied = 1, Interrupted = 4, WouldBlock = 11, AccessDenied = 13;
+        private const int NetworkDown = 100, NetworkReset = 102;
         private readonly byte[] buffer = new byte[8192];
         private readonly int index;
+        private readonly bool dhcp;
+        private bool checkingBinding;
         private int fd = -1;
 
         [StructLayout(LayoutKind.Sequential, Size = 20)]
@@ -23032,6 +23035,8 @@ namespace __NAMESPACE__ {
         [DllImport("libc", SetLastError = true)]
         private static extern int bind(int socket, ref PacketAddress address, uint length);
         [DllImport("libc", SetLastError = true)]
+        private static extern int getsockname(int socket, out PacketAddress address, ref uint length);
+        [DllImport("libc", SetLastError = true)]
         private static extern int setsockopt(int socket, int level, int option, ref Membership value, uint length);
         [DllImport("libc", SetLastError = true)]
         private static extern int setsockopt(int socket, int level, int option, ref PacketProgram value, uint length);
@@ -23048,6 +23053,7 @@ namespace __NAMESPACE__ {
         public LinuxPacketLink(string name, EthernetCapture capture) : this(name, capture, null) { }
 
         public LinuxPacketLink(string name, EthernetCapture capture, int[] ports, bool server = false) {
+            dhcp = capture == EthernetCapture.Dhcp;
             index = (int)if_nametoindex(name);
             if (index == 0) throw Error("Linux could not find adapter '" + name + "'. Reconnect it or select an active adapter.");
             fd = socket(PacketFamily, RawSocket | CloseOnExec, 0);
@@ -23210,11 +23216,26 @@ namespace __NAMESPACE__ {
 
         public override byte[] Receive() {
             long count = recv(fd, buffer, (UIntPtr)(uint)buffer.Length, DontWait).ToInt64();
-            if (count >= 0) return Wire.Slice(buffer, 0, (int)count);
+            if (count >= 0) {
+                checkingBinding = false;
+                return Wire.Slice(buffer, 0, (int)count);
+            }
             int error = Marshal.GetLastWin32Error();
-            if (error == WouldBlock || error == Interrupted) return null;
+            // Linux reattaches the packet socket to the same interface on NETDEV_UP.
+            bool temporary = dhcp && IsTemporaryNetworkError(error);
+            if (temporary) checkingBinding = true;
+            if (temporary || error == WouldBlock || error == Interrupted) {
+                if (checkingBinding) {
+                    uint size = (uint)Marshal.SizeOf<PacketAddress>();
+                    if (getsockname(fd, out var address, ref size) != 0 || address.Interface != index)
+                        throw new DhcpTransportException("The Linux packet socket lost its DHCP adapter binding. Reconnect the adapter, then retry.");
+                }
+                return null;
+            }
             throw new DhcpTransportException("Linux could not receive an Ethernet frame. Check the adapter connection, then retry.", new Win32Exception(error));
         }
+
+        public static bool IsTemporaryNetworkError(int error) => error == NetworkDown || error == NetworkReset;
 
         public override void Send(byte[] frame) {
             ushort type = Wire.U16(frame, 12);
@@ -25018,6 +25039,9 @@ namespace __NAMESPACE__ {
                     xid = NewTransactionId();
                     Send(7, now);
                 }
+            } catch (DhcpTransportException ex) when (link is LinuxPacketLink && ex.InnerException is Win32Exception native &&
+                LinuxPacketLink.IsTemporaryNetworkError(native.NativeErrorCode)) {
+                // The client cannot deliver a best-effort release while the interface is down.
             } finally { link.Dispose(); }
         }
     }
@@ -25296,7 +25320,12 @@ function Invoke-DhcpClientSession {
         }
         $client = $clientType::new($link, $QuietSeconds)
         while (!$client.Finished -and !$StopToken.IsCancellationRequested) {
-            $client.Update()
+            try { $client.Update() }
+            catch {
+                $failure = $_.Exception.GetBaseException()
+                if (!$IsLinux -or $failure -isnot [ComponentModel.Win32Exception] -or
+                    !(($link.GetType())::IsTemporaryNetworkError($failure.NativeErrorCode))) { throw }
+            }
             while ($event = $client.NextEvent()) {
                 if ($AsObject) { $event } else { Format-DhcpEvent $event }
             }
