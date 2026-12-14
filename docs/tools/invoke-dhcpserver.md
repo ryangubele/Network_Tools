@@ -1,5 +1,7 @@
 # Invoke-DhcpServer
 
+Enter IPv4 pool and option addresses as four decimal octets without leading zeros.
+
 Use `Invoke-DhcpServer` to assign IPv4 addresses and provide network settings when testing or deploying devices on a directly connected network. Run one instance per local adapter. Each instance has its own address pool, options, and leases.
 
 Connect the adapter to the provisioning link and give it a static IPv4 address. Use a pool reserved for this server on a link where it is the sole DHCP server. For example, assign `192.0.2.1/24` to the adapter and reserve `192.0.2.100` through `192.0.2.120` for clients.

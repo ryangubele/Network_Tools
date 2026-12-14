@@ -202,6 +202,8 @@ button:disabled{opacity:.48;cursor:default}
 #certificate-csr h3{font-size:13px;font-weight:550;margin:12px 0 6px}
 #csr-key-usage{display:flex;flex-wrap:wrap;column-gap:12px}
 .csr-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) auto;gap:8px;margin-bottom:8px}
+.input-validation-error{color:var(--error);margin:0;overflow-wrap:anywhere}
+.csr-row .input-validation-error{grid-column:1/-1}
 .csr-purpose-row{grid-template-columns:minmax(0,1fr) auto}
 #csr-configs textarea{display:block;width:100%;resize:vertical;min-height:8rem;padding:8px 10px;
   color:var(--ink);background:var(--page);border:1px solid var(--line);border-radius:4px;font:12px var(--mono)}

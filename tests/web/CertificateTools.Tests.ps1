@@ -565,6 +565,22 @@ tls_www_server
         }
     }
 
+    It 'rejects the ambiguous or unrepresentable <Type> SAN <Value>' -Tag 'StrictNetworkInput' -ForEach @(
+        @{ Type = 'ip'; Value = '10'; Message = 'not a valid IPv4 address' }
+        @{ Type = 'ip'; Value = '192.168.001.010'; Message = 'Did you mean 192.168.1.10?' }
+        @{ Type = 'ip'; Value = 'fe80::1%eth0'; Message = 'scope ID' }
+        @{ Type = 'dns'; Value = 'test.10'; Message = 'not a valid IPv4 address' }
+        @{ Type = 'uri'; Value = 'https://127.1/'; Message = 'not a valid IPv4 address' }
+    ) {
+        $settings = @{ subject = @(@{ name = 'CN'; value = 'test' }); san = @(@{ name = $Type; value = $Value }) }
+        $check = Invoke-TestCsrForm $settings
+        $sign = Invoke-TestCsrForm $settings -Operation csr -Format pem -SigningKey $keyDer
+        foreach ($reply in $check,$sign) {
+            $reply.Status | Should -Be 400
+            $reply.Text | Should -Match ([regex]::Escape($Message))
+        }
+    }
+
     It 'keeps the form and editable configs synchronized in the web UI' {
         $output = & node (Join-Path $PSScriptRoot 'csr-form-fixture.cjs') $base 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }

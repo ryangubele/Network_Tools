@@ -34,6 +34,8 @@ If the sender transmits an invalid carriage return sequence, the netascii transf
 
 Both commands default to a one-second block timeout and four retries. Set `-TimeoutMs` and `-Retries` to change them.
 
+Use four decimal octets without leading zeros for IPv4 bind and server addresses. IPv6 accepts a local interface name or numeric scope ID.
+
 ## Use the interactive client
 
 Start `Invoke-TftpClient` with an optional server, port, and initial `-Mode`. At the prompt, enter `connect HOST [PORT]`, `get REMOTE [LOCAL]`, `put LOCAL [REMOTE]`, `mode [octet|netascii]`, `status`, `help`, or `quit`. Enter `mode` by itself to show the current mode. Quote paths containing spaces.

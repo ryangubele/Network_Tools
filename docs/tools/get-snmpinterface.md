@@ -10,7 +10,7 @@ With `-SampleSeconds`, the counters are read twice and the result also includes 
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `-ComputerName` (aliases `Host`, `IPAddress`, `Target`) | string | required, position 0 | SNMP agent hostname or IP address. Accepts pipeline input. |
+| `-ComputerName` (aliases `Host`, `IPAddress`, `Target`) | string | required, position 0 | SNMP agent hostname or IP address. Enter IPv4 as four decimal octets without leading zeros. Accepts pipeline input. |
 | `-Community` | string | `public`, position 1 | Community string for v1/v2c. |
 | `-Version` | `1`, `2`, `2c`, `3` | `2c`, or `3` when `-UserName` is given | SNMP version. `-V1`, `-V2c`, and `-V3` are shorthands. |
 | `-UserName` | string | | SNMPv3 USM user name. |

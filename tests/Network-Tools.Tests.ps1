@@ -41,6 +41,223 @@ AfterAll {
     foreach ($name in $script:savedAutoUpdateEnv.Keys) { Set-Item -Path "Env:$name" -Value $script:savedAutoUpdateEnv[$name] -ErrorAction SilentlyContinue }
 }
 
+Describe 'Strict network input' -Tag 'StrictNetworkInput' {
+    It 'rejects <Value> in the shared parser' -ForEach @(
+        @{ Value = '10'; Message = '*not a valid IPv4 address*' }
+        @{ Value = '1.2'; Message = '*not a valid IPv4 address*' }
+        @{ Value = '999'; Message = '*not a valid IPv4 address*' }
+        @{ Value = '10.1.258'; Message = '*not a valid IPv4 address*' }
+        @{ Value = '0x7f.1'; Message = '*not a valid IPv4 address*' }
+        @{ Value = 'example.0x7f.'; Message = '*not a valid IPv4 address*' }
+        @{ Value = '010.0.0.1'; Message = '*Did you mean 10.0.0.1?*' }
+        @{ Value = '192.168.001.010'; Message = '*Did you mean 192.168.1.10?*' }
+        @{ Value = 'example..com'; Message = '*empty label*' }
+        @{ Value = 'example.com..'; Message = '*empty label*' }
+        @{ Value = ('a' * 64 + '.com'); Message = '*63 characters*' }
+        @{ Value = ((('a' * 63 + '.') * 3) + ('a' * 62)); Message = '*253 characters*' }
+        @{ Value = 'fe80::1%network-tools-no-such-interface'; Message = '*IPv6 scope ID*' }
+        @{ Value = '::ffff:127.0.0.1%12'; Message = '*scope ID*IPv4-mapped*' }
+        @{ Value = '::ffff:010.0.0.1'; Message = '*Did you mean ::ffff:10.0.0.1?*' }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Value = $Value; Message = $Message } {
+            { ConvertTo-NetworkInput $Value -AllowHostname } | Should -Throw $Message
+        }
+    }
+
+    It 'preserves literal IPv6 scopes and accepts digit-prefixed names and service labels' {
+        InModuleScope Network-Tools {
+            (ConvertTo-NetworkInput '192.168.1.10').ToString() | Should -Be '192.168.1.10'
+            (ConvertTo-NetworkInput '[fe80::1%12]').ScopeId | Should -Be 12
+            $adapter = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+                Where-Object { $_.Supports([Net.NetworkInformation.NetworkInterfaceComponent]::IPv6) } |
+                Select-Object -First 1
+            if ($adapter) {
+                (ConvertTo-NetworkInput "fe80::1%$($adapter.Name)").ScopeId |
+                    Should -Be $adapter.GetIPProperties().GetIPv6Properties().Index
+            }
+            foreach ($name in '1password.com', '3com.com', '_dmarc.example.com', '_ldap._tcp.example.com', '10.in-addr.arpa') {
+                ConvertTo-NetworkInput $name -AllowHostname | Should -BeNullOrEmpty
+            }
+            { ConvertTo-NetworkInput 'fe80::1%eth0' -NoScope } | Should -Throw '*scope ID*not supported*'
+        }
+    }
+
+    It 'uses the same parser rules in each compiled assembly' {
+        InModuleScope Network-Tools {
+            $namespaces = (Initialize-DnsClient).Namespace, (Initialize-BandwidthTestEngine).Wire.Namespace,
+                (Initialize-Tftp), (Initialize-TlsInspector)
+            if ($PSVersionTable.PSVersion -ge [version]'7.1') {
+                $namespaces += (Initialize-CertificateTools).Namespace
+            }
+            foreach ($namespace in $namespaces) {
+                $parser = "$namespace.StrictNetworkInput" -as [type]
+                $parser | Should -Not -BeNullOrEmpty
+                foreach ($inputText in '10', '1.2', '999', '10.1.258', '0x7f.1') {
+                    { $parser::Parse($inputText, 'Host', $true) } | Should -Throw '*not a valid IPv4 address*'
+                }
+                { $parser::Parse('010.0.0.1', 'Host', $true) } | Should -Throw '*Did you mean 10.0.0.1?*'
+                { $parser::Parse('fe80::1%eth0', 'Host', $true, $false, $false) } | Should -Throw '*scope ID*not supported*'
+                $parser::Parse('fe80::1%12', 'Host', $true).ScopeId | Should -Be 12
+                $parser::Parse('1password.com', 'Host', $true) | Should -BeNullOrEmpty
+            }
+        }
+    }
+
+    It 'rejects shorthand before binding Send-Stimulus' {
+        { Send-Stimulus -InterfaceIP '10' -Count 1 -DelayMs 0 -ErrorAction Stop } |
+            Should -Throw '*not a valid IPv4 address*'
+    }
+
+    It 'rejects shorthand in a scan <Field>' -ForEach @(
+        @{ Field = 'target'; Target = '127.1/32' }
+        @{ Field = 'mask'; Target = '127.0.0.1 0xffffffff' }
+    ) {
+        Mock Get-NetworkScanHostRange -ModuleName Network-Tools { }
+        { Invoke-NetworkScan -Target $Target } | Should -Throw '*not a valid IPv4 address*'
+    }
+
+    It 'suggests decimal input in the subnet calculator <Field>' -ForEach @(
+        @{ Field = 'address'; Target = '192.168.001.010/24'; Suggestion = '*Did you mean 192.168.1.10?*' }
+        @{ Field = 'mask'; Target = '192.168.1.10/255.255.255.000'; Suggestion = '*Did you mean 255.255.255.0?*' }
+    ) {
+        { Invoke-SubnetCalculator $Target } | Should -Throw $Suggestion
+    }
+
+    It 'rejects a shorthand TCP host even with DNS reporting enabled' {
+        { Test-TcpPort '127.1' 1 -ResolveDns -Quiet -TimeoutMs 50 } |
+            Should -Throw '*not a valid IPv4 address*'
+    }
+
+    It 'rejects a shorthand host before querying SNMP' {
+        Mock Get-SnmpInterfaceInventory -ModuleName Network-Tools { throw 'Reached SNMP inventory' }
+        { Get-SnmpInterface '127.1' -Community public } | Should -Throw '*not a valid IPv4 address*'
+    }
+
+    It 'rejects a shorthand host before starting bandwidth monitoring' {
+        Mock Test-BandwidthMonitorTerminal -ModuleName Network-Tools { $true }
+        Mock Get-SnmpInterfaceInventory -ModuleName Network-Tools { throw 'Reached SNMP inventory' }
+        { Invoke-BandwidthMonitor '127.1' -Community public } | Should -Throw '*not a valid IPv4 address*'
+    }
+
+    It 'rejects an ambiguous SNMP IpAddress value' {
+        InModuleScope Network-Tools {
+            { ConvertTo-SnmpValueTlv -Type IpAddress -Value '010.0.0.1' } |
+                Should -Throw '*Did you mean 10.0.0.1?*'
+        }
+    }
+
+    It 'rejects a bandwidth test <Field> before opening sockets' -ForEach @(
+        @{ Field = 'peer'; Options = @{ Peer = '127.1:1' }; Message = '*not a valid IPv4 address*' }
+        @{ Field = 'bind address'; Options = @{ Peer = '127.0.0.1:1'; LocalAddress = '127.1' }; Message = '*not a valid IPv4 address*' }
+        @{ Field = 'multicast group'; Options = @{ Multicast = '239.255.077.077' }; Message = '*Did you mean 239.255.77.77?*' }
+    ) {
+        Mock Initialize-BandwidthTestEngine -ModuleName Network-Tools { throw 'Reached bandwidth engine setup' }
+        { Invoke-BandwidthTest @Options -NoPlot -NoDisplay } | Should -Throw $Message
+    }
+
+    It 'rejects a shorthand hostname in the bandwidth resolver' {
+        InModuleScope Network-Tools {
+            { Resolve-BandwidthTestAddress '127.1' } | Should -Throw '*not a valid IPv4 address*'
+        }
+    }
+
+    It 'validates the interoperability <Protocol> <Option> address' -ForEach @(
+        @{ Protocol = 'iperf3'; Option = '-B' }
+        @{ Protocol = 'iperf2'; Option = '-c' }
+        @{ Protocol = 'btest'; Option = '-B' }
+        @{ Protocol = 'btest'; Option = '-c' }
+    ) {
+        { Invoke-BandwidthTest -Interop $Protocol -InteropArgs @($Option, '127.1') -NoPlot -NoDisplay -OutputPath $TestDrive } |
+            Should -Throw '*not a valid IPv4 address*'
+    }
+
+    It 'rejects shorthand in an explicit or implicit reverse DNS query' -ForEach @(
+        @{ Options = @{ Reverse = $true } }
+        @{ Options = @{ Type = 'PTR' } }
+        @{ Options = @{ Type = 'A' } }
+    ) {
+        { Invoke-DnsQuery '127.1' @Options -Server '127.0.0.1:1' -TimeoutMs 100 -NoUpdate } |
+            Should -Throw '*not a valid IPv4 address*'
+    }
+
+    It 'uses literal PTR owners and reverses only strict address literals' {
+        InModuleScope Network-Tools {
+            $client = Initialize-DnsClient
+            foreach ($name in '_dmarc.example.com', '_ldap._tcp.example.com', '10.in-addr.arpa', '1password.com', '3com.com') {
+                (Get-DnsQuestions $client $name PTR).Name | Should -Be "$name."
+            }
+            (Get-DnsQuestions $client '192.0.2.10' PTR).Name | Should -Be '10.2.0.192.in-addr.arpa.'
+            (Get-DnsQuestions $client '::1' PTR).Name | Should -Match '^1\.(0\.){31}ip6\.arpa\.$'
+        }
+    }
+
+    It 'rejects a shorthand DNS resolver in <Source>' -ForEach @(
+        @{ Source = '127.1' }
+        @{ Source = '127.1:1' }
+        @{ Source = 'https://127.1:1/dns-query' }
+    ) {
+        { Invoke-DnsQuery example.test A -Server $Source -TimeoutMs 100 -NoUpdate } |
+            Should -Throw '*not a valid IPv4 address*'
+    }
+
+    It 'validates direct DNS endpoints and authored zone addresses before starting the DNS listener' {
+        Mock Start-DnsServerListener -ModuleName Network-Tools { throw 'Reached DNS listener' }
+        { Invoke-DnsServer -Mode Authoritative -ListenAddress '127.1' } | Should -Throw '*not a valid IPv4 address*'
+        { Invoke-DnsServer -Mode Forward -Forwarder '127.1:53' } | Should -Throw '*not a valid IPv4 address*'
+        $zone = Join-Path $TestDrive 'strict.zone'
+        Set-Content -LiteralPath $zone -Value 'test.example. IN A 192.168.001.010'
+        { Invoke-DnsServer -Mode Authoritative -ZoneFile $zone } | Should -Throw '*Did you mean 192.168.1.10?*'
+    }
+
+    It 'rejects an ambiguous DHCP pool address before opening the packet listener' {
+        Mock Get-DhcpAdapters -ModuleName Network-Tools {
+            $adapter = [pscustomobject]@{ Id = 'Fixture'; Name = 'Fixture'; UnicastAddresses = @([pscustomobject]@{
+                Address = [Net.IPAddress]::Parse('192.168.1.1'); PrefixLength = 24
+            }) }
+            $adapter | Add-Member ScriptMethod GetIPProperties { $this } -PassThru
+        }
+        { Invoke-DhcpServer -InterfaceName Fixture -PoolStart '192.168.001.010' -PoolEnd '192.168.1.15' } |
+            Should -Throw '*Did you mean 192.168.1.10?*'
+    }
+
+    It 'uses the strict C# parser for reverse DNS' {
+        InModuleScope Network-Tools {
+            $client = Initialize-DnsClient
+            { $client::ReverseName('192.168.001.010') } | Should -Throw '*Did you mean 192.168.1.10?*'
+            { $client::ReverseName('fe80::1%12') } | Should -Throw '*scope ID*not supported*'
+        }
+    }
+
+    It 'rejects shorthand in the TFTP client' {
+        { Invoke-TftpClient '127.1' get missing (Join-Path $TestDrive 'download') -Port 1 -Retries 0 -TimeoutMs 100 } |
+            Should -Throw '*not a valid IPv4 address*'
+    }
+
+    It 'rejects a shorthand TFTP bind address' {
+        $cancel = [Threading.CancellationTokenSource]::new()
+        try {
+            $cancel.Cancel()
+            { Start-TftpServer -Path $TestDrive -LocalAddress '127.1' -Port 0 -StopToken $cancel.Token } |
+                Should -Throw '*not a valid IPv4 address*'
+        } finally { $cancel.Dispose() }
+    }
+
+    It 'rejects shorthand in the TLS <Field>' -ForEach @(
+        @{ Field = 'host'; Options = @{ ComputerName = 'https://127.1:1/' } }
+        @{ Field = 'server name'; Options = @{ ComputerName = '127.0.0.1'; ServerName = '127.1'; Port = 1 } }
+    ) {
+        { Get-TlsCertificate @Options -TimeoutMs 100 } | Should -Throw '*not a valid IPv4 address*'
+    }
+
+    It 'passes the scoped IPv6 TLS endpoint through to the local connection' {
+        Mock Get-TlsInspectorLocalView -ModuleName Network-Tools { }
+        $result = Get-TlsCertificate '[fe80::1%12]:8443'
+        $result.ComputerName | Should -Be 'fe80::1%12'
+        $result.ServerName | Should -Be 'fe80::1'
+        { Get-TlsCertificate '127.0.0.1' -ServerName 'fe80::1%12' } | Should -Throw '*scope ID*not supported*'
+    }
+}
+
 Describe 'Invoke-SubnetCalculator' {
     It 'calculates addresses, masks, and notations for a /30' {
         $result = Invoke-SubnetCalculator '192.0.2.5/30'
@@ -12322,6 +12539,43 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $reply = Invoke-WebCertificateConversion $annotatedBundle
             $reply.StatusCode | Should -Be 200
             [regex]::Matches([Text.Encoding]::ASCII.GetString($reply.Content), '-----BEGIN CERTIFICATE-----').Count | Should -Be 3
+        }
+    }
+
+    It 'rejects ambiguous IPv4 in the DNS server listen form' -Tag 'StrictNetworkInput' {
+        $headers = @{ 'X-Network-Tools' = '1' }
+        $body = @{ ListenAddress = '127.000.000.001'; Mode = 'Authoritative'; Port = (Get-WebTestPort) } | ConvertTo-Json
+        try {
+            $reply = Invoke-WebRequest "$base/tools/dnsserver/start" -Method Post -Headers $headers -ContentType application/json -Body $body -SkipHttpErrorCheck
+            $reply.StatusCode | Should -Be 400
+            $reply.Content | Should -Match 'Did you mean 127\.0\.0\.1\?'
+        } finally {
+            if ($reply.StatusCode -eq 202) { Send-WebToolRequest 'dnsserver/stop' @{} }
+        }
+    }
+
+    It 'rejects a shorthand TFTP server before starting a web transfer' -Tag 'StrictNetworkInput' {
+        $transferId = [guid]::NewGuid().ToString('N')
+        $target = [uri]::EscapeDataString($TestDrive)
+        $request = "$base/tftp/client/get?server=127.1&port=1&id=$transferId&file=missing.bin&folder=$target"
+        $reply = Invoke-WebRequest $request -Method Post -Headers @{ 'X-Network-Tools' = '1' } -SkipHttpErrorCheck
+        $reply.StatusCode | Should -Be 400
+        $reply.Content | Should -Match 'not a valid IPv4 address'
+    }
+
+    It 'validates address fields on the loopback web endpoint' -Tag 'StrictNetworkInput' {
+        $headers = @{ 'X-Network-Tools' = '1'; Origin = $base }
+        $invalid = @{ kind = 'scan-target'; value = '127.000.000.001/32' } | ConvertTo-Json
+        $reply = Invoke-RestMethod "$base/tools/validate" -Method Post -Headers $headers -ContentType application/json -Body $invalid
+        $reply.ok | Should -BeFalse
+        $reply.message | Should -Match 'Did you mean 127\.0\.0\.1/32\?'
+        $reply.suggestion | Should -Be '127.0.0.1/32'
+        $valid = @{ kind = 'dns-name'; value = '_ldap._tcp.example.com' } | ConvertTo-Json
+        (Invoke-RestMethod "$base/tools/validate" -Method Post -Headers $headers -ContentType application/json -Body $valid).ok |
+            Should -BeTrue
+        foreach ($blocked in @(@{ Origin = $base }, @{ 'X-Network-Tools' = '1'; Origin = 'https://example.com' })) {
+            (Invoke-WebRequest "$base/tools/validate" -Method Post -Headers $blocked -ContentType application/json -Body $valid -SkipHttpErrorCheck).StatusCode |
+                Should -Be 403
         }
     }
 

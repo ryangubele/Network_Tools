@@ -6,7 +6,7 @@ Tests TCP connectivity to one or more ports on a host. It uses .NET sockets, so 
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `-ComputerName` (aliases `Host`, `IPAddress`) | string | required, position 0 | Hostname or IP address. Accepts pipeline input. |
+| `-ComputerName` (aliases `Host`, `IPAddress`) | string | required, position 0 | DNS hostname or IP address. Enter IPv4 as four decimal octets without leading zeros. IPv6 accepts a local interface name or numeric scope ID. Accepts pipeline input. |
 | `-Port` | int[] (1–65535) | required, position 1 | One or more TCP ports. |
 | `-TimeoutMs` | int (50–60000) | `1000` | Connection timeout for each port. |
 | `-Quiet` | switch | | Return only `True`/`False` for each port. |

@@ -10,6 +10,81 @@ function setText(node,value) {
     const text = String(value ?? '');
     if (node.textContent !== text) node.textContent = text;
 }
+const networkInputKinds = {
+    bandwidth:{Peer:'peer-list',LocalAddress:'address',Multicast:'multicast'},
+    dhcpserver:{ServerAddress:'dhcp-address',PoolStart:'dhcp-address',PoolEnd:'dhcp-address',
+        Router:'dhcp-address-list',DnsServer:'dhcp-address-list',NtpServer:'dhcp-address-list',NextServer:'dhcp-address'},
+    dns:{Name:'dns-name',Server:'dns-servers'},
+    dnsserver:{ListenAddress:'address',Forwarder:'dns-forwarders'},
+    interfaces:{ComputerName:'host'},
+    monitor:{ComputerName:'host'},
+    scan:{Target:'scan-target'},
+    stimulus:{InterfaceIP:'ipv4'},
+    subnetcalc:{SubnetAddress:'subnet'},
+    tcp:{ComputerName:'host'},
+    tftpclient:{TftpHost:'host'},
+    tftpserver:{LocalAddress:'address'},
+    tls:{ComputerName:'tls-endpoint',ServerName:'tls-name'}
+};
+function networkInputBlocked(form) {
+    return [...form.querySelectorAll('[data-network-input]')].some(input =>
+        !input.disabled && !input.closest('[hidden]') &&
+        (input.dataset.networkValidation || input.required && !input.value.trim()));
+}
+function bindNetworkInputValidation(input,container,id,getKind,onChange) {
+    input.dataset.networkInput = '';
+    const note = el('p','','field-note input-validation-error');
+    note.id = id;
+    note.hidden = true;
+    note.setAttribute('aria-live','polite');
+    input.setAttribute('aria-describedby',[input.getAttribute('aria-describedby'),id].filter(Boolean).join(' '));
+    container.append(note);
+    let timer, request, previous, revision = 0;
+    const show = message => {
+        input.setCustomValidity(message);
+        note.textContent = message;
+        note.hidden = !message;
+        if (message) input.setAttribute('aria-invalid','true');
+        else input.removeAttribute('aria-invalid');
+    };
+    return (alreadyValidated = false) => {
+        const kind = getKind();
+        const value = input.value.trim();
+        const active = Boolean(kind && value && !input.disabled && !input.closest('[hidden]'));
+        const signature = JSON.stringify([active,kind,value]);
+        if (signature === previous) return;
+        previous = signature;
+        const token = ++revision;
+        clearTimeout(timer);
+        request?.abort();
+        show('');
+        if (!active || alreadyValidated) delete input.dataset.networkValidation;
+        else {
+            input.dataset.networkValidation = 'pending';
+            timer = setTimeout(async () => {
+                const controller = request = new AbortController();
+                let message;
+                try {
+                    const reply = await fetch('/tools/validate',{
+                        method:'POST', headers:{'Content-Type':'application/json','X-Network-Tools':'1'},
+                        body:JSON.stringify({kind,value}), signal:controller.signal
+                    });
+                    if (!reply.ok) throw Error();
+                    const result = await reply.json();
+                    message = result.ok ? '' : result.message;
+                } catch {
+                    message = 'Could not validate this field. Edit the value to retry.';
+                }
+                if (token !== revision) return;
+                if (message) input.dataset.networkValidation = 'invalid';
+                else delete input.dataset.networkValidation;
+                show(message);
+                onChange();
+            },150);
+        }
+        onChange();
+    };
+}
 function countLabel(count,noun) {
     return count.toLocaleString() + ' ' + noun + (count === 1 ? '' : 's');
 }
@@ -857,6 +932,7 @@ function buildForm(t,slot) {
     });
     const snmp = ['interfaces','monitor'].includes(t.id);
     const protocolPickers = new Map();
+    const addressChecks = [];
     for (const [index,key] of t.fields.entries()) {
         const f = fieldDef(t,key);
         const always = snmp ? ['ComputerName','Version','Community','Port','SampleSeconds','IntervalSeconds'].includes(key) :
@@ -957,7 +1033,11 @@ function buildForm(t,slot) {
             input.setAttribute('aria-describedby',hint.id);
             (isSwitch ? section : field).append(hint);
         }
+        const kind = networkInputKinds[t.id]?.[key];
+        if (kind) addressChecks.push(bindNetworkInputValidation(input,field,input.id + '-error',
+            () => kind,() => { if (form.isConnected) controls(); }));
     }
+    const checkAddresses = () => { for (const check of addressChecks) check(); };
     if (advanced.children.length > 1) form.append(advanced);
     if (t.id === 'tls') {
         const {TlsSource,ComputerName,CertificateData,Password} = form.elements;
@@ -1019,9 +1099,14 @@ function buildForm(t,slot) {
         };
         form.onsubmit = e => {
             e.preventDefault();
+            checkAddresses();
+            if (networkInputBlocked(form)) return;
             sendTftpTransfer(form,e.submitter?.value || 'get');
         };
         form.append(actions);
+        form.addEventListener('input',checkAddresses);
+        form.addEventListener('change',checkAddresses);
+        checkAddresses();
         return form;
     }
     if (t.id === 'scan') {
@@ -1029,7 +1114,7 @@ function buildForm(t,slot) {
         const limits = el('span',undefined,'scan-limits');
         limits.id = 'scan-limits';
         limits.setAttribute('role','status');
-        target.setAttribute('aria-describedby',limits.id);
+        target.setAttribute('aria-describedby',[target.getAttribute('aria-describedby'),limits.id].filter(Boolean).join(' '));
         target.closest('.field').append(limits);
         target.addEventListener('input',() => renderScanLimits(form));
     }
@@ -1179,9 +1264,13 @@ function buildForm(t,slot) {
         buttons.append(reset);
     }
     form.append(buttons);
+    form.addEventListener('input',checkAddresses);
+    form.addEventListener('change',checkAddresses);
+    checkAddresses();
     form.onsubmit = async e => {
         e.preventDefault();
-        if (dhcpLocked(t.id) || dhcpCapacityReached(t.id,slot)) return;
+        checkAddresses();
+        if (networkInputBlocked(form) || dhcpLocked(t.id) || dhcpCapacityReached(t.id,slot)) return;
         const elevate = e.submitter?.name === 'UdpElevate';
         if (usesUdpBind(t.id) && Boolean(udpNeedsElevation(form)) !== elevate) return;
         if (t.id === 'tls' && form.elements.TlsSource.value === 'Local file') {
@@ -1384,7 +1473,8 @@ function controls() {
     if (tool.id === 'tftpclient') {
         const transfer = activeTftpTransfer();
         const busy = activeTftp(transfer);
-        start.disabled = stop.disabled = !online || tftpClient.submitting || tftpClient.awaiting || Boolean(busy);
+        start.disabled = stop.disabled = !online || tftpClient.submitting || tftpClient.awaiting || Boolean(busy) ||
+            networkInputBlocked(form);
         extra.hidden = !busy;
         extra.disabled = !online || tftpClient.stopping || transfer?.status === 'Stopping';
         state = transfer?.status || (tftpClient.submitting || tftpClient.awaiting ? 'Starting' : tftpClient.error ? 'Failed' : 'Idle');
@@ -1395,6 +1485,7 @@ function controls() {
             form.elements.ListenAddress.disabled = form.elements.Port.disabled = Boolean(running(run));
             start.textContent = running(run) ? 'Apply changes' : tool.action;
         }
+        start.disabled ||= networkInputBlocked(form);
         if (form.discoveryProtocols) start.disabled ||= form.discoveryProtocols.read()?.length === 0;
         if (tool.id === 'discovery-sender') {
             start.disabled ||= !form.discoverySenderReady;

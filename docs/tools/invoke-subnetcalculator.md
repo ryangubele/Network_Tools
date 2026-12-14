@@ -14,6 +14,8 @@ Calculates IPv4 subnet details for an address and prefix length: the network, br
 
 Give the prefix or mask on the address, with `-PrefixLength`, or with `-SubnetMask`. A space may separate the address and dotted mask instead of `/` (quote the whole value in PowerShell). If you give more than one, they must agree, or the command stops with an error that names each value.
 
+Enter IPv4 addresses and masks as four decimal octets without leading zeros. For a value such as `192.168.001.010`, the error suggests `192.168.1.10`.
+
 ## Output
 
 One object per address:

@@ -10,7 +10,7 @@ On Linux, the scan reads the kernel's IPv4 neighbor cache. It uses raw ICMP sock
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `-Target` | string | Attached IPv4 subnets, position 0 | A single IPv4 address (`192.168.1.5`), a CIDR network (`192.168.1.0/24`), or an address and contiguous subnet mask separated by a space or comma (`'192.168.1.0, 255.255.255.0'`). |
+| `-Target` | string | Attached IPv4 subnets, position 0 | A single IPv4 address (`192.168.1.5`), a CIDR network (`192.168.1.0/24`), or an address and contiguous subnet mask separated by a space or comma (`'192.168.1.0, 255.255.255.0'`). Enter each IPv4 address and mask as four decimal octets without leading zeros. |
 | `-TimeoutMs` | int | `300` | Native ICMP timeout. The worker retries a probe once if it is still pending 50 ms after this timeout. |
 | `-ThrottleLimit` | int | 1,024 on Windows and Linux with raw ICMP access, 256 with Linux ICMP echo sockets, 50 on other platforms | Maximum concurrent pings, up to 1,024. |
 | `-ResolveMacVendor` | switch | | Look up the vendor of each discovered MAC address (see [Resolve-MacVendor](resolve-macvendor.md)). |

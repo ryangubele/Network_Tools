@@ -90,7 +90,12 @@ async function exerciseCsrForm() {
         get('csr-add-san').click();
         const secondSan = get('csr-san').lastChild;
         change(secondSan.querySelector('select'),'ip');
-        change(secondSan.querySelector('[data-csr-value]'),'192.0.2.8');
+        const ipSan = secondSan.querySelector('[data-csr-value]');
+        change(ipSan,'192.000.2.008');
+        const ipError = secondSan.querySelector('.input-validation-error');
+        await waitFor(() => ipError?.textContent.includes('Did you mean 192.0.2.8?'),'the inline IP SAN correction');
+        assert.ok(generate.disabled);
+        change(ipSan,'192.0.2.8');
         get('csr-new').value = get('csr-confirm').value = 'fixture-only-password';
         await waitFor(() => !generate.disabled,'the valid form');
         generate.click();
