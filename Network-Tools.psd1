@@ -13,7 +13,7 @@ Use Invoke-BandwidthMonitor (Invoke-BwMon) for live SNMP interface monitoring wi
 
 Discover hosts with Invoke-NetworkScan, a parallel ping sweep that streams results and can resolve DNS names and MAC vendors. Test TCP connectivity with Test-TcpPort, identify MAC vendors with Resolve-MacVendor, and send UDP broadcast stimulus from a selected local IPv4 address and source port with Send-Stimulus.
 
-Find local devices and services with Invoke-DiscoveryListener. Announce this host with Send-DiscoveryAdvertisement.
+Explore SNMP objects on demand with Invoke-SnmpBrowser (Beta) and refresh local MIB labels with Update-SnmpMib. Find local devices and services with Invoke-DiscoveryListener. Announce this host with Send-DiscoveryAdvertisement.
 
 Compare DNS and DNS-over-HTTPS answers with Invoke-DnsQuery, trace delegations from the roots, and check mail policy records. Domain-verification TXT records are labeled from a schema-versioned vendor list that refreshes itself (opt out with NETWORK_TOOLS_NO_AUTO_UPDATE=1; refresh on demand with Update-DnsTxtProviderList). Start-NetworkToolsWebUI runs independent DNS watches alongside the other tools.
 
@@ -38,6 +38,8 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
         'Resolve-MacVendor',
         'Invoke-NetworkScan',
         'Get-SnmpInterface',
+        'Invoke-SnmpBrowser',
+        'Update-SnmpMib',
         'Invoke-BandwidthMonitor',
         'Invoke-BandwidthTest',
         'Start-NetworkToolsWebUI',

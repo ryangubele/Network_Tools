@@ -150,7 +150,16 @@ async function exerciseUi() {
         const truncationError = 'Certificate 2 of the bundle starts but has no matching END CERTIFICATE line. ' +
             'The file may have been cut off or copied only partly. Re-export or recopy the full certificate chain.';
         window.TextEncoder = TextEncoder;
-        window.fetch = async path => {
+        const snmpActions = [];
+        const secondSlot = 'b'.repeat(32);
+        const tabRequests = [];
+        window.fetch = async (path,options) => {
+            if (path.startsWith('/tools/snmp/')) {
+                tabRequests.push(path);
+                if (path === '/tools/snmp/add') return {ok:true,json:async () => ({slot:secondSlot})};
+                snmpActions.push(JSON.parse(options.body));
+                return {ok:true};
+            }
             if (path === '/tools.json') return {ok:true,json:async () => catalog};
             if (path === '/host-info') return {ok:false,status:503};
             if (path === '/certificate-tools/convert') return {ok:false,status:400,text:async () => truncationError};
@@ -171,7 +180,7 @@ async function exerciseUi() {
         window.EventSource = class {
             constructor() { events = this; }
         };
-        window.eval(['host-info.js','discovery.js','certificate-tools.js','certificate-requests.js','app.js'].map(readAsset).join('\n'));
+        window.eval(['host-info.js','discovery.js','snmp.js','certificate-tools.js','certificate-requests.js','app.js'].map(readAsset).join('\n'));
         await flush();
         const find = selector => window.document.querySelector(selector);
         assert.ok(events?.onopen,'The web app did not initialize: ' + find('#problem').textContent);
@@ -323,7 +332,7 @@ async function exerciseUi() {
             const form = find('#settings');
             const options = form.querySelectorAll('.npcap-option');
             assert.equal(options.length,1,id);
-            assert.equal(form.querySelectorAll('.npcap-license-help').length,1,id);
+            assert.equal(form.querySelectorAll('.license-help').length,1,id);
             assert.equal(form.elements.UseNpcap.labels[0].textContent,'Use Npcap');
             assert.equal(options[0].hidden,false,id);
         }
@@ -350,6 +359,135 @@ async function exerciseUi() {
         assert.equal(option.hidden,false);
         assert.equal(help.open,false);
 
+        await navigate('snmp');
+        const snmpForm = find('#settings');
+        snmpForm.elements.Version.value = '3';
+        snmpForm.elements.Version.dispatchEvent(new window.Event('change',{bubbles:true}));
+        assert.equal(snmpForm.elements.Community.disabled,true);
+        assert.equal(snmpForm.elements.UserName.required,true);
+        assert.equal(snmpForm.elements.UserName.closest('details').open,true);
+        snmpForm.elements.Version.value = '2c';
+        snmpForm.elements.Version.dispatchEvent(new window.Event('change',{bubbles:true}));
+        assert.equal(snmpForm.elements.Community.disabled,false);
+        assert.equal(snmpForm.elements.AuthPassword.disabled,true);
+        const oid = '1.3.6.1.2.1.1.5.0';
+        const snapshot = {id:'session',slot:'snmp',tool:'snmp',status:'Running',browser:{Compact:true,Interval:5,Watches:0,Rows:[
+            {Oid:'1.3.6.1',Depth:0,Label:'iso.org.dod.internet',Open:true},
+            {Oid:'1.3.6.1.2.1.1',Depth:1,Parent:'1.3.6.1',Label:'mgmt.mib-2.system',Open:true},
+            {Oid:oid,Depth:2,Parent:'1.3.6.1.2.1.1',Label:'sysName.0',Type:'OctetString',Value:'<router>'},
+            {Oid:'1.3.6.1.2.1.1.3.0',Depth:2,Parent:'1.3.6.1.2.1.1',Label:'sysUpTime.0',Type:'TimeTicks',Value:'123'}
+        ]}};
+        events.onmessage({data:JSON.stringify({monitors:['monitor'],dnsTabs:['dns'],runs:[snapshot]})});
+        const symbolicOid = 'iso.org.dod.internet.mgmt.mib-2.system.sysName.0';
+        const object = find('.snmp-browser tbody').rows[2].cells[0];
+        assert.ok(!object.textContent.includes(oid));
+        const [symbolic,numeric] = object.querySelectorAll('.copy-button');
+        assert.equal(symbolic.title,'Copy symbolic OID ' + symbolicOid);
+        assert.equal(numeric.title,'Copy numeric OID ' + oid);
+        symbolic.click();
+        await flush();
+        assert.equal(copied,symbolicOid);
+        numeric.click();
+        await flush();
+        assert.equal(copied,oid);
+        find('[aria-label="Copy value for ' + oid + '"]').click();
+        await flush();
+        assert.equal(copied,'<router>');
+        assert.equal(find('.snmp-browser router'),null);
+        const type = find('.snmp-browser select');
+        type.value = 'TimeTicks';
+        type.dispatchEvent(new window.Event('change'));
+        assert.equal(find('.snmp-browser tbody').rows.length,3);
+        assert.ok(!find('.snmp-browser tbody').textContent.includes('sysName'));
+        const vendors = find('.snmp-mibs input[type=checkbox]');
+        assert.equal(vendors.checked,false);
+        assert.equal(vendors.labels[0].textContent.trim(),'Include LibreNMS vendor MIBs');
+        const vendorHelp = find('.snmp-mibs .license-help');
+        const vendorSummary = vendorHelp.querySelector('summary');
+        assert.equal(vendorHelp.open,false);
+        vendorSummary.click();
+        assert.equal(vendorHelp.open,true);
+        assert.match(vendorHelp.textContent,/4,700\+.*400 MiB/);
+        assert.match(vendorHelp.textContent,/responsible for reviewing and complying/);
+        vendorSummary.dispatchEvent(new window.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+        assert.equal(vendorHelp.open,false);
+        assert.equal(vendors.checked,false);
+        find('.snmp-mibs button').click();
+        assert.equal(snmpActions.at(-1).vendors,false);
+        vendors.click();
+        find('.snmp-mibs button').click();
+        assert.equal(snmpActions.at(-1).vendors,true);
+        assert.equal(vendors.checked,false);
+        find('.snmp-browser tbody .snmp-refresh').click();
+        assert.deepEqual(snmpActions.at(-1),{id:'session',kind:'refresh',oid:'1.3.6.1'});
+        find('.snmp-browser tbody input[type=checkbox]').click();
+        assert.deepEqual(snmpActions.at(-1),{id:'session',kind:'watch',oid:'1.3.6.1'});
+        const showPins = (value,ReadError) => events.onmessage({data:JSON.stringify({
+            monitors:['monitor'],snmpTabs:['snmp'],dnsTabs:['dns'],runs:[{...snapshot,browser:{
+                ...snapshot.browser,Rows:[{...snapshot.browser.Rows[0],Open:false}],Watches:2,
+                Pins:[{...snapshot.browser.Rows[2],Path:symbolicOid,Value:value,ReadError,Time:'12:00:01'},
+                    {Oid:'1.3.6.1.4',Label:'private',Path:'iso.org.dod.internet.private'}]
+            }}]
+        })});
+        showPins('router-a','Read timed out');
+        const pins = find('.snmp-pins');
+        const pinTime = pins.querySelector('time');
+        assert.equal(pinTime.title,'Read timed out');
+        assert.equal(pinTime.textContent,'⚠ 12:00:01');
+        assert.equal(pins.hidden,false);
+        assert.equal(pins.querySelectorAll('li').length,2);
+        assert.ok(pins.textContent.includes('sysName.0'));
+        assert.ok(pins.textContent.includes('router-a'));
+        assert.equal(find('.snmp-browser tbody').rows.length,1);
+        assert.equal(find('.snmp-browser').lastElementChild,find('.snmp-mibs'));
+        const pin = pins.querySelector('li');
+        assert.equal(pin.lastElementChild,pin.querySelector('input[type=checkbox]'));
+        const [pinSymbolic,pinNumeric,pinValue] = pin.querySelectorAll('.copy-button');
+        assert.equal(pinSymbolic.title,'Copy symbolic OID ' + symbolicOid);
+        assert.equal(pinNumeric.title,'Copy numeric OID ' + oid);
+        const beforeCopy = snmpActions.length;
+        pinSymbolic.click();
+        await flush();
+        assert.equal(copied,symbolicOid);
+        pinNumeric.click();
+        await flush();
+        assert.equal(copied,oid);
+        assert.equal(snmpActions.length,beforeCopy);
+        assert.equal(pins.querySelector('li:last-child .copy-button').title,'Copy symbolic OID iso.org.dod.internet.private');
+        showPins('router-b');
+        pinValue.click();
+        await flush();
+        assert.equal(copied,'router-b');
+        assert.equal(pinTime.title,'');
+        assert.equal(pinTime.textContent,'12:00:01');
+        assert.equal(pinTime.hasAttribute('aria-label'),false);
+        assert.ok(pins.textContent.includes('router-b'));
+        pins.querySelector('input').click();
+        assert.deepEqual(snmpActions.at(-1),{id:'session',kind:'unwatch',oid});
+        pins.querySelector('button').click();
+        assert.deepEqual(snmpActions.at(-1),{id:'session',kind:'clear-watches',oid:'1.3.6.1'});
+        find('#tool-tabs .tab-add').click();
+        await flush();
+        assert.equal(tabRequests.at(-1),'/tools/snmp/add');
+        const second = {...snapshot,id:'second',slot:secondSlot,settings:{ComputerName:'router2'}};
+        const emitTabs = (snmpTabs,runs) => events.onmessage({data:JSON.stringify({
+            monitors:['monitor'],dnsTabs:['dns'],snmpTabs,runs
+        })});
+        emitTabs(['snmp',secondSlot],[second]);
+        assert.equal(find('.snmp-pins').hidden,true);
+        assert.equal(find('.snmp-browser select').value,'');
+        assert.equal(find('#tool-tabs [aria-pressed="true"]').textContent,'router2');
+        find('.snmp-browser tbody .snmp-refresh').click();
+        assert.equal(tabRequests.at(-1),'/tools/snmp/' + secondSlot + '/browse');
+        assert.equal(snmpActions.at(-1).id,'second');
+        find('#tool-tabs .tool-tab button').click();
+        assert.equal(find('.snmp-pins').hidden,false);
+        assert.equal(find('.snmp-browser select').value,'TimeTicks');
+        find('[aria-label="Close router2"]').click();
+        await flush();
+        assert.equal(tabRequests.at(-1),'/tools/snmp/' + secondSlot + '/close');
+        emitTabs(['snmp'],[]);
+        assert.equal(find('.snmp-browser select').value,'TimeTicks');
         await navigate('monitor');
         assert.equal(find('input[name=Community]').closest('.field').querySelector('.copy-button'),null);
         await navigate('snmpserver');

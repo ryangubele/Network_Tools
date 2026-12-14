@@ -29,6 +29,12 @@ Each tool has its own form, results, and Stop button. A scan can discover hosts 
 
 The upper-right host summary shows the hostname, primary IP address, and interface of the computer running the web UI. Use the copy icons beside the hostname and IP address, or select the summary to inspect interfaces, routes, DNS, DHCP, and system information. See [Local host information](tools/get-networkhostinfo.md#web-ui).
 
+### SNMP browser (Beta)
+
+Open **Discover → SNMP browser (Beta)** and select **Browse** to start at `iso` (`1`). If the device exposes only the internet subtree, **Compact paths** shows `iso.org.dod.internet` as the first row. Use **+** to browse another device in a separate tab. Expand branches to load them. Hover over the two copy icons beside the object to preview the symbolic and numeric OIDs. Values have their own copy icon.
+
+Use the refresh arrow for a single read. Check **Auto** to pin a metric or branch above the tree. Pinned readings stay visible when you filter or collapse branches. Uncheck a pin to stop watching it, or use **Clear all** to turn off auto refresh for this tab. Open **MIBs** below the tree to add a local module or update labels. See [SNMP browser controls and MIB sources](tools/invoke-snmpbrowser.md).
+
 ### Bandwidth monitor
 
 Green inbound bars fill from the left. Red outbound bars fill from the right. The bars use the interface's link speed when available. Otherwise they use the fastest link speed the device reports, or the interface's observed peak with a 1 kbps floor if the device reports no link speeds. Enable **Log scale** to make lower rates easier to see.

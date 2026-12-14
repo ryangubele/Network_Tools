@@ -158,8 +158,9 @@ const randomId = () => crypto.randomUUID().replaceAll('-','');
 const dhcpOwner = randomId();
 const dhcpTabTools = ['dhcp','dhcpserver'];
 const ownsDhcpTabs = id => dhcpTabTools.includes(id);
-const tabs = {monitor:[], dns:[], dnsserver:[], dhcp:[randomId()], dhcpserver:[randomId()]};
+const tabs = {monitor:[], snmp:[], dns:[], dnsserver:[], dhcp:[randomId()], dhcpserver:[randomId()]};
 const selected = {monitor:sessionStorage.getItem('network-tools.monitor'), dns:sessionStorage.getItem('network-tools.dns'),
+    snmp:sessionStorage.getItem('network-tools.snmp'),
     dnsserver:sessionStorage.getItem('network-tools.dnsserver'), dhcp:tabs.dhcp[0], dhcpserver:tabs.dhcpserver[0]};
 const activeSlot = () => Object.hasOwn(tabs,tool.id) ? selected[tool.id] : tool.id;
 const forms = new Map();
@@ -441,18 +442,16 @@ function configureDhcpTransport(form, slot) {
     refresh();
 }
 
-function createNpcapOption(label,input,field,id) {
-    const option = el('div',undefined,'npcap-option');
-    const row = el('div',undefined,'npcap-row');
-    const help = el('details',undefined,'npcap-license-help');
+function createLicenseHelp(title,description,disclaimer,linkText,url) {
+    const help = el('details',undefined,'license-help');
     const summary = el('summary','?');
-    summary.setAttribute('aria-label','Npcap licensing help');
-    const note = el('div',undefined,'npcap-license-note');
-    const terms = el('a','Npcap licensing terms');
-    terms.href = 'https://npcap.com/guide/#npcap-license';
+    summary.setAttribute('aria-label',title);
+    const note = el('div',undefined,'license-note');
+    const terms = el('a',linkText);
+    terms.href = url;
     terms.target = '_blank';
     terms.rel = 'noopener noreferrer';
-    note.append(el('p',field.help),el('p','Npcap may require a paid license. Review the terms for your use.'),terms);
+    note.append(el('p',description),el('p',disclaimer),terms);
     help.append(summary,note);
     help.addEventListener('keydown',event => {
         if (event.key !== 'Escape' || !help.open) return;
@@ -460,6 +459,15 @@ function createNpcapOption(label,input,field,id) {
         help.open = false;
         summary.focus();
     });
+    return help;
+}
+
+function createNpcapOption(label,input,field,id) {
+    const option = el('div',undefined,'npcap-option');
+    const row = el('div',undefined,'license-row');
+    const help = createLicenseHelp('Npcap licensing help',field.help,
+        'Npcap may require a paid license. Review the terms for your use.',
+        'Npcap licensing terms','https://npcap.com/guide/#npcap-license');
     const reason = el('p',field.disabledReason || '', 'field-note field-hint npcap-reason');
     reason.id = id + '-UseNpcap-hint';
     input.setAttribute('aria-describedby',reason.id);
@@ -470,7 +478,7 @@ function createNpcapOption(label,input,field,id) {
 
 function setNpcapVisible(option,visible) {
     option.hidden = !visible;
-    if (!visible) option.querySelector('.npcap-license-help').open = false;
+    if (!visible) option.querySelector('.license-help').open = false;
 }
 
 const fieldCopyRefresh = new WeakMap();
@@ -927,10 +935,10 @@ function buildForm(t,slot) {
     advanced.append(el('summary','More options'));
     advanced.addEventListener('toggle',() => {
         if (!advanced.open) {
-            for (const help of advanced.querySelectorAll('.npcap-license-help[open]')) help.open = false;
+            for (const help of advanced.querySelectorAll('.license-help[open]')) help.open = false;
         }
     });
-    const snmp = ['interfaces','monitor'].includes(t.id);
+    const snmp = ['interfaces','monitor','snmp'].includes(t.id);
     const protocolPickers = new Map();
     const addressChecks = [];
     for (const [index,key] of t.fields.entries()) {
@@ -1039,6 +1047,22 @@ function buildForm(t,slot) {
     }
     const checkAddresses = () => { for (const check of addressChecks) check(); };
     if (advanced.children.length > 1) form.append(advanced);
+    if (t.id === 'snmp') {
+        const syncVersion = () => {
+            const v3 = form.elements.Version.value === '3';
+            for (const name of ['Community','UserName','AuthProtocol','AuthPassword','PrivProtocol','PrivPassword','Context']) {
+                const input = form.elements.namedItem(name);
+                input.disabled = name === 'Community' ? v3 : !v3;
+                input.closest('.field').hidden = input.disabled;
+            }
+            form.elements.UserName.required = v3;
+            if (v3) advanced.open = true;
+        };
+        form.addEventListener('change',event => {
+            if (event.target === form.elements.Version || event.target === form) syncVersion();
+        });
+        syncVersion();
+    }
     if (t.id === 'tls') {
         const {TlsSource,ComputerName,CertificateData,Password} = form.elements;
         const fileProblem = el('p',undefined,'field-note');
@@ -1586,7 +1610,7 @@ function showForm() {
     }
     const form = forms.get(key);
     hideCopyNotices();
-    for (const help of byId('settings').querySelectorAll('.npcap-license-help[open]')) help.open = false;
+    for (const help of document.querySelectorAll('.license-help[open]')) help.open = false;
     const output = byId('results').closest('.output');
     output.querySelector('.snmp-source')?.remove();
     byId('settings').replaceWith(form);
@@ -1642,12 +1666,13 @@ function renderTabs() {
     const strip = byId('tool-tabs'), t = tool, list = tabs[t.id];
     strip.hidden = !list;
     if (strip.hidden) return;
-    const noun = {monitor:'monitor',dns:'DNS query',dnsserver:'DNS server',dhcp:'DHCP client',dhcpserver:'DHCP server'}[t.id];
+    const noun = {monitor:'monitor',snmp:'SNMP browser',dns:'DNS query',dnsserver:'DNS server',dhcp:'DHCP client',dhcpserver:'DHCP server'}[t.id];
     strip.setAttribute('aria-label',noun + ' tabs');
     const names = list.map((slot,i) => {
         const config = runs[slot]?.settings;
         if (ownsDhcpTabs(t.id)) return config?.InterfaceName || (t.id === 'dhcp' ? 'Client ' : 'Server ') + (i + 1);
         if (t.id === 'dnsserver') return runs[slot]?.endpoint || 'Server ' + (i + 1);
+        if (t.id === 'snmp') return config?.ComputerName || 'Browser ' + (i + 1);
         return t.id === 'dns' ? (config?.Name ? [config.Name,config.Type].filter(Boolean).join(' · ') : 'Query ' + (i + 1)) :
             config?.ComputerName || 'Monitor ' + (i + 1);
     });
@@ -2735,6 +2760,10 @@ function render() {
     const fileFailure = fileProblem && run?.settings?.TlsSource === 'Local file' && run.status === 'Failed';
     if (fileProblem) setText(fileProblem,fileFailure && fileProblem.dataset.dismissedRun !== run.id ? run.message : '');
     setText(byId('problem'),run?.monitor?.Error || run?.live?.Error || (fileFailure ? '' : run?.message));
+    if (tool.id === 'snmp') {
+        renderSnmpBrowser(box,run,byId('settings'));
+        return;
+    }
     if (run?.monitor) {
         renderMonitor(box,run.monitor);
         return;
@@ -2886,7 +2915,7 @@ async function init() {
     catalog.dhcpAccess ??= {available:false};
     byId('command').after(createCopyButton('PowerShell command',() => tool?.command));
     document.addEventListener('pointerdown',event => {
-        for (const help of document.querySelectorAll('.npcap-license-help[open]')) {
+        for (const help of document.querySelectorAll('.license-help[open]')) {
             if (!help.contains(event.target)) help.open = false;
         }
     });
@@ -2961,7 +2990,7 @@ async function init() {
             }
         }
         if (previousDiscovery !== runs.discovery) updateHostLinks(runs.discovery);
-        for (const [id,next] of [['monitor',change.monitors],['dns',change.dnsTabs],['dnsserver',change.dnsServers ?? []]]) {
+        for (const [id,next] of [['monitor',change.monitors],['snmp',change.snmpTabs ?? ['snmp']],['dns',change.dnsTabs],['dnsserver',change.dnsServers ?? []]]) {
             for (const slot of tabs[id].filter(slot => !next.includes(slot))) {
                 delete runs[slot]; forms.delete(slot); rowFilters.delete(slot);
             }

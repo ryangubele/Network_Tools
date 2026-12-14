@@ -576,6 +576,21 @@
       }
     },
     {
+      "id": "snmp",
+      "title": "SNMP browser (Beta)",
+      "command": "Invoke-SnmpBrowser",
+      "description": "Explore readable OIDs under iso (1), open branches on demand and watch selected values change.",
+      "group": "Discover",
+      "action": "Browse",
+      "fields": ["ComputerName","Version","Community","UserName","AuthProtocol","AuthPassword","PrivProtocol","PrivPassword","Context","Port","TimeoutMs","Retries","IntervalSeconds"],
+      "required": ["ComputerName"],
+      "columns": [],
+      "overrides": {
+        "Port": {"label":"UDP port","type":"number","min":1,"max":65535,"placeholder":"161"},
+        "IntervalSeconds": {"label":"Auto refresh (s)","type":"number","min":1,"max":86400,"placeholder":"5"}
+      }
+    },
+    {
       "id": "tcp",
       "title": "TCP ports",
       "command": "Test-TcpPort",
