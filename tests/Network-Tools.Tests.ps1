@@ -12889,6 +12889,46 @@ namespace NetworkTools.Tests {
     }
 }
 
+Describe 'Network Tools agent prefill tickets' -Tag 'Agent' {
+    It 'ends an undelivered prefill wait at expiry and keeps an applied prefill pending' {
+        InModuleScope Network-Tools {
+            $agent = New-NetworkToolsAgentState
+            $created = [datetime]::UtcNow.AddMinutes(-11)
+            $agent.Tickets['undelivered'] = @{ Id = 'undelivered'; Tool = 'subnetcalc'; Created = $created }
+            $agent.Tickets['applied'] = @{ Id = 'applied'; Tool = 'tcp'; Created = $created; Applied = $true }
+            $context = @{ Agent = $agent; Runs = @{}; Transfers = @{} }
+
+            Update-NetworkToolsAgentPrefills $agent
+            Update-NetworkToolsAgentPrefills $agent
+
+            $state = Get-NetworkToolsAgentRunState $context 'undelivered'
+            $state.status | Should -Be 'Expired'
+            $state.final | Should -BeTrue
+            $state.event.type | Should -Be 'prefill-expired'
+            $agent.Events.Count | Should -Be 1
+            Test-NetworkToolsAgentWaitEvent @{ Ref = 'undelivered' } $agent.Events[0] | Should -BeTrue
+            (Get-NetworkToolsAgentRunState $context 'applied').status | Should -Be 'Pending'
+        }
+    }
+
+    It 'trims retired tickets only after their MCP and HTTP waits have finished' {
+        InModuleScope Network-Tools {
+            $agent = New-NetworkToolsAgentState
+            $agent.Tickets['pending'] = @{ Id = 'pending' }
+            $agent.Tickets['mcp'] = @{ Id = 'mcp'; Superseded = 'pending' }
+            $agent.Tickets['http'] = @{ Id = 'http'; Superseded = 'pending' }
+            $agent.Tickets['retired'] = @{ Id = 'retired'; Expired = 'Expired' }
+            $context = @{ Agent = $agent; Waits = @(@{ Ref = 'mcp' }); Streams = @(@{ Ref = 'http' }) }
+
+            (Find-NetworkToolsAgentTicketToTrim $context @()).Id | Should -Be 'retired'
+            $agent.Tickets.Remove('retired')
+            Find-NetworkToolsAgentTicketToTrim $context @() | Should -BeNullOrEmpty
+            $context.Streams = @()
+            (Find-NetworkToolsAgentTicketToTrim $context @()).Id | Should -Be 'http'
+        }
+    }
+}
+
 Describe 'Network Tools web UI' -Tag 'WebUI' {
     BeforeAll {
         $webFixturePorts = [Collections.Generic.HashSet[int]]::new()
@@ -13459,6 +13499,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             Send-WebToolRequest 'tftpserver/stop' @{}
         }
         (& $callTool get_status).isError | Should -BeFalse
+        ((& $callTool get_run @{ run = $running.id }).content[0].text | ConvertFrom-Json).status | Should -Be 'Stopped'
     }
 
     It 'follows a TFTP client transfer that the user starts from an agent prefill' -Tag 'Agent' {
@@ -13538,6 +13579,49 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         } finally {
             if (!$bridge.HasExited) { $bridge.Kill() }
             $bridge.Dispose()
+        }
+    }
+
+    It 'refuses an excess agent stream and keeps the first watcher connected' -Tag 'Agent' {
+        $streamHttp = [Net.Http.HttpClient]::new()
+        $streamHttp.Timeout = [timespan]::FromSeconds(10)
+        $responses = [Collections.Generic.List[Net.Http.HttpResponseMessage]]::new()
+        $firstReader = $null
+        $headers = @{ 'X-Network-Tools' = '1'; Origin = $base }
+        $blockChanged = $false
+        try {
+            $deadline = [datetime]::UtcNow.AddSeconds(15)
+            foreach ($connection in 1..16) {
+                while ($true) {
+                    $response = $streamHttp.GetAsync("$base/agent/events", [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+                    if ([int]$response.StatusCode -ne 503 -or [datetime]::UtcNow -ge $deadline) { break }
+                    $response.Dispose()
+                    Start-Sleep -Milliseconds 100
+                }
+                $responses.Add($response)
+                [int]$response.StatusCode | Should -Be 200
+            }
+            $rejected = $streamHttp.GetAsync("$base/agent/events", [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            $responses.Add($rejected)
+            [int]$rejected.StatusCode | Should -Be 503
+            $rejected.Content.ReadAsStringAsync().GetAwaiter().GetResult() | Should -Match '16 agent event and wait connections'
+
+            $firstReader = [IO.StreamReader]::new($responses[0].Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+            $heartbeat = $firstReader.ReadLineAsync()
+            $heartbeat.Wait(5000) | Should -BeTrue
+            ($null -ne $heartbeat.Result -and $heartbeat.Result -ceq '') | Should -BeTrue
+            Invoke-WebRequest "$base/agent/block" -Method Post -ContentType application/json -Headers $headers -Body '{"blocked":true}' -TimeoutSec 5 | Out-Null
+            $blockChanged = $true
+            $line = $firstReader.ReadLineAsync()
+            $line.Wait(5000) | Should -BeTrue
+            ($line.Result | ConvertFrom-Json).type | Should -Be 'agent-blocked'
+        } finally {
+            if ($firstReader) { $firstReader.Dispose() }
+            foreach ($response in $responses) { $response.Dispose() }
+            $streamHttp.Dispose()
+            if ($blockChanged) {
+                Invoke-WebRequest "$base/agent/block" -Method Post -ContentType application/json -Headers $headers -Body '{"blocked":false}' -TimeoutSec 5 | Out-Null
+            }
         }
     }
 

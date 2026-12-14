@@ -26,6 +26,7 @@ When you stop a DHCP server, the result lists the leases it gave out. Those clie
 3. Tell the user what you filled in, and ask them to review it and select the start button. The button is disabled for 3 seconds after each prefill so the user can see your changes.
 
 `prefill_form` returns a ticket. Use it with `get_run`, `wait_for_run` and `waitCommand` until you know the run ID.
+If a prefill hasn't reached a browser after 10 minutes, its ticket reports `Expired` and its wait ends with `prefill-expired`. Fill in the form again if the user still wants it.
 
 ## Following runs
 
@@ -38,6 +39,7 @@ Check what your environment can do with a background command, then use the first
 3. **Ask.** If your environment can't run background commands, ask the user to tell you when the run finishes, then call `get_run`.
 
 Without PowerShell 7, `curl -sN <eventsUrl>` does the job of `watchCommand` and `curl -s <waitUrl>` does the job of `waitCommand`. Use these options rather than building your own.
+The HTTP streams send blank lines while idle. If all 16 stream slots are in use, the server returns HTTP 503 for new streams. Close a watch or wait you no longer need, then retry.
 
 If your environment limits how long a command can run, end the wait before that limit: add `-TimeoutSeconds <n>` to `waitCommand`, or `&timeout=<n>` to `waitUrl`. When a wait ends with a `wait-timeout` line, or is stopped before the run finishes, start it again unless the user has moved on to something else. Otherwise the run can finish while nothing is listening.
 

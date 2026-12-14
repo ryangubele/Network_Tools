@@ -29907,16 +29907,37 @@ function Add-NetworkToolsAgentActivity {
 
 function Get-NetworkToolsAgentView {
     param ($Agent)
-    $cutoff = [datetime]::UtcNow.AddMinutes(-10)
     [ordered]@{
         blocked = $Agent.Blocked
         lastSeen = if ($Agent.LastSeen -gt [datetime]::MinValue) { $Agent.LastSeen.ToString('o') }
         recent = @($Agent.Recent)
         prefills = @(foreach ($ticket in $Agent.Tickets.Values) {
-            if ($Agent.Blocked -or $ticket.Applied -or $ticket.Superseded -or $ticket.Created -lt $cutoff) { continue }
+            if ($Agent.Blocked -or $ticket.Applied -or $ticket.Superseded -or $ticket.Expired) { continue }
             [ordered]@{ ticket = $ticket.Id; tool = $ticket.Tool; tab = $ticket.ViewTab; values = $ticket.Values }
         })
     }
+}
+
+function Update-NetworkToolsAgentPrefills {
+    param ($Agent)
+    $cutoff = [datetime]::UtcNow.AddMinutes(-10)
+    foreach ($ticket in $Agent.Tickets.Values) {
+        if ($ticket.Applied -or $ticket.RunId -or $ticket.Superseded -or $ticket.Expired -or $ticket.Created -ge $cutoff) { continue }
+        $ticket.Expired = 'The prefill expired before it reached a browser.'
+        Add-NetworkToolsAgentEvent $Agent 'prefill-expired' ([ordered]@{ ticket = $ticket.Id; tool = $ticket.Tool; summary = $ticket.Expired })
+        $Agent.Dirty = $true
+    }
+}
+
+function Find-NetworkToolsAgentTicketToTrim {
+    param ($Context, $Replaced)
+    $waiting = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($wait in $Context.Waits) { [void]$waiting.Add($wait.Ref) }
+    foreach ($stream in $Context.Streams) { if ($stream.Ref) { [void]$waiting.Add($stream.Ref) } }
+    $available = $Context.Agent.Tickets.Values.Where({ !$waiting.Contains($_.Id) })
+    $ticket = $available.Where({ $_.Final -or $_.Outcome -or $_.Superseded -or $_.Expired }, 'First')[0]
+    if ($ticket) { return $ticket }
+    $Replaced.Where({ !$waiting.Contains($_.Id) }, 'First')[0]
 }
 
 function Get-NetworkToolsAgentRunKey {
@@ -30014,6 +30035,14 @@ function Get-NetworkToolsAgentRunState {
     $ticket = $found.Ticket
     $state = [ordered]@{ seq = $Context.Agent.Seq }
     if ($ticket) { $state.ticket = $ticket.Id }
+    if ($ticket.Expired) {
+        $state.tool = $ticket.Tool
+        $state.status = 'Expired'
+        $state.summary = $ticket.Expired
+        $state.final = $true
+        $state.event = [ordered]@{ type = 'prefill-expired'; ticket = $ticket.Id; tool = $ticket.Tool; summary = $state.summary }
+        return $state
+    }
     if ($ticket.Superseded) {
         $state.tool = $ticket.Tool
         $state.status = 'Replaced'
@@ -30062,7 +30091,7 @@ function Test-NetworkToolsAgentWaitEvent {
     param ($Wait, $Update)
     if ($Update.type -ceq 'run-started' -and $Update.ticket -ceq $Wait.Ref) { $Wait.RunId = $Update.run; return $false }
     if ($Update.type -ceq 'agent-blocked') { return $true }
-    if ($Update.type -cin 'prefill-replaced', 'run-updated' -and $Update.ticket -ceq $Wait.Ref) { return $true }
+    if ($Update.type -cin 'prefill-replaced', 'prefill-expired', 'run-updated' -and $Update.ticket -ceq $Wait.Ref) { return $true }
     $Update.type -ceq 'run-finished' -and ($Update.run -ceq $Wait.Ref -or $Update.ticket -ceq $Wait.Ref -or ($Wait.RunId -and $Update.run -ceq $Wait.RunId))
 }
 
@@ -30071,7 +30100,7 @@ function Register-NetworkToolsAgentRunStart {
     param ($Agent, $Run, [string]$TicketId)
     $view = $Run.View
     $match = if ($TicketId) { $Agent.Tickets[$TicketId] }
-    if ($match -and ($match.RunId -or $match.Superseded -or $match.Tool -cne $view.tool)) { $match = $null }
+    if ($match -and ($match.RunId -or $match.Superseded -or $match.Expired -or $match.Tool -cne $view.tool)) { $match = $null }
     if ($match) {
         $match.RunId = $view.id
         $Run.Ticket = $match.Id
@@ -30243,6 +30272,7 @@ function Invoke-NetworkToolsAgentTool {
             $tab = [string]$Arguments['tab']
             $tabs = $Context.Tabs[$tool.id]
             $note = $null
+            $newTab = $false
             if ($tool.id -cin 'dhcp', 'dhcpserver') {
                 if ($tab) { throw 'DHCP tabs belong to the browser window. Omit tab and the browser fills in an idle tab.' }
                 $tab = $null
@@ -30258,7 +30288,7 @@ function Invoke-NetworkToolsAgentTool {
                     if (!$tab) {
                         if ($tabs.Count -ge 9) { throw 'All nine tabs for this tool are busy. Ask the user to close one, or stop a run.' }
                         $tab = [guid]::NewGuid().ToString('N')
-                        $tabs.Add($tab)
+                        $newTab = $true
                     }
                 }
             } else {
@@ -30267,17 +30297,22 @@ function Invoke-NetworkToolsAgentTool {
                     $note = 'This tool has a run in progress. The user can start the new run after it finishes or is stopped.'
                 }
             }
+            $replaced = $agent.Tickets.Values.Where({ !$_.RunId -and !$_.Superseded -and !$_.Expired -and $_.Tool -ceq $tool.id -and $_.Tab -ceq $tab })
+            if ($agent.Tickets.Count -ge $agent.TicketLimit) {
+                $discard = Find-NetworkToolsAgentTicketToTrim $Context $replaced
+                if (!$discard) { throw 'Too many prefill tickets are pending or being watched. Try again after a pending prefill expires or its run finishes.' }
+            }
+            if ($newTab) { $tabs.Add($tab) }
             $id = 't' + [guid]::NewGuid().ToString('N')
             $agent.Tickets[$id] = @{
                 Id = $id; Tool = $tool.id; Tab = $tab; ViewTab = if ($null -ne $tabs) { $tab }
                 Values = $values; Created = [datetime]::UtcNow; Applied = $false; RunId = $null; Final = $null
             }
-            foreach ($older in @($agent.Tickets.Values)) {
-                if ($older.Id -ceq $id -or $older.RunId -or $older.Superseded -or $older.Tool -cne $tool.id -or $older.Tab -cne $tab) { continue }
+            foreach ($older in $replaced) {
                 $older.Superseded = $id
                 Add-NetworkToolsAgentEvent $agent 'prefill-replaced' ([ordered]@{ ticket = $older.Id; tool = $tool.id; by = $id })
             }
-            while ($agent.Tickets.Count -gt $agent.TicketLimit) { $agent.Tickets.RemoveAt(0) }
+            if ($discard) { $agent.Tickets.Remove($discard.Id) }
             Add-NetworkToolsAgentActivity $agent "Filled in $($tool.title)"
             $Context.Changed = $true
             $browserOpen = $Context.Clients.Count -gt 0
@@ -30531,7 +30566,7 @@ function Wait-NetworkToolsRun {
         $query = if ($TimeoutSeconds) { "&timeout=$TimeoutSeconds" } else { '' }
         $response = Invoke-NetworkToolsAgentHttp $http "$base/agent/wait?run=$Run$query" -Stream
         $reader = [IO.StreamReader]::new($response.Content.ReadAsStreamAsync().GetAwaiter().GetResult(), [Text.Encoding]::UTF8)
-        $line = Read-NetworkToolsAgentLine $reader
+        do { $line = Read-NetworkToolsAgentLine $reader } while ($line -ceq '')
         if (!$line) { throw 'Network Tools stopped before the run finished. Ask the user whether the web UI is still running.' }
         if (($line | ConvertFrom-Json).type -ceq 'agent-blocked') { throw (Get-NetworkToolsAgentBlockedMessage) }
         $line
@@ -30878,6 +30913,7 @@ function Start-NetworkToolsWebUI {
     $agentWaits = [Collections.Generic.List[object]]::new()
     $agentContext = @{
         Agent = $agent; Runs = $runs; Catalog = $catalog; Tabs = $tabLists; Clients = $clients; Transfers = $tftpTransfers
+        Waits = $agentWaits; Streams = $agentStreams
         Address = $null; Port = 0; Changed = $false; ChangedRuns = [Collections.Generic.List[object]]::new()
     }
     $sendAgentJson = {
@@ -31215,6 +31251,7 @@ function Start-NetworkToolsWebUI {
                 if ($version -ne $before) { $run.Version = $version }
             }
 
+            Update-NetworkToolsAgentPrefills $agent
             foreach ($wait in $agentWaits.ToArray()) {
                 $reply = Complete-NetworkToolsAgentWait $wait $agentContext
                 if ($null -eq $reply) { continue }
@@ -31246,17 +31283,19 @@ function Start-NetworkToolsWebUI {
                         $stream.Done = $true
                         continue
                     }
-                    if ($agent.Seq -le $stream.Cursor) { continue }
-                    $lines = foreach ($agentEvent in $agent.Events) {
-                        if ($agentEvent.seq -le $stream.Cursor -or $stream.Done) { continue }
-                        if ($stream.Ref) {
-                            if (!(Test-NetworkToolsAgentWaitEvent $stream $agentEvent)) { continue }
-                            $stream.Done = $true
+                    $lines = if ($agent.Seq -gt $stream.Cursor) {
+                        foreach ($agentEvent in $agent.Events) {
+                            if ($agentEvent.seq -le $stream.Cursor -or $stream.Done) { continue }
+                            if ($stream.Ref) {
+                                if (!(Test-NetworkToolsAgentWaitEvent $stream $agentEvent)) { continue }
+                                $stream.Done = $true
+                            }
+                            ConvertTo-Json -InputObject $agentEvent -Depth 10 -Compress
                         }
-                        ConvertTo-Json -InputObject $agentEvent -Depth 10 -Compress
+                        $stream.Cursor = $agent.Seq
                     }
-                    $stream.Cursor = $agent.Seq
-                    if (!$lines) { continue }
+                    # An empty line keeps idle connections detectable after their clients disconnect.
+                    if (!$lines -and ([datetime]::UtcNow - $stream.Last).TotalSeconds -lt 5) { continue }
                     $bytes = [Text.Encoding]::UTF8.GetBytes((@($lines) -join "`n") + "`n")
                     $stream.Write = $stream.Response.OutputStream.WriteAsync($bytes, 0, $bytes.Length)
                     $stream.Last = [datetime]::UtcNow
@@ -31421,12 +31460,12 @@ function Start-NetworkToolsWebUI {
                         $since = $request.QueryString['since']
                         if ($since -and (![long]::TryParse($since, [ref]$cursor) -or $cursor -lt 0)) { $response.StatusCode = 400; continue }
                         if ($agentStreams.Count -ge 16) {
-                            try { $agentStreams[0].Response.Abort() } catch {}
-                            $agentStreams.RemoveAt(0)
+                            & $sendAgentText $response 503 'All 16 agent event and wait connections are in use. Close one or try again shortly.'
+                            continue
                         }
                         $response.ContentType = 'application/x-ndjson; charset=utf-8'
                         $response.SendChunked = $true
-                        $agentStreams.Add(@{ Response = $response; Cursor = $cursor; Write = $null; Last = [datetime]::UtcNow
+                        $agentStreams.Add(@{ Response = $response; Cursor = $cursor; Write = $null; Last = [datetime]::MinValue
                             Ref = $waitRef; RunId = $waitRun; Done = $false; Deadline = if ($waitRef) { $waitDeadline } })
                         $isStream = $true
                         continue
@@ -31455,6 +31494,7 @@ function Start-NetworkToolsWebUI {
                         }
                         $ticket = $agent.Tickets[$prefillTicket]
                         if (!$ticket) { $response.StatusCode = 404; continue }
+                        if ($ticket.Expired) { $response.StatusCode = 410; continue }
                         if (!$ticket.Applied) {
                             $ticket.Applied = $true
                             $appliedTab = $update['tab']
@@ -31462,7 +31502,7 @@ function Start-NetworkToolsWebUI {
                                 $ticket.Tab = $appliedTab
                                 # The browser picks DHCP tabs, so older prefills for this tab retire only now.
                                 foreach ($older in @($agent.Tickets.Values)) {
-                                    if ($older.Id -ceq $ticket.Id -or $older.RunId -or $older.Superseded -or $older.Tool -cne $ticket.Tool -or
+                                    if ($older.Id -ceq $ticket.Id -or $older.RunId -or $older.Superseded -or $older.Expired -or $older.Tool -cne $ticket.Tool -or
                                         $older.Tab -cne $appliedTab -or $older.Created -gt $ticket.Created) { continue }
                                     $older.Superseded = $ticket.Id
                                     Add-NetworkToolsAgentEvent $agent 'prefill-replaced' ([ordered]@{ ticket = $older.Id; tool = $older.Tool; by = $ticket.Id })
@@ -32133,7 +32173,7 @@ function Start-NetworkToolsWebUI {
                                 $settings.Port = $run.View.settings.Port
                                 $run.View.settings = $settings
                                 $applied = if ($agentTicket) { $agent.Tickets[$agentTicket] }
-                                if ($applied -and !$applied.RunId -and !$applied.Superseded -and $applied.Tool -ceq $id) {
+                                if ($applied -and !$applied.RunId -and !$applied.Superseded -and !$applied.Expired -and $applied.Tool -ceq $id) {
                                     $applied.RunId = $run.View.id
                                     $applied.Outcome = 'The user applied the changes to the running DNS server.'
                                     Add-NetworkToolsAgentEvent $agent 'run-updated' ([ordered]@{
