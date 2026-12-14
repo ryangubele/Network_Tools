@@ -2,7 +2,8 @@
 param (
     [ValidateSet('All', 'Discovery', 'DHCP')][string]$Scenario = 'All',
     [ValidateSet('Run', 'Listen', 'Advertise', 'Server', 'Client')][string]$Role = 'Run',
-    [string]$Namespace
+    [string]$Namespace,
+    [string]$LeaseReady
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,21 +53,31 @@ if ($Role -ne 'Run') {
         Server {
             $stop = [Threading.CancellationTokenSource]::new([timespan]::FromSeconds(30))
             try {
-                $release = Invoke-DhcpServer -InterfaceName $peerInterface -ServerAddress $serverAddress `
-                    -PoolStart $leaseAddress -PoolEnd $leaseAddress -AsObject -StopToken $stop.Token | ForEach-Object {
+                $bound = $released = $removed = $false
+                Invoke-DhcpServer -InterfaceName $peerInterface -ServerAddress $serverAddress `
+                    -PoolStart $leaseAddress -PoolEnd $leaseAddress -AsObject -LeaseSnapshot -StopToken $stop.Token | ForEach-Object {
+                    if ($_.PSTypeNames[0] -eq 'NetworkTools.DhcpServerSnapshot') {
+                        if ($_.Leases.Count) { $bound = $true }
+                        elseif ($bound -and $released) { $removed = $true; $stop.Cancel() }
+                        return
+                    }
                     Write-Host "DHCP server $($_.Direction) $($_.Message) $($_.Source) -> $($_.Destination) $($_.Detail)"
                     if ($_.Direction -eq 'Received' -and $_.Message -eq 'DHCPRELEASE' -and
                         $_.Source -eq $leaseAddress -and $_.Destination -eq $serverAddress) {
-                        $_
-                        $stop.Cancel()
+                        $released = $true
                     }
                 }
-                if (!$release) { throw 'The DHCP server did not receive a release for the test lease.' }
-                Write-Host "DHCP server received the release for $leaseAddress over the veth link."
+                if (!$removed) { throw 'The server did not retain the test lease until the client released it.' }
+                Write-Host "DHCP server retained $leaseAddress through the link outage and processed its release."
             } finally { $stop.Dispose() }
         }
         Client {
-            $rows = Invoke-DhcpClient -InterfaceName $clientInterface -QuietSeconds 6 -AsObject
+            $rows = Invoke-DhcpClient -InterfaceName $clientInterface -QuietSeconds 6 -AsObject | ForEach-Object {
+                if ($_.Direction -eq 'Received' -and $_.Message -eq 'DHCPACK' -and $_.Address -eq $leaseAddress) {
+                    [IO.File]::WriteAllText($LeaseReady, '')
+                }
+                $_
+            }
             $replies = @($rows | Where-Object {
                 $_.Direction -eq 'Received' -and $_.Address -eq $leaseAddress -and $_.Server -eq $serverAddress -and
                     $_.EthernetSourceMac -eq $peerMac
@@ -95,7 +106,7 @@ function Start-EthernetPeer ($Name, $Netns) {
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     foreach ($argument in 'netns', 'exec', $Netns, $pwsh, '-NoProfile', '-NonInteractive', '-File', $PSCommandPath,
-        '-Role', $Name, '-Namespace', $Netns) {
+        '-Role', $Name, '-Namespace', $Netns, '-LeaseReady', $leaseMarker) {
         $info.ArgumentList.Add($argument)
     }
     $process = [Diagnostics.Process]::Start($info)
@@ -127,6 +138,7 @@ function Wait-EthernetCapture ($Peer, $InterfaceIndex) {
 
 $clientNamespace = "nt-ethernet-client-$PID"
 $peerNamespace = "nt-ethernet-peer-$PID"
+$leaseMarker = Join-Path ([IO.Path]::GetTempPath()) "network-tools-lease-$PID.ready"
 $namespaces = [Collections.Generic.List[string]]::new()
 $peers = [Collections.Generic.List[hashtable]]::new()
 $pwsh = (Get-Process -Id $PID).Path
@@ -152,7 +164,16 @@ try {
     if ($Scenario -in 'All', 'DHCP') {
         $server = Start-EthernetPeer Server $peerNamespace
         Wait-EthernetCapture $server $peerIndex
-        Complete-EthernetPeer (Start-EthernetPeer Client $clientNamespace)
+        $client = Start-EthernetPeer Client $clientNamespace
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (!(Test-Path -LiteralPath $leaseMarker) -and !$client.Process.HasExited -and $clock.Elapsed.TotalSeconds -lt 20) {
+            Start-Sleep -Milliseconds 40
+        }
+        if (!(Test-Path -LiteralPath $leaseMarker)) { throw 'The client did not obtain a lease before the link outage.' }
+        Invoke-TestIp -n $peerNamespace link set $peerInterface down
+        Start-Sleep -Milliseconds 250
+        Invoke-TestIp -n $peerNamespace link set $peerInterface up
+        Complete-EthernetPeer $client
         Complete-EthernetPeer $server
         if (Invoke-TestIp -n $clientNamespace -o -4 addr show dev $clientInterface) {
             throw 'The DHCP client applied an IPv4 address to the test adapter.'
@@ -176,5 +197,6 @@ try {
         }
     } finally {
         foreach ($ns in $namespaces) { & ip netns del $ns }
+        if (Test-Path -LiteralPath $leaseMarker) { Remove-Item -LiteralPath $leaseMarker -ErrorAction Stop }
     }
 }
