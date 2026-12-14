@@ -21800,6 +21800,474 @@ function Invoke-DnsServer {
 
 #endregion DNS server
 
+#region NTP
+
+$script:NtpSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/Ntp.cs'))
+
+function Initialize-Ntp {
+    if ($script:NtpNamespace) { return $script:NtpNamespace }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:NtpSource)) }
+    finally { $sha.Dispose() }
+    $namespace = 'NetworkTools.Ntp.N' + ([BitConverter]::ToString($hash, 0, 8) -replace '-', '')
+    $compileLock = [string]::Intern($namespace)
+    [Threading.Monitor]::Enter($compileLock)
+    try {
+        if (!("$namespace.NtpServer" -as [type])) {
+            Add-Type -TypeDefinition $script:NtpSource.Replace('namespace NetworkTools.Ntp', "namespace $namespace") -ErrorAction Stop
+        }
+    } finally { [Threading.Monitor]::Exit($compileLock) }
+    $script:NtpNamespace = $namespace
+    $namespace
+}
+
+function Invoke-NtpParser {
+    param ([scriptblock]$Script)
+    try { & $Script }
+    catch [Management.Automation.MethodInvocationException] {
+        $detail = $_.Exception.InnerException
+        if ($detail -is [FormatException] -or $detail -is [ArgumentException]) { throw $detail.Message }
+        throw
+    }
+}
+
+function ConvertFrom-NtpFaultText {
+    param ([string[]]$Fault, [switch]$Server)
+    $text = ($Fault | Where-Object { $null -ne $_ }) -join "`n"
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    $planType = "$(Initialize-Ntp).FaultPlan" -as [type]
+    $plan = Invoke-NtpParser { $planType::Parse($text, $Server.IsPresent) }
+    if (!$plan.Rules.Count) { return $null }
+    $plan
+}
+
+function Test-NtpIPv4Literal {
+    param ([string]$Text)
+    # Reject inet_aton shorthand such as 10.1 or 010.0.0.1 instead of reading it as a different address.
+    if ($Text -notmatch '^[0-9.]+$') { return $false }
+    $octets = $Text.Split('.')
+    if ($octets.Count -ne 4 -or @($octets.Where({ $_ -notmatch '^(0|[1-9][0-9]{0,2})$' -or [int]$_ -gt 255 })).Count) {
+        throw "'$Text' isn't a valid IPv4 address. Enter four decimal octets such as 192.0.2.10."
+    }
+    $true
+}
+
+function Split-NtpServerText {
+    param ([string]$Text, [int]$DefaultPort)
+    $value = $Text.Trim()
+    $hostName = $value
+    $portText = $null
+    if ($value -match '^\[([^\]]+)\](?::([0-9]+))?$') { $hostName = $Matches[1]; $portText = $Matches[2] }
+    elseif ($value -match '^([^:]+):([0-9]+)$') { $hostName = $Matches[1]; $portText = $Matches[2] }
+    $port = $DefaultPort
+    if ($portText) {
+        if ($portText.Length -gt 5 -or [int]$portText -lt 1 -or [int]$portText -gt 65535) { throw "'$Text' has an invalid port. Use 1 to 65535." }
+        $port = [int]$portText
+    }
+    if (!$hostName -or $hostName -match '\s') { throw "Enter an NTP server name or IP address instead of '$Text'." }
+    @{ Host = $hostName; Port = $port }
+}
+
+function Resolve-NtpEndpoint {
+    param ([string]$Text, [int]$DefaultPort)
+    $spec = Split-NtpServerText $Text $DefaultPort
+    $address = $null
+    if ($spec.Host.Contains(':')) {
+        if (![Net.IPAddress]::TryParse($spec.Host, [ref]$address)) { throw "'$($spec.Host)' isn't a valid IPv6 address." }
+    } elseif (Test-NtpIPv4Literal $spec.Host) {
+        $address = [Net.IPAddress]::Parse($spec.Host)
+    } else {
+        try { $addresses = [Net.Dns]::GetHostAddresses($spec.Host) }
+        catch { throw "Could not resolve NTP server '$($spec.Host)'. $($_.Exception.GetBaseException().Message)" }
+        $address = @($addresses.Where({ $_.AddressFamily -eq 'InterNetwork' }) + $addresses.Where({ $_.AddressFamily -eq 'InterNetworkV6' }))[0]
+        if (!$address) { throw "NTP server '$($spec.Host)' has no IPv4 or IPv6 address." }
+    }
+    [Net.IPEndPoint]::new($address, $spec.Port)
+}
+
+function Get-NtpLocalServers {
+    # The NTP servers this computer's time service is configured to use. Read-only.
+    $names = [Collections.Generic.List[string]]::new()
+    if ($IsWindows) {
+        foreach ($key in 'HKLM:\SOFTWARE\Policies\Microsoft\W32Time\Parameters', 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters') {
+            $value = (Get-ItemProperty -LiteralPath $key -Name NtpServer -ErrorAction SilentlyContinue).NtpServer
+            if (!$value) { continue }
+            foreach ($entry in $value -split '\s+') {
+                $name = ($entry -split ',')[0].Trim()
+                if ($name) { $names.Add($name) }
+            }
+            if ($names.Count) { break }
+        }
+    } elseif ($IsLinux) {
+        $chrony = @('/etc/chrony/chrony.conf', '/etc/chrony.conf') +
+            @(Get-ChildItem -Path '/etc/chrony/sources.d', '/etc/chrony/conf.d', '/run/chrony-dhcp' -File -ErrorAction SilentlyContinue | ForEach-Object FullName)
+        foreach ($path in $chrony + @('/etc/ntp.conf', '/etc/ntpsec/ntp.conf')) {
+            foreach ($line in Get-Content -LiteralPath $path -ErrorAction SilentlyContinue) {
+                if ($line -match '^\s*(server|pool|peer)\s+(\S+)') { $names.Add($Matches[2]) }
+            }
+        }
+        $timesyncd = @('/etc/systemd/timesyncd.conf') +
+            @(Get-ChildItem -Path '/etc/systemd/timesyncd.conf.d', '/run/systemd/timesyncd.conf.d' -Filter *.conf -File -ErrorAction SilentlyContinue | ForEach-Object FullName)
+        foreach ($path in $timesyncd) {
+            foreach ($line in Get-Content -LiteralPath $path -ErrorAction SilentlyContinue) {
+                if ($line -match '^\s*(NTP|FallbackNTP)\s*=\s*(.+)$') { foreach ($name in $Matches[2].Trim() -split '\s+') { if ($name) { $names.Add($name) } } }
+            }
+        }
+    }
+    @($names | Select-Object -Unique)
+}
+
+function Get-NtpPortOwnerMessage {
+    param ([int]$Port)
+    $owners = try { @(Get-LocalSocket -Protocol UDP -LocalPort $Port -ErrorAction Stop | Where-Object ProcessId) } catch { @() }
+    $owner = $owners | Select-Object -First 1
+    if (!$owner) { return "Another program is using UDP port $Port." }
+    $name = if ($owner.ProcessName) { "$($owner.ProcessName) (PID $($owner.ProcessId))" } else { "PID $($owner.ProcessId)" }
+    $service = if ($IsWindows -and $owner.ProcessName -eq 'svchost') {
+        ' This is usually the Windows Time service. To free the port, run Stop-Service w32time from an administrator PowerShell, and start it again with Start-Service w32time when you finish.'
+    } elseif ($IsLinux -and $owner.ProcessName -match '^(chronyd|ntpd|systemd-timesyn|ntpsec)') {
+        " This is the system time service. Stop it with sudo systemctl stop $(@{ chronyd = 'chrony'; ntpd = 'ntp'; ntpsec = 'ntpsec' }[$owner.ProcessName] ?? 'systemd-timesyncd'), and start it again when you finish."
+    } else { '' }
+    "UDP port $Port is in use by $name.$service"
+}
+
+function Invoke-NtpQuery {
+    <#
+    .SYNOPSIS
+    Query NTP servers and check their replies.
+    .DESCRIPTION
+    Sends one SNTP client request to each server and reports offset, delay, stratum, and reference.
+    Replies are checked as an RFC 5905 client would check them, and each problem is reported instead of being discarded.
+    The local clock is never changed.
+    .PARAMETER Server
+    NTP server names or IP addresses, with an optional port such as 192.0.2.123:1123 or [2001:db8::123]:123.
+    Use local for the servers this computer's time service uses. Defaults to local, falling back to pool.ntp.org.
+    .PARAMETER Port
+    Default UDP port for servers without one. Defaults to 123.
+    .PARAMETER Version
+    NTP version in the request. Defaults to 4.
+    .PARAMETER TimeoutMs
+    How long to wait for each reply. Defaults to 2000.
+    .PARAMETER Fault
+    Test settings that change the request, one per line, such as 'version 7' or 'transmit zero'. See the NTP documentation.
+    .PARAMETER LocalAddress
+    Send from this local address, such as a lab interface or a test address that a server's fault list matches.
+    .PARAMETER AsObject
+    Return the results without writing warnings.
+    .EXAMPLE
+    Invoke-NtpQuery time.cloudflare.com, pool.ntp.org
+    .EXAMPLE
+    Invoke-NtpQuery 192.0.2.123 -Fault 'version 5'
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Position = 0)][string[]]$Server = @('local'),
+        [ValidateRange(1, 65535)][int]$Port = 123,
+        [ValidateRange(1, 4)][int]$Version = 4,
+        [ValidateRange(100, 60000)][int]$TimeoutMs = 2000,
+        [string[]]$Fault,
+        [Net.IPAddress]$LocalAddress,
+        [switch]$AsObject,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $namespace = Initialize-Ntp
+    $plan = ConvertFrom-NtpFaultText $Fault
+    if ($plan -and !$AsObject) { foreach ($warning in $plan.Warnings) { Write-Warning $warning } }
+    $names = [Collections.Generic.List[string]]::new()
+    foreach ($entry in $Server) {
+        foreach ($name in ($entry -split ',')) {
+            $name = $name.Trim()
+            if (!$name) { continue }
+            if ($name -eq 'local') {
+                $local = @(Get-NtpLocalServers)
+                if (!$local.Count) {
+                    if (!$AsObject) { Write-Warning 'No NTP servers are configured on this computer. Querying pool.ntp.org.' }
+                    $local = @('pool.ntp.org')
+                }
+                foreach ($item in $local) { $names.Add($item) }
+            } else { $names.Add($name) }
+        }
+    }
+    $unique = @($names | Select-Object -Unique)
+    $failed = @{}
+    $targets = [Collections.Generic.List[object]]::new()
+    foreach ($name in $unique) {
+        try { $targets.Add(@{ Name = $name; Endpoint = Resolve-NtpEndpoint $name $Port }) }
+        catch { $failed[$name] = $_.Exception.Message }
+    }
+    $resultType = "$namespace.NtpQueryResult" -as [type]
+    $results = @{}
+    if ($targets.Count) {
+        $clientType = "$namespace.NtpClient" -as [type]
+        $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
+        try {
+            $task = $clientType::QueryAll([string[]]$targets.Name, [Net.IPEndPoint[]]$targets.Endpoint, $Version, $TimeoutMs, $plan, $LocalAddress, $cancel.Token)
+            while (!$task.Wait(100)) {}
+            $index = 0
+            foreach ($result in $task.Result) { $results[$targets[$index++].Name] = $result }
+        } catch {
+            if ($StopToken.IsCancellationRequested) { return }
+            throw $_.Exception.GetBaseException()
+        } finally {
+            $cancel.Cancel()
+            $cancel.Dispose()
+        }
+    }
+    foreach ($name in $unique) {
+        $result = $results[$name]
+        if (!$result) {
+            $result = $resultType::new()
+            $result.Server = $name
+            $result.Status = 'Not resolved'
+            $result.Error = $failed[$name]
+            $result.Warnings = [string[]]@()
+            $result.Faults = [string[]]@()
+        }
+        $output = [psobject]::AsPSObject($result)
+        $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpQueryResult')
+        if (!$AsObject) {
+            if ($result.Error) { Write-Warning "$($result.Server): $($result.Error)" }
+            foreach ($warning in $result.Warnings) { Write-Warning "$($result.Server): $warning" }
+        }
+        $output
+    }
+}
+
+function New-NtpServerSettings {
+    param (
+        [string]$TimeSource, [string[]]$Upstream, [int]$Stratum, [string]$ReferenceId, [double]$ClockOffsetSeconds,
+        $StartTime, [bool]$Frozen, [double]$ClockRatePpm, [int]$UpstreamPollSeconds, [string[]]$Fault, [string[]]$FaultClient,
+        [Collections.IDictionary]$Bound, [int]$Port
+    )
+    $namespace = Initialize-Ntp
+    $settings = ("$namespace.NtpServerSettings" -as [type])::new()
+    $warnings = [Collections.Generic.List[string]]::new()
+    $custom = @('ClockOffsetSeconds', 'StartTime', 'Frozen', 'ClockRatePpm').Where({ $Bound.Contains($_) })
+    $identity = @('Stratum', 'ReferenceId').Where({ $Bound.Contains($_) })
+    if (!$Bound.Contains('TimeSource') -or !$TimeSource) {
+        $TimeSource = if ($Upstream) { 'Upstream' } elseif ($custom.Count) { 'Custom' } else { 'System' }
+    }
+    if ($TimeSource -eq 'Upstream') {
+        if (!$Upstream) { throw 'Upstream mode needs servers to follow. Add -Upstream, for example -Upstream pool.ntp.org.' }
+        if ($custom.Count) { throw "-$($custom[0]) sets a custom clock. Remove it, or use -TimeSource Custom without -Upstream." }
+        if ($identity.Count) { throw "Upstream mode takes the stratum and reference ID from the upstream server. Remove -$($identity[0])." }
+    } else {
+        if ($Upstream) { throw "-Upstream needs -TimeSource Upstream. Remove -TimeSource $TimeSource or the upstream servers." }
+        if ($TimeSource -eq 'System' -and $custom.Count) { throw "-$($custom[0]) needs -TimeSource Custom. Use -TimeSource Custom, or omit -TimeSource." }
+    }
+    if ($Bound.Contains('StartTime') -and $Bound.Contains('ClockOffsetSeconds')) {
+        throw 'Choose -StartTime or -ClockOffsetSeconds. -StartTime sets the time directly.'
+    }
+    $settings.TimeSource = $TimeSource
+    $settings.Stratum = $Stratum
+    $settings.UpstreamPollSeconds = $UpstreamPollSeconds
+    if ($ReferenceId) {
+        $planType = "$namespace.FaultPlan" -as [type]
+        $settings.ReferenceId = Invoke-NtpParser { $planType::ParseReferenceId($ReferenceId) }
+        $ascii = $ReferenceId -notmatch '^\d+\.\d+\.\d+\.\d+$' -and $ReferenceId -notmatch '^hex'
+        if ($Stratum -eq 1 -and !$ascii) { $warnings.Add('A stratum 1 reference ID is normally a short ASCII source name such as GPS, PPS, or LOCL.') }
+        if ($Stratum -gt 1 -and $ascii) { $warnings.Add("At stratum $Stratum, clients expect the reference ID to be the IPv4 address of the upstream server.") }
+    }
+    if ($TimeSource -eq 'Custom') {
+        $settings.ClockOffsetSeconds = $ClockOffsetSeconds
+        $settings.Frozen = $Frozen
+        $settings.ClockRatePpm = $ClockRatePpm
+        if ($Bound.Contains('StartTime')) {
+            $start = if ($StartTime -is [datetime]) { $StartTime } else {
+                $parsed = [DateTimeOffset]::MinValue
+                if (![DateTimeOffset]::TryParse([string]$StartTime, [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) {
+                    throw "Enter the start time as an ISO 8601 UTC time, such as 2036-02-07T06:28:00Z."
+                }
+                $parsed.UtcDateTime
+            }
+            $settings.StartTime = if ($start.Kind -eq 'Unspecified') { [datetime]::SpecifyKind($start, 'Utc') } else { $start.ToUniversalTime() }
+        }
+        if ([Math]::Abs($ClockRatePpm) -gt 500) { $warnings.Add("A rate of $ClockRatePpm ppm exceeds the 500 ppm that RFC 5905 clients tolerate. They won't discipline to this clock.") }
+        $now = [datetime]::UtcNow
+        $served = if ($settings.StartTime) { $settings.StartTime } else { $now.AddSeconds($ClockOffsetSeconds) }
+        $skew = ($served - $now).TotalSeconds
+        if ([Math]::Abs($skew) -ge 1) {
+            $direction = if ($skew -gt 0) { 'ahead of' } else { 'behind' }
+            $warnings.Add("Every client is served a time $(Format-NtpDuration ([Math]::Abs($skew))) $direction this computer's clock.")
+        }
+        $timeType = "$namespace.NtpTime" -as [type]
+        $era = $timeType::Era($served)
+        if ($era -ne 0) { $warnings.Add("The served time is in NTP era $era. Clients without era handling read it as a date in the $(if ($era -gt 0) { '1900s' } else { 'far future' }).") }
+    }
+    if ($TimeSource -eq 'Upstream') {
+        $endpoints = foreach ($name in $Upstream) { Resolve-NtpEndpoint $name 123 }
+        $settings.Upstreams = [Net.IPEndPoint[]]@($endpoints)
+        $settings.UpstreamNames = [string[]]@($Upstream)
+    }
+    $plan = ConvertFrom-NtpFaultText $Fault -Server
+    if ($plan -and !$FaultClient) {
+        throw 'Faults apply only to the clients you list, so other clients keep getting correct time. Add -FaultClient with the device under test, for example -FaultClient 192.0.2.50.'
+    }
+    if ($FaultClient -and !$plan) { throw '-FaultClient selects which clients get faulted replies. Add -Fault with at least one setting, or remove -FaultClient.' }
+    if ($plan) {
+        $prefixType = "$namespace.NetworkPrefix" -as [type]
+        $prefixes = foreach ($entry in $FaultClient) {
+            foreach ($item in $entry -split ',') { if ($item.Trim()) { Invoke-NtpParser { $prefixType::Parse($item) } } }
+        }
+        $settings.FaultClients = @($prefixes)
+        foreach ($prefix in $prefixes) {
+            if ($prefix.PrefixLength -eq 0) { $warnings.Add("$prefix matches every $(if ($prefix.Network.AddressFamily -eq 'InterNetwork') { 'IPv4' } else { 'IPv6' }) client, so all of them get faulted replies.") }
+        }
+        $settings.Fault = $plan
+        $clients = ($prefixes | ForEach-Object ToString) -join ', '
+        foreach ($warning in $plan.Warnings) { $warnings.Add("Fault for $clients - $warning") }
+    }
+    @{ Settings = $settings; Warnings = $warnings.ToArray(); TimeSource = $TimeSource }
+}
+
+function Format-NtpDuration {
+    param ([double]$Seconds)
+    ("$(Initialize-Ntp).NtpTime" -as [type])::Duration($Seconds)
+}
+
+function Invoke-NtpServer {
+    <#
+    .SYNOPSIS
+    Serve NTP time to clients until stopped.
+    .DESCRIPTION
+    Answers SNTP and NTP client requests over UDP. Serves this computer's clock, a custom clock, or this computer's clock
+    corrected by the offset measured from upstream servers. The local clock is never changed.
+    Faults make replies deliberately nonconforming for testing, and apply only to the clients in -FaultClient.
+    Press Ctrl+C to stop the server.
+    .PARAMETER ListenAddress
+    IPv4 or IPv6 address of a local interface. Defaults to 127.0.0.1. Use 0.0.0.0 or :: to answer on every interface.
+    .PARAMETER Port
+    UDP port. Defaults to 123. Use 0 to have the operating system choose one.
+    .PARAMETER TimeSource
+    System serves this computer's clock, Upstream follows -Upstream servers, and Custom serves a clock set with
+    -StartTime, -ClockOffsetSeconds, -Frozen, or -ClockRatePpm. Inferred from the other parameters when omitted.
+    .PARAMETER Upstream
+    NTP servers to follow in Upstream mode. The server answers as unsynchronized until one of them replies.
+    .PARAMETER Stratum
+    Stratum for System and Custom modes. Defaults to 1.
+    .PARAMETER ReferenceId
+    Reference ID for System and Custom modes, such as GPS, or an IPv4 address. Defaults to LOCL.
+    .PARAMETER ClockOffsetSeconds
+    Serve this computer's clock shifted by this many seconds.
+    .PARAMETER StartTime
+    Serve this time when the server starts, then let it advance. Include Z or an offset to make the time zone explicit.
+    .PARAMETER Frozen
+    Serve the same time in every reply.
+    .PARAMETER ClockRatePpm
+    Make the custom clock run fast (positive) or slow (negative) by this many parts per million.
+    .PARAMETER UpstreamPollSeconds
+    How often to query upstream servers. Defaults to 64.
+    .PARAMETER Fault
+    Test settings, one per line, such as 'stratum 0', 'origin random', or 'drop 30%'. See the NTP documentation.
+    .PARAMETER FaultClient
+    Client addresses or prefixes that get faulted replies. Required with -Fault.
+    .PARAMETER AsObject
+    Write events without writing configuration warnings to the warning stream.
+    .EXAMPLE
+    Invoke-NtpServer -ListenAddress 192.0.2.1
+    .EXAMPLE
+    Invoke-NtpServer -ListenAddress 192.0.2.1 -Upstream time.cloudflare.com, pool.ntp.org
+    .EXAMPLE
+    Invoke-NtpServer -ListenAddress 192.0.2.1 -StartTime 2036-02-07T06:27:00Z
+    .EXAMPLE
+    Invoke-NtpServer -ListenAddress 192.0.2.1 -Fault 'kiss RATE' -FaultClient 192.0.2.50
+    #>
+    [CmdletBinding()]
+    param (
+        [Net.IPAddress]$ListenAddress = [Net.IPAddress]::Loopback,
+        [ValidateRange(0, 65535)][int]$Port = 123,
+        [ValidateSet('System', 'Upstream', 'Custom')][string]$TimeSource,
+        [string[]]$Upstream,
+        [ValidateRange(1, 15)][int]$Stratum = 1,
+        [string]$ReferenceId,
+        [double]$ClockOffsetSeconds,
+        $StartTime,
+        [switch]$Frozen,
+        [double]$ClockRatePpm,
+        [ValidateRange(16, 86400)][int]$UpstreamPollSeconds = 64,
+        [string[]]$Fault,
+        [string[]]$FaultClient,
+        [switch]$AsObject,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
+        [Parameter(DontShow)][uint32[]]$BindIdentity
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $bound = @{}
+    foreach ($key in $PSBoundParameters.Keys) {
+        $value = $PSBoundParameters[$key]
+        if ($null -eq $value -or ($value -is [string] -and $value -eq '') -or ($value -is [switch] -and !$value)) { continue }
+        $bound[$key] = $value
+    }
+    $Upstream = @($Upstream | ForEach-Object { $_ -split ',' } | ForEach-Object Trim | Where-Object { $_ })
+    $config = New-NtpServerSettings -TimeSource $TimeSource -Upstream $Upstream -Stratum $Stratum -ReferenceId $ReferenceId `
+        -ClockOffsetSeconds $ClockOffsetSeconds -StartTime $StartTime -Frozen $Frozen.IsPresent -ClockRatePpm $ClockRatePpm `
+        -UpstreamPollSeconds $UpstreamPollSeconds -Fault $Fault -FaultClient $FaultClient -Bound $bound -Port $Port
+    $namespace = Initialize-Ntp
+    foreach ($endpoint in $config.Settings.Upstreams) {
+        $self = $endpoint.Port -eq $Port -and ($endpoint.Address.Equals($ListenAddress) -or
+            ([Net.IPAddress]::IsLoopback($endpoint.Address) -and ([Net.IPAddress]::IsLoopback($ListenAddress) -or $ListenAddress.Equals([Net.IPAddress]::Any) -or $ListenAddress.Equals([Net.IPAddress]::IPv6Any))))
+        if ($self) { throw "The upstream server $endpoint is this server. Choose a different upstream server or port." }
+    }
+    if (!$AsObject) { foreach ($warning in $config.Warnings) { Write-Warning $warning } }
+    $serverType = "$namespace.NtpServer" -as [type]
+    $preBound = $null
+    try {
+        if ($null -ne $BindIdentity) {
+            # Only the isolated Linux helper binds as root. It drops to the requesting account before any packet arrives.
+            $tftpType = "$(Initialize-Tftp).Server" -as [type]
+            $preBound = $tftpType::BindUdpListener($ListenAddress, $Port, $BindIdentity)
+            $server = $serverType::new($ListenAddress, $Port, $config.Settings, $preBound.Client)
+        } else { $server = $serverType::new($ListenAddress, $Port, $config.Settings) }
+    }
+    catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [Net.Sockets.SocketException]) {
+            $endpointText = [Net.IPEndPoint]::new($ListenAddress, $Port)
+            switch ($cause.SocketErrorCode) {
+                'AddressAlreadyInUse' { throw "Could not start NTP on $endpointText. $(Get-NtpPortOwnerMessage $Port) Or choose a different -Port." }
+                'AccessDenied' {
+                    if ($IsLinux) {
+                        $access = Get-UdpServerBindAccess
+                        throw (Get-UdpServerBindMessage $Port $access.firstUnprivilegedPort)
+                    }
+                    throw "Could not start NTP on $endpointText. $(Get-NtpPortOwnerMessage $Port)"
+                }
+                'AddressNotAvailable' { throw "$ListenAddress isn't an address on this computer. Choose a local interface address, or 127.0.0.1." }
+            }
+            throw "Could not start NTP on $endpointText. $($cause.Message)"
+        }
+        throw
+    }
+    try {
+        $listening = ("$namespace.NtpServerEvent" -as [type])::new()
+        $listening.Time = [datetime]::UtcNow
+        $listening.Event = 'Listening'
+        $listening.Endpoint = $server.Endpoint.ToString()
+        $listening.Summary = "Listening on $($server.Endpoint) over UDP. $($server.Describe())."
+        $listening.Warnings = $config.Warnings
+        $listening.Faults = if ($config.Settings.Fault) { [string[]]$config.Settings.Fault.Rules.Text } else { [string[]]@() }
+        $listening.Notes = if ($config.Settings.Fault) { [string[]]@("Faulted clients: $(($config.Settings.FaultClients | ForEach-Object ToString) -join ', ')") } else { [string[]]@() }
+        $output = [psobject]::AsPSObject($listening)
+        $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpServerEvent')
+        $output
+        while (!$StopToken.IsCancellationRequested) {
+            if ($server.Error) { throw $server.Error }
+            $activity = $server.NextEvent()
+            if (!$activity) { Start-Sleep -Milliseconds 50; continue }
+            $output = [psobject]::AsPSObject($activity)
+            $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpServerEvent')
+            $output
+        }
+    } finally {
+        $server.Dispose()
+    }
+}
+
+#endregion NTP
+
 #region Local socket snapshot
 
 $script:LocalSocketSource = @'
@@ -28804,7 +29272,7 @@ function Get-UdpServerBindMessage {
 
 function Start-UdpServerElevation {
     param([string]$Launcher, [string]$Manifest, [Collections.IDictionary]$Arguments,
-        [ValidateSet('Start-TftpServer','Invoke-SnmpServer')][string]$Command)
+        [ValidateSet('Start-TftpServer','Invoke-SnmpServer','Invoke-NtpServer')][string]$Command)
 
     $stopToken = $Arguments.StopToken
     $settings = @{}
@@ -28830,7 +29298,7 @@ try {
         `$settings.StopToken = `$stop.Token
         $Command @settings 3>&1 | ForEach-Object {
             `$row = if (`$_ -is [Management.Automation.WarningRecord]) { @{ BindWarning = `$_.Message } } else { `$_ }
-            [Console]::WriteLine((ConvertTo-Json -InputObject `$row -Compress))
+            [Console]::WriteLine((ConvertTo-Json -InputObject `$row -Compress -Depth 8))
         }
     } finally { `$stop.Dispose() }
 } catch {
@@ -29978,6 +30446,7 @@ $script:NetworkToolsAgentProtocols = @('2025-06-18', '2025-03-26', '2024-11-05')
 $script:NetworkToolsAgentDocAliases = @{
     'Start-TftpServer' = 'tftp'; 'Invoke-TftpClient' = 'tftp'
     'Invoke-DiscoveryListener' = 'discovery'; 'Send-DiscoveryAdvertisement' = 'discovery'
+    'Invoke-NtpQuery' = 'ntp'; 'Invoke-NtpServer' = 'ntp'
 }
 # How long a form can't start after the browser applies an agent's prefill. The web UI disables its
 # start button for the same time (agentHoldMs in web/app.js).
@@ -31165,7 +31634,7 @@ function Start-NetworkToolsWebUI {
     $runs = @{}
     $tabLists = @{ monitor = [Collections.Generic.List[string]]::new(); snmp = [Collections.Generic.List[string]]::new()
         dns = [Collections.Generic.List[string]]::new()
-        dnsserver = [Collections.Generic.List[string]]::new() }
+        dnsserver = [Collections.Generic.List[string]]::new(); ntpserver = [Collections.Generic.List[string]]::new() }
     foreach ($key in $tabLists.Keys) { $tabLists[$key].Add($key) }
     $version = 0L
     $folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
@@ -31440,6 +31909,8 @@ function Start-NetworkToolsWebUI {
                         $run.View.dns = $record
                     } elseif ($run.View.tool -eq 'tls') {
                         $run.View.tls = $record
+                    } elseif ($run.View.tool -eq 'ntpserver' -and $record.Event -eq 'Listening') {
+                        $run.View.listening = $record
                     } elseif ($record.PSObject.TypeNames -contains 'NetworkTools.DhcpServerSnapshot') {
                         $run.View.leases = $record.Leases
                     } elseif ($run.View.tool -eq 'discovery-sender') {
@@ -31592,7 +32063,7 @@ function Start-NetworkToolsWebUI {
                         })
                         $json = ConvertTo-Json -InputObject @{
                             reset = ($client.Version -lt 0); monitors = $tabLists.monitor.ToArray(); dnsTabs = $tabLists.dns.ToArray()
-                            dnsServers = $tabLists.dnsserver.ToArray(); snmpTabs = $tabLists.snmp.ToArray(); runs = $views
+                            dnsServers = $tabLists.dnsserver.ToArray(); snmpTabs = $tabLists.snmp.ToArray(); ntpServers = $tabLists.ntpserver.ToArray(); runs = $views
                             tftp = @(foreach ($transfer in $tftpTransfers.Values) { $transfer.View })
                             dhcpSlotsAvailable = $dhcpTabLimit - $runs.Values.Where({ $_.Owner }).Count
                             agent = Get-NetworkToolsAgentView $agent
@@ -31987,6 +32458,7 @@ function Start-NetworkToolsWebUI {
                     $static['/certificate-tools.js'] = 'certificate-tools.js'
                     $static['/snmp.js'] = 'snmp.js'
                     $static['/certificate-requests.js'] = 'certificate-requests.js'
+                    $static['/ntp.js'] = 'ntp.js'
                     if ($downloads.Count -ge 32) { $response.StatusCode = 503; continue }
                     $filePath = $null
                     $recording = $null
@@ -32178,7 +32650,7 @@ function Start-NetworkToolsWebUI {
                     $action = $Matches[3]
                     $elevateUdp = $action -eq 'elevate'
                     if ($elevateUdp) {
-                        if ($id -notin 'tftpserver','snmpserver' -or $slot -ne $id) { $response.StatusCode = 404; continue }
+                        if ($id -notin 'tftpserver','snmpserver','ntpserver' -or $slot -ne $id) { $response.StatusCode = 404; continue }
                         if (!$udpBind.launcher -or $request.Headers['Origin'] -cne $address) { $response.StatusCode = 403; continue }
                         $action = 'start'
                     }
@@ -32409,8 +32881,8 @@ function Start-NetworkToolsWebUI {
                             $response.OutputStream.Write($bytes, 0, $bytes.Length)
                             continue
                         }
-                        if ($id -in 'tftpserver','snmpserver') {
-                            $requestPort = if ($id -eq 'snmpserver') { 161 } else { 69 }
+                        if ($id -in 'tftpserver','snmpserver','ntpserver') {
+                            $requestPort = switch ($id) { 'snmpserver' { 161 } 'ntpserver' { 123 } default { 69 } }
                             if ($argsMap.Contains('Port') -and (![int]::TryParse([string]$argsMap.Port, [ref]$requestPort) -or
                                 $requestPort -lt 0 -or $requestPort -gt 65535)) { throw 'Enter a UDP port between 0 and 65535.' }
                             $requiresElevation = !$udpBind.available -and $requestPort -gt 0 -and $requestPort -lt $udpBind.firstUnprivilegedPort
@@ -32540,6 +33012,7 @@ function Start-NetworkToolsWebUI {
                             $argsMap.StopToken = $stopSource.Token
                         }
                         if ($id -eq 'scan') { $argsMap.StreamLookups = $true }
+                        if ($id -in 'ntp','ntpserver') { $argsMap.AsObject = $true }
                         if ($owner) {
                             if (!$run -and $runs.Values.Where({ $_.Owner }).Count -ge $dhcpTabLimit) {
                                 throw 'The DHCP session limit is full. Close a DHCP tab with a session to start another.'
@@ -32547,7 +33020,7 @@ function Start-NetworkToolsWebUI {
                             if ($id -eq 'dhcp' -and $xdpPendingRestart) { $argsMap.XdpPendingRestart = $true }
                         }
                         if ($id -eq 'snmp') { $argsMap.BrowserActions = [Collections.Concurrent.ConcurrentQueue[object]]::new() }
-                        if ($owner -or $id -in 'scan','discovery','discovery-sender','tls','snmp') {
+                        if ($owner -or $id -in 'scan','discovery','discovery-sender','tls','snmp','ntp','ntpserver') {
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
@@ -32638,7 +33111,7 @@ function Start-NetworkToolsWebUI {
         if ($xdpInstall) { $xdpInstall.Response.Abort() }
         foreach ($wait in $agentWaits) { try { $wait.Response.Abort() } catch {} }
         foreach ($stream in $agentStreams) { try { $stream.Response.Abort() } catch {} }
-        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender','tls','snmpserver','snmp') }))
+        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender','tls','snmpserver','snmp','ntpserver') }))
         foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }
@@ -32691,6 +33164,8 @@ Export-ModuleMember -Function @(
     'Send-DiscoveryAdvertisement',
     'Install-NetworkToolsXdp',
     'Invoke-SubnetCalculator',
+    'Invoke-NtpQuery',
+    'Invoke-NtpServer',
     'Start-NetworkToolsMcpBridge',
     'Wait-NetworkToolsRun',
     'Watch-NetworkToolsEvent',

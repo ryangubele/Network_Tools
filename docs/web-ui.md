@@ -127,6 +127,10 @@ Select **Host** or **Custom** above the activity log. Stop the server to switch 
 
 Open **Servers → DNS server**. Use **+** to create a listener tab with its own address, port, resolution mode, and zone. **Import zone** opens a file in the editor. **Apply changes** updates a running listener, and **Download zone** saves the editor text for reuse. Stop a listener before changing its address or port. Closing its tab stops that listener. [DNS server examples and zone syntax](tools/invoke-dnsserver.md)
 
+### NTP
+
+Open **Discover → NTP client** to compare servers and check their replies. Open **Servers → NTP server** to serve time. Use **+** to create a server tab with its own address, port, time source, and faults. Faults apply only to the clients listed in **Clients that get faults**. If Linux requires permission for the port, use **Start as administrator** when available, or enter a higher port for local tests. [NTP examples and fault settings](tools/ntp.md)
+
 ### Local sockets
 
 Under **Measure**, open **Local sockets** to see which ports are in use on the computer running the web UI and which processes own them. Select **Refresh sockets** to take a snapshot of TCP connections, TCP listeners, and bound UDP sockets. The table shows local and remote endpoints, TCP state, and process details where available.
@@ -182,6 +186,6 @@ The instructions for agents are in [`web/agent-skill.md`](../web/agent-skill.md)
 
 ## Security
 
-The HTTP dashboard binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the web UI's origin can control the same runs. Each DNS server tab opens separate UDP and TCP sockets on the address and port in its form. Clients that can reach those sockets can query the DNS listener.
+The HTTP dashboard binds to IPv4 loopback and executes tools with the permissions of the PowerShell process. Local processes and browser tabs on the web UI's origin can control the same runs. Each DNS server tab opens separate UDP and TCP sockets on the address and port in its form. Clients that can reach those sockets can query the DNS listener. Each NTP server tab opens a UDP socket on its address and port, and any client that can reach it gets time.
 
 The agent endpoints (`/mcp` and the `/agent/` paths) use the same protections as the rest of the web UI. The server listens only on 127.0.0.1 and rejects requests whose Host or Origin header doesn't match the loopback address it is running on. Like the rest of the web UI, the agent endpoints have no authentication. A local process could already control the web UI, so a token wouldn't restrict anything further. Only the web UI page can change **Block agents** or confirm a prefill. **Block agents** controls what agents that use the MCP server can do, but it doesn't stop other local processes.

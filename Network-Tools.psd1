@@ -61,7 +61,9 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
         'Invoke-DiscoveryListener',
         'Send-DiscoveryAdvertisement',
         'Install-NetworkToolsXdp',
-        'Invoke-SubnetCalculator'
+        'Invoke-SubnetCalculator',
+        'Invoke-NtpQuery',
+        'Invoke-NtpServer'
     )
 
     AliasesToExport = @(
@@ -78,7 +80,7 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
     VariablesToExport = '*'
     PrivateData = @{
         PSData = @{
-            Tags = @('Networking', 'NetworkEngineering', 'NetworkTools', 'CIDR', 'Ping', 'Discovery', 'TCP', 'MAC', 'OUI', 'SNMP', 'DNS', 'Bandwidth', 'PowerShell')
+            Tags = @('Networking', 'NetworkEngineering', 'NetworkTools', 'CIDR', 'Ping', 'Discovery', 'TCP', 'MAC', 'OUI', 'SNMP', 'DNS', 'NTP', 'Bandwidth', 'PowerShell')
             LicenseUri = 'https://opensource.org/licenses/MIT'
             ReleaseNotes = 'Adds the 1.4.0 release with corrected Send-Stimulus Web UI and gallery descriptions for its configurable local source port.'
         }

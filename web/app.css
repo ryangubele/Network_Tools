@@ -55,6 +55,14 @@
 .snmp-browser .snmp-more{padding:2px 6px;margin-left:8px;font-size:12px}
 .snmp-browser .snmp-refresh{font-size:18px;padding:1px 8px}
 .snmp-browser td:nth-last-child(-n+2){text-align:center}
+.ntp-warnings,.ntp-notes{margin:0 16px 12px;padding-inline-start:20px;font-size:13px}
+.ntp-warnings li{color:var(--pending)}
+.ntp-notes li{color:var(--sub)}
+.ntp-faults,.ntp-error{margin:0 16px 12px;font-size:13px;color:var(--error);overflow-wrap:anywhere}
+.ntp-packet h4{margin:12px 16px 6px;font-size:13px;color:var(--sub)}
+.ntp-status{padding:12px 16px;border-bottom:1px solid var(--line)}
+.ntp-status p{margin:0 0 8px;overflow-wrap:anywhere}
+.ntp-status .ntp-warnings,.ntp-status .ntp-faults{margin-inline:0}
 .table-result{display:flow-root;min-width:0}
 .table-result>button{display:block;margin:10px 14px 10px auto}
 .discovery-results,.discovery-devices,.discovery-event,.discovery-device{min-width:0}

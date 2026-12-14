@@ -117,7 +117,9 @@ const emptyMessages = {
     stimulus:'Send packets to see the broadcast summary.',
     snmpserver:'Start the server to see its listening address and incoming queries.',
     tftpserver:'Start the server to see its listening address and transfers.',
-    tftpclient:'Enter a server and remote file path.'
+    tftpclient:'Enter a server and remote file path.',
+    ntp:'Query servers to compare their time and check their replies.',
+    ntpserver:'Start the server to see clients and the packets they exchange.'
 };
 Object.assign(labels, {
     InPeakBps:'Peak in', OutPeakBps:'Peak out', RttMsMin:'Min RTT (ms)', RttMsMax:'Max RTT (ms)',
@@ -164,10 +166,11 @@ const randomId = () => crypto.randomUUID().replaceAll('-','');
 const dhcpOwner = randomId();
 const dhcpTabTools = ['dhcp','dhcpserver'];
 const ownsDhcpTabs = id => dhcpTabTools.includes(id);
-const tabs = {monitor:[], snmp:[], dns:[], dnsserver:[], dhcp:[randomId()], dhcpserver:[randomId()]};
+const tabs = {monitor:[], snmp:[], dns:[], dnsserver:[], ntpserver:[], dhcp:[randomId()], dhcpserver:[randomId()]};
 const selected = {monitor:sessionStorage.getItem('network-tools.monitor'), dns:sessionStorage.getItem('network-tools.dns'),
     snmp:sessionStorage.getItem('network-tools.snmp'),
-    dnsserver:sessionStorage.getItem('network-tools.dnsserver'), dhcp:tabs.dhcp[0], dhcpserver:tabs.dhcpserver[0]};
+    dnsserver:sessionStorage.getItem('network-tools.dnsserver'), ntpserver:sessionStorage.getItem('network-tools.ntpserver'),
+    dhcp:tabs.dhcp[0], dhcpserver:tabs.dhcpserver[0]};
 const activeSlot = () => Object.hasOwn(tabs,tool.id) ? selected[tool.id] : tool.id;
 const forms = new Map();
 const rowFilters = new Map();
@@ -180,7 +183,7 @@ const activeTftp = transfer => transfer && ['Uploading','Downloading','Stopping'
 const running = run => run && ['Running','Stopping'].includes(run.status);
 const dhcpLocked = id => ownsDhcpTabs(id) && !(id === 'dhcp' ? catalog.dhcpAccess : catalog.dhcpServerAccess)?.available;
 const dhcpCapacityReached = (id,slot) => ownsDhcpTabs(id) && !runs[slot] && dhcpSlotsAvailable === 0;
-const usesUdpBind = id => id === 'tftpserver' || id === 'snmpserver';
+const usesUdpBind = id => id === 'tftpserver' || id === 'snmpserver' || id === 'ntpserver';
 function udpNeedsElevation(form) {
     const port = Number(form.elements.Port.value || form.elements.Port.placeholder);
     return catalog.udpBind && !catalog.udpBind.available && port > 0 && port < catalog.udpBind.firstUnprivilegedPort;
@@ -1298,6 +1301,7 @@ function buildForm(t,slot) {
         buttons.append(elevate);
         form.append(access);
         form.elements.Port.addEventListener('input',() => { if (form.isConnected) controls(); });
+        if (t.id === 'ntpserver' && typeof setupNtpServerForm === 'function') setupNtpServerForm(form);
     } else if (t.id === 'discovery') {
         const reset = el('button','Reset inventory','discovery-reset');
         reset.type = 'button';
@@ -1564,7 +1568,7 @@ function controls() {
             start.disabled ||= needsElevation;
             start.hidden = !extra.hidden;
             if (showNotice) state = 'Locked';
-            if (run?.status === 'Running') state = run.rows.length ? 'Listening' : run.elevatedBind ? 'Waiting for approval' : state;
+            if (run?.status === 'Running') state = run.rows.length || run.listening ? 'Listening' : run.elevatedBind ? 'Waiting for approval' : state;
         }
         state = locked ? 'Locked' : state || 'Idle';
     }
@@ -1629,7 +1633,7 @@ function openTool() {
     (dnsServer ? byId('settings') : byId('results')).before(byId('problem'));
     showForm();
     renderTabs();
-    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',snmpserver:'SNMP activity',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices'})[tool.id] || 'Results';
+    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',snmpserver:'SNMP activity',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices',ntp:'Server replies',ntpserver:'Server activity'})[tool.id] || 'Results';
     renderNav(); render(); controls();
 }
 function showForm() {
@@ -1699,13 +1703,14 @@ function renderTabs() {
     const strip = byId('tool-tabs'), t = tool, list = tabs[t.id];
     strip.hidden = !list;
     if (strip.hidden) return;
-    const noun = {monitor:'monitor',snmp:'SNMP browser',dns:'DNS query',dnsserver:'DNS server',dhcp:'DHCP client',dhcpserver:'DHCP server'}[t.id];
+    const noun = {monitor:'monitor',snmp:'SNMP browser',dns:'DNS query',dnsserver:'DNS server',ntpserver:'NTP server',dhcp:'DHCP client',dhcpserver:'DHCP server'}[t.id];
     strip.setAttribute('aria-label',noun + ' tabs');
     const names = list.map((slot,i) => {
         const config = runs[slot]?.settings;
         if (ownsDhcpTabs(t.id)) return config?.InterfaceName || (t.id === 'dhcp' ? 'Client ' : 'Server ') + (i + 1);
         if (t.id === 'dnsserver') return runs[slot]?.endpoint || 'Server ' + (i + 1);
         if (t.id === 'snmp') return config?.ComputerName || 'Browser ' + (i + 1);
+        if (t.id === 'ntpserver') return runs[slot]?.listening?.Endpoint || 'Server ' + (i + 1);
         return t.id === 'dns' ? (config?.Name ? [config.Name,config.Type].filter(Boolean).join(' · ') : 'Query ' + (i + 1)) :
             config?.ComputerName || 'Monitor ' + (i + 1);
     });
@@ -2861,6 +2866,10 @@ function render() {
                 row.AwaitingProbe ? 'On probe' : row.NextSend ? printable('Time',row.NextSend) : null
         }));
         nodes.push(table(tool.columns,rows,null));
+    } else if (['ntp','ntpserver'].includes(tool.id) && (run?.rows?.length || run?.listening) && typeof ntpReadings === 'function') {
+        byId('updated').textContent = countLabel(run.rows.length + run.omitted,tool.id === 'ntp' ? 'server' : 'event');
+        nodes.push(ntpReadings(tool.id,run,box));
+        if (run.omitted) nodes.push(el('p','Showing the latest ' + run.rows.length + ' events.','details'));
     } else if (ownsDhcpTabs(tool.id) && run?.rows?.length) {
         byId('updated').textContent = countLabel(run.rows.length + run.omitted,'event');
         if (tool.id === 'dhcpserver' && running(run) && run.leases) {
@@ -3156,7 +3165,7 @@ async function init() {    const response = await fetch('/tools.json');
             }
         }
         if (previousDiscovery !== runs.discovery) updateHostLinks(runs.discovery);
-        for (const [id,next] of [['monitor',change.monitors],['snmp',change.snmpTabs ?? ['snmp']],['dns',change.dnsTabs],['dnsserver',change.dnsServers ?? []]]) {
+        for (const [id,next] of [['monitor',change.monitors],['snmp',change.snmpTabs ?? ['snmp']],['dns',change.dnsTabs],['dnsserver',change.dnsServers ?? []],['ntpserver',change.ntpServers ?? []]]) {
             for (const slot of tabs[id].filter(slot => !next.includes(slot))) {
                 delete runs[slot]; forms.delete(slot); rowFilters.delete(slot);
             }
