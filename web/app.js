@@ -1366,6 +1366,8 @@ function buildForm(t,slot) {
         form.append(access);
         form.elements.Port.addEventListener('input',() => { if (form.isConnected) controls(); });
         if (t.id === 'ntpserver' && typeof setupNtpServerForm === 'function') setupNtpServerForm(form);
+    } else if (t.id === 'ntp' && typeof setupNtpClientForm === 'function') {
+        setupNtpClientForm(form);
     } else if (t.id === 'discovery') {
         const reset = el('button','Reset inventory','discovery-reset');
         reset.type = 'button';

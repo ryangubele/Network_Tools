@@ -13,6 +13,7 @@
           <TableColumnHeader><Label>Reference</Label></TableColumnHeader>
           <TableColumnHeader><Label>Offset (ms)</Label><Alignment>Right</Alignment></TableColumnHeader>
           <TableColumnHeader><Label>Delay (ms)</Label><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Authentication</Label></TableColumnHeader>
         </TableHeaders>
         <TableRowEntries>
           <TableRowEntry>
@@ -24,6 +25,7 @@
               <TableColumnItem><PropertyName>ReferenceId</PropertyName></TableColumnItem>
               <TableColumnItem><ScriptBlock>if ($null -ne $_.OffsetMs) { $_.OffsetMs.ToString('0.000') }</ScriptBlock></TableColumnItem>
               <TableColumnItem><ScriptBlock>if ($null -ne $_.DelayMs) { $_.DelayMs.ToString('0.000') }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($_.Authentication -ne 'None') { $_.Authentication }</ScriptBlock></TableColumnItem>
             </TableColumnItems>
           </TableRowEntry>
         </TableRowEntries>

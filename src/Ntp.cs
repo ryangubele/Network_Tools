@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -337,7 +338,26 @@ namespace NetworkTools.Ntp
             view.ReceiveTime = AddTimestamp(fields, "Receive time", packet.ReceiveTime, pivot);
             view.TransmitTime = AddTimestamp(fields, "Transmit time", packet.TransmitTime, pivot);
             if (packet.Extra.Length > 0)
-                fields.Add(new NtpField { Name = "Trailing data", Value = packet.Extra.Length + " bytes", Raw = NtpTime.Hex(packet.Extra), Note = TrailerNote(packet.Extra) });
+            {
+                var trailer = NtpTrailer.Parse(wire, wire.Length);
+                foreach (var field in trailer.Fields)
+                    fields.Add(new NtpField { Name = field.Name, Value = field.Length + " bytes", Raw = NtpTime.Hex(wire, field.Offset, Math.Min(field.Length, 64)) + (field.Length > 64 ? " …" : "") });
+                if (trailer.Mac != null)
+                {
+                    uint id = NtpPacket.ReadUInt32(trailer.Mac, 0);
+                    fields.Add(new NtpField
+                    {
+                        Name = "MAC",
+                        Value = trailer.Mac.Length == 4 ? "Crypto-NAK (key ID " + id + ", no digest)" : "Key ID " + id + ", " + (trailer.Mac.Length - 4) + "-byte digest",
+                        Raw = NtpTime.Hex(trailer.Mac)
+                    });
+                }
+                if (trailer.Error != null)
+                {
+                    int start = trailer.Fields.Count > 0 ? trailer.Fields.Last().Offset + trailer.Fields.Last().Length : NtpPacket.HeaderLength;
+                    fields.Add(new NtpField { Name = "Trailing data", Value = (wire.Length - start) + " bytes", Raw = NtpTime.Hex(wire, start, wire.Length - start), Note = trailer.Error });
+                }
+            }
             view.Fields = fields.ToArray();
             view.Summary = Summarize(packet);
             return view;
@@ -471,7 +491,10 @@ namespace NetworkTools.Ntp
                     warnings.Add("The server's time is " + NtpTime.Duration(Math.Abs(skew)) + (skew > 0 ? " ahead of" : " behind") + " this computer's clock.");
             }
             if (length > NtpPacket.HeaderLength)
-                warnings.Add((length - NtpPacket.HeaderLength) + " bytes follow the header. " + NtpDescribe.TrailerNote(reply.Extra));
+            {
+                var trailer = NtpTrailer.Parse(reply.Encode(), length);
+                if (trailer.Error != null) warnings.Add(trailer.Error + " " + NtpDescribe.TrailerNote(reply.Extra));
+            }
             return warnings;
         }
 
@@ -480,8 +503,6 @@ namespace NetworkTools.Ntp
             var notes = new List<string>();
             if (request.TransmitTime == 0)
                 notes.Add("The client's transmit timestamp is zero, so the reply's origin timestamp is zero too.");
-            if (length > NtpPacket.HeaderLength)
-                notes.Add((length - NtpPacket.HeaderLength) + " bytes follow the header and were ignored. " + NtpDescribe.TrailerNote(request.Extra));
             if (request.Leap != 0 && request.Leap != 3)
                 notes.Add("Leap indicator " + request.Leap + " in a client request is unusual.");
             return notes;
@@ -529,6 +550,9 @@ namespace NetworkTools.Ntp
         private static readonly string[] TimestampKeywords = { "reference", "origin", "receive", "transmit" };
         private static readonly string[] ShapeKeywords = { "length", "append", "raw" };
         private static readonly string[] BehaviourKeywords = { "drop", "delay", "hold", "duplicate", "sourceport" };
+        private static readonly string[] AuthenticationKeywords = { "mac", "keyid" };
+        private static readonly string[] ServerSecurityKeywords = { "nts nak", "nts uid", "nts auth", "nts cookies", "ke error", "ke aead", "ke protocol", "ke cookies", "ke port", "ke server", "ke end", "ke alpn" };
+        private static readonly string[] ClientSecurityKeywords = { "nts cookie", "nts uid", "nts auth", "nts placeholders", "ke aead", "ke protocol", "ke end", "ke alpn" };
 
         public FaultRule[] Rules { get; private set; }
         public string[] Warnings { get; private set; }
@@ -543,6 +567,11 @@ namespace NetworkTools.Ntp
         public double DropPercent, DelayMs, JitterMs, HoldMs;
         public int Duplicates;
         public int? SourcePort;
+        public string MacMode;
+        public uint? KeyId;
+        public bool NtsNak, NtsCookieBad, KeEndOmit, KeAlpnNone;
+        public string NtsUid, NtsAuth, KeServer;
+        public int? NtsCookies, NtsPlaceholders, KeError, KeAead, KeProtocol, KeCookies, KePort;
 
         public bool ChangesPacket
         {
@@ -556,8 +585,8 @@ namespace NetworkTools.Ntp
 
         public static string[] Keywords(bool server)
         {
-            var all = FieldKeywords.Concat(TimestampKeywords).Concat(ShapeKeywords);
-            return (server ? all.Concat(BehaviourKeywords) : all).ToArray();
+            var all = FieldKeywords.Concat(TimestampKeywords).Concat(ShapeKeywords).Concat(AuthenticationKeywords);
+            return (server ? all.Concat(BehaviourKeywords).Concat(ServerSecurityKeywords) : all.Concat(ClientSecurityKeywords)).ToArray();
         }
 
         public static FaultPlan Parse(string text, bool server)
@@ -577,8 +606,19 @@ namespace NetworkTools.Ntp
                 string keyword = (space < 0 ? line : line.Substring(0, space)).ToLowerInvariant();
                 string value = space < 0 ? "" : line.Substring(space + 1).Trim();
                 string where = "Line " + (index + 1) + " (" + line + "): ";
+                if (keyword == "nts" || keyword == "ke")
+                {
+                    // NTS and NTS-KE settings take a second word, such as nts auth bad or ke cookies 0.
+                    int next = value.IndexOfAny(new[] { ' ', '\t' });
+                    keyword += " " + (next < 0 ? value : value.Substring(0, next)).ToLowerInvariant();
+                    value = next < 0 ? "" : value.Substring(next + 1).Trim();
+                }
                 if (!Keywords(server).Contains(keyword))
                 {
+                    if (!server && (ServerSecurityKeywords.Contains(keyword) || keyword == "mac nak"))
+                        throw new FormatException(where + "'" + keyword + "' changes a server reply. Use it with Invoke-NtpServer -Fault.");
+                    if (server && ClientSecurityKeywords.Contains(keyword))
+                        throw new FormatException(where + "'" + keyword + "' changes a client request. Use it with Invoke-NtpQuery -Fault.");
                     if (!server && BehaviourKeywords.Contains(keyword))
                         throw new FormatException(where + "'" + keyword + "' changes how a server replies. Use it with Invoke-NtpServer -Fault.");
                     string suggestion = Suggest(keyword, Keywords(server));
@@ -586,7 +626,7 @@ namespace NetworkTools.Ntp
                         " Use one of: " + string.Join(", ", Keywords(server)) + ".");
                 }
                 if (!seen.Add(keyword)) throw new FormatException(where + "'" + keyword + "' appears more than once. Each setting can be used once.");
-                if (value.Length == 0) throw new FormatException(where + "'" + keyword + "' needs a value.");
+                if (value.Length == 0 && keyword != "nts nak") throw new FormatException(where + "'" + keyword + "' needs a value.");
                 string warning;
                 try { warning = plan.Apply(keyword, value); }
                 catch (FormatException error) { throw new FormatException(where + error.Message); }
@@ -738,6 +778,70 @@ namespace NetworkTools.Ntp
                 case "duplicate":
                     Duplicates = ParseInteger(value, 1, 10);
                     return "Sends " + Duplicates + " extra " + (Duplicates == 1 ? "copy" : "copies") + " of each reply. Clients should ignore duplicates.";
+                case "mac":
+                    string mode = value.ToLowerInvariant();
+                    if (mode != "bad" && mode != "none" && !(Server && mode == "nak"))
+                        throw new FormatException("Use mac bad, mac none" + (Server ? ", or mac nak." : "."));
+                    MacMode = mode;
+                    if (mode == "bad") return "Corrupts the MAC digest. A " + Peer + " that checks authentication discards the packet.";
+                    if (mode == "none") return "Leaves the MAC off. A " + Peer + " that requires authentication discards the packet.";
+                    return "Replies with a crypto-NAK (key ID 0 and no digest), which tells the client its MAC failed.";
+                case "keyid":
+                    uint id;
+                    if (!uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out id)) throw new FormatException("Enter a key ID from 0 to 4294967295.");
+                    KeyId = id;
+                    return "Labels the MAC with key ID " + id + " while signing with the configured key. The " + Peer + " looks up the wrong key.";
+                case "nts nak":
+                    if (value.Length > 0) throw new FormatException("nts nak takes no value.");
+                    NtsNak = true;
+                    return "Replies with kiss-o'-death NTSN. Clients discard their cookies and restart NTS key exchange.";
+                case "nts uid":
+                    string uid = value.ToLowerInvariant();
+                    if (uid != "none" && !(Server && uid == "other")) throw new FormatException(Server ? "Use nts uid other or nts uid none." : "Use nts uid none.");
+                    NtsUid = uid;
+                    return Server ? "The reply's Unique Identifier doesn't match the request. Clients discard it." : "Omits the Unique Identifier. Servers must not answer the request.";
+                case "nts auth":
+                    string auth = value.ToLowerInvariant();
+                    if (auth != "bad" && auth != "none") throw new FormatException("Use nts auth bad or nts auth none.");
+                    NtsAuth = auth;
+                    return auth == "bad" ? "Corrupts the NTS authenticator. The " + Peer + " must discard the packet." : "Leaves out the NTS authenticator. The " + Peer + " must discard the packet.";
+                case "nts cookies":
+                    NtsCookies = ParseInteger(value, 0, 8);
+                    return "Returns " + NtsCookies + " new cookie" + (NtsCookies == 1 ? "" : "s") + " instead of one per cookie requested." + (NtsCookies == 0 ? " Clients run out of cookies and repeat key exchange." : "");
+                case "nts cookie":
+                    if (!value.Equals("bad", StringComparison.OrdinalIgnoreCase)) throw new FormatException("Use nts cookie bad.");
+                    NtsCookieBad = true;
+                    return "Corrupts the cookie. The server should reply with kiss-o'-death NTSN.";
+                case "nts placeholders":
+                    NtsPlaceholders = ParseInteger(value, 0, 7);
+                    return "Asks for " + (NtsPlaceholders + 1) + " cookies in the reply.";
+                case "ke error":
+                    KeError = ParseInteger(value, 0, 65535);
+                    return "Answers NTS key exchange with error " + KeError + " (" + NtsNames.KeError(KeError.Value) + ").";
+                case "ke aead":
+                    KeAead = ParseInteger(value, 0, 65535);
+                    return KeAead == AesSiv.Algorithm ? null : (Server ? "Selects " : "Offers ") + NtsNames.Aead(KeAead.Value) + (Server ? ", which the client didn't offer." : ", which this tool can't use for NTP. Key exchange alone is tested.");
+                case "ke protocol":
+                    KeProtocol = ParseInteger(value, 0, 65535);
+                    return KeProtocol == 0 ? null : (Server ? "Selects" : "Offers") + " next protocol " + KeProtocol + " instead of NTPv4 (0).";
+                case "ke cookies":
+                    KeCookies = ParseInteger(value, 0, 8);
+                    return "Sends " + KeCookies + " cookies instead of 8." + (KeCookies == 0 ? " Clients can't send an NTS request." : "");
+                case "ke port":
+                    KePort = ParseInteger(value, 1, 65535);
+                    return "Tells clients to send NTP to UDP port " + KePort + ".";
+                case "ke server":
+                    if (value.Length > 255 || value.Any(c => c < 0x21 || c > 0x7E)) throw new FormatException("Enter a host name or IP address for ke server.");
+                    KeServer = value;
+                    return "Tells clients to send NTP to " + value + ".";
+                case "ke end":
+                    if (!value.Equals("omit", StringComparison.OrdinalIgnoreCase)) throw new FormatException("Use ke end omit.");
+                    KeEndOmit = true;
+                    return "Leaves out the End of Message record. The " + Peer + " should treat the message as incomplete.";
+                case "ke alpn":
+                    if (!value.Equals("none", StringComparison.OrdinalIgnoreCase)) throw new FormatException("Use ke alpn none.");
+                    KeAlpnNone = true;
+                    return Server ? "Completes TLS without selecting the ntske/1 protocol. RFC 8915 clients abort." : "Leaves ntske/1 out of the TLS handshake. Servers should refuse.";
                 case "sourceport":
                     if (value.Equals("other", StringComparison.OrdinalIgnoreCase)) SourcePort = 0;
                     else SourcePort = ParseInteger(value, 1, 65535);
@@ -910,6 +1014,25 @@ namespace NetworkTools.Ntp
         public byte[] Shape(NtpPacket packet, ulong naturalOrigin, DateTime served)
         {
             if (Raw != null) return (byte[])Raw.Clone();
+            return Finish(Header(packet, naturalOrigin, served).Encode());
+        }
+
+        // Applies the length, append, and raw settings to an encoded packet.
+        public byte[] Finish(byte[] data)
+        {
+            if (Raw != null) return (byte[])Raw.Clone();
+            if (Length.HasValue && Length.Value != data.Length) Array.Resize(ref data, Length.Value);
+            if (Append != null)
+            {
+                int start = data.Length;
+                Array.Resize(ref data, start + Append.Length);
+                Array.Copy(Append, 0, data, start, Append.Length);
+            }
+            return data;
+        }
+
+        public NtpPacket Header(NtpPacket packet, ulong naturalOrigin, DateTime served)
+        {
             var p = packet.Clone();
             if (Leap.HasValue) p.Leap = Leap.Value;
             if (Version.HasValue) p.Version = Version.Value;
@@ -924,15 +1047,7 @@ namespace NetworkTools.Ntp
             if (Origin != null) p.OriginTime = Origin.Resolve(naturalOrigin, served);
             if (Receive != null) p.ReceiveTime = Receive.Resolve(p.ReceiveTime, served);
             if (Transmit != null) p.TransmitTime = Transmit.Resolve(p.TransmitTime, served);
-            byte[] data = p.Encode();
-            if (Length.HasValue && Length.Value != data.Length) Array.Resize(ref data, Length.Value);
-            if (Append != null)
-            {
-                int start = data.Length;
-                Array.Resize(ref data, start + Append.Length);
-                Array.Copy(Append, 0, data, start, Append.Length);
-            }
-            return data;
+            return p;
         }
     }
 
@@ -1003,11 +1118,13 @@ namespace NetworkTools.Ntp
         public DateTime? Received { get; set; }
         public string ReplyFrom { get; set; }
         public int Duplicates { get; set; }
+        public string Authentication { get; set; }
         public string Error { get; set; }
         public string[] Warnings { get; set; }
         public string[] Faults { get; set; }
         public NtpPacketView Request { get; set; }
         public NtpPacketView Reply { get; set; }
+        public NtsKeResult Nts { get; set; }
 
         internal NtpPacket ReplyPacket;
         // The reply came from the queried port and echoes the request, so it isn't a spoofed kiss-o'-death.
@@ -1016,22 +1133,78 @@ namespace NetworkTools.Ntp
         internal double DelaySeconds;
     }
 
+    public sealed class NtpQueryOptions
+    {
+        public int Version = 4;
+        public int TimeoutMs = 2000;
+        public FaultPlan Fault;
+        public IPAddress LocalAddress;
+        public NtpKey Key;
+        public bool Nts;
+        public int NtsPort = 4460;
+        public string CertificateFingerprint;
+        public bool SkipCertificateCheck;
+    }
+
     public static class NtpClient
     {
-        public static Task<NtpQueryResult[]> QueryAll(string[] names, IPEndPoint[] endpoints, int version, int timeoutMs, FaultPlan fault, IPAddress localAddress, CancellationToken token)
+        public static Task<NtpQueryResult[]> QueryAll(string[] names, IPEndPoint[] endpoints, NtpQueryOptions options, CancellationToken token)
         {
-            return Task.WhenAll(endpoints.Select((endpoint, index) => Task.Run(() => Query(names[index], endpoint, version, timeoutMs, fault, localAddress, token))));
+            return Task.WhenAll(endpoints.Select((endpoint, index) => Task.Run(() => Query(names[index], endpoint, options, token))));
         }
 
         public static NtpQueryResult Query(string name, IPEndPoint endpoint, int version, int timeoutMs, FaultPlan fault, CancellationToken token)
         {
-            return Query(name, endpoint, version, timeoutMs, fault, null, token);
+            return Query(name, endpoint, new NtpQueryOptions { Version = version, TimeoutMs = timeoutMs, Fault = fault }, token);
         }
 
-        public static NtpQueryResult Query(string name, IPEndPoint endpoint, int version, int timeoutMs, FaultPlan fault, IPAddress localAddress, CancellationToken token)
+        public static NtpQueryResult Query(string name, IPEndPoint endpoint, NtpQueryOptions options, CancellationToken token)
         {
-            var result = new NtpQueryResult { Server = name, Address = endpoint.Address.ToString(), Port = endpoint.Port, Faults = new string[0], Warnings = new string[0] };
+            var fault = options.Fault;
+            var result = new NtpQueryResult { Server = name, Address = endpoint.Address.ToString(), Port = endpoint.Port, Faults = new string[0], Warnings = new string[0], Authentication = "None" };
             if (fault != null) result.Faults = fault.Rules.Select(rule => rule.Text).ToArray();
+            var preface = new List<string>();
+            NtsKeResult ke = null;
+            if (options.Nts)
+            {
+                string host = name;
+                int colon = host.LastIndexOf(':');
+                if (host.StartsWith("[", StringComparison.Ordinal)) host = host.Substring(1, host.IndexOf(']') - 1);
+                else if (colon > 0 && host.IndexOf(':') == colon) host = host.Substring(0, colon);
+                ke = NtsKe.Exchange(host, new IPEndPoint(endpoint.Address, options.NtsPort), Math.Max(options.TimeoutMs, 5000),
+                    options.CertificateFingerprint, options.SkipCertificateCheck, fault,
+                    options.LocalAddress != null && options.LocalAddress.AddressFamily == endpoint.AddressFamily ? options.LocalAddress : null, token);
+                result.Nts = ke;
+                result.Authentication = "NTS";
+                preface.AddRange(ke.Warnings);
+                if (!ke.Succeeded)
+                {
+                    result.Status = "NTS-KE failed";
+                    result.Error = ke.Error;
+                    result.Warnings = preface.ToArray();
+                    return result;
+                }
+                if (ke.NtpServer != null)
+                {
+                    IPAddress negotiated;
+                    if (IPAddress.TryParse(ke.NtpServer, out negotiated)) endpoint = new IPEndPoint(negotiated, endpoint.Port);
+                    else
+                    {
+                        try { endpoint = new IPEndPoint(Dns.GetHostAddresses(ke.NtpServer).First(a => a.AddressFamily == endpoint.AddressFamily), endpoint.Port); }
+                        catch (Exception error) when (error is SocketException || error is InvalidOperationException)
+                        {
+                            result.Status = "NTS-KE failed";
+                            result.Error = "Could not resolve the negotiated NTP server " + ke.NtpServer + ".";
+                            return result;
+                        }
+                    }
+                    result.Address = endpoint.Address.ToString();
+                }
+                if (ke.NtpPort.HasValue) endpoint = new IPEndPoint(endpoint.Address, ke.NtpPort.Value);
+                else if (endpoint.Port != 123 && ke.NtpServer == null) endpoint = new IPEndPoint(endpoint.Address, 123);
+                result.Port = endpoint.Port;
+            }
+            else if (options.Key != null) result.Authentication = "Key " + options.Key.Id + " (" + options.Key.Type + ")";
             using (var socket = new Socket(endpoint.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
             using (token.Register(() => socket.Dispose()))
             {
@@ -1039,18 +1212,23 @@ namespace NetworkTools.Ntp
                 {
                     try { socket.IOControl(-1744830452, new byte[] { 0, 0, 0, 0 }, null); } catch (SocketException) { }
                 }
-                if (localAddress != null && localAddress.AddressFamily != endpoint.AddressFamily)
+                if (options.LocalAddress != null && options.LocalAddress.AddressFamily != endpoint.AddressFamily)
                 {
                     result.Status = "Address family mismatch";
-                    result.Error = "The local address " + localAddress + " can't reach " + endpoint.Address + ". Choose a local address of the same family.";
+                    result.Error = "The local address " + options.LocalAddress + " can't reach " + endpoint.Address + ". Choose a local address of the same family.";
                     return result;
                 }
-                socket.Bind(new IPEndPoint(localAddress ?? (endpoint.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any), 0));
-                var request = new NtpPacket { Version = version, Mode = 3 };
+                socket.Bind(new IPEndPoint(options.LocalAddress ?? (endpoint.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any), 0));
+                var request = new NtpPacket { Version = options.Version, Mode = 3 };
                 DateTime sent = DateTime.UtcNow;
                 ulong t1 = NtpTime.Encode(sent);
                 request.TransmitTime = t1;
-                byte[] wire = fault != null && fault.ChangesPacket ? fault.Shape(request, 0, sent) : request.Encode();
+                var header = fault != null ? fault.Header(request, 0, sent) : request;
+                byte[] wire = header.Encode();
+                byte[] uniqueId = null;
+                if (ke != null) wire = NtsRequest(wire, ke, fault, out uniqueId);
+                else if (options.Key != null) wire = AddMac(wire, options.Key, fault);
+                if (fault != null) wire = fault.Finish(wire);
                 var sentPacket = NtpPacket.Parse(wire, wire.Length);
                 result.Request = sentPacket != null ? NtpDescribe.View(sentPacket, wire, sent) : NtpDescribe.ShortView(wire);
                 ulong expectedOrigin = sentPacket != null ? sentPacket.TransmitTime : 0;
@@ -1065,8 +1243,8 @@ namespace NetworkTools.Ntp
                     result.Error = "Could not send to " + endpoint + ". " + error.Message;
                     return result;
                 }
-                var buffer = new byte[2048];
-                var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+                var buffer = new byte[4096];
+                var deadline = DateTime.UtcNow.AddMilliseconds(options.TimeoutMs);
                 DateTime? lingerUntil = null;
                 var expected = Normalize(endpoint.Address);
                 while (true)
@@ -1089,7 +1267,7 @@ namespace NetworkTools.Ntp
                         result.Received = received;
                         result.ReplyFrom = source.ToString();
                         lingerUntil = received.AddMilliseconds(Math.Min(150, Math.Max(0, (deadline - received).TotalMilliseconds)));
-                        Evaluate(result, data, t1, NtpTime.Encode(received), expectedOrigin, version, received, endpoint, source);
+                        Evaluate(result, data, t1, NtpTime.Encode(received), expectedOrigin, options, received, endpoint, source, ke, uniqueId);
                     }
                     catch (SocketException error) when (error.SocketErrorCode == SocketError.ConnectionReset || error.SocketErrorCode == SocketError.MessageSize)
                     {
@@ -1109,14 +1287,40 @@ namespace NetworkTools.Ntp
                 if (!result.Responded)
                 {
                     result.Status = "No reply";
-                    result.Error = "No reply from " + endpoint + " within " + timeoutMs + " ms.";
+                    result.Error = "No reply from " + endpoint + " within " + options.TimeoutMs + " ms." +
+                        (options.Key != null ? " Servers often ignore requests signed with a key they don't have." : "");
                 }
                 else if (result.Duplicates > 0)
                 {
                     result.Warnings = result.Warnings.Concat(new[] { "Received " + result.Duplicates + " duplicate " + (result.Duplicates == 1 ? "reply" : "replies") + ". Clients use the first and ignore the rest." }).ToArray();
                 }
+                if (preface.Count > 0) result.Warnings = preface.Concat(result.Warnings).ToArray();
             }
             return result;
+        }
+
+        public static byte[] AddMac(byte[] wire, NtpKey key, FaultPlan fault)
+        {
+            if (fault != null && fault.MacMode == "none") return wire;
+            if (fault != null && fault.MacMode == "nak") return Bytes.Join(wire, new byte[4]);
+            var mac = key.Mac(wire, fault != null && fault.KeyId.HasValue ? fault.KeyId.Value : key.Id);
+            if (fault != null && fault.MacMode == "bad") mac[mac.Length - 1] ^= 0x01;
+            return Bytes.Join(wire, mac);
+        }
+
+        private static byte[] NtsRequest(byte[] header, NtsKeResult ke, FaultPlan fault, out byte[] uniqueId)
+        {
+            uniqueId = Bytes.Random(32);
+            var cookie = (byte[])ke.Cookies[0].Clone();
+            if (fault != null && fault.NtsCookieBad) cookie[cookie.Length - 1] ^= 0x01;
+            var fields = new List<byte[]> { header };
+            if (fault == null || fault.NtsUid != "none") fields.Add(NtpTrailer.Field(NtsNames.UniqueIdentifier, uniqueId));
+            fields.Add(NtpTrailer.Field(NtsNames.Cookie, cookie));
+            int placeholders = fault != null && fault.NtsPlaceholders.HasValue ? fault.NtsPlaceholders.Value : 0;
+            for (int i = 0; i < placeholders; i++) fields.Add(NtpTrailer.Field(NtsNames.CookiePlaceholder, new byte[cookie.Length]));
+            var associated = Bytes.Join(fields.ToArray());
+            if (fault != null && fault.NtsAuth == "none") return associated;
+            return Bytes.Join(associated, NtsPacket.Authenticator(ke.ClientKey, associated, new byte[0], fault != null ? fault.NtsAuth : null));
         }
 
         private static IPAddress Normalize(IPAddress address)
@@ -1124,7 +1328,8 @@ namespace NetworkTools.Ntp
             return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
         }
 
-        private static void Evaluate(NtpQueryResult result, byte[] data, ulong t1, ulong t4, ulong expectedOrigin, int version, DateTime received, IPEndPoint endpoint, IPEndPoint source)
+        private static void Evaluate(NtpQueryResult result, byte[] data, ulong t1, ulong t4, ulong expectedOrigin, NtpQueryOptions options, DateTime received,
+            IPEndPoint endpoint, IPEndPoint source, NtsKeResult ke, byte[] uniqueId)
         {
             var reply = NtpPacket.Parse(data, data.Length);
             if (reply == null)
@@ -1137,9 +1342,12 @@ namespace NetworkTools.Ntp
             result.ReplyPacket = reply;
             result.Genuine = expectedOrigin != 0 && reply.OriginTime == expectedOrigin && source.Port == endpoint.Port;
             result.Reply = NtpDescribe.View(reply, data, received);
-            var warnings = NtpChecks.Reply(reply, data.Length, expectedOrigin, version, received);
+            var warnings = NtpChecks.Reply(reply, data.Length, expectedOrigin, options.Version, received);
             if (source.Port != endpoint.Port)
                 warnings.Insert(0, "The reply came from UDP port " + source.Port + " instead of " + endpoint.Port + ". Clients that connect their socket never see it.");
+            bool authenticated = true;
+            if (ke != null) authenticated = CheckNts(result, data, reply, ke, uniqueId, warnings);
+            else if (options.Key != null) authenticated = CheckMac(result, data, options.Key, warnings);
             result.Stratum = reply.Stratum;
             result.Leap = reply.Leap;
             result.ReferenceId = result.Reply.ReferenceId;
@@ -1159,13 +1367,84 @@ namespace NetworkTools.Ntp
             }
             result.Warnings = warnings.ToArray();
             bool kiss = reply.Stratum == 0;
-            result.Usable = !kiss && reply.Mode == 4 && reply.Version >= 1 && reply.Version <= 4 && reply.Leap != 3 && reply.Stratum <= 15 &&
+            result.Usable = authenticated && !kiss && reply.Mode == 4 && reply.Version >= 1 && reply.Version <= 4 && reply.Leap != 3 && reply.Stratum <= 15 &&
                 reply.OriginTime == expectedOrigin && reply.TransmitTime != 0 && reply.ReceiveTime != 0 && rootDistance <= NtpChecks.MaxDistance &&
                 result.DelaySeconds >= 0;
             if (kiss) result.Status = "Kiss " + (result.KissCode ?? "(stratum 0)");
+            else if (!authenticated) result.Status = "Not authenticated";
             else if (reply.Leap == 3 || reply.Stratum == 16) result.Status = "Unsynchronized";
             else if (!result.Usable) result.Status = "Rejected";
             else result.Status = warnings.Count > 0 ? "OK with warnings" : "OK";
+        }
+
+        private static bool CheckMac(NtpQueryResult result, byte[] data, NtpKey key, List<string> warnings)
+        {
+            var trailer = NtpTrailer.Parse(data, data.Length);
+            if (trailer.Mac == null)
+            {
+                warnings.Insert(0, "The reply has no MAC. A client that requires key " + key.Id + " discards it.");
+                result.Authentication = "Key " + key.Id + ": reply not signed";
+                return false;
+            }
+            uint id = NtpPacket.ReadUInt32(trailer.Mac, 0);
+            if (trailer.Mac.Length == 4)
+            {
+                warnings.Insert(0, "The server sent a crypto-NAK: it couldn't authenticate the request. Check that it has key " + key.Id + " with the same type and secret.");
+                result.Authentication = "Key " + key.Id + ": crypto-NAK";
+                return false;
+            }
+            if (id != key.Id)
+            {
+                warnings.Insert(0, "The reply is signed with key ID " + id + " instead of " + key.Id + ".");
+                result.Authentication = "Key " + key.Id + ": reply uses key " + id;
+                return false;
+            }
+            var expected = key.Digest(data, trailer.MacOffset);
+            var actual = Bytes.Slice(trailer.Mac, 4, trailer.Mac.Length - 4);
+            if (actual.Length != expected.Length || !CryptographicOperations.FixedTimeEquals(actual, expected))
+            {
+                warnings.Insert(0, "The reply's MAC doesn't verify with key " + key.Id + " (" + key.Type + "). Clients discard it.");
+                result.Authentication = "Key " + key.Id + ": MAC failed";
+                return false;
+            }
+            result.Authentication = "Key " + key.Id + " (" + key.Type + ") verified";
+            return true;
+        }
+
+        private static bool CheckNts(NtpQueryResult result, byte[] data, NtpPacket reply, NtsKeResult ke, byte[] uniqueId, List<string> warnings)
+        {
+            var trailer = NtpTrailer.Parse(data, data.Length);
+            if (trailer.Error != null) warnings.Add(trailer.Error);
+            var uid = trailer.Fields.FirstOrDefault(field => field.Type == NtsNames.UniqueIdentifier);
+            if (uid == null || !uid.Value.SequenceEqual(uniqueId))
+            {
+                warnings.Insert(0, uid == null ? "The reply has no Unique Identifier. NTS clients discard it." : "The reply's Unique Identifier doesn't match the request. NTS clients discard it.");
+                result.Authentication = "NTS: Unique Identifier mismatch";
+                return false;
+            }
+            if (reply.Stratum == 0 && NtpDescribe.IsPrintable(reply.ReferenceId) && NtpDescribe.Ascii(reply.ReferenceId) == "NTSN")
+            {
+                result.Authentication = "NTS: NAK";
+                return false;
+            }
+            var authenticator = trailer.Fields.FirstOrDefault(field => field.Type == NtsNames.Authenticator);
+            if (authenticator == null)
+            {
+                warnings.Insert(0, "The reply has no NTS authenticator. NTS clients discard it.");
+                result.Authentication = "NTS: reply not authenticated";
+                return false;
+            }
+            var plaintext = uid.Offset < authenticator.Offset ? NtsPacket.OpenAuthenticator(ke.ServerKey, data, authenticator) : null;
+            if (plaintext == null)
+            {
+                warnings.Insert(0, "The reply's NTS authenticator doesn't verify. NTS clients discard it.");
+                result.Authentication = "NTS: authentication failed";
+                return false;
+            }
+            int cookies = NtsPacket.InnerFields(plaintext).Count(field => field.Type == NtsNames.Cookie);
+            if (cookies == 0) warnings.Add("The reply carries no new cookies. A client runs out after 8 requests and repeats key exchange.");
+            result.Authentication = "NTS verified, " + cookies + " new cookie" + (cookies == 1 ? "" : "s");
+            return true;
         }
     }
 
@@ -1185,6 +1464,12 @@ namespace NetworkTools.Ntp
         public int UpstreamTimeoutMs = 2000;
         public FaultPlan Fault;
         public NetworkPrefix[] FaultClients = new NetworkPrefix[0];
+        public Dictionary<uint, NtpKey> Keys = new Dictionary<uint, NtpKey>();
+        public bool RequireAuthentication;
+        public bool Nts;
+        public int NtsPort = 4460;
+        public X509Certificate2[] CertificateChain;
+        public AsymmetricAlgorithm CertificateKey;
     }
 
     public sealed class NtpServerEvent
@@ -1202,6 +1487,10 @@ namespace NetworkTools.Ntp
         public NtpPacketView Request { get; set; }
         public NtpPacketView Reply { get; set; }
         public string Endpoint { get; set; }
+        public string NtsEndpoint { get; set; }
+        public string Authentication { get; set; }
+        public string[] KeRequest { get; set; }
+        public string[] KeResponse { get; set; }
         public NtpQueryResult[] Upstream { get; set; }
     }
 
@@ -1223,6 +1512,8 @@ namespace NetworkTools.Ntp
         private int pendingReplies;
         private const int MaxPendingReplies = 256;
         private Task upstreamLoop;
+        private NtsKeServer keServer;
+        private readonly NtsCookieJar cookies = new NtsCookieJar();
 
         // Upstream state.
         private bool synchronized;
@@ -1234,6 +1525,7 @@ namespace NetworkTools.Ntp
         private DateTime lastSyncReal;
 
         public IPEndPoint Endpoint { get; private set; }
+        public IPEndPoint NtsEndpoint { get { return keServer != null ? keServer.Endpoint : null; } }
         public string Error { get { return error; } }
         public long Dropped;
 
@@ -1283,6 +1575,11 @@ namespace NetworkTools.Ntp
                     var bound = socket;
                     var thread = new Thread(() => Receive(bound)) { IsBackground = true, Name = "NTP server " + bound.LocalEndPoint };
                     thread.Start();
+                }
+                if (settings.Nts)
+                {
+                    keServer = new NtsKeServer(address, settings.NtsPort, settings.CertificateChain, settings.CertificateKey, cookies, boundPort,
+                        client => FaultApplies(client) ? settings.Fault : null, Emit);
                 }
                 if (settings.TimeSource == "Upstream") upstreamLoop = Task.Run(() => PollUpstream());
             }
@@ -1449,6 +1746,8 @@ namespace NetworkTools.Ntp
             }
             item.Request = NtpDescribe.View(request, data, receivedServed);
             var notes = NtpChecks.Request(request, data.Length);
+            var trailer = NtpTrailer.Parse(data, data.Length);
+            if (trailer.Error != null) notes.Add(trailer.Error);
             if (request.TransmitTime != 0)
             {
                 double clientOffset = NtpTime.Difference(request.TransmitTime, NtpTime.Encode(receivedServed));
@@ -1470,7 +1769,15 @@ namespace NetworkTools.Ntp
             bool faulted = FaultApplies(client.Address);
             var fault = faulted ? settings.Fault : null;
             item.Faulted = faulted;
-            if (faulted) item.Faults = fault.Rules.Select(rule => rule.Text).ToArray();
+            if (faulted) item.Faults = fault.Rules.Where(rule => !rule.Keyword.StartsWith("ke ", StringComparison.Ordinal)).Select(rule => rule.Text).ToArray();
+            item.Faulted = item.Faults.Length > 0;
+            Func<byte[], byte[]> secure;
+            if (!Authenticate(data, trailer, fault, notes, item, reply, out secure))
+            {
+                item.Notes = notes.ToArray();
+                Emit(item);
+                return;
+            }
             item.Notes = notes.ToArray();
             if (fault != null && fault.DropPercent > 0)
             {
@@ -1503,7 +1810,9 @@ namespace NetworkTools.Ntp
                     DateTime sendReal = DateTime.UtcNow;
                     DateTime sendServed = Served(sendReal);
                     reply.TransmitTime = NtpTime.Encode(sendServed);
-                    byte[] wire = fault != null && fault.ChangesPacket ? fault.Shape(reply, request.TransmitTime, sendServed) : reply.Encode();
+                    var header = fault != null ? fault.Header(reply, request.TransmitTime, sendServed) : reply;
+                    byte[] wire = secure(header.Encode());
+                    if (fault != null) wire = fault.Finish(wire);
                     var sentPacket = NtpPacket.Parse(wire, wire.Length);
                     item.Reply = sentPacket != null ? NtpDescribe.View(sentPacket, wire, sendServed) : NtpDescribe.ShortView(wire);
                     item.Warnings = sentPacket != null
@@ -1530,7 +1839,7 @@ namespace NetworkTools.Ntp
                         for (int copy = 0; copy < copies; copy++) sender.SendTo(wire, client);
                     }
                     finally { if (temporary != null) temporary.Dispose(); }
-                    item.Event = faulted ? "Faulted reply" : "Replied";
+                    item.Event = faulted && item.Faults.Length > 0 ? "Faulted reply" : "Replied";
                     item.Summary = (sentPacket != null ? NtpDescribe.Summarize(sentPacket) : wire.Length + "-byte reply") +
                         (copies > 1 ? " ×" + copies : "") + (delayMs > 0 ? ", delayed " + NtpTime.Duration(delayMs / 1000) : "");
                     Emit(item);
@@ -1550,6 +1859,87 @@ namespace NetworkTools.Ntp
                 try { await send().ConfigureAwait(false); }
                 finally { Interlocked.Decrement(ref pendingReplies); }
             });
+        }
+
+        // Checks a request's MAC or NTS fields. Returns false when the request gets no normal reply,
+        // and sets secure to add the matching authentication to the reply.
+        private bool Authenticate(byte[] data, NtpTrailer trailer, FaultPlan fault, List<string> notes, NtpServerEvent item, NtpPacket reply, out Func<byte[], byte[]> secure)
+        {
+            secure = wire => wire;
+            item.Authentication = "None";
+            var authenticator = trailer.Fields.FirstOrDefault(field => field.Type == NtsNames.Authenticator);
+            // Fields after the authenticator aren't authenticated, so they're ignored (RFC 8915 section 5.6).
+            var covered = trailer.Fields.Where(field => authenticator == null || field.Offset < authenticator.Offset).ToList();
+            var uid = covered.FirstOrDefault(field => field.Type == NtsNames.UniqueIdentifier);
+            var cookie = covered.FirstOrDefault(field => field.Type == NtsNames.Cookie);
+            if (uid != null || cookie != null || authenticator != null)
+            {
+                item.Authentication = "NTS";
+                if (!settings.Nts) notes.Add("The request carries NTS fields, but NTS isn't enabled. The reply is unauthenticated.");
+                else
+                {
+                    byte[] clientKey, serverKey;
+                    string problem = null;
+                    if (uid == null) { item.Event = "Ignored"; item.Summary = "Ignored an NTS request without a Unique Identifier (RFC 8915 section 5.7)."; item.Authentication = "NTS: no Unique Identifier"; return false; }
+                    if (cookie == null || !cookies.Open(cookie.Value, out clientKey, out serverKey)) { problem = "the cookie isn't valid for this server"; clientKey = serverKey = null; }
+                    else if (authenticator == null) problem = "the request has no authenticator";
+                    byte[] inner = null;
+                    if (problem == null && (inner = NtsPacket.OpenAuthenticator(clientKey, data, authenticator)) == null) problem = "the authenticator doesn't verify";
+                    var uidField = NtpTrailer.Field(NtsNames.UniqueIdentifier, fault != null && fault.NtsUid == "other" ? Bytes.Random(uid.Value.Length) : uid.Value);
+                    if (fault != null && fault.NtsUid == "none") uidField = new byte[0];
+                    if (problem != null || (fault != null && fault.NtsNak))
+                    {
+                        item.Authentication = problem != null ? "NTS: " + problem : "NTS verified";
+                        if (problem != null) notes.Add("Sent kiss-o'-death NTSN because " + problem + ". The client should repeat NTS key exchange.");
+                        reply.Leap = 3;
+                        reply.Stratum = 0;
+                        reply.ReferenceId = Encoding.ASCII.GetBytes("NTSN");
+                        secure = wire => Bytes.Join(wire, uidField);
+                        return true;
+                    }
+                    // Each placeholder must be as large as a cookie, so a reply is never larger than its request (RFC 8915 section 5.7).
+                    int placeholders = covered.Concat(NtsPacket.InnerFields(inner))
+                        .Count(field => field.Type == NtsNames.CookiePlaceholder && field.Value.Length == cookie.Value.Length);
+                    int count = fault != null && fault.NtsCookies.HasValue ? fault.NtsCookies.Value : 1 + placeholders;
+                    item.Authentication = "NTS verified, " + count + " new cookie" + (count == 1 ? "" : "s");
+                    var c2s = clientKey;
+                    var s2c = serverKey;
+                    secure = wire =>
+                    {
+                        var associated = Bytes.Join(wire, uidField);
+                        if (fault != null && fault.NtsAuth == "none") return associated;
+                        var plaintext = Bytes.Join(Enumerable.Range(0, count).Select(_ => NtpTrailer.Field(NtsNames.Cookie, cookies.Make(c2s, s2c))).ToArray());
+                        return Bytes.Join(associated, NtsPacket.Authenticator(s2c, associated, plaintext, fault != null ? fault.NtsAuth : null));
+                    };
+                    return true;
+                }
+            }
+            if (trailer.Mac != null)
+            {
+                uint id = NtpPacket.ReadUInt32(trailer.Mac, 0);
+                NtpKey key;
+                bool known = settings.Keys.TryGetValue(id, out key);
+                bool valid = known && trailer.Mac.Length - 4 == key.DigestLength &&
+                    CryptographicOperations.FixedTimeEquals(key.Digest(data, trailer.MacOffset), Bytes.Slice(trailer.Mac, 4, trailer.Mac.Length - 4));
+                if (!valid)
+                {
+                    item.Authentication = known ? "Key " + id + ": MAC failed" : "Key " + id + ": unknown key";
+                    notes.Add((known ? "The MAC doesn't verify with key " + id + " (" + key.Type + ")." : "Key ID " + id + " isn't configured on this server.") + " Replied with a crypto-NAK.");
+                    secure = wire => Bytes.Join(wire, new byte[4]);
+                    return true;
+                }
+                item.Authentication = "Key " + id + " (" + key.Type + ") verified";
+                secure = wire => fault != null && (fault.MacMode != null || fault.KeyId.HasValue) ? NtpClient.AddMac(wire, key, fault) : Bytes.Join(wire, key.Mac(wire, key.Id));
+                return true;
+            }
+            if (settings.RequireAuthentication)
+            {
+                item.Event = "Ignored";
+                item.Summary = "Ignored an unauthenticated request. This server requires a key" + (settings.Nts ? " or NTS." : ".");
+                return false;
+            }
+            if (fault != null && fault.MacMode == "nak") secure = wire => Bytes.Join(wire, new byte[4]);
+            return true;
         }
 
         private async Task PollUpstream()
@@ -1635,6 +2025,7 @@ namespace NetworkTools.Ntp
             if (Interlocked.Exchange(ref disposed, 1) != 0) return;
             stop.Cancel();
             foreach (var socket in sockets) socket.Dispose();
+            if (keServer != null) keServer.Dispose();
             try { upstreamLoop?.Wait(1000); } catch (AggregateException) { }
             stop.Dispose();
         }

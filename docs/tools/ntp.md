@@ -48,6 +48,40 @@ UDP port 123 is the default because devices usually can't change their NTP port.
 
 If another program holds the port, the error names the process. On Windows, this is usually the Windows Time service. Run `Stop-Service w32time` from an administrator PowerShell to free the port, and `Start-Service w32time` when you finish. On Linux, ports below 1024 need root or `CAP_NET_BIND_SERVICE`. Start PowerShell with `sudo`, or use a higher port for local tests. In the web UI on a Linux desktop with polkit, **Start as administrator** binds the port with your approval and then runs the server with your own permissions.
 
+## Authenticate
+
+### Symmetric keys
+
+Many switches and routers sign NTP with a shared key, using the MAC in [RFC 5905](https://www.rfc-editor.org/rfc/rfc5905.html#section-7.3) or AES-CMAC in [RFC 8573](https://www.rfc-editor.org/rfc/rfc8573.html). Give the server the same key ID, type, and secret as the device:
+
+```powershell
+Invoke-NtpServer -ListenAddress 192.0.2.1 -Key '1 SHA1 HEX:5A1C9EDB4F2B3C9D8E7F6A5B4C3D2E1F0A9B8C7D'
+Invoke-NtpServer -ListenAddress 192.0.2.1 -KeyFile ./ntp.keys -RequireAuthentication
+Invoke-NtpQuery 192.0.2.1 -Key '1 SHA1 HEX:5A1C9EDB4F2B3C9D8E7F6A5B4C3D2E1F0A9B8C7D'
+```
+
+Enter each key as `ID TYPE SECRET`, separated by `;` or new lines. `-KeyFile` reads an ntpd `ntp.keys` or chrony `chrony.keys` file. The types are `MD5`, `SHA1`, `SHA256`, `AES128CMAC`, and `AES256CMAC`. A secret is `HEX:` followed by hex digits, `ASCII:` followed by text, or plain text. As in ntpd, plain text of more than 20 characters that are all hex digits is read as hex. SHA256 digests are truncated to 20 bytes, as chrony does. AES-CMAC keys must be 16 or 32 bytes.
+
+A request signed with a configured key gets a reply signed with the same key. A request with an unknown key ID or a bad MAC gets a crypto-NAK (key ID 0 and no digest), and the log explains which check failed. Unsigned requests get unsigned replies unless `-RequireAuthentication` is set. The client reports whether the reply's MAC verified, and uses `-KeyId` to choose a key when the list has several.
+
+### Network Time Security
+
+NTS ([RFC 8915](https://www.rfc-editor.org/rfc/rfc8915.html)) negotiates keys over TLS 1.3, then authenticates each NTP packet with AES-SIV. Network Tools implements TLS 1.3 and AES-SIV itself, so NTS needs no other software.
+
+```powershell
+Invoke-NtpQuery time.cloudflare.com, nts.netnod.se -Nts
+Invoke-NtpServer -ListenAddress 192.0.2.1 -Nts
+Invoke-NtpServer -ListenAddress 192.0.2.1 -Nts -Certificate ./ntp.pfx -CertificatePassword (Read-Host -AsSecureString)
+```
+
+The client runs key exchange on TCP port 4460 (`-NtsPort`), checks the server certificate against this computer's trusted roots and the server name, and then sends an authenticated request to the NTP server and port that key exchange negotiated. The results show the TLS version, cipher, and key exchange group, the certificate, and every key exchange record. `-CertificateFingerprint` trusts one certificate by its SHA-256 fingerprint. `-SkipCertificateCheck` accepts any certificate for a lab server.
+
+The server answers key exchange on `-NtsPort` at the same address. `-Certificate` takes a PFX file, or a PEM file that holds the certificate and its key. Use `-CertificateKey` for a separate PEM key. Without a certificate, the server makes a temporary self-signed certificate in memory for the listening address, this computer's name, and loopback. The listening record shows its fingerprint and PEM text so clients can trust it. Nothing is written to disk or to a certificate store. Cookies are sealed with a key that exists only while the server runs, so clients repeat key exchange after a restart. When the NTP port isn't 123, key exchange tells clients which port to use.
+
+TLS supports TLS_AES_128_GCM_SHA256 and TLS_AES_256_GCM_SHA384 with P-256 or P-384 key exchange, and ECDSA or RSA-PSS certificates. Clients that offer only X25519 can't connect.
+
+Some networks drop NTP packets larger than 48 bytes on UDP port 123, which stops NTS but not plain NTP. If key exchange succeeds but NTP gets no reply, try another network, or a server that negotiates a different port.
+
 ## Test an implementation
 
 `-Fault` makes replies deliberately nonconforming. Faults apply only to the clients in `-FaultClient`. Every other client keeps getting correct time, so one server can feed the rest of the lab while you test a device.
@@ -81,10 +115,24 @@ Enter one setting per line as `SETTING VALUE`. `#` starts a comment. Each settin
 | `hold` | A duration | Waits before replying, like a slow server. The receive and transmit timestamps show the gap. |
 | `duplicate` | 1 to 10 | Sends extra copies of each reply. |
 | `sourceport` | `other` or a port number | Sends replies from a different UDP port. Clients that connect their socket never see them. |
+| `mac` | `bad`, `none`, or `nak` | Corrupts the MAC digest, leaves the MAC off, or sends a crypto-NAK. Needs `-Key`, except `nak`. |
+| `keyid` | 0 to 4294967295 | Labels the MAC with a different key ID while signing with the request's key. |
+| `nts nak` | | Replies with kiss-o'-death `NTSN`, which tells the client to repeat key exchange. |
+| `nts uid` | `other` or `none` | Sends a different Unique Identifier, or none. |
+| `nts auth` | `bad` or `none` | Corrupts the NTS authenticator, or leaves it out. |
+| `nts cookies` | 0 to 8 | Returns that many new cookies instead of one per cookie requested. |
+| `ke error` | 0 to 65535 | Answers key exchange with an Error record, such as 1 for Bad Request. |
+| `ke aead`, `ke protocol` | 0 to 65535 | Selects an AEAD algorithm or next protocol the client didn't offer. |
+| `ke cookies` | 0 to 8 | Sends that many cookies instead of 8. |
+| `ke port`, `ke server` | A port, or a host name or address | Sends Port or Server Negotiation records that point clients elsewhere. |
+| `ke end` | `omit` | Leaves out the End of Message record. |
+| `ke alpn` | `none` | Completes TLS without selecting the `ntske/1` protocol. |
 
 Durations take `us`, `ms`, `s`, `m`, `h`, or `d`. A bare number means milliseconds for `delay` and `hold`, and seconds everywhere else.
 
-`Invoke-NtpQuery -Fault` uses the same packet settings to send nonconforming requests to a server. The behavior settings in the last five rows apply only to the server. For example, `Invoke-NtpQuery 192.0.2.10 -Fault 'version 7'` checks whether a server answers an undefined version, and `-Fault 'transmit zero'` checks how it handles a request without a transmit timestamp. Offset and delay always use this computer's send and receive times.
+The `nts` and `ke` settings need `-Nts`. The `ke` settings apply to key exchange connections from the listed clients.
+
+`Invoke-NtpQuery -Fault` uses the same packet settings to send nonconforming requests to a server. The behavior settings, `mac nak`, and the `nts nak`, `nts cookies`, `ke error`, `ke cookies`, `ke port`, and `ke server` settings apply only to the server. The client adds `nts cookie bad` to corrupt its cookie, `nts uid none`, `nts auth bad` or `none`, `nts placeholders` to request up to 8 cookies, and `ke aead`, `ke protocol`, `ke end omit`, and `ke alpn none` to send a nonconforming key exchange request. For example, `Invoke-NtpQuery 192.0.2.10 -Fault 'version 7'` checks whether a server answers an undefined version, and `-Fault 'transmit zero'` checks how it handles a request without a transmit timestamp. Offset and delay always use this computer's send and receive times.
 
 To try a fault on this computer, run the server on a test port and query it from a second loopback address:
 
@@ -95,6 +143,6 @@ Invoke-NtpQuery 127.0.0.1:1123 -LocalAddress 127.0.0.2
 
 ## Web UI
 
-Open **Discover → NTP client** to query servers, or **Servers → NTP server** to serve time. The server form shows the fields for the selected time source. **More options** holds the custom clock, the faults, and the clients that get them. Use **+** to run servers on several addresses or ports. The results list each client with its request count and clock offset, followed by every packet. Expand a packet to see its decoded fields, its raw bytes, and what a client would notice about it.
+Open **Discover → NTP client** to query servers, or **Servers → NTP server** to serve time. Turn on **Use NTS** or **Offer NTS** for Network Time Security, or enter symmetric keys under **More options**. The server form shows the fields for the selected time source. **More options** also holds the custom clock, the NTS certificate, the faults, and the clients that get them. Key and password fields aren't shown to other browser tabs. Use **+** to run servers on several addresses or ports. The results list each client with its request count and clock offset, followed by every packet. Expand a packet to see its decoded fields, its raw bytes, and what a client would notice about it.
 
 See [RFC 5905](https://www.rfc-editor.org/rfc/rfc5905.html) for NTPv4 and [RFC 4330](https://www.rfc-editor.org/rfc/rfc4330.html) for SNTP.
