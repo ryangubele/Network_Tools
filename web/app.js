@@ -58,6 +58,8 @@ Object.assign(labels, {
     SixToFourPrefix:'6to4 prefix'
 });
 const rates = new Set(['InBps','OutBps','InAvgBps','OutAvgBps','InPeakBps','OutPeakBps']);
+// Result keys use PascalCase, including identifier suffixes such as Port and Index.
+const resultIdentifier = /^(?:IntegerAddress|PID|Pid)$|(?:Port(?:Number)?|I[Dd]|Index|Sequence(?:Number)?|PacketNumber)$/;
 function rate(value) {
     if (value == null) return '—';
     let i = 0, n = Number(value);
@@ -68,12 +70,12 @@ function printable(key, value) {
     if (value == null || value === '') return '—';
     if (rates.has(key)) return rate(value);
     if (key === 'Time' && typeof value === 'string') return new Date(value).toLocaleTimeString();
-    if (['LocalPort','RemotePort','ProcessId','IntegerAddress'].includes(key)) return String(value);
     if (key === 'Reachable') return value ? 'Open' : 'Unreachable';
     if (key === 'Details') return Object.entries(value).map(([name,detail]) =>
         name + ': ' + (Array.isArray(detail) ? detail.join(' · ') : detail)).join(' · ');
     if (key === 'OperStatus' && typeof value === 'number') return ['','Up','Down','Testing','Unknown','Dormant','Not present','Lower layer down'][value] || value;
-    return typeof value === 'number' ? value.toLocaleString(undefined, {maximumFractionDigits:3}) : String(value);
+    return typeof value === 'number' && !resultIdentifier.test(key)
+        ? value.toLocaleString(undefined, {maximumFractionDigits:3}) : String(value);
 }
 let catalog, tool, online = false, runs = {}, pending = false;
 let elevating = false;

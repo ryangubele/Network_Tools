@@ -16,6 +16,11 @@ Describe 'Web UI shared controls' -Tag 'WebUi' {
         $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
     }
+
+    It 'shows ports and other numeric identifiers as plain digits while localizing quantities' {
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') result-numbers 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
 }
 
 Describe 'Web UI TLS inspection' -Tag 'WebUi', 'WebTls' {
