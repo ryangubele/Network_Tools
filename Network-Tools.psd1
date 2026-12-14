@@ -19,6 +19,8 @@ Compare DNS and DNS-over-HTTPS answers with Invoke-DnsQuery, trace delegations f
 
 Serve host counters or custom OIDs over SNMP v1, v2c and v3 with Invoke-SnmpServer (Beta). Optionally accept SET requests in custom mode.
 
+Let an AI agent help from the web UI through MCP with Start-NetworkToolsMcpBridge (alpha). Agents can read results, fill in forms for you to review, and stop runs. Only you start runs. Wait-NetworkToolsRun and Watch-NetworkToolsEvent let agents follow runs in the background, and Invoke-NetworkToolsMcpClient calls the same tools from the command line.
+
 Run a temporary DNS server with Invoke-DnsServer. Serve authoritative zones or individual overrides, forward queries to existing resolvers, or resolve them from the public roots. The web UI can run and edit multiple DNS listeners.
 
 Inspect DHCPv4 exchanges with Invoke-DhcpClient. Run Invoke-DhcpServer on a local interface to assign leases and advertise network and PXE boot settings.
@@ -43,6 +45,10 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
         'Invoke-BandwidthMonitor',
         'Invoke-BandwidthTest',
         'Start-NetworkToolsWebUI',
+        'Start-NetworkToolsMcpBridge',
+        'Wait-NetworkToolsRun',
+        'Watch-NetworkToolsEvent',
+        'Invoke-NetworkToolsMcpClient',
         'Invoke-DnsQuery',
         'Invoke-SnmpServer',
         'Invoke-DnsServer',

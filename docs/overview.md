@@ -31,6 +31,10 @@ The module provides network tools, local host information, and a browser UI.
 | `Invoke-DnsServer` | | Servers | Listens on UDP and TCP, serves local zones and overrides, and can forward or resolve queries recursively. | [DNS server](tools/invoke-dnsserver.md) |
 | `Get-NetworkHostInfo` | | | Reports local interfaces, addresses, routes, and system information. | [Host information](tools/get-networkhostinfo.md) |
 | `Start-NetworkToolsWebUI` | | | Opens the network tools in a browser. | [Web UI](web-ui.md) |
+| `Start-NetworkToolsMcpBridge` | | | Connects an AI agent to the web UI as a stdio MCP server. | [Agent access (Alpha)](web-ui.md#agent-access-alpha) |
+| `Wait-NetworkToolsRun` | | | Waits for a web UI run to finish and writes its final event as JSON. | [Agent access (Alpha)](web-ui.md#agent-access-alpha) |
+| `Watch-NetworkToolsEvent` | | | Writes each web UI event as a line of JSON. | [Agent access (Alpha)](web-ui.md#agent-access-alpha) |
+| `Invoke-NetworkToolsMcpClient` | | | Calls the web UI's MCP tools from the command line, or lists them. | [Agent access (Alpha)](web-ui.md#agent-access-alpha) |
 | `Update-DnsTxtProviderList` | | | Refreshes the domain verification vendor list that `Invoke-DnsQuery` uses to label TXT records. | [Vendor list](tools/invoke-dnsquery.md#domain-verification-vendor-list) |
 
 The groups match the sections of the web UI's tool menu.
@@ -44,7 +48,7 @@ The groups match the sections of the web UI's tool menu.
 | `Network-Tools.Format.ps1xml` | Default table formatting for the module's output objects. |
 | `data/oui-map.csv` | Local OUI-to-vendor map used by `Resolve-MacVendor` and `Invoke-NetworkScan -ResolveMacVendor`. |
 | `data/txt-verification-providers.v1.json` | Domain verification vendor list for `Invoke-DnsQuery`, shipped as an initial cache and refreshed from `main`. |
-| `web/` | Static web UI (`index.html`, `app.js`, `app.css`) and `tools.json`, which describes each tool's form fields and result columns. |
+| `web/` | Static web UI (`index.html`, `app.js`, `app.css`), `tools.json`, which describes each tool's form fields and result columns, and `agent-skill.md`, the instructions for agents. |
 | `scripts/` | Maintenance scripts: OUI map refresh and PowerShell Gallery publishing. See [Contributing](contributing.md#maintenance-scripts). |
 | `tests/` | Pester suite, loopback SNMP test agent, and bandwidth link and smoke tests. See [CI and testing](ci-and-testing.md). |
 | `.github/workflows/` | GitHub Actions workflows `ci.yml` and `bandwidth-smoke.yml`. |
