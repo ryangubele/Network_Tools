@@ -242,12 +242,35 @@ const tftpClient = {id:sessionStorage.getItem('network-tools.tftp'), transfers:[
 const activeTftpTransfer = () => tftpClient.transfers.find(transfer => transfer.id === tftpClient.id);
 const activeTftp = transfer => transfer && ['Uploading','Downloading','Stopping'].includes(transfer.status);
 const running = run => run && ['Running','Stopping'].includes(run.status);
-const dhcpLocked = id => ownsDhcpTabs(id) && !(id === 'dhcp' ? catalog.dhcpAccess : catalog.dhcpServerAccess)?.available;
+const dhcpAccess = id => id === 'dhcp' ? catalog.dhcpAccess : catalog.dhcpServerAccess;
+const dhcpLocked = id => ownsDhcpTabs(id) && !dhcpAccess(id)?.available && (catalog.dhcpAccess.windows || !dhcpAccess(id)?.canElevate);
 const dhcpCapacityReached = (id,slot) => ownsDhcpTabs(id) && !runs[slot] && dhcpSlotsAvailable === 0;
 const usesUdpBind = id => id === 'tftpserver' || id === 'snmpserver' || id === 'ntpserver';
-function udpNeedsElevation(form) {
-    const port = Number(form.elements.Port.value || form.elements.Port.placeholder);
-    return catalog.udpBind && !catalog.udpBind.available && port > 0 && port < catalog.udpBind.firstUnprivilegedPort;
+function linuxElevation(id,form) {
+    if (usesUdpBind(id)) {
+        const port = Number(form.elements.Port.value || form.elements.Port.placeholder);
+        const bind = catalog.udpBind;
+        if (!bind || bind.available || !(port > 0 && port < bind.firstUnprivilegedPort)) return;
+        return {required:true,canElevate:bind.canElevate,
+            message:'This UDP port requires permission on Linux. Use port 0 or ' + bind.firstUnprivilegedPort + ' or higher for a regular start.' +
+                (bind.canElevate ? '' : ' For this port, open PowerShell with sudo and restart the web UI.')};
+    }
+    if (ownsDhcpTabs(id)) {
+        if (catalog.dhcpAccess.windows || !dhcpAccess(id)?.canElevate) return;
+        return {required:true,canElevate:true,message:id === 'dhcp' ? 'Approve packet access for this DHCP client.' :
+            'Approve packet access and use of UDP port 67 for this DHCP server.'};
+    }
+    const access = catalog.discoveryAccess;
+    if (!form.discoveryProtocols || access.windows || !access.canElevate) return;
+    const sender = id === 'discovery-sender';
+    if (sender && !form.discoverySenderReady) return;
+    const selection = form.discoveryProtocols.read();
+    const raw = sender ? ['LLDP','CDP'] : [...access.captureProtocols,'OSPF'];
+    const required = selection ? selection.some(protocol => raw.includes(protocol)) : Boolean(form.senderRequiresEthernet);
+    if (selection && !required && (sender || !selection.includes('PTP'))) return;
+    const feature = sender ? 'LLDP and CDP' : selection && !required ? 'PTP over Ethernet' : 'Ethernet capture and OSPF';
+    return {required,canElevate:true,
+        message:'Approval enables ' + feature + '.' + (required ? '' : ' A regular start uses UDP only.')};
 }
 function buildNav() {
     const nav = byId('nav');
@@ -569,7 +592,7 @@ function configureDiscoveryAccess(form, picker) {
     describe(picker.field.querySelector('summary'),note.id);
     option.after(note);
     let elevation, status;
-    if (access.canElevate) {
+    if (access.windows && access.canElevate) {
         elevation = el('a','Open as administrator');
         elevation.href = '#discovery';
         elevation.dataset.discoveryElevate = '';
@@ -593,10 +616,10 @@ function configureDiscoveryAccess(form, picker) {
         let ethernetReason = '';
         if (access.windows && !UseNpcap.checked && !(builtInCapture && access.raw)) {
             ethernetReason = builtInCapture ? 'Open as administrator for Packet Monitor capture.' : 'Use Npcap for Ethernet capture.';
-        } else if (!access.windows && !access.raw) {
-            ethernetReason = 'Ethernet discovery requires CAP_NET_RAW.';
+        } else if (!access.windows && !access.raw && !access.canElevate) {
+            ethernetReason = 'For Ethernet discovery, start PowerShell with CAP_NET_RAW.';
         }
-        const ospfReason = !access.raw && !UseNpcap.checked
+        const ospfReason = !access.raw && !UseNpcap.checked && (access.windows || !access.canElevate)
             ? 'OSPF requires ' + (access.windows ? 'administrator access or Npcap.' : 'CAP_NET_RAW.') : '';
         const reasons = Object.fromEntries((access.captureProtocols ?? ['LLDP','CDP']).map(protocol => [protocol,ethernetReason]));
         picker.setAvailability({...reasons,OSPF:ospfReason});
@@ -660,7 +683,8 @@ function configureDiscoverySender(form,picker) {
     };
     const updateProtocols = () => {
         const {ethernetReason,udpReason} = access;
-        const reason = UseNpcap.checked && !npcapOption.hidden ? '' : ethernetReason;
+        const reason = (UseNpcap.checked && !npcapOption.hidden) || access.canElevate ? '' : ethernetReason;
+        form.senderRequiresEthernet = Boolean(udpReason);
         picker.setAvailability({LLDP:reason,CDP:reason,MNDP:udpReason,UBNT:udpReason});
         form.discoverySenderReady = !reason || !udpReason;
     };
@@ -695,7 +719,7 @@ function configureDiscoverySender(form,picker) {
             const reasons = adapterReason ? [] : [udpReason];
             if (!mayInstall && !mayRestart && !xdp?.canElevate) {
                 if (xdp && !xdp.usable) reasons.push(xdp.reason);
-                else if (!adapterReason) reasons.push(ethernetReason);
+                else if (!adapterReason && !access.canElevate) reasons.push(ethernetReason);
             }
             note.textContent = reasons.filter(Boolean).join(' ');
             if ((mayInstall || mayRestart || xdp?.canElevate) && note.textContent) note.append(' ');
@@ -1357,19 +1381,20 @@ function buildForm(t,slot) {
     stop.name = 'stop';
     stop.onclick = () => send(t,slot,'stop',{});
     buttons.append(start,stop);
-    if (usesUdpBind(t.id)) {
+    if (usesUdpBind(t.id) || ownsDhcpTabs(t.id) || form.discoveryProtocols) {
         const elevate = el('button','Start as administrator','primary');
         elevate.type = 'submit';
-        elevate.name = 'UdpElevate';
+        elevate.name = 'LinuxElevate';
         elevate.hidden = true;
         const access = el('p',undefined,'field-note');
-        access.dataset.udpBindNotice = '';
+        access.dataset.elevationNotice = '';
         access.hidden = true;
         buttons.append(elevate);
         form.append(access);
-        form.elements.Port.addEventListener('input',() => { if (form.isConnected) controls(); });
+        if (usesUdpBind(t.id)) form.elements.Port.addEventListener('input',() => { if (form.isConnected) controls(); });
         if (t.id === 'ntpserver' && typeof setupNtpServerForm === 'function') setupNtpServerForm(form);
-    } else if (t.id === 'ntp' && typeof setupNtpClientForm === 'function') {
+    }
+    if (t.id === 'ntp' && typeof setupNtpClientForm === 'function') {
         setupNtpClientForm(form);
     } else if (t.id === 'discovery') {
         const reset = el('button','Reset inventory','discovery-reset');
@@ -1400,8 +1425,9 @@ function buildForm(t,slot) {
         e.preventDefault();
         checkAddresses();
         if (networkInputBlocked(form) || dhcpLocked(t.id) || dhcpCapacityReached(t.id,slot)) return;
-        const elevate = e.submitter?.name === 'UdpElevate';
-        if (usesUdpBind(t.id) && Boolean(udpNeedsElevation(form)) !== elevate) return;
+        const elevate = e.submitter?.name === 'LinuxElevate';
+        const access = linuxElevation(t.id,form);
+        if (elevate ? !access?.canElevate || e.submitter.disabled : access?.required) return;
         if (t.id === 'tls' && form.elements.TlsSource.value === 'Local file') {
             await submitTlsFile(t,slot,form);
             return;
@@ -1636,26 +1662,27 @@ function controls() {
         }
         stop.hidden = !running(run);
         stop.disabled = !online || pending || run?.status === 'Stopping';
-        if (tool.id === 'discovery') extra.disabled = !online || pending || !(run?.packetCount || run?.discovery?.length || run?.rows?.length);
+        if (tool.id === 'discovery') form.querySelector('.discovery-reset').disabled = !online || pending || !(run?.packetCount || run?.discovery?.length || run?.rows?.length);
         state = tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status;
         if (tool.id === 'snmpserver') {
             form.syncSnmpRun(run);
             if (run?.status === 'Running') state = run.rows.length ? 'Listening' : 'Starting';
         }
-        if (usesUdpBind(tool.id)) {
-            const needsElevation = udpNeedsElevation(form);
-            const notice = form.querySelector('[data-udp-bind-notice]');
-            const showNotice = needsElevation && !running(run);
-            const limit = catalog.udpBind?.firstUnprivilegedPort;
-            notice.hidden = !showNotice;
-            notice.textContent = showNotice ? 'This UDP port requires permission on Linux. Use port 0 or ' + limit + ' or higher for a regular start.' +
-                (catalog.udpBind.canElevate ? '' : ' For this port, open PowerShell with sudo and restart the web UI.') : '';
-            extra.disabled = start.disabled || !showNotice;
-            extra.hidden = !showNotice || !catalog.udpBind?.canElevate;
-            start.disabled ||= needsElevation;
-            start.hidden = !extra.hidden;
-            if (showNotice) state = 'Locked';
-            if (run?.status === 'Running') state = run.rows.length || run.listening ? 'Listening' : run.elevatedBind ? 'Waiting for approval' : state;
+        const elevate = form.elements.LinuxElevate;
+        if (elevate) {
+            const access = !running(run) && linuxElevation(tool.id,form);
+            const notice = form.querySelector('[data-elevation-notice]');
+            notice.hidden = !access;
+            notice.textContent = access?.message || '';
+            elevate.hidden = !access?.canElevate;
+            elevate.disabled = start.disabled || elevate.hidden;
+            start.disabled ||= Boolean(access?.required);
+            start.hidden = usesUdpBind(tool.id) && !elevate.hidden;
+            if (access?.required && !run?.message) state = 'Locked';
+            if (run?.status === 'Running') {
+                if (usesUdpBind(tool.id) && (run.rows.length || run.listening)) state = 'Listening';
+                else if (run.elevatedBind) state = 'Waiting for approval';
+            }
         }
         state = locked ? 'Locked' : state || 'Idle';
     }

@@ -141,6 +141,14 @@ async function exerciseUi() {
         catalog.discoveryAccess = {windows:true,raw:true,pktmon:true,npcap:{},automaticAdapter:'Fallback adapter'};
         catalog.fields.InterfaceName.options = ['Fallback adapter','XDP adapter'];
 
+        const linux = fixture === 'linux-elevation';
+        const launches = [];
+        if (linux) {
+            catalog.dhcpAccess = {available:false,windows:false,canElevate:true};
+            catalog.dhcpServerAccess = {available:false,canElevate:true};
+            catalog.discoveryAccess = {windows:false,raw:false,canElevate:true,npcap:{},captureProtocols:['ARP','LLDP','CDP']};
+            catalog.tools.find(t => t.id === 'dhcpserver').overrides.InterfaceName.options = ['Test adapter'];
+        }
         let events, dhcpSlot, copied, clipboardAvailable = true;
         Object.defineProperty(window.navigator,'clipboard',{
             value:{writeText:async value => {
@@ -171,12 +179,18 @@ async function exerciseUi() {
                 })};
             }
             if (path === '/certificate-tools/convert') return {ok:false,status:400,text:async () => truncationError};
+            if (linux && path === '/tools/validate') return {ok:true,json:async () => ({ok:true})};
+            if (linux && path.endsWith('/elevate')) {
+                launches.push({path,headers:options.headers,args:JSON.parse(options.body)});
+                return {ok:true};
+            }
             const start = /^\/tools\/dhcp\/([^/]+)\/start$/.exec(path);
             if (start) {
                 dhcpSlot = start[1];
                 return {ok:true};
             }
             if (path.startsWith('/tools/discovery-sender/capabilities?')) {
+                if (linux) return {ok:true,json:async () => ({canElevate:true,ethernetReason:'Needs CAP_NET_RAW',udpReason:''})};
                 const usable = path.includes('XDP+adapter');
                 return {ok:true,json:async () => ({
                     adapterReason:'',udpReason:'',ethernetReason:usable ? '' : 'XDP unavailable.',
@@ -216,6 +230,83 @@ async function exerciseUi() {
             window.dispatchEvent(new window.Event('hashchange'));
             await flush();
         };
+        if (linux) {
+            for (const id of ['dhcp','dhcpserver','discovery','discovery-sender']) {
+                await navigate(id);
+                const form = find('#settings');
+                const elevate = form.elements.LinuxElevate;
+                const start = form.querySelector('.actions button');
+                const picker = form.querySelector('.protocol-picker');
+                if (picker) {
+                    assert.equal(start.disabled,false,'Automatic still offers UDP');
+                    assert.equal(elevate.hidden,false);
+                    picker.querySelector('input[value=""]').click();
+                    picker.querySelector('input[value="MNDP"]').click();
+                    assert.equal(elevate.hidden,true);
+                    assert.equal(start.disabled,false);
+                    picker.querySelector('input[value="MNDP"]').click();
+                    if (id === 'discovery') {
+                        const ptp = picker.querySelector('input[value="PTP"]');
+                        ptp.click();
+                        assert.equal(elevate.hidden,false,'PTP can use Ethernet capture');
+                        assert.equal(start.disabled,false,'PTP can also use UDP');
+                        ptp.click();
+                    }
+                    picker.querySelector(id === 'discovery' ? 'input[value="OSPF"]' : 'input[value="LLDP"]').click();
+                } else {
+                    assert.equal(find('#dhcp-access').hidden,true);
+                    if (id === 'dhcpserver') {
+                        form.elements.InterfaceName.value = 'Test adapter';
+                        form.elements.PoolStart.value = '192.0.2.100';
+                        form.elements.PoolEnd.value = '192.0.2.110';
+                        form.elements.PoolEnd.dispatchEvent(new window.Event('input',{bubbles:true}));
+                        assert.equal(elevate.disabled,true,'Wait for address validation');
+                        for (let i = 0; elevate.disabled && i < 40; i++) await new Promise(resolve => setTimeout(resolve,25));
+                    }
+                }
+                assert.equal(start.disabled,true,id);
+                assert.equal(elevate.hidden,false,id);
+                assert.equal(elevate.disabled,false,id);
+                elevate.click();
+                await flush();
+                const launch = launches.pop();
+                assert.ok(launch,id + ' did not start: ' + find('#problem').textContent);
+                if (picker) {
+                    assert.equal(launch.path,'/tools/' + id + '/elevate');
+                    assert.deepEqual(launch.args.Protocol,[id === 'discovery' ? 'OSPF' : 'LLDP']);
+                } else {
+                    assert.match(launch.path,new RegExp('^/tools/' + id + '/[a-f0-9]{32}/elevate$'));
+                    assert.match(launch.headers['X-Network-Tools-Owner'],/^[a-f0-9]{32}$/);
+                    if (id === 'dhcpserver') assert.equal(launch.args.PoolEnd,'192.0.2.110');
+                    const slot = launch.path.split('/')[3];
+                    const update = elevatedBind => events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[
+                        {id:slot,tool:id,slot,status:'Running',rows:[],elevatedBind}
+                    ]})});
+                    update(true);
+                    assert.equal(find('#state').textContent,'Waiting for approval');
+                    assert.equal(elevate.hidden,true);
+                    update(false);
+                    assert.equal(find('#state').textContent,'Running');
+                }
+            }
+            // NTP server shares the UDP-bind approval path with TFTP and SNMP.
+            await navigate('ntpserver');
+            events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],ntpServers:['ntpserver'],runs:[]})});
+            const ntp = find('#settings');
+            catalog.udpBind.available = false;
+            ntp.elements.ListenAddress.value = '127.0.0.2';
+            ntp.elements.Port.value = '123';
+            ntp.elements.Port.dispatchEvent(new window.Event('input'));
+            assert.equal(ntp.elements.LinuxElevate.hidden,false,'ntpserver offers approval for a protected port');
+            assert.equal(find('#state').textContent,'Locked');
+            ntp.requestSubmit(ntp.elements.LinuxElevate);
+            await flush();
+            const ntpLaunch = launches.pop();
+            assert.ok(ntpLaunch,'ntpserver did not start: ' + find('#problem').textContent);
+            assert.match(ntpLaunch.path,/^\/tools\/ntpserver(\/[a-f0-9]{32})?\/elevate$/);
+            catalog.udpBind.available = true;
+            return;
+        }
         if (fixture === 'result-numbers') {
             const cells = (selector, columns) => {
                 const row = find(selector);
@@ -615,15 +706,15 @@ async function exerciseUi() {
         const portInput = () => snmp.elements.Port.dispatchEvent(new window.Event('input'));
         portInput();
         assert.equal(find('#state').textContent,'Locked');
-        assert.equal(snmp.elements.UdpElevate.hidden,false);
+        assert.equal(snmp.elements.LinuxElevate.hidden,false);
         route = '/tools/snmpserver/elevate';
-        snmp.requestSubmit(snmp.elements.UdpElevate);
+        snmp.requestSubmit(snmp.elements.LinuxElevate);
         await flush();
         assert.equal(submitted.ListenAddress,'127.0.0.2');
         route = '/tools/snmpserver/start';
         snmp.elements.Port.value = '0';
         portInput();
-        assert.equal(snmp.elements.UdpElevate.hidden,true);
+        assert.equal(snmp.elements.LinuxElevate.hidden,true);
         assert.equal(find('#state').textContent,'Stopped');
         catalog.udpBind.available = true;
         snmp.elements.Port.value = '';

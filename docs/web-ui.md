@@ -175,6 +175,14 @@ Use **Filter sockets** to find an address, port, or process in the snapshot. Sor
 
 Select the local adapter and start a session to inspect DHCP offers and lease options. Open a packet in the activity log for its fields and options. The session does not apply the offer to the host's network settings. [DHCP client requirements](tools/invoke-dhcpclient.md#requirements)
 
+### Linux permissions for DHCP and Discovery
+
+On a Linux desktop with polkit and `setpriv` (util-linux), choose **Start as administrator** to approve one DHCP client, DHCP server, Discovery listener, or Discovery sender run. The web UI stays in your session. A separate worker runs as your account with `CAP_NET_RAW`. The DHCP server also gets `CAP_NET_BIND_SERVICE` when Linux protects UDP port 67. Stop the run to end that worker.
+
+In Discovery, **Automatic** lets you start normally with available UDP protocols or approve Ethernet capture and OSPF for the listener, or LLDP and CDP for the sender. Selecting a protocol that needs raw sockets disables the regular start until you clear that selection.
+
+On a headless host, start PowerShell with the required capabilities or as root. You can still use UDP Discovery protocols that your account can open.
+
 ### DHCP server
 
 Open **Servers → DHCP server**. Each tab has its own local interface, address pool, and network and boot options. Use **+** for another interface, and open a packet to inspect the options the server sent. See [DHCP server](tools/invoke-dhcpserver.md) for setup and custom option syntax.

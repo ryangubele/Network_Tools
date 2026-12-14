@@ -8,7 +8,7 @@ Connect the adapter to the provisioning link and give it a static IPv4 address. 
 
 Windows uses built-in UDP sockets and broadcasts replies on the selected adapter for clients that have yet to configure an address. Allow inbound UDP 67 for the PowerShell executable on the provisioning adapter's active Windows Firewall profile. The server reserves UDP port 67 across all adapters. To serve multiple adapters on Windows, start the server tabs from the same web UI.
 
-On Linux, run as root or grant `CAP_NET_RAW` and permission to bind UDP port 67, typically `CAP_NET_BIND_SERVICE`.
+On a Linux desktop, choose [**Start as administrator**](../web-ui.md#linux-permissions-for-dhcp-and-discovery) in the web UI. For the Linux CLI, run as root or grant `CAP_NET_RAW` and permission to bind UDP port 67, typically `CAP_NET_BIND_SERVICE`.
 
 ## Command line
 
