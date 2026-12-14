@@ -179,7 +179,9 @@ const emptyMessages = {
     tftpserver:'Start the server to see its listening address and transfers.',
     tftpclient:'Enter a server and remote file path.',
     ntp:'Query servers to compare their time and check their replies.',
-    ntpserver:'Start the server to see clients and the packets they exchange.'
+    ntpserver:'Start the server to see clients and the packets they exchange.',
+    ntpcontrol:'Enter a server to read its NTP system and peer variables.',
+    ntplistener:'Start listening to see broadcast and multicast NTP packets.'
 };
 Object.assign(labels, {
     InPeakBps:'Peak in', OutPeakBps:'Peak out', RttMsMin:'Min RTT (ms)', RttMsMax:'Max RTT (ms)',
@@ -245,7 +247,7 @@ const running = run => run && ['Running','Stopping'].includes(run.status);
 const dhcpAccess = id => id === 'dhcp' ? catalog.dhcpAccess : catalog.dhcpServerAccess;
 const dhcpLocked = id => ownsDhcpTabs(id) && !dhcpAccess(id)?.available && (catalog.dhcpAccess.windows || !dhcpAccess(id)?.canElevate);
 const dhcpCapacityReached = (id,slot) => ownsDhcpTabs(id) && !runs[slot] && dhcpSlotsAvailable === 0;
-const usesUdpBind = id => id === 'tftpserver' || id === 'snmpserver' || id === 'ntpserver';
+const usesUdpBind = id => ['tftpserver','snmpserver','ntpserver','ntplistener'].includes(id);
 function linuxElevation(id,form) {
     if (usesUdpBind(id)) {
         const port = Number(form.elements.Port.value || form.elements.Port.placeholder);
@@ -1760,7 +1762,7 @@ function openTool() {
     (dnsServer ? byId('settings') : byId('results')).before(byId('problem'));
     showForm();
     renderTabs();
-    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',snmpserver:'SNMP activity',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices',ntp:'Server replies',ntpserver:'Server activity'})[tool.id] || 'Results';
+    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',snmpserver:'SNMP activity',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices',ntp:'Server replies',ntpserver:'Server activity',ntpcontrol:'Control variables',ntplistener:'Broadcast packets'})[tool.id] || 'Results';
     renderNav(); render(); controls();
     if (changed) pane.scrollTop = toolScroll.get(tool.id) || 0;
 }
@@ -2995,8 +2997,8 @@ function render() {
                 row.AwaitingProbe ? 'On probe' : row.NextSend ? printable('Time',row.NextSend) : null
         }));
         nodes.push(table(tool.columns,rows,null));
-    } else if (['ntp','ntpserver'].includes(tool.id) && (run?.rows?.length || run?.listening) && typeof ntpReadings === 'function') {
-        byId('updated').textContent = countLabel(run.rows.length + run.omitted,tool.id === 'ntp' ? 'server' : 'event');
+    } else if (['ntp','ntpserver','ntpcontrol','ntplistener'].includes(tool.id) && (run?.rows?.length || run?.listening) && typeof ntpReadings === 'function') {
+        byId('updated').textContent = countLabel(run.rows.length + run.omitted,{ntp:'reply',ntpcontrol:'server'}[tool.id] || 'event');
         nodes.push(ntpReadings(tool.id,run,box));
         if (run.omitted) nodes.push(el('p','Showing the latest ' + run.rows.length + ' events.','details'));
     } else if (ownsDhcpTabs(tool.id) && run?.rows?.length) {

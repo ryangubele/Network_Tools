@@ -1,6 +1,6 @@
 # NTP
 
-`Invoke-NtpQuery` checks NTP servers. `Invoke-NtpServer` serves time to devices on a lab network. Neither command changes this computer's clock.
+`Invoke-NtpQuery` checks NTP servers. `Invoke-NtpServer` serves time to devices on a lab network. `Invoke-NtpControlQuery` reads a device's NTP state, and `Invoke-NtpListener` receives broadcast NTP. None of them changes this computer's clock.
 
 ## Query servers
 
@@ -17,6 +17,48 @@ Each reply is checked the way an [RFC 5905](https://www.rfc-editor.org/rfc/rfc59
 Timestamps are placed in the NTP era closest to this computer's clock. A reply from after 2036-02-07 06:28:16 UTC (era 1) gets a warning that shows the date a client without era handling would read.
 
 `-LocalAddress` sends from a specific local address, such as a lab interface.
+
+### Monitor over time
+
+```powershell
+Invoke-NtpQuery 192.0.2.123, time.cloudflare.com -Count 30 -IntervalSeconds 2
+Invoke-NtpQuery 192.0.2.123 -Count 0
+```
+
+`-Count` sets the number of rounds, and `0` keeps querying until you press Ctrl+C. Each result carries its `Round`. `-IntervalSeconds` defaults to 16, the shortest poll interval NTP allows. A shorter interval is fine for lab devices, but public servers may answer with kiss-o'-death `RATE`, so the command warns when it polls one faster. With `-Nts`, later rounds spend the cookies from earlier replies instead of repeating key exchange.
+
+## Read a device's NTP state
+
+`Invoke-NtpControlQuery` sends the mode 6 control messages that ntpq uses ([RFC 9327](https://www.rfc-editor.org/rfc/rfc9327.html)). It reads the system variables and every association: the server it synchronizes to, and each peer's reachability, offset, delay, and jitter.
+
+```powershell
+Invoke-NtpControlQuery 192.0.2.1
+Invoke-NtpControlQuery 192.0.2.1 -Variable offset, stratum, refid
+Invoke-NtpControlQuery 192.0.2.1 -AssociationId 1001 -Key '1 SHA1 HEX:5A1C9EDB4F2B3C9D8E7F6A5B4C3D2E1F0A9B8C7D'
+```
+
+Many servers answer control queries only from their own host or a configured address, and some don't answer them at all. A missing reply says so. The selection names match ntpq's tally codes: `system peer` is `*`, `candidate` is `+`, and `outlier` is `-`. Replies split across several packets are reassembled. `-Version` defaults to 2, as ntpq uses.
+
+## Broadcast and multicast
+
+Some devices learn time from broadcast (mode 5) packets instead of asking for it. The server can send them to a subnet broadcast, the limited broadcast address, or a multicast group such as 224.0.1.1 or ff02::101:
+
+```powershell
+Invoke-NtpServer -ListenAddress 192.0.2.1 -Broadcast 192.0.2.255 -BroadcastIntervalSeconds 16
+Invoke-NtpServer -ListenAddress 192.0.2.1 -Broadcast 224.0.1.1 -KeyFile ./ntp.keys -BroadcastKeyId 1
+Invoke-NtpListener
+Invoke-NtpListener -MulticastGroup 224.0.1.1 -InterfaceAddress 192.0.2.10 -KeyFile ./ntp.keys
+```
+
+Listen on the address of the network that should receive the broadcasts. With `0.0.0.0`, broadcasts and multicast leave from every interface. `-BroadcastTtl` sets the multicast hop limit, which defaults to 1. `-BroadcastKeyId` signs each packet with a configured key. The log shows the first three broadcasts and every tenth after that.
+
+`-BroadcastFault` takes the same settings as `-Fault`, apart from the NTS, key exchange, `delay`, `hold`, and `sourceport` settings. A broadcast reaches every listener on the segment, so the server warns that every listener receives these faults, not only the devices you test.
+
+`Invoke-NtpListener` joins the multicast groups you list and checks each packet the way a broadcast client does. Its offset is the sender's time minus this computer's receive time, without a correction for network delay. The listener binds UDP port 123 by default, where a time service may already be listening.
+
+## Answer control queries
+
+`-ControlQueries` makes the server answer READSTAT and READVAR, so you can test ntpq or a monitoring system against it. It reports its own state as system variables. In Upstream mode, each upstream server is an association with its reachability, offset, delay, and jitter. Other requests, and writes, get an error reply. Answers can be larger than the requests, so the option is off by default, as on most hardened servers. With `-RequireAuthentication`, control queries must be signed with a configured key.
 
 ## Serve time
 
@@ -143,6 +185,6 @@ Invoke-NtpQuery 127.0.0.1:1123 -LocalAddress 127.0.0.2
 
 ## Web UI
 
-Open **Discover → NTP client** to query servers, or **Servers → NTP server** to serve time. Turn on **Use NTS** or **Offer NTS** for Network Time Security, or enter symmetric keys under **More options**. The server form shows the fields for the selected time source. **More options** also holds the custom clock, the NTS certificate, the faults, and the clients that get them. Key and password fields aren't shown to other browser tabs. Use **+** to run servers on several addresses or ports. The results list each client with its request count and clock offset, followed by every packet. Expand a packet to see its decoded fields, its raw bytes, and what a client would notice about it.
+Open **Discover → NTP client** to query servers, or **Servers → NTP server** to serve time. Set **Rounds** above 1, or to 0 to keep going, and the client charts each server's offset and round-trip delay over time, with a table of loss, offset range, and jitter. **NTP control query** shows a device's associations and variables, and **NTP broadcast listener** lists broadcast senders and their packets. Turn on **Use NTS** or **Offer NTS** for Network Time Security, or enter symmetric keys under **More options**. The server form shows the fields for the selected time source. **More options** also holds the custom clock, the NTS certificate, the faults, and the clients that get them. Key and password fields aren't shown to other browser tabs. Use **+** to run servers on several addresses or ports. The results list each client with its request count and clock offset, followed by every packet. Expand a packet to see its decoded fields, its raw bytes, and what a client would notice about it.
 
 See [RFC 5905](https://www.rfc-editor.org/rfc/rfc5905.html) for NTPv4 and [RFC 4330](https://www.rfc-editor.org/rfc/rfc4330.html) for SNTP.

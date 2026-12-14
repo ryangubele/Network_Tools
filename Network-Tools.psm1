@@ -21814,7 +21814,7 @@ function Invoke-DnsServer {
 $script:NtpSource = & {
     # Merge the NTP sources into one compilation unit, with every using directive at the top.
     $usings = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
-    $bodies = foreach ($file in 'Ntp.cs', 'NtpSecurity.cs', 'Nts.cs') {
+    $bodies = foreach ($file in 'Ntp.cs', 'NtpSecurity.cs', 'Nts.cs', 'NtpExtras.cs') {
         $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$file"))
         $start = $text.IndexOf('namespace NetworkTools.Ntp')
         foreach ($line in $text.Substring(0, $start) -split "`r?`n") { if ($line.Trim()) { [void]$usings.Add($line.Trim()) } }
@@ -22050,10 +22050,16 @@ function Invoke-NtpQuery {
     Trust the NTS-KE server certificate with this SHA-256 fingerprint instead of checking its chain and name.
     .PARAMETER SkipCertificateCheck
     Accept any NTS-KE server certificate. Use only for lab servers.
+    .PARAMETER Count
+    Number of rounds to query each server. Defaults to 1. Use 0 to keep querying until stopped.
+    .PARAMETER IntervalSeconds
+    Seconds between rounds. Defaults to 16.
     .PARAMETER AsObject
     Return the results without writing warnings.
     .EXAMPLE
     Invoke-NtpQuery time.cloudflare.com, pool.ntp.org
+    .EXAMPLE
+    Invoke-NtpQuery 192.0.2.123 -Count 0 -IntervalSeconds 2
     .EXAMPLE
     Invoke-NtpQuery 192.0.2.123 -Fault 'version 5'
     .EXAMPLE
@@ -22076,6 +22082,8 @@ function Invoke-NtpQuery {
         [ValidateRange(1, 65535)][int]$NtsPort = 4460,
         [string]$CertificateFingerprint,
         [switch]$SkipCertificateCheck,
+        [ValidateRange(0, [int]::MaxValue)][int]$Count = 1,
+        [ValidateRange(1, 86400)][double]$IntervalSeconds = 16,
         [switch]$AsObject,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
@@ -22092,16 +22100,8 @@ function Invoke-NtpQuery {
     $options.NtsPort = $NtsPort
     $options.CertificateFingerprint = $CertificateFingerprint
     $options.SkipCertificateCheck = $SkipCertificateCheck.IsPresent
-    if ($Key -or $KeyFile) {
-        if ($Nts) { throw 'Choose -Nts or a symmetric key. NTS replaces the MAC with its own authentication.' }
-        $keys = Read-NtpKeys -Key $Key -KeyFile $KeyFile
-        if ($KeyId) {
-            if (!$keys.ContainsKey($KeyId)) { throw "Key ID $KeyId isn't in the key list. Available IDs: $(@($keys.Keys | Sort-Object) -join ', ')." }
-            $options.Key = $keys[$KeyId]
-        } elseif ($keys.Count -eq 1) { $options.Key = @($keys.Values)[0] }
-        elseif ($keys.Count -eq 0) { throw 'The key list is empty. Add an entry such as 1 SHA1 HEX:0123456789ABCDEF0123456789ABCDEF01234567.' }
-        else { throw "The key list has $($keys.Count) keys. Choose one with -KeyId: $(@($keys.Keys | Sort-Object) -join ', ')." }
-    } elseif ($KeyId) { throw '-KeyId selects a key from -Key or -KeyFile. Add one of them.' }
+    if (($Key -or $KeyFile) -and $Nts) { throw 'Choose -Nts or a symmetric key. NTS replaces the MAC with its own authentication.' }
+    $options.Key = Select-NtpKey -Key $Key -KeyFile $KeyFile -KeyId $KeyId
     if (!$Nts -and ($CertificateFingerprint -or $SkipCertificateCheck -or $PSBoundParameters.ContainsKey('NtsPort'))) {
         throw 'Certificate and NTS port settings apply to NTS. Add -Nts.'
     }
@@ -22135,45 +22135,88 @@ function Invoke-NtpQuery {
         catch { $failed[$name] = $_.Exception.Message }
     }
     $resultType = "$namespace.NtpQueryResult" -as [type]
-    $results = @{}
-    if ($targets.Count) {
-        $clientType = "$namespace.NtpClient" -as [type]
-        $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
-        try {
-            $task = $clientType::QueryAll([string[]]$targets.Name, [Net.IPEndPoint[]]$targets.Endpoint, $options, $cancel.Token)
-            while (!$task.Wait(100)) {}
-            $index = 0
-            foreach ($result in $task.Result) { $results[$targets[$index++].Name] = $result }
-        } catch {
-            if ($StopToken.IsCancellationRequested) { return }
-            throw $_.Exception.GetBaseException()
-        } finally {
-            $cancel.Cancel()
-            $cancel.Dispose()
+    if ($Count -ne 1 -and $IntervalSeconds -lt 16) {
+        $public = @($targets.Where({ !(Test-NtpPrivateAddress $_.Endpoint.Address) }))
+        if ($public.Count -and !$AsObject) {
+            Write-Warning "Polling $($public[0].Name) every $IntervalSeconds s. Public servers may answer polls more often than every 16 s with kiss-o'-death RATE, or stop answering."
         }
     }
-    foreach ($name in $unique) {
-        $result = $results[$name]
-        if (!$result) {
-            $result = $resultType::new()
-            $result.Server = $name
-            $result.Status = 'Not resolved'
-            $result.Error = $failed[$name]
-            $result.Warnings = [string[]]@()
-            $result.Faults = [string[]]@()
-            $result.Authentication = 'None'
+    $clientType = "$namespace.NtpClient" -as [type]
+    for ($round = 1; $Count -eq 0 -or $round -le $Count; $round++) {
+        if ($StopToken.IsCancellationRequested) { return }
+        $started = [datetime]::UtcNow
+        $options.Round = $round
+        $results = @{}
+        if ($targets.Count) {
+            $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
+            try {
+                $task = $clientType::QueryAll([string[]]$targets.Name, [Net.IPEndPoint[]]$targets.Endpoint, $options, $cancel.Token)
+                while (!$task.Wait(100)) {}
+                $index = 0
+                foreach ($result in $task.Result) { $results[$targets[$index++].Name] = $result }
+            } catch {
+                if ($StopToken.IsCancellationRequested) { return }
+                throw $_.Exception.GetBaseException()
+            } finally {
+                $cancel.Cancel()
+                $cancel.Dispose()
+            }
         }
-        if ($Nts -and $result.Status -eq 'No reply' -and $result.Port -eq 123) {
-            $result.Error += ' Key exchange succeeded, so the server is reachable. Some networks drop NTP packets larger than 48 bytes on UDP port 123, which blocks NTS but not plain NTP. Try another network, or a server that negotiates a different port.'
+        foreach ($name in $unique) {
+            $result = $results[$name]
+            if (!$result) {
+                $result = $resultType::new()
+                $result.Server = $name
+                $result.Status = 'Not resolved'
+                $result.Error = $failed[$name]
+                $result.Warnings = [string[]]@()
+                $result.Faults = [string[]]@()
+                $result.Authentication = 'None'
+                $result.Round = $round
+                $result.Time = $started
+            }
+            if ($Nts -and $result.Status -eq 'No reply' -and $result.Port -eq 123) {
+                $result.Error += ' Key exchange succeeded, so the server is reachable. Some networks drop NTP packets larger than 48 bytes on UDP port 123, which blocks NTS but not plain NTP. Try another network, or a server that negotiates a different port.'
+            }
+            $output = [psobject]::AsPSObject($result)
+            $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpQueryResult')
+            if (!$AsObject) {
+                if ($result.Error) { Write-Warning "$($result.Server): $($result.Error)" }
+                foreach ($warning in $result.Warnings) { Write-Warning "$($result.Server): $warning" }
+            }
+            $output
         }
-        $output = [psobject]::AsPSObject($result)
-        $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpQueryResult')
-        if (!$AsObject) {
-            if ($result.Error) { Write-Warning "$($result.Server): $($result.Error)" }
-            foreach ($warning in $result.Warnings) { Write-Warning "$($result.Server): $warning" }
+        if ($Count -ne 0 -and $round -ge $Count) { break }
+        $next = $started.AddSeconds($IntervalSeconds)
+        while ([datetime]::UtcNow -lt $next -and !$StopToken.IsCancellationRequested) {
+            Start-Sleep -Milliseconds ([int][Math]::Min(200, [Math]::Max(1, ($next - [datetime]::UtcNow).TotalMilliseconds)))
         }
-        $output
     }
+}
+
+function Test-NtpPrivateAddress {
+    param ([Net.IPAddress]$Address)
+    if ($Address.IsIPv4MappedToIPv6) { $Address = $Address.MapToIPv4() }
+    if ([Net.IPAddress]::IsLoopback($Address)) { return $true }
+    $bytes = $Address.GetAddressBytes()
+    if ($Address.AddressFamily -eq 'InterNetwork') {
+        return $bytes[0] -eq 10 -or ($bytes[0] -eq 172 -and ($bytes[1] -band 0xF0) -eq 16) -or ($bytes[0] -eq 192 -and $bytes[1] -eq 168) -or
+            ($bytes[0] -eq 169 -and $bytes[1] -eq 254) -or ($bytes[0] -eq 100 -and ($bytes[1] -band 0xC0) -eq 64) -or
+            ($bytes[0] -eq 192 -and $bytes[1] -eq 0 -and $bytes[2] -eq 2) -or ($bytes[0] -eq 198 -and ($bytes[1] -band 0xFE) -eq 18)
+    }
+    $Address.IsIPv6LinkLocal -or $Address.IsIPv6SiteLocal -or ($bytes[0] -band 0xFE) -eq 0xFC
+}
+
+function Resolve-NtpLiteralEndpoint {
+    # An IP address with an optional port, for broadcast destinations and multicast groups. Host names aren't resolved.
+    param ([string]$Text, [int]$DefaultPort, [string]$Purpose)
+    $spec = Split-NtpServerText $Text $DefaultPort
+    $address = $null
+    if ($spec.Host.Contains(':')) {
+        if (![Net.IPAddress]::TryParse($spec.Host, [ref]$address)) { throw "'$($spec.Host)' isn't a valid IPv6 address for $Purpose." }
+    } elseif ((Test-NtpIPv4Literal $spec.Host)) { $address = [Net.IPAddress]::Parse($spec.Host) }
+    else { throw "Enter an IP address for $Purpose, such as 192.0.2.255 or 224.0.1.1. Host names aren't accepted here." }
+    [Net.IPEndPoint]::new($address, $spec.Port)
 }
 
 function New-NtpServerSettings {
@@ -22181,7 +22224,8 @@ function New-NtpServerSettings {
         [string]$TimeSource, [string[]]$Upstream, [int]$Stratum, [string]$ReferenceId, [double]$ClockOffsetSeconds,
         $StartTime, [bool]$Frozen, [double]$ClockRatePpm, [int]$UpstreamPollSeconds, [string[]]$Fault, [string[]]$FaultClient,
         [Collections.IDictionary]$Bound, [int]$Port, [string[]]$Key, [string]$KeyFile, [bool]$RequireAuthentication, [bool]$Nts,
-        [int]$NtsPort, [string]$Certificate, [string]$CertificateKey, [securestring]$CertificatePassword, [Net.IPAddress]$ListenAddress
+        [int]$NtsPort, [string]$Certificate, [string]$CertificateKey, [securestring]$CertificatePassword, [Net.IPAddress]$ListenAddress,
+        [bool]$ControlQueries, [string[]]$Broadcast, [int]$BroadcastIntervalSeconds, [int]$BroadcastTtl, [uint32]$BroadcastKeyId, [string[]]$BroadcastFault
     )
     $namespace = Initialize-Ntp
     $settings = ("$namespace.NtpServerSettings" -as [type])::new()
@@ -22271,6 +22315,39 @@ function New-NtpServerSettings {
         $macRules = @($plan.Rules | Where-Object { $_.Keyword -in 'mac', 'keyid' -and $_.Text -notmatch '^mac\s+nak' })
         if ($macRules.Count -and !$settings.Keys.Count) { throw "'$($macRules[0].Text)' changes signed replies. Add -Key or -KeyFile with the keys clients use." }
     }
+    $settings.ControlQueries = $ControlQueries
+    if ($ControlQueries) {
+        $warnings.Add('Control queries (mode 6) are answered for any client that reaches this server. Replies can be larger than requests, so keep the server on a lab network.')
+    }
+    $destinations = @(foreach ($entry in $Broadcast) { foreach ($item in $entry -split ',') { if ($item.Trim()) { Resolve-NtpLiteralEndpoint $item.Trim() 123 'a broadcast destination' } } })
+    if ($destinations.Count) {
+        $settings.Broadcasts = [Net.IPEndPoint[]]$destinations
+        $settings.BroadcastIntervalSeconds = $BroadcastIntervalSeconds
+        $settings.BroadcastTtl = $BroadcastTtl
+        foreach ($destination in $destinations) {
+            if ($destination.AddressFamily -ne $ListenAddress.AddressFamily) {
+                throw "The broadcast destination $destination and the listen address $ListenAddress are different address families. Listen on an address of the same family."
+            }
+            $multicast = $destination.Address.IsIPv6Multicast -or ($destination.AddressFamily -eq 'InterNetwork' -and ($destination.Address.GetAddressBytes()[0] -band 0xF0) -eq 0xE0)
+            if (($multicast -or $destination.Address.Equals([Net.IPAddress]::Broadcast)) -and [Net.IPAddress]::IsLoopback($ListenAddress)) {
+                $warnings.Add("Broadcasts to $destination leave from the loopback address, so other devices won't receive them. Listen on a LAN address or 0.0.0.0.")
+            }
+        }
+        if ($BroadcastKeyId) {
+            if (!$settings.Keys.ContainsKey($BroadcastKeyId)) { throw "-BroadcastKeyId $BroadcastKeyId isn't one of the configured keys. Add it with -Key or -KeyFile." }
+            $settings.BroadcastKeyId = $BroadcastKeyId
+        }
+        if ($BroadcastFault) {
+            $broadcastPlan = ConvertFrom-NtpFaultText $BroadcastFault -Server
+            if ($broadcastPlan) {
+                $unsupported = @($broadcastPlan.Rules | Where-Object { $_.Keyword -match '^(nts|ke) ' -or $_.Keyword -in 'delay', 'hold', 'sourceport' })
+                if ($unsupported.Count) { throw "'$($unsupported[0].Text)' doesn't apply to broadcasts. Broadcast faults take packet fields, timestamps, length, append, raw, mac, keyid, drop, and duplicate." }
+                $settings.BroadcastFault = $broadcastPlan
+                $warnings.Add("Every listener on $($destinations -join ', ') receives the faulted broadcasts, not only the devices you test.")
+                foreach ($warning in $broadcastPlan.Warnings) { $warnings.Add("Broadcast fault - $warning") }
+            }
+        }
+    } elseif ($BroadcastFault -or $BroadcastKeyId) { throw 'Broadcast settings need -Broadcast with at least one destination, such as 192.0.2.255 or 224.0.1.1.' }
     if ($plan -and !$FaultClient) {
         throw 'Faults apply only to the clients you list, so other clients keep getting correct time. Add -FaultClient with the device under test, for example -FaultClient 192.0.2.50.'
     }
@@ -22348,10 +22425,24 @@ function Invoke-NtpServer {
     PEM private key for a PEM certificate that doesn't include its key.
     .PARAMETER CertificatePassword
     Password for a PFX certificate.
+    .PARAMETER ControlQueries
+    Answer mode 6 control queries (readstat and readvar) from tools such as ntpq. Off by default.
+    .PARAMETER Broadcast
+    Send broadcast (mode 5) packets to these addresses, such as 192.0.2.255, 255.255.255.255, 224.0.1.1, or ff02::101, with an optional port.
+    .PARAMETER BroadcastIntervalSeconds
+    Seconds between broadcasts. Defaults to 64.
+    .PARAMETER BroadcastTtl
+    Multicast time to live (hop limit). Defaults to 1.
+    .PARAMETER BroadcastKeyId
+    Sign broadcasts with this configured key.
+    .PARAMETER BroadcastFault
+    Test settings for broadcasts, one per line. Every listener receives them, not only the devices you test.
     .PARAMETER AsObject
     Write events without writing configuration warnings to the warning stream.
     .EXAMPLE
     Invoke-NtpServer -ListenAddress 192.0.2.1
+    .EXAMPLE
+    Invoke-NtpServer -ListenAddress 192.0.2.1 -Broadcast 192.0.2.255 -BroadcastIntervalSeconds 16
     .EXAMPLE
     Invoke-NtpServer -ListenAddress 192.0.2.1 -Nts -Certificate ./ntp.pfx -CertificatePassword (Read-Host -AsSecureString)
     .EXAMPLE
@@ -22386,6 +22477,12 @@ function Invoke-NtpServer {
         [string]$Certificate,
         [string]$CertificateKey,
         [securestring]$CertificatePassword,
+        [switch]$ControlQueries,
+        [string[]]$Broadcast,
+        [ValidateRange(1, 3600)][int]$BroadcastIntervalSeconds = 64,
+        [ValidateRange(1, 255)][int]$BroadcastTtl = 1,
+        [ValidateRange(1, [uint32]::MaxValue)][uint32]$BroadcastKeyId,
+        [string[]]$BroadcastFault,
         [switch]$AsObject,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
         [Parameter(DontShow)][uint32[]]$BindIdentity
@@ -22399,29 +22496,33 @@ function Invoke-NtpServer {
         $bound[$parameter] = $value
     }
     $Upstream = @($Upstream | ForEach-Object { $_ -split ',' } | ForEach-Object Trim | Where-Object { $_ })
-    $config = New-NtpServerSettings -TimeSource $TimeSource -Upstream $Upstream -Stratum $Stratum -ReferenceId $ReferenceId `
-        -ClockOffsetSeconds $ClockOffsetSeconds -StartTime $StartTime -Frozen $Frozen.IsPresent -ClockRatePpm $ClockRatePpm `
-        -UpstreamPollSeconds $UpstreamPollSeconds -Fault $Fault -FaultClient $FaultClient -Bound $bound -Port $Port `
-        -Key $Key -KeyFile $KeyFile -RequireAuthentication $RequireAuthentication.IsPresent -Nts $Nts.IsPresent -NtsPort $NtsPort `
-        -Certificate $Certificate -CertificateKey $CertificateKey -CertificatePassword $CertificatePassword -ListenAddress $ListenAddress
-    $namespace = Initialize-Ntp
-    foreach ($endpoint in $config.Settings.Upstreams) {
-        $self = $endpoint.Port -eq $Port -and ($endpoint.Address.Equals($ListenAddress) -or
-            ([Net.IPAddress]::IsLoopback($endpoint.Address) -and ([Net.IPAddress]::IsLoopback($ListenAddress) -or $ListenAddress.Equals([Net.IPAddress]::Any) -or $ListenAddress.Equals([Net.IPAddress]::IPv6Any))))
-        if ($self) { throw "The upstream server $endpoint is this server. Choose a different upstream server or port." }
-    }
-    if (!$AsObject) { foreach ($warning in $config.Warnings) { Write-Warning $warning } }
-    $serverType = "$namespace.NtpServer" -as [type]
     $preBound = $null
     try {
         if ($null -ne $BindIdentity) {
-            # Only the isolated Linux helper binds as root. It drops to the requesting account before any packet arrives.
+            # Only the isolated Linux helper binds as root. It drops to the requesting account before it reads any key or certificate file.
             $tftpType = "$(Initialize-Tftp).Server" -as [type]
             $preBound = $tftpType::BindUdpListener($ListenAddress, $Port, $BindIdentity)
-            $server = $serverType::new($ListenAddress, $Port, $config.Settings, $preBound.Client)
-        } else { $server = $serverType::new($ListenAddress, $Port, $config.Settings) }
+        }
+        $config = New-NtpServerSettings -TimeSource $TimeSource -Upstream $Upstream -Stratum $Stratum -ReferenceId $ReferenceId `
+            -ClockOffsetSeconds $ClockOffsetSeconds -StartTime $StartTime -Frozen $Frozen.IsPresent -ClockRatePpm $ClockRatePpm `
+            -UpstreamPollSeconds $UpstreamPollSeconds -Fault $Fault -FaultClient $FaultClient -Bound $bound -Port $Port `
+            -Key $Key -KeyFile $KeyFile -RequireAuthentication $RequireAuthentication.IsPresent -Nts $Nts.IsPresent -NtsPort $NtsPort `
+            -Certificate $Certificate -CertificateKey $CertificateKey -CertificatePassword $CertificatePassword -ListenAddress $ListenAddress `
+            -ControlQueries $ControlQueries.IsPresent -Broadcast $Broadcast -BroadcastIntervalSeconds $BroadcastIntervalSeconds -BroadcastTtl $BroadcastTtl `
+            -BroadcastKeyId $BroadcastKeyId -BroadcastFault $BroadcastFault
+        $namespace = Initialize-Ntp
+        foreach ($endpoint in $config.Settings.Upstreams) {
+            $self = $endpoint.Port -eq $Port -and ($endpoint.Address.Equals($ListenAddress) -or
+                ([Net.IPAddress]::IsLoopback($endpoint.Address) -and ([Net.IPAddress]::IsLoopback($ListenAddress) -or $ListenAddress.Equals([Net.IPAddress]::Any) -or $ListenAddress.Equals([Net.IPAddress]::IPv6Any))))
+            if ($self) { throw "The upstream server $endpoint is this server. Choose a different upstream server or port." }
+        }
+        if (!$AsObject) { foreach ($warning in $config.Warnings) { Write-Warning $warning } }
+        $serverType = "$namespace.NtpServer" -as [type]
+        if ($preBound) { $server = $serverType::new($ListenAddress, $Port, $config.Settings, $preBound.Client) }
+        else { $server = $serverType::new($ListenAddress, $Port, $config.Settings) }
     }
     catch {
+        if ($preBound) { $preBound.Dispose() }
         $cause = $_.Exception.GetBaseException()
         if ($cause -is [Net.Sockets.SocketException]) {
             $endpointText = [Net.IPEndPoint]::new($ListenAddress, $Port)
@@ -22464,6 +22565,10 @@ function Invoke-NtpServer {
         $listening.Warnings = $config.Warnings
         $listening.Faults = if ($config.Settings.Fault) { [string[]]$config.Settings.Fault.Rules.Text } else { [string[]]@() }
         if ($config.Settings.Fault) { $notes.Add("Faulted clients: $(($config.Settings.FaultClients | ForEach-Object ToString) -join ', ')") }
+        if ($config.Settings.Broadcasts.Count) {
+            $notes.Add("Broadcasting to $(($config.Settings.Broadcasts | ForEach-Object ToString) -join ', ') every $BroadcastIntervalSeconds s$(if ($config.Settings.BroadcastKeyId) { ", signed with key $($config.Settings.BroadcastKeyId)" }).")
+        }
+        if ($ControlQueries) { $notes.Add('Answering control queries (mode 6).') }
         $listening.Notes = $notes.ToArray()
         $output = [psobject]::AsPSObject($listening)
         if ($server.NtsEndpoint) {
@@ -22483,6 +22588,194 @@ function Invoke-NtpServer {
     } finally {
         $server.Dispose()
     }
+}
+
+function Select-NtpKey {
+    # Picks one key from -Key or -KeyFile for a client, or returns $null when neither is given.
+    param ([string]$Key, [string]$KeyFile, [uint32]$KeyId)
+    if (!$Key -and !$KeyFile) {
+        if ($KeyId) { throw '-KeyId selects a key from -Key or -KeyFile. Add one of them.' }
+        return $null
+    }
+    $keys = Read-NtpKeys -Key $Key -KeyFile $KeyFile
+    if ($KeyId) {
+        if (!$keys.ContainsKey($KeyId)) { throw "Key ID $KeyId isn't in the key list. Available IDs: $(@($keys.Keys | Sort-Object) -join ', ')." }
+        return $keys[$KeyId]
+    }
+    if ($keys.Count -eq 1) { return @($keys.Values)[0] }
+    if ($keys.Count -eq 0) { throw 'The key list is empty. Add an entry such as 1 SHA1 HEX:0123456789ABCDEF0123456789ABCDEF01234567.' }
+    throw "The key list has $($keys.Count) keys. Choose one with -KeyId: $(@($keys.Keys | Sort-Object) -join ', ')."
+}
+
+function Invoke-NtpControlQuery {
+    <#
+    .SYNOPSIS
+    Read an NTP server's system and peer variables with mode 6 control queries.
+    .DESCRIPTION
+    Sends READSTAT and READVAR control messages (RFC 9327), as ntpq does, and reports the server's own state and each
+    association: what it synchronizes to, reachability, offset, delay, and jitter. Many servers refuse control queries
+    from other hosts. Nothing on the server or this computer is changed.
+    .PARAMETER Server
+    NTP server name or IP address, with an optional port.
+    .PARAMETER Port
+    UDP port when the server has none. Defaults to 123.
+    .PARAMETER AssociationId
+    Read only these associations instead of the system variables and every association.
+    .PARAMETER Variable
+    Read only these variable names, such as offset, stratum, or refid.
+    .PARAMETER Key
+    A symmetric key as ID TYPE SECRET, for servers that require authenticated control queries.
+    .PARAMETER KeyFile
+    An ntpd or chrony key file. Use -KeyId to choose a key when the file has several.
+    .PARAMETER KeyId
+    The key to sign with from -Key or -KeyFile.
+    .PARAMETER Version
+    NTP version in the control messages. Defaults to 2, as ntpq uses.
+    .PARAMETER TimeoutMs
+    How long to wait for each reply. Defaults to 2000.
+    .PARAMETER AsObject
+    Return the result without writing warnings.
+    .EXAMPLE
+    Invoke-NtpControlQuery 192.0.2.1
+    .EXAMPLE
+    Invoke-NtpControlQuery 192.0.2.1 -Variable offset, stratum, refid
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory, Position = 0)][string]$Server,
+        [ValidateRange(1, 65535)][int]$Port = 123,
+        [ValidateRange(1, 65534)][int[]]$AssociationId,
+        [string[]]$Variable,
+        [string]$Key,
+        [string]$KeyFile,
+        [ValidateRange(1, [uint32]::MaxValue)][uint32]$KeyId,
+        [ValidateRange(1, 4)][int]$Version = 2,
+        [ValidateRange(100, 60000)][int]$TimeoutMs = 2000,
+        [switch]$AsObject,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $namespace = Initialize-Ntp
+    $signingKey = Select-NtpKey -Key $Key -KeyFile $KeyFile -KeyId $KeyId
+    $names = @($Variable | ForEach-Object { $_ -split ',' } | ForEach-Object Trim | Where-Object { $_ })
+    foreach ($name in $names) {
+        if ($name -notmatch '^[A-Za-z0-9_.\-]{1,64}$') { throw "'$name' isn't a valid variable name. Use names such as offset or stratum." }
+    }
+    $endpoint = Resolve-NtpEndpoint $Server $Port
+    $clientType = "$namespace.NtpControlClient" -as [type]
+    $result = $clientType::Query($Server, $endpoint, $TimeoutMs, $signingKey, $(if ($AssociationId) { [int[]]$AssociationId } else { $null }), [string[]]$names, $Version, $StopToken)
+    $output = [psobject]::AsPSObject($result)
+    $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpControlResult')
+    if (!$AsObject) {
+        if ($result.Error) { Write-Warning "$($result.Server): $($result.Error)" }
+        foreach ($warning in $result.Warnings) { Write-Warning "$($result.Server): $warning" }
+    }
+    $output
+}
+
+function Invoke-NtpListener {
+    <#
+    .SYNOPSIS
+    Listen for broadcast and multicast NTP (mode 5) packets and check them.
+    .DESCRIPTION
+    Receives NTP packets on a UDP port, joins any multicast groups you list, and reports each packet's source, decoded
+    fields, and the checks a broadcast client applies. The offset shown is the sender's time minus this computer's
+    receive time, without a delay correction. The local clock is never changed. Press Ctrl+C to stop.
+    .PARAMETER ListenAddress
+    Local address to receive on. Defaults to 0.0.0.0, which receives broadcasts on every IPv4 interface.
+    .PARAMETER Port
+    UDP port. Defaults to 123.
+    .PARAMETER MulticastGroup
+    Multicast groups to join, such as 224.0.1.1 or ff02::101.
+    .PARAMETER InterfaceAddress
+    Local IPv4 address of the interface that joins IPv4 multicast groups. Defaults to the system's choice.
+    .PARAMETER Key
+    Symmetric keys as ID TYPE SECRET entries, to verify signed broadcasts.
+    .PARAMETER KeyFile
+    An ntpd or chrony key file, to verify signed broadcasts.
+    .PARAMETER Count
+    Stop after this many packets. Defaults to 0, which listens until stopped.
+    .PARAMETER AsObject
+    Write packets without writing warnings to the warning stream.
+    .EXAMPLE
+    Invoke-NtpListener
+    .EXAMPLE
+    Invoke-NtpListener -MulticastGroup 224.0.1.1 -InterfaceAddress 192.0.2.10
+    #>
+    [CmdletBinding()]
+    param (
+        [Net.IPAddress]$ListenAddress = [Net.IPAddress]::Any,
+        [ValidateRange(0, 65535)][int]$Port = 123,
+        [string[]]$MulticastGroup,
+        [Net.IPAddress]$InterfaceAddress,
+        [string[]]$Key,
+        [string]$KeyFile,
+        [ValidateRange(0, [int]::MaxValue)][int]$Count = 0,
+        [switch]$AsObject,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
+        [Parameter(DontShow)][uint32[]]$BindIdentity
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $namespace = Initialize-Ntp
+    $groups = @(foreach ($entry in $MulticastGroup) {
+        foreach ($item in $entry -split ',') {
+            if (!$item.Trim()) { continue }
+            $group = (Resolve-NtpLiteralEndpoint $item.Trim() $Port 'a multicast group').Address
+            $multicast = $group.IsIPv6Multicast -or ($group.AddressFamily -eq 'InterNetwork' -and ($group.GetAddressBytes()[0] -band 0xF0) -eq 0xE0)
+            if (!$multicast) { throw "$group isn't a multicast address. NTP uses 224.0.1.1 and ff0X::101." }
+            if ($group.AddressFamily -ne $ListenAddress.AddressFamily) { throw "Listen on an IPv6 address such as :: to join $group." }
+            $group
+        }
+    })
+    $listenerType = "$namespace.NtpListener" -as [type]
+    try {
+        $preBound = $null
+        if ($null -ne $BindIdentity) {
+            # Only the isolated Linux helper binds as root. It drops to the requesting account before it reads the key file.
+            $tftpType = "$(Initialize-Tftp).Server" -as [type]
+            $preBound = ($tftpType::BindUdpListener($ListenAddress, $Port, $BindIdentity)).Client
+        }
+        $keys = if ($Key -or $KeyFile) { Read-NtpKeys -Key $Key -KeyFile $KeyFile } else { $null }
+        $listener = $listenerType::new($ListenAddress, $Port, [Net.IPAddress[]]$groups, $InterfaceAddress, $keys, $preBound)
+    }
+    catch {
+        if ($preBound) { $preBound.Dispose() }
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [Net.Sockets.SocketException]) {
+            $endpointText = [Net.IPEndPoint]::new($ListenAddress, $Port)
+            if ($IsLinux -and $cause.SocketErrorCode -eq 'AccessDenied') {
+                $access = Get-UdpServerBindAccess
+                throw (Get-UdpServerBindMessage $Port $access.firstUnprivilegedPort)
+            }
+            if ($cause.SocketErrorCode -in 'AddressAlreadyInUse', 'AccessDenied') { throw "Could not listen on $endpointText. $(Get-NtpPortOwnerMessage $Port) Or choose a different -Port." }
+            throw "Could not listen on $endpointText. $($cause.Message)"
+        }
+        throw
+    }
+    try {
+        $eventType = "$namespace.NtpListenerEvent" -as [type]
+        $listening = $eventType::new()
+        $listening.Time = [datetime]::UtcNow
+        $listening.Summary = "Listening on $($listener.Endpoint)$(if ($groups) { " in $($groups -join ', ')" })."
+        $listening.Authentication = if ($keys) { "Keys: $(@($keys.Keys | Sort-Object) -join ', ')" } else { 'None' }
+        $listening.Warnings = [string[]]@()
+        $output = [psobject]::AsPSObject($listening)
+        $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpListenerEvent')
+        $output
+        $received = 0
+        while (!$StopToken.IsCancellationRequested -and ($Count -eq 0 -or $received -lt $Count)) {
+            if ($listener.Error) { throw $listener.Error }
+            $packet = $listener.NextEvent()
+            if (!$packet) { Start-Sleep -Milliseconds 50; continue }
+            $received++
+            $output = [psobject]::AsPSObject($packet)
+            $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpListenerEvent')
+            if (!$AsObject) { foreach ($warning in $packet.Warnings) { Write-Warning "$($packet.Source): $warning" } }
+            $output
+        }
+    } finally { $listener.Dispose() }
 }
 
 #endregion NTP
@@ -29583,14 +29876,14 @@ function Invoke-LinuxToolWorker {
 
 function Start-LinuxToolElevation {
     param([string]$Launcher, [string]$Manifest, [Collections.IDictionary]$Arguments,
-        [ValidateSet('Start-TftpServer','Invoke-SnmpServer','Invoke-NtpServer','Invoke-DhcpClient','Invoke-DhcpServer',
+        [ValidateSet('Start-TftpServer','Invoke-SnmpServer','Invoke-NtpServer','Invoke-NtpListener','Invoke-DhcpClient','Invoke-DhcpServer',
             'Invoke-DiscoveryListener','Send-DiscoveryAdvertisement')][string]$Command)
 
     $stopToken = $Arguments.StopToken
     $settings = ConvertTo-UdpElevationSettings $Arguments
     $identity = Get-LinuxToolIdentity ([IO.File]::ReadAllText('/proc/self/status'))
     $mask = 0
-    if ($Command -in 'Start-TftpServer','Invoke-SnmpServer','Invoke-NtpServer') {
+    if ($Command -in 'Start-TftpServer','Invoke-SnmpServer','Invoke-NtpServer','Invoke-NtpListener') {
         $settings.BindIdentity = $identity
     } else {
         $mask = 0x2000
@@ -30779,6 +31072,7 @@ $script:NetworkToolsAgentDocAliases = @{
     'Start-TftpServer' = 'tftp'; 'Invoke-TftpClient' = 'tftp'
     'Invoke-DiscoveryListener' = 'discovery'; 'Send-DiscoveryAdvertisement' = 'discovery'
     'Invoke-NtpQuery' = 'ntp'; 'Invoke-NtpServer' = 'ntp'
+    'Invoke-NtpControlQuery' = 'ntp'; 'Invoke-NtpListener' = 'ntp'
 }
 # How long a form can't start after the browser applies an agent's prefill. The web UI disables its
 # start button for the same time (agentHoldMs in web/app.js).
@@ -32006,6 +32300,7 @@ function Start-NetworkToolsWebUI {
     $catalog = Get-Content (Join-Path $assets 'tools.json') -Raw | ConvertFrom-Json -AsHashtable
     $dhcpServerTool = $catalog.tools.Where({ $_.id -ceq 'dhcpserver' }, 'First')[0]
     $discoverySenderTool = $catalog.tools.Where({ $_.id -ceq 'discovery-sender' }, 'First')[0]
+    $ntpListenerTool = $catalog.tools.Where({ $_.id -ceq 'ntplistener' }, 'First')[0]
     $dhcpAvailable = Test-DhcpPacketPrivileges
     $packetLauncher = if ($IsLinux -and [IO.File]::Exists('/usr/bin/setpriv')) { Get-LinuxElevationLauncher }
     $canElevateDhcp = !$dhcpAvailable -and (($IsWindows -and [Environment]::UserInteractive) -or $packetLauncher)
@@ -32829,6 +33124,7 @@ function Start-NetworkToolsWebUI {
                             }
                         )
                         $catalog.discoveryAccess.automaticAdapter = $automatic.Name
+                        $ntpListenerTool.overrides.ListenAddress.suggestions = $catalog.fields.ListenAddress.suggestions
                         $npcap = Get-NpcapAccess $dhcpAvailable
                         $catalog.discoveryAccess.npcap = $npcap
                         foreach ($field in $npcapFields) {
@@ -33092,7 +33388,7 @@ function Start-NetworkToolsWebUI {
                     $action = $Matches[3]
                     $launcher = $null
                     if ($action -eq 'elevate') {
-                        if ($id -in 'tftpserver','snmpserver','ntpserver' -and $slot -eq $id) {
+                        if ($id -in 'tftpserver','snmpserver','ntpserver','ntplistener' -and $slot -eq $id) {
                             $launcher = $udpBind.launcher
                         } elseif ($IsLinux -and $id -in 'dhcp','dhcpserver','discovery','discovery-sender') {
                             $launcher = $packetLauncher
@@ -33350,8 +33646,8 @@ function Start-NetworkToolsWebUI {
                             $response.OutputStream.Write($bytes, 0, $bytes.Length)
                             continue
                         }
-                        if ($id -in 'tftpserver','snmpserver','ntpserver') {
-                            $requestPort = switch ($id) { 'snmpserver' { 161 } 'ntpserver' { 123 } default { 69 } }
+                        if ($id -in 'tftpserver','snmpserver','ntpserver','ntplistener') {
+                            $requestPort = switch ($id) { 'snmpserver' { 161 } 'ntpserver' { 123 } 'ntplistener' { 123 } default { 69 } }
                             if ($argsMap.Contains('Port') -and (![int]::TryParse([string]$argsMap.Port, [ref]$requestPort) -or
                                 $requestPort -lt 0 -or $requestPort -gt 65535)) { throw 'Enter a UDP port between 0 and 65535.' }
                             $requiresElevation = !$udpBind.available -and $requestPort -gt 0 -and $requestPort -lt $udpBind.firstUnprivilegedPort
@@ -33482,7 +33778,7 @@ function Start-NetworkToolsWebUI {
                             $argsMap.StopToken = $stopSource.Token
                         }
                         if ($id -eq 'scan') { $argsMap.StreamLookups = $true }
-                        if ($id -in 'ntp','ntpserver') { $argsMap.AsObject = $true }
+                        if ($id -in 'ntp','ntpserver','ntpcontrol','ntplistener') { $argsMap.AsObject = $true }
                         if ($id -eq 'ntpserver' -and $argsMap.CertificatePassword) {
                             $argsMap.CertificatePassword = ConvertTo-SecureString -String $argsMap.CertificatePassword -AsPlainText -Force
                         }
@@ -33493,7 +33789,7 @@ function Start-NetworkToolsWebUI {
                             if ($id -eq 'dhcp' -and $xdpPendingRestart) { $argsMap.XdpPendingRestart = $true }
                         }
                         if ($id -eq 'snmp') { $argsMap.BrowserActions = [Collections.Concurrent.ConcurrentQueue[object]]::new() }
-                        if ($owner -or $id -in 'scan','discovery','discovery-sender','tls','snmp','ntp','ntpserver') {
+                        if ($owner -or $id -in 'scan','discovery','discovery-sender','tls','snmp','ntp','ntpserver','ntpcontrol','ntplistener') {
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
@@ -33584,7 +33880,7 @@ function Start-NetworkToolsWebUI {
         if ($xdpInstall) { $xdpInstall.Response.Abort() }
         foreach ($wait in $agentWaits) { try { $wait.Response.Abort() } catch {} }
         foreach ($stream in $agentStreams) { try { $stream.Response.Abort() } catch {} }
-        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender','tls','snmpserver','snmp','ntpserver') }))
+        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender','tls','snmpserver','snmp','ntpserver','ntplistener') }))
         foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }
@@ -33639,6 +33935,8 @@ Export-ModuleMember -Function @(
     'Invoke-SubnetCalculator',
     'Invoke-NtpQuery',
     'Invoke-NtpServer',
+    'Invoke-NtpControlQuery',
+    'Invoke-NtpListener',
     'Start-NetworkToolsMcpBridge',
     'Wait-NetworkToolsRun',
     'Watch-NetworkToolsEvent',

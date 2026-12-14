@@ -163,7 +163,7 @@ Open **Servers → DNS server**. Use **+** to create a listener tab with its own
 
 ### NTP
 
-Open **Discover → NTP client** to compare servers and check their replies. Open **Servers → NTP server** to serve time. Use **+** to create a server tab with its own address, port, time source, and faults. Faults apply only to the clients listed in **Clients that get faults**. If Linux requires permission for the port, use **Start as administrator** when available, or enter a higher port for local tests. [NTP examples and fault settings](tools/ntp.md)
+Open **Discover → NTP client** to compare servers and check their replies, or set **Rounds** to chart them over time. **NTP control query** reads a device's NTP state, and **NTP broadcast listener** receives broadcast NTP. Open **Servers → NTP server** to serve time. Use **+** to create a server tab with its own address, port, time source, and faults. Faults apply only to the clients listed in **Clients that get faults**. If Linux requires permission for the port, use **Start as administrator** when available, or enter a higher port for local tests. [NTP examples and fault settings](tools/ntp.md)
 
 ### Local sockets
 
