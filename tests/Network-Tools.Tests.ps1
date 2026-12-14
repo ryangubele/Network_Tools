@@ -8962,7 +8962,8 @@ Describe 'Invoke-BandwidthTest interoperability on loopback' {
         $port = Get-LegacyTestPort
         $udp = $Transport -eq 'UDP'
         $portOption = if ($Protocol -eq 'btest') { '-P' } else { '-p' }
-        $serverArguments = @('-s', '-1', '-B', '127.0.0.1', $portOption, "$port")
+        $bindAddress = if ($Protocol -eq 'iperf2' -and $udp -and $Direction -ne 'Send') { '0.0.0.0' } else { '127.0.0.1' }
+        $serverArguments = @('-s', '-1', '-B', $bindAddress, $portOption, "$port")
         if ($Protocol -eq 'iperf2' -and $udp) { $serverArguments += '-u' }
 
         $clientArguments = @('-c', '127.0.0.1', $portOption, "$port", '-b', '2M')

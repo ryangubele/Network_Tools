@@ -69,6 +69,8 @@ TCP `-d` starts simultaneous tests on separate connections. TCP `-r` runs the fo
 
 Use `-P COUNT` for parallel TCP, `-b RATE` to pace traffic, `-l SIZE` to set the block or datagram size, and `-t SECONDS` or `-n BYTES` to limit the test. Use `-B ADDRESS` to bind, `-4` or `-6` to select the address family, and `-i SECONDS` to choose the sampling interval. UDP supports one stream per direction. The UDP listener handles both the shared-socket full-duplex mode used by iperf2 2.1.9 and the separate reverse and forward flows opened by iperf2 2.2.2.
 
+A Network Tools UDP listener requires a return-path check before sending reverse or full-duplex traffic. For those modes with a stock iperf2 client on the same machine, bind the listener to loopback with `-B 127.0.0.1` or `-B ::1`. Across hosts, use a Network Tools client for UDP reverse and full duplex, or use TCP with stock iperf2. Stock forward UDP and Network Tools clients connecting to stock servers continue to use the iperf2 wire protocol. The Network Tools UDP listener limits runs to five minutes, stops receiving after five idle seconds, and caps sends to verified network peers at 1 Gbit/s.
+
 For forward UDP multicast, bind the listener to the group with `-B` and send to the group with `-c`. The client can choose the multicast TTL with `-T`. A TTL of zero confines datagrams to the sending host. Multicast reports receive statistics at the listener. UDP callback tests, isochronous traffic, and bounceback are outside the supported option set.
 
 ## MikroTik btest

@@ -7050,12 +7050,15 @@ namespace NetworkTools.BandwidthTest
         private long _stopped;
         private long _reserved;
         private long _pacing;
+        private long _lastDatagramUs;
+        private int _iperf2ProofReplies;
         private string _failure;
         private readonly int _senderCount;
 
         public string Peer { get; }
         public string Protocol => _settings.Protocol;
         public long StartUs { get; }
+        internal long LastDatagramUs => Math.Max(StartUs, Interlocked.Read(ref _lastDatagramUs));
         public long EndUs => Interlocked.Read(ref _stopped);
         public bool Finishing => Interlocked.Read(ref _stopping) != 0;
         public bool Receives { get; }
@@ -7311,6 +7314,17 @@ namespace NetworkTools.BandwidthTest
         private void ReadDatagram(Flow flow, byte[] buffer, int length)
         {
             bool iperf2 = _settings.Protocol == "iperf2";
+            if (iperf2 && Iperf2Wire.IsReturnProof(buffer, length, false))
+            {
+                if (_settings.Host != null && _iperf2ProofReplies < 3 && (_settings.Reverse || _settings.Bidirectional))
+                {
+                    _iperf2ProofReplies++;
+                    buffer[0] = Iperf2Wire.ReturnProofReply;
+                    flow.Socket.Send(buffer, 0, length, SocketFlags.None);
+                }
+                return;
+            }
+            if (iperf2 && Iperf2Wire.IsReturnProof(buffer, length, true)) return;
             bool btest = _settings.Protocol == "btest";
             if (length < (btest ? 4 : (_settings.WideCounter ? 16 : 12)) || flow.FinReceived) return;
             long sequence;
@@ -7336,6 +7350,7 @@ namespace NetworkTools.BandwidthTest
                     BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(8));
             if (sequence <= 0 || sequence > long.MaxValue / 256) return;
             long now = Wire.NowMicroseconds();
+            if (iperf2) Interlocked.Exchange(ref _lastDatagramUs, now);
             if (now < StartUs)
             {
                 if (sequence > flow.Sequence)
@@ -7587,6 +7602,7 @@ namespace NetworkTools.BandwidthTest
                     try
                     {
                         if (dual) _iperf2UdpListener.DualMode = true;
+                        Wire.DisableUdpConnectionReset(_iperf2UdpListener);
                         ConfigureDataSocket(_iperf2UdpListener, settings);
                         if (IsMulticastAddress(address))
                         {
@@ -8089,10 +8105,28 @@ namespace NetworkTools.BandwidthTest
     internal static class Iperf2Wire
     {
         internal const int HeaderSize = 60, UdpHeaderSize = 16, ReportSize = 128;
+        internal const byte ReturnProofReply = 2;
+        internal const int ReturnProofSize = 24;
+        private static readonly byte[] ReturnProofMarker = Encoding.ASCII.GetBytes("NT-UDP!");
         private const uint Version1 = 0x80000000, Extend = 0x40000000, UdpTests = 0x20000000,
             PermitKey = 0x10000000, Wide = 0x08000000, Version2 = 0x04000000, PeerDetect = 0x02000000,
             Bounceback = 0x00800000, HasLength = 0x00010000, LengthMask = 0x1fe;
         private const ushort Reverse = 0x0400, FullDuplex = 0x0800, NoUdpFin = 0x0008;
+
+        internal static byte[] MakeReturnProof()
+        {
+            byte[] proof = new byte[ReturnProofSize];
+            proof[0] = 1;
+            ReturnProofMarker.CopyTo(proof, 1);
+            RandomNumberGenerator.Fill(proof.AsSpan(8));
+            return proof;
+        }
+
+        internal static bool IsReturnProof(byte[] packet, int length, bool reply)
+        {
+            return length == ReturnProofSize && packet[0] == (reply ? ReturnProofReply : 1) &&
+                packet.AsSpan(1, ReturnProofMarker.Length).SequenceEqual(ReturnProofMarker);
+        }
 
         internal static int GetHeaderSize(uint flags)
         {
@@ -8511,20 +8545,54 @@ namespace NetworkTools.BandwidthTest
             throw new IOException("No address of the requested family was found.");
         }
 
+        private sealed class PendingIperf2Peer
+        {
+            internal byte[] Proof, First;
+            internal long Expires, NextSend;
+            internal int Sends;
+        }
+
+        private void SendIperf2Proof(IPEndPoint endpoint, PendingIperf2Peer pending, long now)
+        {
+            if (pending.Sends >= 3 || now >= pending.Expires || now < pending.NextSend) return;
+            pending.Sends++;
+            pending.NextSend = now + 750000;
+            // Three small challenges together are smaller than a valid reverse setup datagram.
+            try { _iperf2UdpListener.SendTo(pending.Proof, endpoint); }
+            catch (SocketException) { }
+        }
+
         private void ServeIperf2Udp()
         {
+            const int maxPending = 32;
+            const long proofLifetimeUs = 3000000;
+            const long maxSendRate = 1000000000;
             byte[] buffer = new byte[65536];
             EndPoint peer = AnyEndpoint(_iperf2UdpListener.AddressFamily);
+            var pending = new Dictionary<IPEndPoint, PendingIperf2Peer>(maxPending);
             while (!_cancel.IsCancellationRequested)
             {
+                long now = Wire.NowMicroseconds();
+                foreach (var item in pending) SendIperf2Proof(item.Key, item.Value, now);
                 if (_runs.Count >= 16 || _results.Count >= 16 || !_iperf2UdpListener.Poll(100000, SelectMode.SelectRead)) continue;
-                int read = _iperf2UdpListener.ReceiveFrom(buffer, ref peer);
-                if (read < Iperf2Wire.UdpHeaderSize + 4) continue;
-                var endpoint = (IPEndPoint)peer;
                 try
                 {
-                    var request = Iperf2Wire.ReadHeader(buffer.AsSpan(Iperf2Wire.UdpHeaderSize, read - Iperf2Wire.UdpHeaderSize), true);
-                    if (Iperf2Wire.ReadSequence(buffer, request.WideCounter) <= 0) continue;
+                    int read = _iperf2UdpListener.ReceiveFrom(buffer, ref peer);
+                    var endpoint = (IPEndPoint)peer;
+                    now = Wire.NowMicroseconds();
+                    byte[] first = buffer;
+                    bool verified = Iperf2Wire.IsReturnProof(buffer, read, true);
+                    if (verified)
+                    {
+                        if (!pending.TryGetValue(endpoint, out var confirmation) || now >= confirmation.Expires ||
+                            !CryptographicOperations.FixedTimeEquals(buffer.AsSpan(8, 16), confirmation.Proof.AsSpan(8))) continue;
+                        pending.Remove(endpoint);
+                        first = confirmation.First;
+                        read = first.Length;
+                    }
+                    if (read < Iperf2Wire.UdpHeaderSize + 4) continue;
+                    var request = Iperf2Wire.ReadHeader(first.AsSpan(Iperf2Wire.UdpHeaderSize, read - Iperf2Wire.UdpHeaderSize), true);
+                    if (Iperf2Wire.ReadSequence(first, request.WideCounter) <= 0) continue;
                     request.Length = read;
                     if (_settings.BindAddress != null && IsMulticastAddress(_settings.BindAddress))
                     {
@@ -8532,17 +8600,43 @@ namespace NetworkTools.BandwidthTest
                             throw new IOException("iperf2 multicast supports forward UDP traffic.");
                         request.NoUdpFin = true;
                     }
+                    // Stock iperf2 has no return proof. Accept its sending requests only
+                    // on a listener explicitly bound to loopback, where the local account is trusted.
+                    bool local = _settings.BindAddress != null && IPAddress.IsLoopback(NormalizeAddress(_settings.BindAddress)) &&
+                        IPAddress.IsLoopback(NormalizeAddress(endpoint.Address));
+                    if (request.Reverse || request.Bidirectional)
+                    {
+                        if (!local && !verified)
+                        {
+                            if (pending.TryGetValue(endpoint, out var existing) && now < existing.Expires) continue;
+                            if (pending.Count >= maxPending)
+                            {
+                                var expired = new List<IPEndPoint>();
+                                foreach (var item in pending)
+                                    if (item.Value.Expires <= now) expired.Add(item.Key);
+                                foreach (var address in expired) pending.Remove(address);
+                            }
+                            if (pending.Count >= maxPending) continue;
+                            var candidate = new PendingIperf2Peer { Proof = Iperf2Wire.MakeReturnProof(),
+                                First = first.AsSpan(0, read).ToArray(), Expires = now + proofLifetimeUs };
+                            pending[endpoint] = candidate;
+                            SendIperf2Proof(endpoint, candidate, now);
+                            continue;
+                        }
+                        if (!local && (request.Bandwidth == 0 || request.Bandwidth > maxSendRate)) request.Bandwidth = maxSendRate;
+                    }
                     IPEndPoint forward = null;
                     if (request.Iperf2UdpPair)
                     {
                         forward = FindIperf2UdpForward(endpoint, request, buffer, out read);
+                        first = buffer;
                         if (forward != null)
                         {
                             request.Reverse = false;
                             request.Bidirectional = true;
                         }
                     }
-                    RunIperf2Datagrams(_iperf2UdpListener, endpoint, endpoint, request, true, buffer, read, forwardPeer: forward);
+                    RunIperf2Datagrams(_iperf2UdpListener, endpoint, endpoint, request, true, first, read, forwardPeer: forward);
                     Volatile.Write(ref _error, null);
                     if (_settings.OneOff) break;
                 }
@@ -8599,11 +8693,13 @@ namespace NetworkTools.BandwidthTest
             try
             {
                 run.Start();
-                long deadline = run.StartUs + (request.Duration > 0 ? request.Duration + 5L : 86400L) * 1000000;
+                long duration = request.Duration > 0 ? request.Duration + 5L : 86400L;
+                long deadline = run.StartUs + (server ? Math.Min(300L, duration) : duration) * 1000000;
                 while (!_cancel.IsCancellationRequested)
                 {
                     long now = Wire.NowMicroseconds();
                     if ((run.Sends && run.LimitReached(now)) || (!run.Sends && run.DatagramFinished) || now >= deadline) break;
+                    if (server && run.Receives && !run.DatagramFinished && now - run.LastDatagramUs >= 5000000) break;
                     if (run.Failure != null) throw new IOException("iperf2 UDP data stream: " + run.Failure);
                     _cancel.Token.WaitHandle.WaitOne(5);
                 }
