@@ -14,7 +14,7 @@ From a second shell, query the listener.
 Invoke-DnsQuery example.org A -Server 127.0.0.1:5300
 ```
 
-Recursive mode follows delegations from the public roots and needs outbound access to DNS on port 53. It queries upstream on demand without caching or DNSSEC validation. On networks that block direct DNS, use Forward mode with your normal resolver.
+Recursive mode follows delegations from the public roots and needs outbound access to DNS on port 53. It caches answers and resolved name-server addresses up to their DNS TTLs. It does not validate DNSSEC. On networks that block direct DNS, use Forward mode with your normal resolver.
 
 ## Override an adoption hostname
 
@@ -30,7 +30,7 @@ Invoke-DnsServer -ListenAddress 192.0.2.11 -Mode Forward -Forwarder 192.0.2.53 -
 
 This listener answers `A` queries for `adopt.lab.test.` locally. An `AAAA` query for the same name and queries for other names go to `192.0.2.53`. Omit `-Forwarder` to use system DNS. Multiple forwarders run in parallel and the first successful or name-error reply wins. Use forwarders that serve the same DNS view. The listener allows four seconds for upstream resolution and retries over TCP when UDP is silent or truncated. For a nonstandard forwarder port, use `192.0.2.53:5300` or `[2001:db8::53]:5300`.
 
-Port 53 must be free on both UDP and TCP for the chosen address. The operating system may require elevated privileges for this port. Forward and Recursive modes accept recursion requests from clients that can reach the listener. Bind to a lab interface for downstream devices. With a wildcard address, UDP replies use the address the client queried. The listener refreshes its UDP sockets when interface addresses change.
+Port 53 must be free on both UDP and TCP for the chosen address. The operating system may require elevated privileges for this port. Forward and Recursive modes accept recursion requests from clients that can reach the listener. In Recursive mode, remote clients share 16 concurrent upstream resolutions and each address can make eight recursive requests per second across UDP and TCP. Excess requests receive `REFUSED`. Bind to a lab interface for downstream devices. With a wildcard address, UDP replies use the address the client queried. The listener refreshes its UDP sockets when interface addresses change.
 
 ## Serve an authoritative zone
 
