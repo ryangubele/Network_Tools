@@ -250,7 +250,7 @@ const updateHostLinks = (() => {
         table(section('Routes'), ['Destination', 'Next hop', 'Interface', 'Effective metric', 'Table', 'Type'],
             Routes.map(route => [
                 route.Destination, route.NextHop ? copyValue(route.NextHop, 'next hop') : '—',
-                route.InterfaceName ?? route.InterfaceIndex, route.EffectiveMetric, route.Table, route.Type
+                route.InterfaceName ?? route.InterfaceIndex?.toString(), route.EffectiveMetric, route.Table, route.Type
             ]), 'No routes available.');
 
         section('DNS').append(list([

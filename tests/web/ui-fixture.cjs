@@ -132,6 +132,7 @@ async function exerciseUi() {
         runScripts:'outside-only'
     });
     try {
+        const fixture = process.argv[2];
         const catalog = JSON.parse(readAsset('tools.json'));
         catalog.fields.ListenAddress.suggestions = [{value:'192.0.2.8',label:'Test adapter'}];
         catalog.udpBind = {available:true,firstUnprivilegedPort:1024,canElevate:true};
@@ -161,7 +162,14 @@ async function exerciseUi() {
                 return {ok:true};
             }
             if (path === '/tools.json') return {ok:true,json:async () => catalog};
-            if (path === '/host-info') return {ok:false,status:503};
+            if (path === '/host-info') {
+                if (fixture !== 'result-numbers') return {ok:false,status:503};
+                return {ok:true,json:async () => ({
+                    Hostname:'Fixture host', CapturedAt:'2026-01-01T00:00:00Z', Interfaces:[],
+                    Routes:[{Destination:'192.0.2.0/24',InterfaceIndex:13579,EffectiveMetric:24680}],
+                    Dns:{}, Dhcp:[], System:{Disks:[]}
+                })};
+            }
             if (path === '/certificate-tools/convert') return {ok:false,status:400,text:async () => truncationError};
             const start = /^\/tools\/dhcp\/([^/]+)\/start$/.exec(path);
             if (start) {
@@ -208,7 +216,34 @@ async function exerciseUi() {
             window.dispatchEvent(new window.Event('hashchange'));
             await flush();
         };
-        const tlsCase = process.argv[2];
+        if (fixture === 'result-numbers') {
+            const cells = (selector, columns) => {
+                const row = find(selector);
+                return columns.map(index => row.cells[index].textContent);
+            };
+            const renderRow = async (id, row, columns) => {
+                await navigate(id);
+                events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[
+                    {id:'a'.repeat(32),slot:id,tool:id,status:'Completed',omitted:0,rows:[row]}
+                ]})});
+                return cells('#results tbody tr',columns);
+            };
+            assert.deepEqual({
+                tcp:await renderRow('tcp',{Port:13579,Reachable:true,LatencyMs:1234.5},[0,2]),
+                stimulus:await renderRow('stimulus',{LocalPort:13579,Port:24680,Count:12345},[1,3,4]),
+                sockets:await renderRow('sockets',{LocalPort:13579,RemotePort:24680,ProcessId:12345},[3,5,7]),
+                interfaces:await renderRow('interfaces',{Index:13579,SpeedMbps:10000},[0,4]),
+                route:cells('#host-details tbody tr',[2,3])
+            },{
+                tcp:['13579',(1234.5).toLocaleString()],
+                stimulus:['13579','24680',(12345).toLocaleString()],
+                sockets:['13579','24680','12345'],
+                interfaces:['13579',(10000).toLocaleString()],
+                route:['13579',(24680).toLocaleString()]
+            });
+            return;
+        }
+        const tlsCase = fixture;
         if (tlsCase) {
             await navigate('tls');
             const leaf = {Name:'Loopback leaf',Fingerprint:'AA',Role:'Leaf',Source:'Trust path',PathPosition:1};
