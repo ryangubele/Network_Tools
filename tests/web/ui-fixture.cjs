@@ -8,9 +8,127 @@ const { JSDOM } = require('jsdom');
 const readAsset = name => readFileSync(join(__dirname,'../../web',name),'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
+const firstReading = '2026-01-01T12:00:00Z';
+const nextReading = '2026-01-01T12:00:01Z';
+
+function testDns({find, update}) {
+    const name = 'example.test';
+    const question = (type, data, time) => ({
+        Request:type, Name:name, Type:type, Comparison:'Single source',
+        Responses:[{
+            Resolver:'System', Status:'NOERROR', ReceivedAt:time,
+            Answer:[{Name:name, Type:type, Data:data, Ttl:60}],
+            Trace:[], Checks:[], Authority:[], Additional:[]
+        }]
+    });
+    const deliver = (time, address) => update({
+        Time:time, Name:name, RefreshAt:'2026-01-01T12:01:00Z',
+        Queries:[question('A',address,time),question('AAAA','2001:db8::10',time)]
+    });
+    const aQuestion = () => find('details.dns-question[data-dns-key="A example.test"]');
+    const result = () => aQuestion().querySelector('.dns-records tbody td:last-child').textContent;
+
+    deliver(firstReading,'192.0.2.10');
+    assert.equal(aQuestion().open,false,'A question starts closed when there are multiple questions');
+    assert.equal(result(),'192.0.2.10');
+    aQuestion().querySelector('summary').click();
+    assert.equal(aQuestion().open,true,'Clicking the summary opens the A question');
+
+    deliver(nextReading,'192.0.2.20');
+    assert.equal(aQuestion().open,true,'The A question stays open after refresh');
+    assert.equal(result(),'192.0.2.20','The refreshed A record is displayed');
+    assert.ok(!find('#results').textContent.includes('192.0.2.10'),'The previous A record disappears');
+}
+
+function testMonitor({find, update, window}) {
+    const port = (index, name, inbound, outbound, operStatus = 1) => ({
+        Index:index, Name:name, InBps:inbound, OutBps:outbound, OperStatus:operStatus
+    });
+    const down = port(9,'spare',90000000,1000000,2);
+    const deliver = (time, rows) => update({Time:time, Device:'Test switch', PollMs:25, Rows:rows});
+    const rows = () => Array.from(find('.monitor-results tbody').rows);
+    const values = () => rows().map(row => [0,1,4,5].map(column => row.cells[column].textContent));
+    const upOnly = () => find('.monitor-results input[type="checkbox"]');
+    const sort = () => find('.monitor-results select');
+
+    deliver(firstReading,[
+        down,port(7,'office',1000000,9000000),port(4,'lab',4000000,8000000),port(2,'uplink',2000000,6000000)
+    ]);
+    assert.deepEqual(rows().map(row => row.cells[0].textContent),['2','4','7','9']);
+    upOnly().click();
+    sort().value = 'InBps';
+    sort().dispatchEvent(new window.Event('change'));
+    assert.deepEqual(values(),[
+        ['4','lab','4 Mbps','8 Mbps'],
+        ['2','uplink','2 Mbps','6 Mbps'],
+        ['7','office','1 Mbps','9 Mbps']
+    ]);
+    const [removed,uplink,office] = rows();
+
+    deliver(nextReading,[port(2,'uplink',3000000,7000000),down,port(7,'office',8000000,5000000)]);
+    assert.equal(upOnly().checked,true,'The Up interfaces only filter stays selected');
+    assert.equal(sort().value,'InBps','The inbound sort stays selected');
+    assert.deepEqual(values(),[
+        ['7','office','8 Mbps','5 Mbps'],
+        ['2','uplink','3 Mbps','7 Mbps']
+    ],'The new values follow their interfaces, with the removed and down ports absent');
+    assert.ok(!removed.isConnected,'The removed interface row is detached');
+    assert.ok(rows()[0] === office && rows()[1] === uplink,'Rows follow interface indexes when they change order');
+}
+
+function testBandwidth({find, update}) {
+    const row = (name, kind, status) => ({Peer:name, Kind:kind, Status:status, InBps:2000000, OutBps:1000000});
+    const up = row('192.0.2.20','Peer','Up');
+    const lost = row('192.0.2.30','Peer','Lost');
+    const total = row('Total','Total','Up');
+    const deliver = (time, elapsed, rows) => update({
+        Time:time, Elapsed:elapsed, Mode:'TCP', Listen:'0.0.0.0:5001', Rows:rows
+    });
+    const headings = () => Array.from(find('.live-bandwidth').querySelectorAll('article h3'), heading => heading.textContent);
+    const upCount = () => find('.live-bandwidth .reading-meta span:last-child').textContent;
+
+    deliver(firstReading,1,[up,total]);
+    assert.deepEqual(headings(),[up.Peer],'A single peer is displayed without a redundant Total');
+    assert.match(upCount(),/^1\/1 up\b/);
+
+    deliver(nextReading,2,[up,lost,total]);
+    assert.deepEqual(headings(),['Total',up.Peer,lost.Peer],'Total appears first with two peers');
+    assert.match(upCount(),/^1\/2 up\b/,'Only live peers count as up, excluding Total');
+}
+
+async function testDhcp({find, update, startDhcp}) {
+    const slot = await startDhcp();
+    const packet = (message, time, value, hex) => ({
+        Time:time, Direction:'Received', Message:message, Address:'192.0.2.20',
+        Options:[{Code:51, Name:'IP Address Lease Time', Value:value, Hex:hex}]
+    });
+    const offer = packet('DHCPOFFER',firstReading,'3661 s','00 00 0E 4D');
+    const ack = packet('DHCPACK',nextReading,'7200 s','00 00 1C 20');
+    const entry = message => Array.from(find('.dhcp-packets').querySelectorAll('details'))
+        .find(details => details.querySelector('summary strong').textContent === message);
+    const summary = message => entry(message).querySelector('summary');
+
+    update([offer],slot);
+    assert.equal(entry('DHCPOFFER').open,true,'The offer starts expanded');
+    const lease = entry('DHCPOFFER').querySelector('tbody tr');
+    assert.deepEqual(Array.from(lease.cells,cell => cell.textContent),['51','IP Address Lease Time','3661 s']);
+    assert.match(summary('DHCPOFFER').textContent,/Offered lease 1 hour, 1 minute, 1 second/);
+    summary('DHCPOFFER').click();
+    assert.equal(entry('DHCPOFFER').open,false,'Clicking the offer summary collapses it');
+
+    update([offer,ack],slot);
+    assert.match(summary('DHCPACK').textContent,/Lease 2 hours/);
+    assert.equal(entry('DHCPOFFER').open,false,'The collapsed offer stays closed when an acknowledgement arrives');
+}
+
+const rendererTests = {dns:testDns, monitor:testMonitor, bandwidth:testBandwidth, dhcp:testDhcp};
+
 async function exerciseUi() {
+    const isRendererTest = process.argv[2] === '--renderer';
+    const renderer = isRendererTest ? process.argv[3] : undefined;
+    if (isRendererTest) assert.ok(Object.hasOwn(rendererTests,renderer),'Unknown renderer test: ' + renderer);
     const {window} = new JSDOM(readAsset('index.html'),{
-        url:'http://127.0.0.1/#bandwidth',
+        url:'http://127.0.0.1/#' + (renderer || 'bandwidth'),
         runScripts:'outside-only'
     });
     try {
@@ -22,7 +140,7 @@ async function exerciseUi() {
         catalog.discoveryAccess = {windows:true,raw:true,pktmon:true,npcap:{},automaticAdapter:'Fallback adapter'};
         catalog.fields.InterfaceName.options = ['Fallback adapter','XDP adapter'];
 
-        let events, copied, clipboardAvailable = true;
+        let events, dhcpSlot, copied, clipboardAvailable = true;
         Object.defineProperty(window.navigator,'clipboard',{
             value:{writeText:async value => {
                 if (!clipboardAvailable) throw Error('Clipboard denied');
@@ -36,6 +154,11 @@ async function exerciseUi() {
             if (path === '/tools.json') return {ok:true,json:async () => catalog};
             if (path === '/host-info') return {ok:false,status:503};
             if (path === '/certificate-tools/convert') return {ok:false,status:400,text:async () => truncationError};
+            const start = /^\/tools\/dhcp\/([^/]+)\/start$/.exec(path);
+            if (start) {
+                dhcpSlot = start[1];
+                return {ok:true};
+            }
             if (path.startsWith('/tools/discovery-sender/capabilities?')) {
                 const usable = path.includes('XDP+adapter');
                 return {ok:true,json:async () => ({
@@ -50,9 +173,27 @@ async function exerciseUi() {
         };
         window.eval(['host-info.js','discovery.js','certificate-tools.js','certificate-requests.js','app.js'].map(readAsset).join('\n'));
         await flush();
+        const find = selector => window.document.querySelector(selector);
+        assert.ok(events?.onopen,'The web app did not initialize: ' + find('#problem').textContent);
         events.onopen();
 
-        const find = selector => window.document.querySelector(selector);
+        if (renderer) {
+            const payload = {dns:'dns', monitor:'monitor', bandwidth:'live', dhcp:'rows'}[renderer];
+            const update = (reading, slot = renderer) => events.onmessage({data:JSON.stringify({
+                monitors:renderer === 'monitor' ? [slot] : [],
+                dnsTabs:renderer === 'dns' ? [slot] : [],
+                runs:[{tool:renderer, slot, status:'Running', omitted:0, [payload]:reading}]
+            })});
+            const startDhcp = async () => {
+                find('#settings button[type="submit"]').click();
+                await flush();
+                assert.ok(dhcpSlot,'The DHCP form did not start a client: ' + find('#problem').textContent);
+                return dhcpSlot;
+            };
+            await rendererTests[renderer]({find, update, startDhcp, window});
+            return;
+        }
+
         const navigate = async id => {
             window.history.replaceState(null,'','#' + id);
             window.dispatchEvent(new window.Event('hashchange'));
