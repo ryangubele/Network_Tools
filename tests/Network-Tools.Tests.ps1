@@ -11173,7 +11173,7 @@ ns.child IN A 192.0.2.30
     It 'recurses through referrals and rebuilds a CNAME chain without recursion desired upstream' {
         $root = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 1, $false)
         try {
-            $tld = [NetworkTools.Tests.DnsServer]::new('127.0.0.2', $root.Endpoint.Port, 0, 0, 2, $false)
+            $tld = [NetworkTools.Tests.DnsServer]::new('127.0.0.2', $root.Endpoint.Port, 0, 1, 2, $false)
             $leaf = [NetworkTools.Tests.DnsServer]::new('127.0.0.3', $root.Endpoint.Port, 0, 0, 3, $false)
             $client = & $dnsModule { Initialize-DnsClient }
             $configType = "$($client.Namespace).DnsServerSettings" -as [type]
@@ -11185,7 +11185,20 @@ ns.child IN A 192.0.2.30
             $alias.Answer[0].Data | Should -Be 'example.test.'
             $alias.Flags | Should -Match '\bra\b'
             $alias.Flags | Should -Not -Match '\baa\b'
+            $rootQueries = $root.Requests.Count
+            $cached = Read-DnsServerAnswer $endpoint alias.example.test A
+            $cached.Answer.Data | Should -Be $alias.Answer.Data
+            $cached.Answer[0].Ttl | Should -BeLessThan $alias.Answer[0].Ttl
+            $root.Requests.Count | Should -Be $rootQueries
             (Read-DnsServerAnswer $endpoint glueless.example.test MX).Answer[0].Data | Should -Be '10 mx.example.test.'
+            $addressQueries = $tld.Requests.Where({ $_.Name -eq 'ns.other.net.' }).Count
+            $address = Read-DnsServerAnswer $endpoint ns.other.net A
+            $address.Answer[0].Data | Should -Be '127.0.0.3'
+            $address.Answer[0].Ttl | Should -Be 0
+            $tld.Requests.Where({ $_.Name -eq 'ns.other.net.' }).Count | Should -Be $addressQueries
+            Start-Sleep -Milliseconds 1100
+            (Read-DnsServerAnswer $endpoint ns.other.net A).Answer[0].Ttl | Should -Be 1
+            $tld.Requests.Where({ $_.Name -eq 'ns.other.net.' }).Count | Should -Be ($addressQueries + 1)
             (Read-DnsServerAnswer $endpoint sibling.example.test A).Answer.Data | Should -Contain '192.0.2.7'
             (Read-DnsServerAnswer $endpoint missing.example.test A).Status | Should -Be 'NXDOMAIN'
             $negative = Read-DnsServerAnswer $endpoint missing.example.test A -Dnssec
@@ -11210,17 +11223,61 @@ ns.child IN A 192.0.2.30
                     param($mode, $upstream)
                     $client = Initialize-DnsClient
                     $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
-                    $zone = "test. SOA ns.test. hostmaster.test. (1 300 300 300 30)`nexample.test. NS ns.example.test.`nns.example.test. A 127.0.0.1`nalias.test. CNAME example.test."
+                    $zone = "test. SOA ns.test. hostmaster.test. (1 300 300 300 30)`nexample.test. NS ns.example.test.`nns.example.test. A 127.0.0.1`nalias.test. CNAME example.test.`nlocal-service.test. A 192.0.2.10"
                     $settings = $settingsType::new($mode, @($zone), @($upstream), @($upstream))
                     Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings
                 } $mode $leaf.Endpoint
                 try {
                     (Read-DnsServerAnswer $listener.Endpoint.ToString() host.example.test A).Answer.Data | Should -Contain '192.0.2.7'
+                    if ($mode -eq 'Recursive') {
+                        $childQueries = $leaf.Requests.Count
+                        (Read-DnsServerAnswer $listener.Endpoint.ToString() host.example.test A).Answer.Data | Should -Contain '192.0.2.7'
+                        $leaf.Requests.Count | Should -Be $childQueries
+                        (Read-DnsServerAnswer $listener.Endpoint.ToString() local-edge.example.test A).Answer.Data | Should -Be @('local-service.test.','192.0.2.10')
+                        $aliasQueries = $leaf.Requests.Count
+                        (Read-DnsServerAnswer $listener.Endpoint.ToString() local-edge.example.test A).Answer.Data | Should -Be @('local-service.test.','192.0.2.10')
+                        $leaf.Requests.Count | Should -Be $aliasQueries
+                    }
                     (Read-DnsServerAnswer $listener.Endpoint.ToString() alias.test A).Answer.Type | Should -Be @('CNAME','A','A')
                     $leaf.Requests.Rd | Should -Not -Contain $true
                 } finally { $listener.Dispose() }
             }
         } finally { $leaf.Dispose() }
+    }
+
+    It 'serves local answers while remote recursion is busy and shares the source limit across transports' {
+        $client = & $dnsModule { Initialize-DnsClient }
+        $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
+        $zone = @'
+local.test. A 192.0.2.7
+home.test. SOA ns.home.test. hostmaster.home.test. (1 300 300 300 30)
+empty.home.test. NS missing.home.test.
+'@
+        $config = $settingsType::new('Recursive', @($zone), @(), $null)
+        $listener = & $dnsModule { param($settings) Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings } $config
+        try {
+            $question = $client.GetMethod('Question', [Reflection.BindingFlags]'Static, NonPublic')
+            $flags = [Reflection.BindingFlags]'Instance, NonPublic'
+            $answer = $listener.GetType().GetMethod('Answer', $flags)
+            $slots = $listener.GetType().GetField('recursiveSlots', $flags).GetValue($listener)
+            while ($slots.Wait(0)) { }
+            $source = [ipaddress]'192.0.2.100'
+            $query = $question.Invoke($null, @('local.test.', [uint16]1, [uint16]42, $true, $false, $false))
+            $reply = $answer.Invoke($listener, @($query, $source, $false, [Threading.CancellationToken]::None)).GetAwaiter().GetResult()
+            ($reply[3] -band 15) | Should -Be 0
+            $query = $question.Invoke($null, @('host.empty.home.test.', [uint16]1, [uint16]45, $true, $false, $false))
+            $reply = $answer.Invoke($listener, @($query, $source, $false, [Threading.CancellationToken]::None)).GetAwaiter().GetResult()
+            ($reply[3] -band 15) | Should -Be 2
+            $query = $question.Invoke($null, @('upstream.test.', [uint16]1, [uint16]43, $true, $false, $false))
+            $reply = $answer.Invoke($listener, @($query, $source, $true, [Threading.CancellationToken]::None)).GetAwaiter().GetResult()
+            ($reply[3] -band 15) | Should -Be 5
+            $query = $question.Invoke($null, @('local.test.', [uint16]1, [uint16]44, $true, $false, $false))
+            $codes = foreach ($attempt in 1..20) {
+                $reply = $answer.Invoke($listener, @($query, $source, [bool]($attempt % 2), [Threading.CancellationToken]::None)).GetAwaiter().GetResult()
+                $reply[3] -band 15
+            }
+            $codes | Should -Contain 5
+        } finally { $listener.Dispose() }
     }
 
     It 'uses the parent zone for delegation addresses and applies Forward mode to aliases leaving the child' {

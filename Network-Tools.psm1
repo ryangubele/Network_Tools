@@ -18223,6 +18223,61 @@ namespace NetworkTools.DnsClient
         public string[] Checks { get; set; } = new string[0];
         internal int Rcode;
         internal bool Authoritative;
+        internal DateTime? CacheExpiresAt;
+        internal Response Copy() => (Response)MemberwiseClone();
+    }
+
+    internal sealed class RecursiveDnsCache
+    {
+        private const int Capacity = 256;
+        private readonly Dictionary<(string Name, ushort Type, bool Dnssec, string Cut), Response> entries =
+            new Dictionary<(string, ushort, bool, string), Response>();
+
+        internal Response Read(string name, ushort type, bool dnssec, string cut = null)
+        {
+            var key = (name, type, dnssec, cut);
+            lock (entries)
+            {
+                if (!entries.TryGetValue(key, out var entry)) return null;
+                if (entry.CacheExpiresAt > DateTime.UtcNow) return entry.Copy();
+                entries.Remove(key);
+                return null;
+            }
+        }
+
+        internal void Write(string name, ushort type, bool dnssec, Response reply, string cut = null)
+        {
+            if (reply == null || !reply.Authoritative || reply.Rcode != 0 && reply.Rcode != 3 || !reply.ExpiresAt.HasValue) return;
+            DateTime now = DateTime.UtcNow;
+            DateTime expires = reply.Answer.Concat(reply.Authority).Select(record => record.ExpiresAt)
+                .Append(reply.ExpiresAt.Value).Append(reply.CacheExpiresAt ?? DateTime.MaxValue).Min();
+            bool deferredAlias = cut != null && reply.Rcode == 0 && reply.Answer.Any(record => record.Code == 5) &&
+                !reply.Authority.Any(record => record.Code == 6);
+            if (!deferredAlias && (reply.Rcode == 3 || !reply.Answer.Any(record => type == 255 || record.Code == type)))
+            {
+                string target = reply.Answer.LastOrDefault(record => record.Code == 5)?.Target ?? name;
+                var soa = reply.Authority.Where(record => record.Code == 6 && record.Minimum.HasValue && Client.Walker.Within(target, record.Name))
+                    .OrderByDescending(record => record.Name.Length).FirstOrDefault();
+                if (soa == null) return;
+                DateTime negativeExpiry = reply.ReceivedAt.AddSeconds(Math.Min(soa.Ttl, soa.Minimum.Value));
+                if (negativeExpiry < expires) expires = negativeExpiry;
+            }
+            if (expires <= now) return;
+            var key = (name, type, dnssec, cut);
+            var snapshot = reply.Copy();
+            snapshot.CacheExpiresAt = expires;
+            snapshot.Additional = Array.Empty<Record>();
+            lock (entries)
+            {
+                if (entries.Count >= Capacity && !entries.ContainsKey(key))
+                {
+                    foreach (var expired in entries.Where(item => item.Value.CacheExpiresAt <= now).Select(item => item.Key).ToArray())
+                        entries.Remove(expired);
+                    if (entries.Count >= Capacity) entries.Remove(entries.Keys.First());
+                }
+                entries[key] = snapshot;
+            }
+        }
     }
 
     public sealed class SpfReference
@@ -19182,11 +19237,17 @@ namespace NetworkTools.DnsClient
         public static async Task<Response> Trace(string name, ushort type, bool tcp, bool dnssec, int timeoutMs,
             IPEndPoint[] roots, CancellationToken cancel, bool wire = false)
         {
+            return await Trace(name, type, tcp, dnssec, timeoutMs, roots, cancel, wire, null).ConfigureAwait(false);
+        }
+
+        internal static async Task<Response> Trace(string name, ushort type, bool tcp, bool dnssec, int timeoutMs,
+            IPEndPoint[] roots, CancellationToken cancel, bool wire, RecursiveDnsCache cache, Action beforeLookup = null)
+        {
             using (var stop = QueryDeadline(cancel, timeoutMs))
             {
                 bool fixture = roots != null;
                 if (roots == null) roots = PublicRoots();
-                var walk = new Walker(roots, fixture, tcp, dnssec, stop.Token, wire);
+                var walk = new Walker(roots, fixture, tcp, dnssec, stop.Token, wire, cache: cache, beforeLookup: beforeLookup);
                 var timer = Stopwatch.StartNew();
                 var result = await walk.Resolve(name, type, 0).ConfigureAwait(false) ??
                     Failure("Root trace", null, null, stop.IsCancellationRequested ? "Trace timed out." :
@@ -19209,11 +19270,14 @@ namespace NetworkTools.DnsClient
             private readonly bool fixture, tcp, dnssec, wire, deferAliases;
             private readonly CancellationToken stop;
             private readonly Func<string, ushort, Task<(Response Reply, bool Local)>> lookupAddress;
+            private readonly RecursiveDnsCache cache;
+            private readonly Action beforeLookup;
             private readonly HashSet<string> resolving = new HashSet<string>(StringComparer.Ordinal);
             internal readonly List<TraceStep> Steps = new List<TraceStep>();
 
             internal Walker(IPEndPoint[] roots, bool fixture, bool tcp, bool dnssec, CancellationToken stop, bool wire,
-                bool deferAliases = false, Func<string, ushort, Task<(Response Reply, bool Local)>> lookupAddress = null)
+                bool deferAliases = false, Func<string, ushort, Task<(Response Reply, bool Local)>> lookupAddress = null,
+                RecursiveDnsCache cache = null, Action beforeLookup = null)
             {
                 this.roots = roots;
                 this.fixture = fixture;
@@ -19223,6 +19287,8 @@ namespace NetworkTools.DnsClient
                 this.wire = wire;
                 this.deferAliases = deferAliases;
                 this.lookupAddress = lookupAddress;
+                this.cache = cache;
+                this.beforeLookup = beforeLookup;
             }
 
             internal static bool Within(string name, string zone)
@@ -19250,7 +19316,14 @@ namespace NetworkTools.DnsClient
                 if (depth >= 12 || stop.IsCancellationRequested) return null;
                 string key = name + " " + type;
                 if (!resolving.Add(key)) return null;
-                try { return await Follow(name, type, ".", roots, new HashSet<string>(), depth, 0).ConfigureAwait(false); }
+                try
+                {
+                    var cached = cache?.Read(name, type, dnssec);
+                    if (cached != null) return cached;
+                    var reply = await Follow(name, type, ".", roots, new HashSet<string>(), depth, 0).ConfigureAwait(false);
+                    cache?.Write(name, type, dnssec, reply);
+                    return reply;
+                }
                 finally { resolving.Remove(key); }
             }
 
@@ -19262,6 +19335,7 @@ namespace NetworkTools.DnsClient
                 {
                     if (Steps.Count >= 64 || stop.IsCancellationRequested) break;
                     if (!visited.Add(zone + " " + endpoint)) continue;
+                    beforeLookup?.Invoke();
                     var step = new TraceStep { Name = name, Type = TypeName(type), Server = endpoint.ToString(), Transport = tcp ? "TCP" : "UDP" };
                     Steps.Add(step);
                     Response reply;
@@ -19688,6 +19762,7 @@ namespace NetworkTools.DnsClient
         internal readonly string Mode;
         internal readonly DnsZone Zone;
         internal readonly IPEndPoint[] Forwarders, Roots;
+        internal readonly RecursiveDnsCache Cache;
 
         public DnsServerSettings(string mode, string[] zoneFiles, IPEndPoint[] forwarders, IPEndPoint[] roots)
         {
@@ -19700,6 +19775,7 @@ namespace NetworkTools.DnsClient
                 ep.AddressFamily == AddressFamily.InterNetwork && ep.Address.GetAddressBytes()[0] >= 224))
                 throw new ArgumentException("Forwarders must use unicast IP addresses.");
             Mode = mode;
+            if (mode == "Recursive") Cache = new RecursiveDnsCache();
             Zone = DnsZone.Parse(zoneFiles);
             Forwarders = (IPEndPoint[])forwarders.Clone();
             Roots = roots == null ? null : (IPEndPoint[])roots.Clone();
@@ -19716,6 +19792,9 @@ namespace NetworkTools.DnsClient
         private readonly CancellationTokenSource quit = new CancellationTokenSource();
         private readonly CancellationToken stop;
         private readonly SemaphoreSlim udpSlots = new SemaphoreSlim(64), tcpSlots = new SemaphoreSlim(32);
+        private readonly SemaphoreSlim recursiveSlots = new SemaphoreSlim(16);
+        private readonly Dictionary<IPAddress, int> recursiveClients = new Dictionary<IPAddress, int>();
+        private long recursiveWindow = -1;
         private readonly Task tcpLoop;
         private DnsServerSettings settings;
         private bool observingInterfaces;
@@ -19868,7 +19947,7 @@ namespace NetworkTools.DnsClient
         {
             try
             {
-                byte[] reply = await Answer(packet.Buffer, false, stop).ConfigureAwait(false);
+                byte[] reply = await Answer(packet.Buffer, packet.RemoteEndPoint.Address, false, stop).ConfigureAwait(false);
                 if (reply != null) await socket.SendAsync(reply, reply.Length, packet.RemoteEndPoint).ConfigureAwait(false);
             }
             catch (Exception error) when (Client.IsQueryError(error)) { }
@@ -19915,6 +19994,7 @@ namespace NetworkTools.DnsClient
                 using (stop.Register(peer.Dispose))
                 using (var stream = peer.GetStream())
                 {
+                    IPAddress address = ((IPEndPoint)peer.Client.RemoteEndPoint).Address;
                     var prefix = new byte[2];
                     while (!stop.IsCancellationRequested)
                     {
@@ -19924,7 +20004,7 @@ namespace NetworkTools.DnsClient
                             var query = new byte[(prefix[0] << 8) | prefix[1]];
                             if (query.Length < 12) return;
                             await Client.ReadExactly(stream, query, idle.Token).ConfigureAwait(false);
-                            byte[] reply = await Answer(query, true, idle.Token).ConfigureAwait(false);
+                            byte[] reply = await Answer(query, address, true, idle.Token).ConfigureAwait(false);
                             if (reply == null) return;
                             prefix[0] = (byte)(reply.Length >> 8);
                             prefix[1] = (byte)reply.Length;
@@ -19989,7 +20069,43 @@ namespace NetworkTools.DnsClient
             }
         }
 
-        private async Task<byte[]> Answer(byte[] bytes, bool viaTcp, CancellationToken cancel)
+        private bool AllowRecursiveQuery(IPAddress address)
+        {
+            lock (recursiveClients)
+            {
+                long window = Environment.TickCount64 / 1000;
+                if (recursiveWindow != window)
+                {
+                    recursiveClients.Clear();
+                    recursiveWindow = window;
+                }
+                if (recursiveClients.TryGetValue(address, out int count))
+                {
+                    if (count >= 8) return false;
+                }
+                else if (recursiveClients.Count >= 256) return false;
+                recursiveClients[address] = count + 1;
+                return true;
+            }
+        }
+
+        private sealed class RecursionBusyException : Exception { }
+
+        private sealed class RecursionBudget : IDisposable
+        {
+            private readonly SemaphoreSlim slots;
+            private bool held;
+            internal RecursionBudget(SemaphoreSlim slots) { this.slots = slots; }
+            internal void Begin()
+            {
+                if (held) return;
+                if (!slots.Wait(0)) throw new RecursionBusyException();
+                held = true;
+            }
+            public void Dispose() { if (held) slots.Release(); }
+        }
+
+        private async Task<byte[]> Answer(byte[] bytes, IPAddress address, bool viaTcp, CancellationToken cancel)
         {
             if (bytes.Length < 12 || (bytes[2] & 128) != 0) return null;
             var config = Volatile.Read(ref settings);
@@ -20001,15 +20117,28 @@ namespace NetworkTools.DnsClient
             if (query.Version != 0) return Encode(query, new Response { Rcode = 16 }, available, viaTcp);
             if (query.Class != 1 || query.Type == 0 || query.Type == 41 || query.Type >= 249 && query.Type <= 254)
                 return Encode(query, new Response { Rcode = 4 }, available, viaTcp);
+            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+            bool limited = config.Mode == "Recursive" && query.Recursive && !IPAddress.IsLoopback(address);
+            if (limited && !AllowRecursiveQuery(address)) return Encode(query, new Response { Rcode = 5 }, available, viaTcp);
+            using (var budget = limited ? new RecursionBudget(recursiveSlots) : null)
+            {
+                try { return await AnswerQuery(query, config, available, viaTcp, cancel, budget).ConfigureAwait(false); }
+                catch (RecursionBusyException) { return Encode(query, new Response { Rcode = 5 }, available, viaTcp); }
+            }
+        }
+
+        private static async Task<byte[]> AnswerQuery(Request query, DnsServerSettings config, bool available,
+            bool viaTcp, CancellationToken cancel, RecursionBudget budget)
+        {
             var local = config.Zone.Lookup(query.Name, query.Type);
             using (var deadline = Client.QueryDeadline(cancel, QueryTimeoutMs))
             {
                 if (local != null)
                 {
                     if (available && query.Recursive && IsReferral(local))
-                        local = await ResolveDelegation(query.Name, query, config, local, deadline.Token).ConfigureAwait(false) ??
+                        local = await ResolveDelegation(query.Name, query, config, local, deadline.Token, budget).ConfigureAwait(false) ??
                             new Response { Rcode = 2 };
-                    await FollowLocalAlias(query, config, local, deadline.Token).ConfigureAwait(false);
+                    await FollowLocalAlias(query, config, local, deadline.Token, budget).ConfigureAwait(false);
                     return Encode(query, local, available, viaTcp);
                 }
                 if (!available || !query.Recursive) return Encode(query, new Response { Rcode = 5 }, available, viaTcp);
@@ -20025,7 +20154,7 @@ namespace NetworkTools.DnsClient
                 }
                 else
                 {
-                    var resolved = await Resolve(query.Name, query.Type, query.Dnssec, config, deadline.Token).ConfigureAwait(false);
+                    var resolved = await Resolve(query.Name, query.Type, query.Dnssec, config, deadline.Token, budget).ConfigureAwait(false);
                     if (resolved != null)
                     {
                         resolved.Authoritative = false;
@@ -20037,7 +20166,8 @@ namespace NetworkTools.DnsClient
             return Encode(query, new Response { Rcode = 2 }, available, viaTcp);
         }
 
-        private static async Task FollowLocalAlias(Request query, DnsServerSettings config, Response result, CancellationToken stop)
+        private static async Task FollowLocalAlias(Request query, DnsServerSettings config, Response result,
+            CancellationToken stop, RecursionBudget budget)
         {
             var alias = UnresolvedAlias(result, query.Type);
             if (alias == null) return;
@@ -20056,7 +20186,7 @@ namespace NetworkTools.DnsClient
                         result.Additional = next.Additional;
                         return;
                     }
-                    next = await ResolveDelegation(target, query, config, next, stop).ConfigureAwait(false);
+                    next = await ResolveDelegation(target, query, config, next, stop, budget).ConfigureAwait(false);
                     if (next == null) break;
                 }
                 if (next == null)
@@ -20066,10 +20196,12 @@ namespace NetworkTools.DnsClient
                         result.Answer = chain.ToArray();
                         return;
                     }
-                    next = await Resolve(target, query.Type, query.Dnssec, config, stop).ConfigureAwait(false);
+                    next = await Resolve(target, query.Type, query.Dnssec, config, stop, budget).ConfigureAwait(false);
                     if (next == null) break;
                 }
                 chain.AddRange(next.Answer);
+                if (next.CacheExpiresAt.HasValue && (!result.CacheExpiresAt.HasValue || next.CacheExpiresAt < result.CacheExpiresAt))
+                    result.CacheExpiresAt = next.CacheExpiresAt;
                 alias = UnresolvedAlias(next, query.Type);
                 if (alias != null)
                 {
@@ -20104,9 +20236,16 @@ namespace NetworkTools.DnsClient
                 .Select(r => new IPEndPoint(new IPAddress(r.WireData), port)).Distinct();
         }
 
-        private static async Task<Response> ResolveDelegation(string name, Request query, DnsServerSettings config, Response referral, CancellationToken stop)
+        private static async Task<Response> ResolveDelegation(string name, Request query, DnsServerSettings config, Response referral,
+            CancellationToken stop, RecursionBudget budget)
         {
             string cut = referral.Authority.First(r => r.Code == 2).Name;
+            var cached = config.Cache?.Read(name, query.Type, query.Dnssec, cut);
+            if (cached != null)
+            {
+                cached.Authoritative = false;
+                return cached;
+            }
             var visited = new HashSet<string>();
             var roots = config.Roots ?? Client.PublicRoots();
             int port = roots[0].Port;
@@ -20114,10 +20253,10 @@ namespace NetworkTools.DnsClient
             {
                 var local = config.Zone.Lookup(host, type);
                 if (local != null && !IsReferral(local)) return (local, true);
-                return (await Resolve(host, type, query.Dnssec, config, stop).ConfigureAwait(false), false);
+                return (await Resolve(host, type, query.Dnssec, config, stop, budget).ConfigureAwait(false), false);
             }
             var walk = new Client.Walker(roots, config.Roots != null, false, query.Dnssec, stop, true,
-                deferAliases: true, lookupAddress: LookupAddress);
+                deferAliases: true, lookupAddress: LookupAddress, beforeLookup: budget == null ? null : new Action(budget.Begin));
             var response = await walk.Follow(name, query.Type, cut, DelegationAddresses(referral.Additional, port), visited, 0, 0).ConfigureAwait(false);
             if (response == null)
             {
@@ -20137,17 +20276,20 @@ namespace NetworkTools.DnsClient
             }
             if (response != null)
             {
+                config.Cache?.Write(name, query.Type, query.Dnssec, response, cut);
                 response.Authoritative = false;
                 response.Additional = Array.Empty<Record>();
             }
             return response;
         }
 
-        private static async Task<Response> Resolve(string name, ushort type, bool dnssec, DnsServerSettings config, CancellationToken stop)
+        private static async Task<Response> Resolve(string name, ushort type, bool dnssec, DnsServerSettings config,
+            CancellationToken stop, RecursionBudget budget)
         {
             if (config.Mode == "Recursive")
             {
-                var resolved = await Client.Trace(name, type, false, dnssec, QueryTimeoutMs, config.Roots, stop, true).ConfigureAwait(false);
+                var resolved = await Client.Trace(name, type, false, dnssec, QueryTimeoutMs, config.Roots, stop, true,
+                    config.Cache, budget == null ? null : new Action(budget.Begin)).ConfigureAwait(false);
                 return resolved.Error == null ? resolved : null;
             }
             var result = await FirstReply(config.Forwarders,
@@ -20249,12 +20391,19 @@ namespace NetworkTools.DnsClient
                         offsets.Add(query.Name.Substring(suffix), offset);
                         suffix = query.Name.IndexOf('.', suffix) + 1;
                     }
+                    DateTime now = DateTime.UtcNow;
                     foreach (var record in reply.Answer.Concat(reply.Authority).Concat(reply.Additional))
                     {
                         Client.WriteName(stream, record.Name, offsets);
                         Client.Write16(stream, record.Code);
                         Client.Write16(stream, 1);
-                        Client.Write32(stream, (uint)record.Ttl);
+                        uint ttl = (uint)record.Ttl;
+                        if (reply.CacheExpiresAt.HasValue && record.ExpiresAt != default(DateTime))
+                        {
+                            DateTime expires = record.ExpiresAt < reply.CacheExpiresAt.Value ? record.ExpiresAt : reply.CacheExpiresAt.Value;
+                            ttl = (uint)Math.Min(ttl, Math.Max(0, Math.Floor((expires - now).TotalSeconds)));
+                        }
+                        Client.Write32(stream, ttl);
                         Client.Write16(stream, record.WireData.Length);
                         stream.Write(record.WireData, 0, record.WireData.Length);
                         if (stream.Length + (query.Edns ? 11 : 0) > limit)
