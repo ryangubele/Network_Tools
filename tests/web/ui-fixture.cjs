@@ -146,6 +146,17 @@ function testDnsRecordCases({find, update, window}) {
             assert.deepEqual(ns.sort(),shown.filter(r => r.Type === 'NS').map(r => r.Data).sort(),label + 'Every NS record in the ' + name + ' section is listed');
         }
 
+        // The NS rows across every section (the table sorts its rows) are exactly the NS records of the reply. The SOA's names never turn into NS rows.
+        if (testCase.expect.nameServers) {
+            const nsRows = sections.flatMap(([name,sectionLabel]) => {
+                const table = tableFor(name,sectionLabel);
+                return table ? Array.from(table.tBodies[0].rows).filter(row => row.cells[2].textContent === 'NS').map(row => row.cells[3].textContent) : [];
+            });
+            assert.deepEqual(nsRows.slice().sort(),testCase.expect.nameServers.slice().sort(),label + 'The NS rows are exactly the NS records of the reply');
+            const mailboxes = sections.flatMap(([name]) => expected[name].filter(r => r.Type === 'SOA').map(r => r.Soa.Mailbox));
+            assert.ok(!nsRows.some(name => mailboxes.includes(name)),label + 'The SOA contact never shows up as a name server');
+        }
+
         // SOA fields come only from the SOA record, whatever else shares the reply.
         const soaRecords = sections.flatMap(([name]) => expected[name].filter(r => r.Type === 'SOA'));
         const soaBoxes = Array.from(window.document.querySelectorAll('.dns-soa-box'));

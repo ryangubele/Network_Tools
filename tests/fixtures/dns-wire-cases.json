@@ -988,6 +988,462 @@
      }
     ]
    }
+  },
+  {
+   "name": "authoritative-soa-with-two-ns-in-authority-and-glue",
+   "question": {
+    "name": "example.com.",
+    "type": "SOA"
+   },
+   "flags": [
+    "aa"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "example.com.",
+     "type": "SOA",
+     "ttl": 3600,
+     "rdata": [
+      "ns1.example.net.",
+      "hostmaster.example.com.",
+      2026121501,
+      28800,
+      7200,
+      604800,
+      3600
+     ]
+    }
+   ],
+   "authority": [
+    {
+     "name": "example.com.",
+     "type": "NS",
+     "ttl": 3600,
+     "rdata": "ns2.example.net."
+    },
+    {
+     "name": "example.com.",
+     "type": "NS",
+     "ttl": 3600,
+     "rdata": "ns1.example.net."
+    }
+   ],
+   "additional": [
+    {
+     "name": "ns1.example.net.",
+     "type": "A",
+     "ttl": 3600,
+     "rdata": "192.0.2.53"
+    },
+    {
+     "name": "ns2.example.net.",
+     "type": "A",
+     "ttl": 3600,
+     "rdata": "192.0.2.54"
+    },
+    {
+     "name": "ns1.example.net.",
+     "type": "AAAA",
+     "ttl": 3600,
+     "rdata": "2001:db8::53"
+    },
+    {
+     "name": "ns2.example.net.",
+     "type": "AAAA",
+     "ttl": 3600,
+     "rdata": "2001:db8::54"
+    }
+   ],
+   "expect": {
+    "nameServers": [
+     "ns2.example.net.",
+     "ns1.example.net."
+    ],
+    "answer": [
+     {
+      "Name": "example.com.",
+      "Type": "SOA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns1.example.net. hostmaster.example.com. 2026121501 28800 7200 604800 3600",
+      "Soa": {
+       "PrimaryNameServer": "ns1.example.net.",
+       "Mailbox": "hostmaster.example.com.",
+       "Contact": "hostmaster@example.com",
+       "Serial": 2026121501,
+       "Refresh": 28800,
+       "Retry": 7200,
+       "Expire": 604800,
+       "Minimum": 3600
+      }
+     }
+    ],
+    "authority": [
+     {
+      "Name": "example.com.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns2.example.net."
+     },
+     {
+      "Name": "example.com.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns1.example.net."
+     }
+    ],
+    "additional": [
+     {
+      "Name": "ns1.example.net.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "192.0.2.53"
+     },
+     {
+      "Name": "ns2.example.net.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "192.0.2.54"
+     },
+     {
+      "Name": "ns1.example.net.",
+      "Type": "AAAA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "2001:db8::53"
+     },
+     {
+      "Name": "ns2.example.net.",
+      "Type": "AAAA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "2001:db8::54"
+     }
+    ]
+   }
+  },
+  {
+   "name": "authoritative-ns-with-glue",
+   "question": {
+    "name": "example.com.",
+    "type": "NS"
+   },
+   "flags": [
+    "aa"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "example.com.",
+     "type": "NS",
+     "ttl": 3600,
+     "rdata": "ns2.example.net."
+    },
+    {
+     "name": "example.com.",
+     "type": "NS",
+     "ttl": 3600,
+     "rdata": "ns1.example.net."
+    }
+   ],
+   "additional": [
+    {
+     "name": "ns1.example.net.",
+     "type": "A",
+     "ttl": 3600,
+     "rdata": "192.0.2.53"
+    },
+    {
+     "name": "ns2.example.net.",
+     "type": "A",
+     "ttl": 3600,
+     "rdata": "192.0.2.54"
+    },
+    {
+     "name": "ns1.example.net.",
+     "type": "AAAA",
+     "ttl": 3600,
+     "rdata": "2001:db8::53"
+    },
+    {
+     "name": "ns2.example.net.",
+     "type": "AAAA",
+     "ttl": 3600,
+     "rdata": "2001:db8::54"
+    }
+   ],
+   "expect": {
+    "nameServers": [
+     "ns2.example.net.",
+     "ns1.example.net."
+    ],
+    "answer": [
+     {
+      "Name": "example.com.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns2.example.net."
+     },
+     {
+      "Name": "example.com.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns1.example.net."
+     }
+    ],
+    "additional": [
+     {
+      "Name": "ns1.example.net.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "192.0.2.53"
+     },
+     {
+      "Name": "ns2.example.net.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "192.0.2.54"
+     },
+     {
+      "Name": "ns1.example.net.",
+      "Type": "AAAA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "2001:db8::53"
+     },
+     {
+      "Name": "ns2.example.net.",
+      "Type": "AAAA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "2001:db8::54"
+     }
+    ]
+   }
+  },
+  {
+   "name": "any-with-two-ns-and-the-soa-between-other-records",
+   "question": {
+    "name": "example.com.",
+    "type": "ANY"
+   },
+   "flags": [
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "example.com.",
+     "type": "A",
+     "ttl": 3600,
+     "rdata": "192.0.2.10"
+    },
+    {
+     "name": "example.com.",
+     "type": "A",
+     "ttl": 3600,
+     "rdata": "192.0.2.11"
+    },
+    {
+     "name": "example.com.",
+     "type": "NS",
+     "ttl": 3600,
+     "rdata": "ns1.example.net."
+    },
+    {
+     "name": "example.com.",
+     "type": "NS",
+     "ttl": 3600,
+     "rdata": "ns2.example.net."
+    },
+    {
+     "name": "example.com.",
+     "type": "SOA",
+     "ttl": 3600,
+     "rdata": [
+      "ns1.example.net.",
+      "hostmaster.example.com.",
+      2026121501,
+      28800,
+      7200,
+      604800,
+      3600
+     ]
+    },
+    {
+     "name": "example.com.",
+     "type": "MX",
+     "ttl": 600,
+     "rdata": [
+      0,
+      "mx.example.org."
+     ]
+    }
+   ],
+   "expect": {
+    "nameServers": [
+     "ns1.example.net.",
+     "ns2.example.net."
+    ],
+    "answer": [
+     {
+      "Name": "example.com.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "192.0.2.10"
+     },
+     {
+      "Name": "example.com.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "192.0.2.11"
+     },
+     {
+      "Name": "example.com.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns1.example.net."
+     },
+     {
+      "Name": "example.com.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns2.example.net."
+     },
+     {
+      "Name": "example.com.",
+      "Type": "SOA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns1.example.net. hostmaster.example.com. 2026121501 28800 7200 604800 3600",
+      "Soa": {
+       "PrimaryNameServer": "ns1.example.net.",
+       "Mailbox": "hostmaster.example.com.",
+       "Contact": "hostmaster@example.com",
+       "Serial": 2026121501,
+       "Refresh": 28800,
+       "Retry": 7200,
+       "Expire": 604800,
+       "Minimum": 3600
+      }
+     },
+     {
+      "Name": "example.com.",
+      "Type": "MX",
+      "Class": "IN",
+      "Ttl": 600,
+      "Data": "0 mx.example.org.",
+      "Preference": 0,
+      "Exchange": "mx.example.org."
+     }
+    ]
+   }
+  },
+  {
+   "name": "any-with-two-ns-and-an-soa-with-a-dotted-contact",
+   "question": {
+    "name": "example.net.",
+    "type": "ANY"
+   },
+   "flags": [
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "example.net.",
+     "type": "A",
+     "ttl": 600,
+     "rdata": "198.51.100.10"
+    },
+    {
+     "name": "example.net.",
+     "type": "NS",
+     "ttl": 3600,
+     "rdata": "ns2.example.net."
+    },
+    {
+     "name": "example.net.",
+     "type": "NS",
+     "ttl": 3600,
+     "rdata": "ns3.example.net."
+    },
+    {
+     "name": "example.net.",
+     "type": "SOA",
+     "ttl": 3600,
+     "rdata": [
+      "ns3.example.net.",
+      "first\\.last.example.com.",
+      2026120800,
+      28800,
+      7200,
+      604800,
+      600
+     ]
+    }
+   ],
+   "expect": {
+    "nameServers": [
+     "ns2.example.net.",
+     "ns3.example.net."
+    ],
+    "answer": [
+     {
+      "Name": "example.net.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 600,
+      "Data": "198.51.100.10"
+     },
+     {
+      "Name": "example.net.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns2.example.net."
+     },
+     {
+      "Name": "example.net.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns3.example.net."
+     },
+     {
+      "Name": "example.net.",
+      "Type": "SOA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns3.example.net. first\\.last.example.com. 2026120800 28800 7200 604800 600",
+      "Soa": {
+       "PrimaryNameServer": "ns3.example.net.",
+       "Mailbox": "first\\.last.example.com.",
+       "Contact": "first.last@example.com",
+       "Serial": 2026120800,
+       "Refresh": 28800,
+       "Retry": 7200,
+       "Expire": 604800,
+       "Minimum": 600
+      }
+     }
+    ]
+   }
   }
  ]
 }

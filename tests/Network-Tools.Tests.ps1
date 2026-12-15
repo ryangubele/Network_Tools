@@ -10934,6 +10934,7 @@ Describe 'DNS record parsing and display' -Tag 'Dns' {
     BeforeDiscovery {
         $wireCases = @((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixtures/dns-wire-cases.json') -Raw -Encoding utf8 | ConvertFrom-Json).cases |
             ForEach-Object { @{ Name = $_.name; Case = $_ } })
+        $nameServerCases = @($wireCases | Where-Object { $_.Case.expect.PSObject.Properties['nameServers'] })
     }
 
     BeforeAll {
@@ -10971,6 +10972,23 @@ Describe 'DNS record parsing and display' -Tag 'Dns' {
             Assert-DnsRecordsMatch $reply.Answer $Case.expect.answer 'answer'
             Assert-DnsRecordsMatch $reply.Authority $Case.expect.authority 'authority'
             Assert-DnsRecordsMatch $reply.Additional $Case.expect.additional 'additional'
+        }
+
+        # Replies shaped like real hosted-DNS answers: two NS records in another zone, and an SOA whose primary name server is one
+        # of them and whose contact is a mailbox, not a name server.
+        It '<Name>: lists exactly the expected NS records and never an SOA name as an NS' -ForEach $nameServerCases {
+            $packet = ConvertTo-DnsWirePacket $Case
+            $reply = $client::Decode($packet, $Case.question.name, [uint16]$typeCodes[$Case.question.type], [uint16]0x1234, 0)
+            $records = @($reply.Answer) + @($reply.Authority) + @($reply.Additional)
+            $nameServers = @($records | Where-Object Type -eq 'NS').Data
+            $nameServers | Should -Be @($Case.expect.nameServers)
+            $soaRecords = @($records | Where-Object Type -eq 'SOA')
+            foreach ($soa in $soaRecords) {
+                $want = @($Case.expect.answer) + @($Case.expect.authority) | Where-Object { $_.Type -eq 'SOA' } | Select-Object -First 1
+                $soa.Soa.Mailbox | Should -BeExactly $want.Soa.Mailbox
+                $soa.Soa.Contact | Should -BeExactly $want.Soa.Contact
+                $nameServers | Should -Not -Contain $soa.Soa.Mailbox -Because 'the SOA contact is a mailbox, never a name server'
+            }
         }
 
         It 'builds packets that really use compression pointers, including pointers to names inside record data' {
@@ -11037,6 +11055,17 @@ Describe 'DNS record parsing and display' -Tag 'Dns' {
             Assert-DnsRecordsMatch $reply.Answer $Case.expect.answer 'answer'
             Assert-DnsRecordsMatch $reply.Authority $Case.expect.authority 'authority'
             Assert-DnsRecordsMatch $reply.Additional $Case.expect.additional 'additional'
+        }
+
+        It '<Name>: reports exactly the expected NS records from the server, never an SOA name' -ForEach $nameServerCases {
+            $reply = (Invoke-WireQuery $Case -AsObject).Queries[0].Responses[0]
+            $records = @($reply.Answer) + @($reply.Authority) + @($reply.Additional)
+            $nameServers = @($records | Where-Object Type -eq 'NS').Data
+            $nameServers | Should -Be @($Case.expect.nameServers)
+            foreach ($soa in @($records | Where-Object Type -eq 'SOA')) { $nameServers | Should -Not -Contain $soa.Soa.Mailbox }
+            $printed = Get-ReportRecords (Invoke-WireQuery $Case)
+            $nsLines = @($printed.Values | ForEach-Object { $_ } | Where-Object { ($_ -split "\t")[3] -eq 'NS' } | ForEach-Object { ($_ -split "\t")[4] })
+            $nsLines | Should -Be @($Case.expect.nameServers) -Because 'the printed report lists each NS record once and nothing else as an NS'
         }
 
         It '<Name>: prints every record on its own line, in order, under its section' -ForEach $wireCases {
