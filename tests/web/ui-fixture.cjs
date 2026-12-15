@@ -335,7 +335,7 @@ async function exerciseUi() {
             return;
         }
         const tlsCase = fixture;
-        if (tlsCase) {
+        if (['external','leaf','bundles'].includes(tlsCase)) {
             await navigate('tls');
             const leaf = {Name:'Loopback leaf',Fingerprint:'AA',Role:'Leaf',Source:'Trust path',PathPosition:1};
             const issuer = {Name:'Local issuer',Fingerprint:'BB',Source:'Trust path',PathPosition:2};
@@ -381,7 +381,7 @@ async function exerciseUi() {
         const serverEvent = (status,settings) => events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[
             {id:'b'.repeat(32),tool:'snmpserver',slot:'snmpserver',status,rows:[],files:[],settings}
         ]})});
-        const remote = {Mode:'Custom',AllowWrite:true,Version:'1/2c',ListenAddress:'192.0.2.8',Port:1161};
+        const remote = {Mode:'Custom',AllowWrite:true,AllowFaults:true,Version:'1/2c',ListenAddress:'192.0.2.8',Port:1161};
         serverEvent('Running',remote);
         for (const tool of catalog.tools) {
             await navigate(tool.id);
@@ -683,14 +683,65 @@ async function exerciseUi() {
         await navigate('snmpserver');
         const snmp = find('#settings');
         const originalFetch = window.fetch;
-        let submitted, route = '/tools/snmpserver/start';
+        const integerWarning = 'Integer needs a whole number from -2147483648 to 2147483647.';
+        const faults = snmp.elements.AllowFaults, start = snmp.querySelector('.actions > button');
+        const validations = [], confirmations = [], cancelled = [];
+        let busy = 0, pending, submitted, disconnected = false, route = '/tools/snmpserver/start';
         window.fetch = async (path,options) => {
+            if (path === '/tools/validate') {
+                const editor = options.headers['X-Network-Tools-Validation'];
+                if (options.method === 'DELETE') {
+                    cancelled.push(editor);
+                    return {ok:true};
+                }
+                const request = JSON.parse(options.body);
+                validations.push(request);
+                if (disconnected) return {ok:false,status:409};
+                if (busy > 0) {
+                    busy--;
+                    return {ok:false,status:429};
+                }
+                if (pending) {
+                    pending.editor = editor;
+                    pending.signal = options.signal;
+                    return new Promise(resolve => { pending.resolve = resolve; });
+                }
+                const payload = JSON.parse(request.value);
+                const records = request.kind === 'snmp-record' ? [payload] : payload;
+                const seen = new Set();
+                const issues = records.flatMap(({Oid,Type,Value,Hex},i) => {
+                    if (Oid === 'invalid') return [{record:i+1,field:'Oid',message:'Invalid OID.'}];
+                    const oid = Oid.replace(/^\./,'').split('.').map(Number).join('.');
+                    if (seen.has(oid)) return [{record:i+1,field:'Oid',message:'Duplicate OID ' + oid + '.'}];
+                    seen.add(oid);
+                    if (Hex === 'xz') return [{record:i+1,field:'Hex',message:'Enter pairs of hex digits in Hex, and remove Value.'}];
+                    if (Type === 'Integer' && Value === 'lab-switch') {
+                        return [{record:i+1,field:'Value',message:integerWarning,advisory:true}];
+                    }
+                    return [];
+                });
+                if (request.kind === 'snmp-records') {
+                    assert.match(options.headers['X-Network-Tools-Validation'],/^[0-9a-f]{32}$/);
+                }
+                const blocking = issues.find(issue => !issue.advisory);
+                const shown = issues.slice(0,50);
+                if (blocking && !shown.includes(blocking)) shown[49] = blocking;
+                return {ok:true,json:async () => ({
+                    ok:!issues.length,issues:shown,total:issues.length,blocking:Boolean(blocking)
+                })};
+            }
+            if (path.startsWith('/agent/prefill/')) {
+                confirmations.push({path,...JSON.parse(options.body)});
+                return {ok:true};
+            }
             assert.equal(path,route);
             submitted = JSON.parse(options.body);
             return {ok:true};
         };
         assert.equal(snmp.elements.ListenAddress.value,remote.ListenAddress);
         assert.ok(snmp.elements.AllowWrite.checked && snmp.elements.AllowWrite.disabled);
+        assert.ok(faults.checked && faults.disabled);
+        assert.equal(find('.snmp-value-warning').hidden,false);
         serverEvent('Stopped',remote);
         snmp.requestSubmit();
         await flush();
@@ -732,19 +783,174 @@ async function exerciseUi() {
         custom.click();
         assert.equal(custom.getAttribute('aria-selected'),'true');
         assert.equal(find('.snmp-editor').hidden,false);
+        const record = find('.snmp-record');
+        const recordType = record.querySelector('select');
+        const recordValue = record.querySelector('textarea');
+        const warningFor = input => find('#' + input.getAttribute('aria-describedby').split(' ').at(-1));
+        const waitForValidation = () => new Promise(resolve => window.setTimeout(resolve,180));
+        const warnings = snmp.snmpSource.querySelectorAll('.snmp-value-warning');
+        assert.equal(warnings.length,1);
+        const [warning] = warnings;
+        assert.equal(warning.lastElementChild.textContent,
+            'Faults mode is on. Invalid values are served as entered so you can test how clients handle them.');
+        assert.equal(warning.parentElement.parentElement,find('#snmp-panel-Custom'));
+        assert.equal(warning.firstElementChild.getAttribute('aria-hidden'),'true');
+        assert.equal(warning.hidden,true);
+        assert.equal(faults.checked,false);
+        assert.equal(faults.closest('label').textContent,'Serve invalid values (test faults)');
+        recordType.value = 'Integer';
+        recordType.dispatchEvent(new window.Event('change'));
+        await waitForValidation();
+        assert.equal(validations.at(-1).kind,'snmp-records');
+        assert.deepEqual(JSON.parse(validations.at(-1).value),[{
+            Oid:'1.3.6.1.2.1.1.5.0',Type:'Integer',Value:'lab-switch'
+        }]);
+        assert.equal(recordValue.getAttribute('aria-invalid'),'true');
+        assert.equal(warningFor(recordValue).textContent,integerWarning);
+        assert.equal(warningFor(recordValue).hidden,false);
+        assert.ok(warningFor(recordValue).querySelector('.input-validation-error'));
+        assert.equal(start.disabled,true);
+        submitted = undefined;
+        snmp.requestSubmit();
+        await flush();
+        assert.equal(submitted,undefined);
+        faults.click();
+        assert.equal(warning.hidden,false);
+        assert.equal(start.disabled,false);
+        assert.equal(recordValue.hasAttribute('aria-invalid'),false);
+        assert.equal(warningFor(recordValue).textContent,integerWarning);
+        assert.ok(warningFor(recordValue).querySelector('.snmp-validation-advisory'));
+        snmp.requestSubmit();
+        await flush();
+        assert.equal(submitted.AllowFaults,true);
+        assert.equal(JSON.parse(submitted.OidJson)[0].Value,'lab-switch');
+        faults.click();
+        assert.equal(warning.hidden,true);
+        assert.equal(recordValue.getAttribute('aria-invalid'),'true');
+        assert.equal(start.disabled,true);
+        faults.click();
         find('.snmp-actions button').click();
         const added = find('.snmp-record:last-child');
+        const addedValue = added.querySelector('textarea');
         added.querySelector('input').value = '1.3.6.1.2.1.1.3.0';
-        added.querySelector('select').value = 'TimeTicks';
-        added.querySelector('textarea').value = '-1';
-        assert.deepEqual(JSON.parse(snmp.readSnmpRecords())[1],{Oid:'1.3.6.1.2.1.1.3.0',Type:'TimeTicks',Value:'-1'});
+        added.querySelector('select').value = 'Integer';
+        addedValue.value = 'lab-switch';
+        addedValue.dispatchEvent(new window.Event('input'));
+        await waitForValidation();
+        assert.equal(warningFor(addedValue).hidden,false);
+        recordValue.value = '42';
+        recordValue.dispatchEvent(new window.Event('input'));
+        await waitForValidation();
+        assert.equal(recordValue.hasAttribute('aria-invalid'),false);
+        assert.equal(warningFor(recordValue).hidden,true);
+        addedValue.value = '43';
+        addedValue.dispatchEvent(new window.Event('input'));
+        await waitForValidation();
+        assert.equal(start.disabled,false);
+        if (fixture !== 'snmp-prefill') {
+            const settled = validations.length;
+            disconnected = true;
+            events.onerror();
+            disconnected = false;
+            events.onopen();
+            await waitForValidation();
+            assert.equal(validations.length,settled,'A reconnect re-validated unchanged valid records');
+            assert.equal(start.disabled,false,'A reconnect disabled Start for unchanged valid records');
+            disconnected = true;
+            events.onerror();
+            const attempt = validations.length;
+            addedValue.value = '44';
+            addedValue.dispatchEvent(new window.Event('input'));
+            await waitForValidation();
+            assert.equal(validations.length,attempt,'An offline row edit must not submit a validation');
+            assert.equal(start.disabled,true);
+            disconnected = false;
+            events.onopen();
+            assert.equal(start.disabled,true);
+            await waitForValidation();
+            assert.equal(validations.length,attempt + 1);
+            assert.equal(validations.at(-1).value,snmp.readSnmpRecords());
+            assert.equal(start.disabled,false,'The edited row validates after reconnect without a second edit');
+            addedValue.value = '43';
+        }
+        const addedOid = added.querySelector('input');
+        addedOid.value = '.1.03.6.1.2.1.1.05.0';
+        addedOid.dispatchEvent(new window.Event('input'));
+        await waitForValidation();
+        assert.equal(warningFor(record.querySelector('input')).hidden,true);
+        assert.equal(warningFor(addedOid).textContent,'Duplicate OID 1.3.6.1.2.1.1.5.0.');
+        assert.equal(start.disabled,true);
+        addedOid.value = 'invalid';
+        added.querySelector('input').dispatchEvent(new window.Event('input'));
+        await waitForValidation();
+        assert.ok(warningFor(added.querySelector('input')).querySelector('.input-validation-error'));
+        assert.equal(start.disabled,true);
+        added.querySelector('input').value = '1.3.6.1.2.1.1.3.0';
+        assert.deepEqual(JSON.parse(snmp.readSnmpRecords())[1],{Oid:'1.3.6.1.2.1.1.3.0',Type:'Integer',Value:'43'});
         find('.snmp-actions button:nth-child(2)').click();
         assert.equal(snmp.elements.OidJson.hidden,false);
         assert.equal(JSON.parse(snmp.elements.OidJson.value).length,2);
+        snmp.elements.OidJson.value = '[{"Oid":"1.3.2","Type":"Integer","Value":"lab-switch"}]';
+        snmp.elements.OidJson.dispatchEvent(new window.Event('input'));
+        await waitForValidation();
+        assert.equal(snmp.elements.OidJson.hasAttribute('aria-invalid'),false);
+        assert.equal(warningFor(snmp.elements.OidJson).textContent,'Record 1 (Value) · ' + integerWarning);
+        assert.equal(start.disabled,false);
+        faults.click();
+        assert.equal(warning.hidden,true);
+        assert.equal(snmp.elements.OidJson.getAttribute('aria-invalid'),'true');
+        assert.equal(start.disabled,true);
+        faults.click();
+        snmp.elements.OidJson.value = '[{"Oid":"1.3.2","Type":"OctetString","Hex":"xz"}]';
+        snmp.elements.OidJson.dispatchEvent(new window.Event('input'));
+        await waitForValidation();
+        assert.equal(warningFor(snmp.elements.OidJson).hidden,false);
+        assert.equal(start.disabled,true);
+        snmp.elements.OidJson.value = JSON.stringify([
+            ...Array.from({length:50},(_,i) => ({Oid:'1.3.' + i,Type:'Integer',Value:'lab-switch'})),
+            {Oid:'invalid',Type:'Integer',Value:0}
+        ]);
+        snmp.elements.OidJson.dispatchEvent(new window.Event('input'));
+        await waitForValidation();
+        assert.equal(warningFor(snmp.elements.OidJson).lastElementChild.textContent,'Showing 50 of 51 issues.');
+        assert.equal(warningFor(snmp.elements.OidJson).querySelector('.input-validation-error').textContent,
+            'Record 51 (Oid) · Invalid OID.');
+        assert.equal(snmp.elements.OidJson.getAttribute('aria-invalid'),'true');
+        assert.equal(start.disabled,true);
         snmp.elements.OidJson.value = '[{"Oid":"1.3.2","Type":"Counter64","Value":18446744073709551615}]';
+        snmp.elements.OidJson.dispatchEvent(new window.Event('input'));
+        await waitForValidation();
+        assert.deepEqual(validations.at(-1),{kind:'snmp-records',value:snmp.elements.OidJson.value});
+        assert.equal(snmp.elements.OidJson.hasAttribute('aria-invalid'),false);
+        assert.equal(warningFor(snmp.elements.OidJson).hidden,true);
+        assert.equal(start.disabled,false);
+        faults.click();
+        assert.equal(warning.hidden,true);
+        assert.equal(start.disabled,false);
         snmp.requestSubmit();
         await flush();
         assert.equal(submitted.OidJson,snmp.elements.OidJson.value);
+        if (fixture !== 'snmp-prefill') {
+            pending = {};
+            snmp.elements.OidJson.value = '[{"Oid":"1.3.2","Type":"Integer","Value":"45"}]';
+            snmp.elements.OidJson.dispatchEvent(new window.Event('input'));
+            await waitForValidation();
+            const interrupted = pending;
+            const attempt = validations.length;
+            pending = null;
+            events.onerror();
+            assert.equal(interrupted.signal.aborted,true);
+            interrupted.resolve({ok:false,status:409});
+            events.onopen();
+            assert.equal(start.disabled,true);
+            await waitForValidation();
+            assert.equal(validations.length,attempt + 1);
+            assert.equal(validations.at(-1).value,snmp.elements.OidJson.value);
+            assert.equal(start.disabled,false,'An interrupted JSON validation recovers after reconnect');
+            snmp.requestSubmit();
+            await flush();
+            if (fixture === 'snmp-reconnect') return;
+        }
         const changeField = (field,value) => {
             field.value = value;
             field.dispatchEvent(new window.Event('change'));
@@ -784,9 +990,92 @@ async function exerciseUi() {
         assert.equal(snmp.elements.OidJson.value,submitted.OidJson);
         assert.equal(snmp.elements.Port.value,'');
         host.click();
+        assert.equal(warning.hidden,true);
         snmp.requestSubmit();
         await flush();
         assert.deepEqual(submitted,{ListenAddress:'127.0.0.1',Version:'3',UserName:'lab',Mode:'Host'});
+
+        custom.click();
+        window.confirm = () => true;
+        find('.snmp-actions button:nth-child(2)').click();
+        assert.equal(snmp.elements.OidJson.hidden,true);
+        const emitPrefill = (ticket,values) => events.onmessage({data:JSON.stringify({
+            monitors:[],dnsTabs:[],runs:[],agent:{prefills:[{tool:'snmpserver',ticket,values}]}
+        })});
+        const prefilled = '[{"Oid":"1.3.2","Type":"Integer","Value":"lab-switch"}]';
+        emitPrefill('records',{Mode:'Custom',OidJson:prefilled});
+        assert.equal(snmp.elements.OidJson.hidden,false);
+        assert.equal(snmp.readSnmpRecords(),prefilled);
+        assert.equal(start.disabled,true);
+        await waitForValidation();
+        assert.deepEqual(confirmations.at(-1),{path:'/agent/prefill/records',tab:'snmpserver',hidden:['Mode']});
+        delete snmp.dataset.agentHold;
+        serverEvent('Stopped');
+        assert.equal(start.disabled,true);
+        assert.equal(snmp.elements.OidJson.getAttribute('aria-invalid'),'true');
+        submitted = undefined;
+        snmp.requestSubmit();
+        await flush();
+        assert.equal(submitted,undefined);
+
+        await navigate('subnetcalc');
+        assert.equal(snmp.isConnected,false);
+        const liveHost = {...remote,Mode:'Host',AllowWrite:false,AllowFaults:false,ListenAddress:'127.0.0.2',Port:2161};
+        serverEvent('Running',liveHost);
+        emitPrefill('faults',{
+            ListenAddress:'192.0.2.8',Port:1161,Version:'1/2c',Community:'prefill-fixture',
+            AllowWrite:true,AllowFaults:true,OidJson:prefilled
+        });
+        await flush();
+        assert.equal(find('#settings'),snmp);
+        assert.equal(find('.snmp-editor').hidden,true);
+        assert.equal(start.disabled,true);
+        assert.equal(host.getAttribute('aria-selected'),'true','The running Host listener stays selected');
+        assert.equal(custom.disabled,true);
+        assert.equal(warning.hidden,true,'A deferred prefill must not show the faults warning on the running listener');
+        assert.equal(faults.checked,false);
+        assert.equal(snmp.elements.ListenAddress.value,liveHost.ListenAddress);
+        assert.equal(snmp.elements.Port.value,String(liveHost.Port));
+        assert.equal(confirmations.some(({path}) => path === '/agent/prefill/faults'),false,
+            'The ticket stays pending while the server runs');
+        busy = 1;
+        const attempts = validations.length;
+        serverEvent('Stopped');
+        assert.equal(snmp.elements.Mode.value,'Custom');
+        assert.equal(faults.checked,true);
+        assert.equal(snmp.elements.OidJson.hidden,false);
+        assert.equal(warning.hidden,false);
+        assert.equal(start.disabled,true);
+        await flush();
+        assert.deepEqual(confirmations.at(-1),{path:'/agent/prefill/faults',tab:'snmpserver',hidden:[]});
+        assert.equal(snmp.dataset.agentTicket,'faults');
+        delete snmp.dataset.agentHold;
+        await waitForValidation();
+        assert.equal(start.disabled,true);
+        await waitForValidation();
+        assert.deepEqual(validations.slice(attempts),Array.from({length:2},() => ({kind:'snmp-records',value:prefilled})));
+        assert.equal(start.disabled,false);
+        snmp.requestSubmit();
+        await flush();
+        assert.deepEqual(submitted,{
+            ListenAddress:'192.0.2.8',Port:1161,Version:'1/2c',Community:'prefill-fixture',
+            Mode:'Custom',AllowWrite:true,AllowFaults:true,OidJson:prefilled
+        });
+        pending = {};
+        snmp.elements.OidJson.value = prefilled.replace('lab-switch','44');
+        snmp.elements.OidJson.dispatchEvent(new window.Event('input'));
+        await waitForValidation();
+        const abandoned = pending;
+        pending = null;
+        await navigate('subnetcalc');
+        assert.equal(abandoned.signal.aborted,true);
+        assert.ok(cancelled.includes(abandoned.editor));
+        abandoned.resolve({ok:true,json:async () => ({ok:true})});
+        await navigate('snmpserver');
+        await waitForValidation();
+        assert.equal(start.disabled,false);
+        host.click();
+        assert.equal(warning.hidden,true);
         window.fetch = originalFetch;
 
         await navigate('subnetcalc');

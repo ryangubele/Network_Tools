@@ -155,7 +155,7 @@ See [TFTP](tools/tftp.md) for CLI examples and share settings.
 
 Open **Servers → SNMP server (Beta)** to serve host counters or a custom list of OIDs. Choose a local interface address from the dropdown or type an address. The default is `127.0.0.1` on UDP port `161`. If Linux requires permission, use **Start as administrator** when available or enter a higher port. Choose community access or a v3 user.
 
-Select **Host** or **Custom** above the activity log. Stop the server to switch tabs. In **Custom**, edit individual rows or import JSON. Enable SET in Custom mode to let clients update and create OIDs in memory. The activity table shows previous and requested values and whether each request succeeded. See [SNMP server (Beta)](tools/invoke-snmpserver.md) for the file format and how to return invalid values.
+Select **Host** or **Custom** above the activity log. Stop the server to switch tabs. In **Custom**, edit individual rows or import JSON. Enable **Serve invalid values (test faults)** to start with encodable values that fail type validation. Enable SET in Custom mode to let clients update and create OIDs in memory. The activity table shows previous and requested values and whether each request succeeded. See [SNMP server (Beta)](tools/invoke-snmpserver.md) for the file format and how to return invalid values.
 
 ### DNS server
 

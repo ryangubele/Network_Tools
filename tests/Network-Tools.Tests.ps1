@@ -3196,7 +3196,7 @@ Describe 'Invoke-SnmpServer' -Tag SnmpServer {
         $reply.Varbinds.Type | Should -Be @('Null','Null')
     }
 
-    It 'preserves invalid content and the requested tag with a warning for each record' {
+    It 'preserves invalid content and the requested tag and identifies the fault' {
         $cases = @(
             @{Type='TimeTicks'; Value='-1'; Expected='43-01-FF'}
             @{Type='Counter32'; Value='4294967296'; Expected='41-05-01-00-00-00-00'}
@@ -3205,12 +3205,14 @@ Describe 'Invoke-SnmpServer' -Tag SnmpServer {
             @{Type='ObjectIdentifier'; Value='x'; Expected='06-01-78'}
         )
         foreach ($case in $cases) {
-            $bytes = & (Get-Module Network-Tools) {
-                [CmdletBinding()]param($row)
-                ConvertTo-SnmpServerValue '1.3.2' $row
-            } $case -WarningVariable notices -WarningAction SilentlyContinue
-            [BitConverter]::ToString($bytes) | Should -Be $case.Expected
-            $notices | Should -Match '1\.3\.2'
+            $encoded = & (Get-Module Network-Tools) {
+                param($row)
+                $fault = $null
+                $bytes = ConvertTo-SnmpServerValue $row -Fault ([ref]$fault)
+                @{ Bytes = $bytes; Fault = $fault }
+            } $case
+            [BitConverter]::ToString($encoded.Bytes) | Should -Be $case.Expected
+            $encoded.Fault | Should -Not -BeNullOrEmpty
         }
     }
 
@@ -3222,10 +3224,19 @@ Describe 'Invoke-SnmpServer' -Tag SnmpServer {
 
     It 'rejects ambiguous identities and invalid input before binding' {
         { Invoke-SnmpServer -Port 0 -Object @($rows[0],@{Oid='.1.3.010';Type='Integer';Value=0}) } | Should -Throw '*Duplicate*'
-        { Invoke-SnmpServer -Port 0 -Object @{Oid='1.40';Type='Integer';Value=0} } | Should -Throw '*Invalid OID*'
+        { Invoke-SnmpServer -Port 0 -AllowFaults -Object @{Oid='1.40';Type='Integer';Value=0} } | Should -Throw '*Invalid OID*'
+        { Invoke-SnmpServer -Port 0 -AllowFaults -Object @{Oid='1.3';Type='Unknown';Value=0} } | Should -Throw '*supported SNMP type*'
         { Invoke-SnmpServer -Port 0 -OidJson '[]' } | Should -Throw '*at least one*'
         { Invoke-SnmpServer -Port 0 -Mode Custom } | Should -Throw '*records*'
-        { Invoke-SnmpServer -Port 0 -Object @{Oid='1.3';Type='Integer';Hex='abc'} } | Should -Throw '*pairs*'
+        { Invoke-SnmpServer -Port 0 -AllowFaults -Object @{Oid='1.3';Type='Integer';Hex='abc'} } | Should -Throw '*pairs*'
+    }
+
+    It 'requires faults mode to serve an invalid typed value' {
+        $stop = [Threading.CancellationTokenSource]::new([timespan]::FromSeconds(3))
+        try {
+            { Invoke-SnmpServer -Port 0 -Object @{Oid='1.3.2';Type='Integer';Value='lab-switch'} -StopToken $stop.Token } |
+                Should -Throw -ExpectedMessage '1.3.2. Integer needs a whole number from -2147483648 to 2147483647. Fix the record or use -AllowFaults to serve invalid values on purpose.'
+        } finally { $stop.Dispose() }
     }
 
     It 'keeps host data read-only and refuses mixed security modes' {
@@ -3307,6 +3318,7 @@ Describe 'Invoke-SnmpServer' -Tag SnmpServer {
     It 'serves <Source> over <Level> and releases its socket on cancellation' -ForEach @(
         @{ Source='Host'; Level='Community'; Security=@{} }
         @{ Source='File'; Level='Community'; Security=@{} }
+        @{ Source='Faults'; Level='Community'; Security=@{} }
         @{ Source='Host'; Level='NoAuthNoPriv'; Security=@{UserName='lab'} }
         @{ Source='Host'; Level='AuthNoPriv'; Security=@{UserName='lab'; AuthPassword='fixture-auth'} }
         @{ Source='Host'; Level='AuthPriv'; Security=@{UserName='lab'; AuthPassword='fixture-auth'; PrivPassword='fixture-priv'} }
@@ -3316,6 +3328,9 @@ Describe 'Invoke-SnmpServer' -Tag SnmpServer {
             $settings.Path = Join-Path $TestDrive 'oids.json'
             '[{"Oid":"1.3.6.1.2.1.1.5.0","Type":"OctetString","Value":"2026-01-01T00:00:00Z"}]' |
                 Set-Content -LiteralPath $settings.Path -Encoding utf8
+        } elseif ($Source -eq 'Faults') {
+            $settings.AllowFaults = $true
+            $settings.Object = @{Oid='1.3.6.1.2.1.1.5.0';Type='Integer';Value='lab-switch'}
         }
         $stop = [Threading.CancellationTokenSource]::new()
         $job = Start-ThreadJob -ArgumentList $modulePath,$settings,$stop.Token -ScriptBlock {
@@ -3331,8 +3346,28 @@ Describe 'Invoke-SnmpServer' -Tag SnmpServer {
             if (!$job.Output.Count) { Receive-Job $job -ErrorAction Stop; throw 'No Listen event.' }
             $endpoint = [Net.IPEndPoint]::Parse($job.Output[0].Endpoint)
             $endpoint.Address | Should -Be ([ipaddress]::Loopback)
+            if ($Source -eq 'Faults') {
+                $faultsMessage = 'Faults mode is on. Invalid values are served as entered so you can test how clients handle them.'
+                $job.Output[0].Result | Should -BeLike "*$faultsMessage"
+                $job.Warning.Message | Should -Contain $faultsMessage
+                $job.Warning.Message | Should -Contain '1.3.6.1.2.1.1.5.0. Integer needs a whole number from -2147483648 to 2147483647. Serving this value as entered.'
+            }
             InModuleScope Network-Tools -Parameters @{Port=$endpoint.Port; Source=$Source; Security=$Security} {
                 param($Port,$Source,$Security)
+                if ($Source -eq 'Faults') {
+                    $client = [Net.Sockets.UdpClient]::new()
+                    try {
+                        $client.Connect([ipaddress]::Loopback, $Port)
+                        $client.Client.ReceiveTimeout = 2000
+                        $pdu = ConvertTo-SnmpPduBytes -PduType 0xA0 -RequestId 123 -Varbinds $script:IfMib.SysName
+                        $bytes = ConvertTo-SnmpCommunityMessage 1 'public' $pdu
+                        [void]$client.Send($bytes,$bytes.Length)
+                        $peer = $null
+                        $reply = $client.Receive([ref]$peer)
+                        [BitConverter]::ToString($reply) | Should -Match '02-0A-6C-61-62-2D-73-77-69-74-63-68$'
+                    } finally { $client.Dispose() }
+                    return
+                }
                 if ($Security.UserName) {
                     $community = New-SnmpSession 127.0.0.1 -Port $Port -Retries 0 -TimeoutMs 150
                     try {
@@ -3383,6 +3418,127 @@ Describe 'Invoke-BandwidthMonitor' {
 
         { Invoke-BandwidthMonitor -ComputerName 127.0.0.1 } | Should -Throw -ExpectedMessage '*needs an interactive terminal*'
         Should -Invoke New-SnmpSession -ModuleName Network-Tools -Times 0 -Exactly -Scope It
+    }
+}
+
+Describe 'SNMP custom record web validation' -Tag SnmpServer {
+    It 'validates <Type> values against the server encoder' -ForEach @(
+        @{ Type = 'Integer'; Good = @('-2147483648','2147483647'); Bad = @('lab-switch','1.2','-2147483649','2147483648'); Fix = 'a whole number from -2147483648 to 2147483647' }
+        @{ Type = 'Counter32'; Good = @('0','4294967295'); Bad = @('-1','4294967296'); Fix = 'a whole number from 0 to 4294967295' }
+        @{ Type = 'Gauge32'; Good = @('0','4294967295'); Bad = @('-1','4294967296'); Fix = 'a whole number from 0 to 4294967295' }
+        @{ Type = 'TimeTicks'; Good = @('0','4294967295'); Bad = @('-1','4294967296'); Fix = 'a whole number from 0 to 4294967295' }
+        @{ Type = 'Counter64'; Good = @('0','18446744073709551615'); Bad = @('-1','18446744073709551616'); Fix = 'a whole number from 0 to 18446744073709551615' }
+        @{ Type = 'IpAddress'; Good = @('0.0.0.0','255.255.255.255'); Bad = @('192.0.2.256','127.1','::1','lab-switch'); Fix = 'a dotted IPv4 address' }
+        @{ Type = 'ObjectIdentifier'; Good = @('.1.39','2.4294967295'); Bad = @('1.40','2.4294967296','1.3.'); Fix = 'OID' }
+        @{ Type = 'OctetString'; Good = @('',' lab-switch ','cafe'); Bad = @(('a' * 7501)); Fix = 'Shorten the value' }
+        @{ Type = 'Opaque'; Good = @('',' raw content '); Bad = @(('a' * 7501)); Fix = 'Shorten the value' }
+        @{ Type = 'Null'; Good = @(''); Bad = @(' '); Fix = 'an empty value' }
+        @{ Type = 'NoSuchInstance'; Good = @(''); Bad = @('1'); Fix = 'an empty value' }
+        @{ Type = 'NoSuchObject'; Good = @(''); Bad = @('1'); Fix = 'an empty value' }
+        @{ Type = 'EndOfMibView'; Good = @(''); Bad = @('1'); Fix = 'an empty value' }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Type = $Type; Good = $Good; Bad = $Bad; Fix = $Fix } {
+            param ($Type, $Good, $Bad, $Fix)
+
+            foreach ($value in $Good) {
+                $json = @{ Oid = '1.3.6.1.2.1.1.5.0'; Type = $Type; Value = $value } | ConvertTo-Json -Compress
+                (Test-NetworkToolsWebInput 'snmp-record' $json).ok | Should -BeTrue -Because "$Type accepts '$value'"
+            }
+            foreach ($value in $Bad) {
+                $json = @{ Oid = '1.3.6.1.2.1.1.5.0'; Type = $Type; Value = $value } | ConvertTo-Json -Compress
+                $result = Test-NetworkToolsWebInput 'snmp-record' $json
+                $result.ok | Should -BeFalse
+                $result.issues.Count | Should -Be 1
+                $result.issues[0].field | Should -Be 'Value'
+                $result.issues[0].message | Should -BeLike "*$Fix*"
+                [bool]$result.issues[0].advisory | Should -Be ($Type -notin 'OctetString','Opaque')
+            }
+        }
+    }
+
+    It 'distinguishes invalid Hex content from invalid Hex syntax' {
+        InModuleScope Network-Tools {
+            $json = '[{"Oid":"1.3.2","Type":"IpAddress","Hex":"C0 00 02 01"},{"Oid":"1.3.3","Type":"IpAddress","Hex":"C0 00 02"},{"Oid":"1.3.4","Type":"IpAddress","Hex":"C0 0"}]'
+            $result = Test-NetworkToolsWebInput 'snmp-records' $json
+            $result.issues.record | Should -Be @(2,3)
+            $result.issues.field | Should -Be @('Hex','Hex')
+            $result.issues[0].advisory | Should -BeTrue
+            $result.issues[1].advisory | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'reports only later occurrences of a normalized duplicate OID' {
+        InModuleScope Network-Tools {
+            $json = '[{"Oid":".1.03.002","Type":"Integer","Value":1},{"Oid":"1.3.2","Type":"Integer","Value":2},{"Oid":"1.3.3","Type":"Integer","Value":3}]'
+            $result = Test-NetworkToolsWebInput 'snmp-records' $json
+            $result.ok | Should -BeFalse
+            $result.blocking | Should -BeTrue
+            $result.total | Should -Be 1
+            $result.issues[0].record | Should -Be 2
+            $result.issues[0].field | Should -Be 'Oid'
+            $result.issues[0].message | Should -Be 'Duplicate OID 1.3.2.'
+            { Invoke-SnmpServer -Port 0 -OidJson $json -AllowFaults } | Should -Throw -ExpectedMessage $result.issues[0].message
+        }
+    }
+
+    It 'caps SNMP record issues and includes blocking issues beyond the display limit' {
+        InModuleScope Network-Tools {
+            $rows = @(1..51 | ForEach-Object { @{ Oid = "1.3.$_"; Type = 'Integer'; Value = 'text' } })
+            $advisories = Test-NetworkToolsWebInput 'snmp-records' (ConvertTo-Json -InputObject $rows -Compress)
+            $advisories.issues.Count | Should -Be 50
+            $advisories.total | Should -Be 51
+            $advisories.blocking | Should -BeFalse
+
+            $rows += @{ Oid = 'invalid'; Type = 'Integer'; Value = '0' }
+            $result = Test-NetworkToolsWebInput 'snmp-records' (ConvertTo-Json -InputObject $rows -Compress)
+            $result.issues.Count | Should -Be 50
+            $result.issues[0..48].record | Should -Be (1..49)
+            $result.issues[-1].record | Should -Be 52
+            $result.issues[-1].field | Should -Be 'Oid'
+            $result.issues[-1].advisory | Should -BeNullOrEmpty
+            $result.total | Should -Be 52
+            $result.blocking | Should -BeTrue
+        }
+    }
+
+    It 'reports independent OID and type issues on a row' {
+        InModuleScope Network-Tools {
+            $result = Test-NetworkToolsWebInput 'snmp-record' '{"Oid":"3.6.1","Type":"Sequence","Value":12}'
+            $result.ok | Should -BeFalse
+            $result.issues.field | Should -Be @('Oid','Type')
+            $result.issues[0].message | Should -BeLike 'Invalid OID*'
+            $result.issues[1].message | Should -BeLike 'Choose a supported SNMP type*'
+        }
+    }
+
+    It 'keeps exact JSON numbers, distinguishes text from raw Hex and identifies every affected record' {
+        InModuleScope Network-Tools {
+            $json = @'
+[
+  {"Oid":"2.4294967295","Type":"Counter64","Value":18446744073709551615},
+  {"Oid":"1.3.1","Type":"OctetString","Value":"abc"},
+  {"Oid":"1.3.2","Type":"OctetString","Hex":"00 aB FF"},
+  {"Oid":"1.3.3","Type":"OctetString","Hex":""},
+  {"Oid":"1.3.4","Type":"Null"},
+  {"Oid":"1.3.5","Type":"OctetString","Hex":"abc"},
+  {"Oid":"1.3.6","Type":"OctetString","Hex":"xz"},
+  {"Oid":"1.3.7","Type":"OctetString","Hex":"ab","Value":"ab"},
+  {"Oid":"1.3.8","Type":"Counter64","Value":18446744073709551616},
+  {"Oid":"2.4294967296","Type":"Integer","Value":0},
+  {"Oid":"1.3.9","Type":"OctetString"},
+  {"Oid":"1.3.10","Type":"OctetString","VALUE":"a","Value":"b"}
+]
+'@
+            $result = Test-NetworkToolsWebInput 'snmp-records' $json
+            $result.ok | Should -BeFalse
+            $result.issues.record | Should -Be @(6,7,8,9,10,11,12)
+            $result.issues.field | Should -Be @('Hex','Hex','Hex','Value','Oid','Value','Record')
+            @($result.issues.Where({ $_.advisory }).record) | Should -Be @(9)
+            $result.issues[0].message | Should -BeLike '*pairs of hex digits*'
+            $result.issues[3].message | Should -BeLike '*18446744073709551615*'
+            (Test-NetworkToolsWebInput 'snmp-records' '[{"Oid":"1.3.1"').message | Should -BeLike '*valid JSON*'
+            (Test-NetworkToolsWebInput 'snmp-records' '{}').message | Should -BeLike '*JSON array*'
+        }
     }
 }
 
@@ -13763,17 +13919,133 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         }
     }
 
-    It 'runs a custom SNMP server with visible warnings and no community in events' -Tag SnmpServer {
+    It 'keeps the dashboard responsive and supersedes SNMP validation for the same editor' -Tag SnmpServer {
+        $editor = [guid]::NewGuid().ToString('N')
+        $largeJson = '[' + ((1..20000 | ForEach-Object { '{"Oid":"1.3.' + $_ + '","Type":"Integer","Value":0}' }) -join ',') + ']'
+        $requests = foreach ($value in $largeJson, '[{"Oid":"1.3.1","Type":"Integer","Value":0}]') {
+            $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Post, "$base/tools/validate")
+            $request.Headers.Add('X-Network-Tools', '1')
+            $request.Headers.Add('X-Network-Tools-Validation', $editor)
+            $body = @{ kind = 'snmp-records'; value = $value } | ConvertTo-Json -Compress
+            $request.Content = [Net.Http.StringContent]::new($body, [Text.Encoding]::UTF8, 'application/json')
+            $request
+        }
+        try {
+            $first = $http.SendAsync($requests[0])
+            Start-Sleep -Milliseconds 250
+            $catalogRequest = $http.GetStringAsync("$base/tools.json")
+            $catalogRequest.Wait(5000) | Should -BeTrue -Because 'the request loop must stay responsive during batch validation'
+            $first.IsCompleted | Should -BeFalse
+            $newer = $http.SendAsync($requests[1])
+            $first.Wait(5000) | Should -BeTrue
+            [int]$first.Result.StatusCode | Should -Be 409
+            $newer.Wait(10000) | Should -BeTrue
+            [int]$newer.Result.StatusCode | Should -Be 200
+            $result = $newer.Result.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+            $result.ok | Should -BeTrue
+            $result.total | Should -Be 0
+        } finally {
+            foreach ($request in $requests) { $request.Dispose() }
+            if ($first -and $first.IsCompletedSuccessfully) { $first.Result.Dispose() }
+            if ($newer -and $newer.IsCompletedSuccessfully) { $newer.Result.Dispose() }
+        }
+    }
+
+    It 'frees a SNMP validation slot on <Close>' -Tag SnmpServer -ForEach @(
+        @{ Close = 'editor teardown' }
+        @{ Close = 'client disconnect' }
+    ) {
+        $largeJson = '[' + ((1..20000 | ForEach-Object { '{"Oid":"1.3.' + $_ + '","Type":"Integer","Value":0}' }) -join ',') + ']'
+        $editors = @(1..4 | ForEach-Object { [guid]::NewGuid().ToString('N') })
+        $validationOwner = [guid]::NewGuid().ToString('N')
+        $requests = [Collections.Generic.List[Net.Http.HttpRequestMessage]]::new()
+        $responses = [Collections.Generic.List[Threading.Tasks.Task[Net.Http.HttpResponseMessage]]]::new()
+        function Send-ValidationRequest($method, $editor, $value) {
+            $request = [Net.Http.HttpRequestMessage]::new($method, "$base/tools/validate")
+            $requests.Add($request)
+            $request.Headers.Add('X-Network-Tools', '1')
+            $request.Headers.Add('X-Network-Tools-Validation', $editor)
+            if ($editor -ceq $editors[0]) { $request.Headers.Add('X-Network-Tools-Owner', $validationOwner) }
+            if ($method -eq [Net.Http.HttpMethod]::Post) {
+                $body = @{ kind = 'snmp-records'; value = $value } | ConvertTo-Json -Compress
+                $request.Content = [Net.Http.StringContent]::new($body, [Text.Encoding]::UTF8, 'application/json')
+            }
+            $task = $http.SendAsync($request)
+            $responses.Add($task)
+            return $task
+        }
+        $post = [Net.Http.HttpMethod]::Post
+        $delete = [Net.Http.HttpMethod]::Delete
+        $next = [guid]::NewGuid().ToString('N')
+        $valid = '[{"Oid":"1.3.1","Type":"Integer","Value":0}]'
+        $eventsClient = $null
+        try {
+            if ($Close -eq 'client disconnect') {
+                $eventsUri = [uri]$base
+                $eventsClient = [Net.Sockets.TcpClient]::new()
+                $eventsClient.ReceiveTimeout = 5000
+                $eventsClient.LingerState = [Net.Sockets.LingerOption]::new($true, 0)
+                $eventsClient.Connect($eventsUri.Host, $eventsUri.Port)
+                $stream = $eventsClient.GetStream()
+                $packet = [Text.Encoding]::ASCII.GetBytes("GET /events?owner=$validationOwner HTTP/1.1`r`nHost: $($eventsUri.Authority)`r`n`r`n")
+                $stream.Write($packet, 0, $packet.Length)
+                $stream.ReadByte() | Should -Be ([int][char]'H')
+            }
+            $batches = @(foreach ($editor in $editors) { Send-ValidationRequest $post $editor $largeJson })
+            Start-Sleep -Milliseconds 250
+            $full = Send-ValidationRequest $post $next $valid
+            $full.Wait(5000) | Should -BeTrue
+            [int]$full.Result.StatusCode | Should -Be 429
+            if ($eventsClient) {
+                $eventsClient.Dispose()
+            } else {
+                $closed = Send-ValidationRequest $delete $editors[0]
+                $closed.Wait(5000) | Should -BeTrue
+                [int]$closed.Result.StatusCode | Should -Be 204
+            }
+            $batches[0].Wait(5000) | Should -BeTrue
+            [int]$batches[0].Result.StatusCode | Should -Be 409
+
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $newer = Send-ValidationRequest $post $next $valid
+                $newer.Wait(5000) | Should -BeTrue
+                if ([int]$newer.Result.StatusCode -ne 429) { break }
+                Start-Sleep -Milliseconds 100
+            } while ($timer.ElapsedMilliseconds -lt 5000)
+            [int]$newer.Result.StatusCode | Should -Be 200
+            ($newer.Result.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json).ok | Should -BeTrue
+        } finally {
+            if ($eventsClient) { $eventsClient.Dispose() }
+            foreach ($editor in $editors) {
+                $null = (Send-ValidationRequest $delete $editor).Wait(5000)
+            }
+            foreach ($request in $requests) { $request.Dispose() }
+            foreach ($response in $responses) {
+                if ($response.IsCompletedSuccessfully) { $response.Result.Dispose() }
+            }
+        }
+    }
+
+    It 'logs SNMP faults mode and serves invalid values without exposing the community in events' -Tag SnmpServer {
         $catalog.tools.Where({ $_.id -eq 'snmpserver' })[0].group | Should -Be 'Servers'
         $settings = @{
-            Mode = 'Custom'; Community = 'fixture-only'; ListenAddress = '127.0.0.1'; Port = 0
+            Mode = 'Custom'; Community = 'fixture-only'; ListenAddress = '127.0.0.1'; Port = 0; AllowFaults = $true
             OidJson = '[{"Oid":"1.3.6.1.2.1.1.3.0","Type":"TimeTicks","Value":-1}]'
         }
+        $validation = Invoke-RestMethod "$base/tools/validate" -Method Post -ContentType application/json `
+            -Headers @{ 'X-Network-Tools' = '1' } -Body (@{ kind = 'snmp-records'; value = $settings.OidJson } | ConvertTo-Json)
+        $validation.ok | Should -BeFalse
+        $validation.issues[0].field | Should -Be 'Value'
+        $validation.issues[0].advisory | Should -BeTrue
+        $validation.issues[0].message | Should -Be 'TimeTicks needs a whole number from 0 to 4294967295.'
         Send-WebToolRequest 'snmpserver/start' $settings
         try {
             $run = Wait-WebTool snmpserver { param($r) $r.rows.Count -or $r.status -eq 'Failed' }
             $run.status | Should -Be 'Running' -Because $run.message
-            $run.message | Should -Match 'TimeTicks'
+            $faultsMessage = 'Faults mode is on. Invalid values are served as entered so you can test how clients handle them.'
+            $run.rows[0].Result | Should -BeLike "*$faultsMessage"
+            $run.settings.AllowFaults | Should -BeTrue
             $run.settings.Mode | Should -Be 'Custom'
             $run.settings.Port | Should -Be 0
             $run.settings.OidJson | Should -BeNullOrEmpty
