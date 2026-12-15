@@ -11,7 +11,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 const firstReading = '2026-01-01T12:00:00Z';
 const nextReading = '2026-01-01T12:00:01Z';
 
-function testDns({find, update}) {
+function testDns({find, update, window}) {
     const name = 'example.test';
     const question = (type, data, time) => ({
         Request:type, Name:name, Type:type, Comparison:'Single source',
@@ -39,22 +39,66 @@ function testDns({find, update}) {
     assert.equal(result(),'192.0.2.20','The refreshed A record is displayed');
     assert.ok(!find('#results').textContent.includes('192.0.2.10'),'The previous A record disappears');
 
-    // The SOA from an NXDOMAIN reply arrives in Authority and is shown exactly as the module formatted it,
-    // including an escaped dot in the mailbox and 32-bit values above 2^31.
-    const soa = 'ns1.example.test. john\\.doe.example.test. 4294967295 2147483648 3000000000 4294967294 2147483649';
-    update({
-        Time:nextReading, Name:name, RefreshAt:'2026-01-01T12:01:00Z',
-        Queries:[{
-            Request:'A', Name:name, Type:'A', Comparison:'Single source',
-            Responses:[{
-                Resolver:'System', Status:'NXDOMAIN', ReceivedAt:nextReading, Answer:[], Trace:[], Checks:[],
-                Authority:[{Name:name, Type:'SOA', Data:soa, Ttl:45}], Additional:[]
-            }]
-        }]
-    });
+    // An SOA arrives as structured fields and is shown as labeled values, with the raw record kept beside them.
+    const soa = 'ns1.example.test. john\\.doe.example.test. 4294967295 7200 900 1209600 300';
+    const soaRecord = {Name:name, Type:'SOA', Class:'IN', Data:soa, Ttl:45, Soa:{
+        PrimaryNameServer:'ns1.example.test.', Mailbox:'john\\.doe.example.test.', Contact:'john.doe@example.test',
+        Serial:4294967295, Refresh:7200, Retry:900, Expire:1209600, Minimum:300
+    }};
+    const wire = 'fZCFAwABAAAAAQAB';
+    const nxdomain = Object.assign({Request:'A', Name:name, Type:'A', Comparison:'Single source'},{Responses:[{
+        Resolver:'System', Server:'192.0.2.1', Transport:'UDP', Status:'NXDOMAIN', Flags:'qr rd ra', ReceivedAt:nextReading,
+        Answer:[], Trace:[], Checks:[], Authority:[soaRecord], Additional:[], WireBase64:wire
+    }]});
+    update({Time:nextReading, Name:name, RefreshAt:'2026-01-01T12:01:00Z', Queries:[nxdomain]});
     const authority = find('details.dns-extra');
     assert.match(authority.querySelector('summary').textContent,/^Authority \(1\)$/);
-    assert.equal(authority.querySelector('.dns-records tbody td:last-child').textContent,soa,'The SOA data is shown unchanged');
+    const soaFields = () => Object.fromEntries(Array.from(find('.dns-soa').children).reduce((pairs,node,index,all) =>
+        node.tagName === 'DT' ? [...pairs,[node.firstChild.textContent,all[index + 1].textContent]] : pairs,[]));
+    const fields = soaFields();
+    assert.deepEqual(Object.keys(fields),['Primary name server (MNAME)','Contact (RNAME)','Serial','Refresh','Retry','Expire','Minimum (negative TTL)']);
+    assert.match(fields['Primary name server (MNAME)'],/^ns1\.example\.test\./);
+    assert.match(fields['Contact (RNAME)'],/^john\.doe@example\.test/,'The contact is shown as an email address');
+    assert.ok(fields['Contact (RNAME)'].includes('Raw john\\.doe.example.test.'),'The escaped mailbox stays visible');
+    assert.match(fields.Serial,/^4294967295/,'A serial above 2^31 is shown whole');
+    assert.match(fields.Refresh,/^7,200 s · 2 hours/);
+    assert.match(fields.Retry,/^900 s · 15 minutes/);
+    assert.match(fields.Expire,/^1,209,600 s · 14 days/);
+    assert.match(fields['Minimum (negative TTL)'],/^300 s · 5 minutes/);
+    assert.equal(find('.dns-soa-box .dns-record-note code').textContent,soa,'The raw SOA text is kept for copying');
+    assert.equal(find('.dns-soa-box').closest('td').cellIndex,3,'The fields are in the Data column');
+    assert.equal(find('.dns-soa dt .help-trigger').textContent,'?','Each field has a help bubble');
+
+    // The raw view is built only when opened and lists the header and every section as dig prints it.
+    const raw = () => find('details.dns-raw');
+    assert.equal(raw().open,false,'The raw view starts closed');
+    assert.equal(raw().querySelector('pre'),null,'A closed raw view builds nothing');
+    const open = details => { details.querySelector('summary').click(); details.dispatchEvent(new window.Event('toggle')); };
+    open(raw());
+    const text = raw().querySelector('pre').textContent;
+    assert.match(text,/;; ->>HEADER<<- status: NXDOMAIN, flags: qr rd ra; ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 0/);
+    assert.ok(text.includes(';; AUTHORITY SECTION:\nexample.test\t45\tIN\tSOA\t' + soa),'The SOA appears in presentation format');
+    assert.ok(!text.includes('ANSWER SECTION'),'Empty sections are left out');
+    assert.equal(raw().querySelector('.dns-raw-wire pre'),null,'The hex dump is not built until it is opened');
+    open(raw().querySelector('.dns-raw-wire'));
+    assert.ok(raw().querySelector('.dns-raw-wire pre').textContent.startsWith('0000  7d 90 85 03 00 01 00 00 00 01 00 01'),'The hex dump shows the reply bytes');
+    update({Time:nextReading, Name:name, RefreshAt:'2026-01-01T12:01:00Z', Queries:[nxdomain]});
+    assert.equal(raw().open,true,'The raw view stays open after refresh');
+    assert.ok(raw().querySelector('.dns-raw-wire pre'),'The hex dump stays open after refresh');
+
+    // Every NS record is listed in its own row, and the SOA fields come only from the SOA record.
+    const ns = host => ({Name:name, Type:'NS', Class:'IN', Data:host, Ttl:300});
+    update({Time:nextReading, Name:name, RefreshAt:'2026-01-01T12:01:00Z', Queries:[{
+        Request:'NS', Name:name, Type:'NS', Comparison:'Single source',
+        Responses:[{Resolver:'System', Status:'NOERROR', ReceivedAt:nextReading, Trace:[], Checks:[], Authority:[], Additional:[],
+            Answer:[ns('ns1.example.test.'),ns('ns2.example.test.'),ns('ns3.example.test.'),soaRecord]}]
+    }]});
+    const rows = Array.from(find('.dns-records tbody').rows,row => [row.cells[2].textContent,row.cells[3].textContent]);
+    assert.deepEqual(rows.filter(([type]) => type === 'NS').map(([,data]) => data.replace(/\s*$/,'')),
+        ['ns1.example.test.','ns2.example.test.','ns3.example.test.'],'All three NS records are listed');
+    assert.equal(rows.filter(([type]) => type === 'SOA').length,1);
+    assert.match(soaFields()['Primary name server (MNAME)'],/^ns1\.example\.test\./);
+    assert.match(soaFields()['Contact (RNAME)'],/^john\.doe@example\.test/);
 }
 
 function testMonitor({find, update, window}) {

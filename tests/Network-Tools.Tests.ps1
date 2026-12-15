@@ -11193,6 +11193,39 @@ ns.child IN A 192.0.2.30
             $reply.Answer.Count | Should -Be 1
             $reply.Answer[0].Name | Should -Be 'example.test.'
             $reply.Answer[0].Data | Should -Be $soaData
+            $soa = $reply.Answer[0].Soa
+            $soa.PrimaryNameServer | Should -Be 'ns1.example.test.'
+            $soa.Mailbox | Should -Be 'john\.doe.example.test.'
+            $soa.Contact | Should -Be 'john.doe@example.test'
+            $soa.Serial | Should -Be ([uint32]4294967295)
+            $soa.Refresh | Should -Be ([uint32]2147483648)
+            $soa.Retry | Should -Be ([uint32]3000000000)
+            $soa.Expire | Should -Be ([uint32]4294967294)
+            $soa.Minimum | Should -Be ([uint32]2147483649)
+            [Convert]::ToHexString([Convert]::FromBase64String($reply.WireBase64)) | Should -Be ([Convert]::ToHexString([byte[]](New-SoaPacket 0)))
+        }
+
+        It 'keeps the SOA fields in the JSON the web page receives, in the same nesting the web server sends' {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $reply = $client::Decode([byte[]](New-SoaPacket 3 -InAuthority), 'example.test.', [uint16]6, [uint16]0x1234, 0)
+            $view = [ordered]@{ tool = 'dns'; dns = @{ Queries = @(@{ Responses = @($reply) }) } }
+            $json = ConvertTo-Json -InputObject @{ runs = @($view) } -Depth 10 -Compress
+            $soa = (ConvertFrom-Json $json).runs[0].dns.Queries[0].Responses[0].Authority[0].Soa
+            $soa.Serial | Should -Be 4294967295
+            $soa.Contact | Should -Be 'john.doe@example.test'
+            $soa.Minimum | Should -Be 2147483649
+        }
+
+        It 'turns an SOA mailbox name into an address' -ForEach @(
+            @{ Name = 'hostmaster.example.com.'; Expected = 'hostmaster@example.com' }
+            @{ Name = 'first\.last.example.com.'; Expected = 'first.last@example.com' }
+            @{ Name = 'a\@b.example.com.'; Expected = 'a@b@example.com' }
+            @{ Name = 'hostmaster.'; Expected = 'hostmaster' }
+            @{ Name = '.'; Expected = $null }
+        ) {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $method = $client.GetMethod('MailboxAddress', [Reflection.BindingFlags]'Static, NonPublic')
+            $method.Invoke($null, @($Name)) | Should -Be $Expected
         }
 
         It 'shows the SOA in the authority section of an NXDOMAIN reply and uses the unsigned minimum' {

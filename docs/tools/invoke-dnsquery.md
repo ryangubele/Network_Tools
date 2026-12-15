@@ -122,6 +122,10 @@ The common bundle starts with the result panels collapsed. The TXT panel combine
 
 Expand **SPF references** for a resolver to see the target policies and their TTLs. Those TTLs also count toward the next refresh.
 
+An SOA record shows its fields by name: the primary name server (MNAME), the contact (RNAME) with the address it stands for, the serial, and the refresh, retry, expire, and minimum (negative TTL) timers in seconds and as a duration. The first label of the contact is the part before the @, so a dot inside it appears as \. in the raw text, which stays beside the fields for copying. This applies to SOA records in the answer and authority sections.
+
+Each reply has a **Raw reply** section, closed until you open it. It lists the reply header (status and flags) and every record in the answer, authority, and additional sections in presentation format, as dig prints them. Open **Wire bytes (hex)** inside it to see the reply as received, for checking the parsed fields byte by byte. Replies that the client builds itself, such as a timeout, have no wire bytes.
+
 Record data sorts alphabetically, ignoring case. MX records show priority and mail server separately and sort by priority first, then by mail server. Hover over a DNS flag for its meaning.
 
 Every tab refreshes its whole set of questions and sources when the first usable TTL expires, with at least 30 seconds between rounds. If no reply provides a usable TTL, the tab retries after 30 seconds. For negative answers the client uses the SOA negative TTL when available. The web UI shows the TTL at receipt followed by the remaining TTL in parentheses. The countdown turns red and goes below zero after expiry. The server keeps watches running when you switch tools or reload the page.

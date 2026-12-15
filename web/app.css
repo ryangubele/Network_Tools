@@ -518,3 +518,9 @@ button:disabled{opacity:.48;cursor:default}
     .help-fields{grid-template-columns:minmax(0,1fr)}
     #help-dialog .command-copy-actions{grid-column:1/-1}
 }
+.dns-soa{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 16px;margin:0;font-size:13px}
+.dns-soa dt{color:var(--sub);white-space:nowrap}.dns-soa dd{margin:0;overflow-wrap:anywhere}
+.dns-soa-box .dns-record-note{margin-top:8px}
+.dns-raw summary{margin:8px 0 0;font-size:12px}
+.dns-raw-head{display:flex;align-items:center;gap:10px;margin-top:6px}
+.dns-raw pre{margin:6px 0 0;padding:8px 10px;overflow:auto;background:#121b23;border-left:2px solid #637b88;font:12px/1.5 var(--mono);tab-size:8}

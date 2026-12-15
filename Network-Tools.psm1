@@ -18203,11 +18203,25 @@ namespace NetworkTools.DnsClient
         public string TxtKind { get; set; }
         public string TxtLabel { get; set; }
         public bool Different { get; set; }
+        public SoaData Soa { get; set; }
         internal ushort Code;
         internal uint? Minimum;
         internal string Target;
         internal byte[] WireData;
         internal string Key { get { return Name + "\t" + Class + "\t" + Type + "\t" + Data; } }
+    }
+
+    // The fields of an SOA record, read from the record itself for display.
+    public sealed class SoaData
+    {
+        public string PrimaryNameServer { get; set; }
+        public string Mailbox { get; set; }
+        public string Contact { get; set; }
+        public uint Serial { get; set; }
+        public uint Refresh { get; set; }
+        public uint Retry { get; set; }
+        public uint Expire { get; set; }
+        public uint Minimum { get; set; }
     }
 
     public sealed class Response
@@ -18230,6 +18244,7 @@ namespace NetworkTools.DnsClient
         public SpfReference[] SpfReferences { get; set; } = new SpfReference[0];
         public bool SpfReferencesTruncated { get; set; }
         public string[] Checks { get; set; } = new string[0];
+        public string WireBase64 { get; set; }
         internal int Rcode;
         internal bool Authoritative;
         internal DateTime? CacheExpiresAt;
@@ -18418,6 +18433,17 @@ namespace NetworkTools.DnsClient
             return name.Length;
         }
 
+        // The address an SOA mailbox name stands for: the first label is the local part and the rest is the domain,
+        // so first\.last.example.com. is first.last@example.com. A root name means no mailbox.
+        internal static string MailboxAddress(string name)
+        {
+            if (name == ".") return null;
+            int end = LabelEnd(name, 0);
+            string local = Encoding.UTF8.GetString(DnsZone.ReadText(name.Substring(0, end)));
+            string domain = end + 1 < name.Length ? name.Substring(end + 1).TrimEnd('.') : "";
+            return domain.Length == 0 ? local : local + "@" + domain;
+        }
+
         internal static void WriteName(Stream stream, string name, Dictionary<string, int> offsets = null)
         {
             for (int start = 0; start < name.Length - 1;)
@@ -18565,6 +18591,8 @@ namespace NetworkTools.DnsClient
                     uint serial = reader.U32(), refresh = reader.U32(), retry = reader.U32(), expire = reader.U32();
                     uint minimum = reader.U32();
                     record.Minimum = minimum;
+                    record.Soa = new SoaData { PrimaryNameServer = primary, Mailbox = mailbox, Contact = MailboxAddress(mailbox),
+                        Serial = serial, Refresh = refresh, Retry = retry, Expire = expire, Minimum = minimum };
                     return $"{primary} {mailbox} {serial} {refresh} {retry} {expire} {minimum}";
                 case 15:
                     record.Preference = reader.U16();
@@ -18868,6 +18896,7 @@ namespace NetworkTools.DnsClient
             result.Additional = ReadRecords(reader, additional, result.ReceivedAt, age, true, ref extended, wire);
             if (reader.Position != bytes.Length) throw new InvalidDataException("Trailing bytes in DNS response.");
             result.Rcode = (flags & 15) | (Math.Max(0, extended) << 4);
+            if (!wire) result.WireBase64 = Convert.ToBase64String(bytes);
             SetLifetime(result, type, age);
             return result;
         }
