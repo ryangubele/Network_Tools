@@ -925,13 +925,13 @@
         "CertificateFingerprint": {"label": "Trusted certificate fingerprint (SHA-256)", "type": "text", "placeholder": "Check the chain and name instead"},
         "SkipCertificateCheck": {"label": "Accept any NTS certificate (lab servers only)", "type": "switch"},
         "Key": {"label": "Symmetric key", "type": "password", "placeholder": "1 SHA1 HEX:0123…",
-          "hint": "ID TYPE SECRET. Types: MD5, SHA1, SHA256, AES128CMAC, AES256CMAC. Separate several keys with ; and pick one with the key ID."},
+          "help": "ID TYPE SECRET. Types: MD5, SHA1, SHA256, AES128CMAC, AES256CMAC. Separate several keys with ; and pick one with the key ID."},
         "KeyId": {"label": "Key ID", "type": "number", "min": 1, "placeholder": "The only key"},
         "Fault": {
           "label": "Test settings for the request",
           "type": "textarea",
           "placeholder": "version 7\ntransmit zero",
-          "hint": "One per line: leap, version, mode, stratum, poll, precision, rootdelay, rootdispersion, refid, reference, origin, receive, transmit, length, append, raw, mac, keyid, nts cookie|uid|auth|placeholders, or ke aead|protocol|end|alpn. Each nonconforming value is explained in the results."
+          "help": "One per line: leap, version, mode, stratum, poll, precision, rootdelay, rootdispersion, refid, reference, origin, receive, transmit, length, append, raw, mac, keyid, nts cookie|uid|auth|placeholders, or ke aead|protocol|end|alpn. Each nonconforming value is explained in the results."
         }
       }
     },
@@ -967,14 +967,14 @@
         "CertificateKey": {"label": "PEM private key", "type": "text", "placeholder": "Included in the PEM file", "browse": "file"},
         "CertificatePassword": {"label": "PFX password", "type": "password"},
         "Key": {"label": "Symmetric keys", "type": "password", "placeholder": "1 SHA1 HEX:0123…; 2 AES128CMAC HEX:…",
-          "hint": "ID TYPE SECRET, separated by ;. Types: MD5, SHA1, SHA256, AES128CMAC, AES256CMAC. Signed requests get signed replies."},
+          "help": "ID TYPE SECRET, separated by ;. Types: MD5, SHA1, SHA256, AES128CMAC, AES256CMAC. Signed requests get signed replies."},
         "RequireAuthentication": {"label": "Ignore unauthenticated requests", "type": "switch"},
         "FaultClient": {"label": "Clients that get faults", "type": "list", "placeholder": "192.0.2.50, 192.0.2.64/28"},
         "Fault": {
           "label": "Faults for those clients",
           "type": "textarea",
           "placeholder": "kiss RATE\norigin random\ndrop 30%\ndelay 200ms jitter 50ms",
-          "hint": "One per line. Packet: leap, version, mode, stratum, poll, precision, rootdelay, rootdispersion, refid, kiss, reference, origin, receive, transmit, length, append, raw. Behaviour: drop, delay, hold, duplicate, sourceport. Authentication: mac, keyid, nts nak|uid|auth|cookies, ke error|aead|protocol|cookies|port|server|end|alpn. Other clients keep getting correct replies."
+          "help": "One per line. Packet: leap, version, mode, stratum, poll, precision, rootdelay, rootdispersion, refid, kiss, reference, origin, receive, transmit, length, append, raw. Behaviour: drop, delay, hold, duplicate, sourceport. Authentication: mac, keyid, nts nak|uid|auth|cookies, ke error|aead|protocol|cookies|port|server|end|alpn. Other clients keep getting correct replies."
         }
       }
     }
