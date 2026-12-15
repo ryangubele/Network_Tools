@@ -32664,9 +32664,39 @@ function Start-NetworkToolsWebUI {
     }
 }
 
-Export-ModuleMember -Function Invoke-SnmpBrowser, Update-SnmpMib
-Export-ModuleMember -Function Start-NetworkToolsWebUI, Send-Stimulus, Test-TcpPort, Resolve-MacVendor, Invoke-NetworkScan, Get-SnmpInterface, Invoke-BandwidthMonitor, Invoke-BandwidthTest, Invoke-DnsQuery, Invoke-DnsServer, Update-DnsTxtProviderList, Invoke-DhcpClient, Start-TftpServer, Invoke-TftpClient, Get-LocalSocket, Invoke-DhcpServer -Alias Send-InterfaceStimulus, Invoke-BwMon, Invoke-BWTest
-Export-ModuleMember -Function Get-NetworkHostInfo, Invoke-DiscoveryListener, Send-DiscoveryAdvertisement, Install-NetworkToolsXdp, Invoke-SubnetCalculator
-Export-ModuleMember -Function Invoke-SnmpServer
-Export-ModuleMember -Function Get-TlsCertificate, Start-NetworkToolsMcpBridge, Wait-NetworkToolsRun, Watch-NetworkToolsEvent, Invoke-NetworkToolsMcpClient
-Export-ModuleMember -Function Convert-Certificate
+Export-ModuleMember -Function @(
+    'Get-TlsCertificate',
+    'Convert-Certificate',
+    'Get-NetworkHostInfo',
+    'Send-Stimulus',
+    'Test-TcpPort',
+    'Resolve-MacVendor',
+    'Invoke-NetworkScan',
+    'Get-SnmpInterface',
+    'Invoke-BandwidthMonitor',
+    'Invoke-BandwidthTest',
+    'Start-NetworkToolsWebUI',
+    'Invoke-DnsQuery',
+    'Invoke-SnmpServer',
+    'Invoke-SnmpBrowser',
+    'Update-SnmpMib',
+    'Invoke-DnsServer',
+    'Update-DnsTxtProviderList',
+    'Invoke-DhcpClient',
+    'Start-TftpServer',
+    'Invoke-TftpClient',
+    'Get-LocalSocket',
+    'Invoke-DhcpServer',
+    'Invoke-DiscoveryListener',
+    'Send-DiscoveryAdvertisement',
+    'Install-NetworkToolsXdp',
+    'Invoke-SubnetCalculator',
+    'Start-NetworkToolsMcpBridge',
+    'Wait-NetworkToolsRun',
+    'Watch-NetworkToolsEvent',
+    'Invoke-NetworkToolsMcpClient'
+) -Alias @(
+    'Send-InterfaceStimulus',
+    'Invoke-BwMon',
+    'Invoke-BWTest'
+)
