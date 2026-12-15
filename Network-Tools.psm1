@@ -29328,10 +29328,12 @@ namespace __TFTP_NAMESPACE__ {
             }
         }
 
-        public static CancellationTokenSource StopWhenInputCloses() {
+        public static CancellationTokenSource StopWhenInputCloses(AutoResetEvent sendEarly) {
             var cancellation = new CancellationTokenSource();
             _ = Task.Run(() => {
-                try { Console.In.ReadLine(); }
+                try {
+                    while (Console.In.ReadLine() == "send-early" && sendEarly != null) sendEarly.Set();
+                } catch (ObjectDisposedException) { }
                 finally {
                     try { cancellation.Cancel(); } catch (ObjectDisposedException) { }
                 }
@@ -29462,6 +29464,12 @@ function Initialize-Tftp {
     $namespace
 }
 
+function Get-LinuxElevationLauncher {
+    if ($IsLinux -and ($env:DISPLAY -or $env:WAYLAND_DISPLAY)) {
+        (Get-Command pkexec -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    }
+}
+
 function Get-UdpServerBindAccess {
     $access = @{ available = $true; firstUnprivilegedPort = 0; launcher = $null }
     if (!$IsLinux) { return $access }
@@ -29478,9 +29486,7 @@ function Get-UdpServerBindAccess {
             $access.available = ([Convert]::ToUInt64($Matches[1], 16) -band 0x400) -ne 0
         }
     } catch [IO.IOException], [UnauthorizedAccessException] {}
-    if (!$access.available -and ($env:DISPLAY -or $env:WAYLAND_DISPLAY)) {
-        $access.launcher = (Get-Command pkexec -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-    }
+    if (!$access.available) { $access.launcher = Get-LinuxElevationLauncher }
     $access
 }
 
@@ -29494,7 +29500,7 @@ function ConvertTo-UdpElevationSettings {
     param([Collections.IDictionary]$Arguments)
     $settings = @{}
     foreach ($name in $Arguments.Keys) {
-        if ($name -eq 'StopToken') { continue }
+        if ($name -in 'StopToken','SendEarly') { continue }
         $value = $Arguments[$name]
         if ($value -is [securestring]) { $value = @{ SecureString = [Net.NetworkCredential]::new('', $value).Password } }
         $settings[$name] = $value
@@ -29513,35 +29519,93 @@ function ConvertFrom-UdpElevationSettings {
     $Settings
 }
 
-function Start-UdpServerElevation {
+function Get-LinuxToolIdentity {
+    param([string]$Status)
+
+    $uid = [regex]::Match($Status, '(?m)^Uid:[ \t]+\d+[ \t]+(\d+)').Groups[1].Value
+    $gid = [regex]::Match($Status, '(?m)^Gid:[ \t]+\d+[ \t]+(\d+)').Groups[1].Value
+    $groups = [regex]::Match($Status, '(?m)^Groups:[ \t]*([0-9 \t]*)').Groups[1].Value.Trim()
+    if (!$uid -or !$gid -or $uid -eq '0') { throw 'Could not identify the Linux user requesting elevation. Start the web UI as a regular user.' }
+    ,([uint32[]]@($uid, $gid; if ($groups) { $groups -split '\s+' }))
+}
+
+function Assert-LinuxToolAccess {
+    param([string]$Status, [uint32[]]$Identity, [int]$Mask)
+
+    $actual = Get-LinuxToolIdentity $Status
+    if (($actual -join ',') -cne ($Identity -join ',') -or
+        $Status -notmatch '(?m)^Uid:[ \t]+(\d+)(?:[ \t]+\1){3}\r?$' -or
+        $Status -notmatch '(?m)^Gid:[ \t]+(\d+)(?:[ \t]+\1){3}\r?$') {
+        throw 'Linux elevation did not restore the requesting account. Check the polkit configuration.'
+    }
+    foreach ($field in 'CapEff','CapAmb','CapPrm','CapInh','CapBnd') {
+        if ($Status -notmatch "(?m)^$($field):[ \t]+([0-9a-f]+)\r?$" -or [Convert]::ToUInt64($Matches[1],16) -ne $Mask) {
+            throw "Linux elevation did not grant the expected capabilities ($field). Check setpriv and the host capability policy."
+        }
+    }
+}
+
+function Invoke-NetworkToolsWebCommand {
+    param([string]$Command, [Collections.IDictionary]$Settings)
+
+    switch ($Command) {
+        'Invoke-DhcpClient' { Invoke-DhcpClientSession @Settings -AsObject }
+        'Invoke-DhcpServer' { Invoke-DhcpServer @Settings -AsObject -LeaseSnapshot }
+        default { & $Command @Settings }
+    }
+}
+
+function Invoke-LinuxToolWorker {
+    param([string]$Command, [uint32[]]$Identity, [int]$Mask)
+
+    if ($Mask) {
+        Assert-LinuxToolAccess ([IO.File]::ReadAllText('/proc/self/status')) $Identity $Mask
+        [Console]::WriteLine('{"Approved":true}')
+    }
+    $settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::ReadLine())) | ConvertFrom-Json -AsHashtable
+    $settings = ConvertFrom-UdpElevationSettings $settings
+    $namespace = Initialize-Tftp
+    $serverType = "$namespace.Server" -as [type]
+    $sendEarly = if ($Command -eq 'Send-DiscoveryAdvertisement') { [Threading.AutoResetEvent]::new($false) }
+    $stop = $serverType::StopWhenInputCloses($sendEarly)
+    try {
+        $settings.StopToken = $stop.Token
+        if ($sendEarly) { $settings.SendEarly = $sendEarly }
+        Invoke-NetworkToolsWebCommand $Command $settings 3>&1 | ForEach-Object {
+            $row = if ($_ -is [Management.Automation.WarningRecord]) { @{ BindWarning = $_.Message } } else { $_ }
+            [Console]::WriteLine((ConvertTo-Json -InputObject $row -Depth 12 -Compress))
+        }
+    } finally {
+        $stop.Dispose()
+        if ($sendEarly) { $sendEarly.Dispose() }
+    }
+}
+
+function Start-LinuxToolElevation {
     param([string]$Launcher, [string]$Manifest, [Collections.IDictionary]$Arguments,
-        [ValidateSet('Start-TftpServer','Invoke-SnmpServer','Invoke-NtpServer')][string]$Command)
+        [ValidateSet('Start-TftpServer','Invoke-SnmpServer','Invoke-NtpServer','Invoke-DhcpClient','Invoke-DhcpServer',
+            'Invoke-DiscoveryListener','Send-DiscoveryAdvertisement')][string]$Command)
 
     $stopToken = $Arguments.StopToken
     $settings = ConvertTo-UdpElevationSettings $Arguments
-    $status = [IO.File]::ReadAllText('/proc/self/status')
-    $uid = [regex]::Match($status, '(?m)^Uid:[ \t]+\d+[ \t]+(\d+)').Groups[1].Value
-    $gid = [regex]::Match($status, '(?m)^Gid:[ \t]+\d+[ \t]+(\d+)').Groups[1].Value
-    $groups = [regex]::Match($status, '(?m)^Groups:[ \t]*([0-9 \t]*)').Groups[1].Value.Trim()
-    if (!$uid -or !$gid -or $uid -eq '0') { throw 'Could not identify the Linux account requesting UDP server elevation.' }
-    $settings.BindIdentity = [uint32[]]@($uid, $gid; if ($groups) { $groups -split '\s+' })
-    $encodedSettings = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $settings -Compress)))
+    $identity = Get-LinuxToolIdentity ([IO.File]::ReadAllText('/proc/self/status'))
+    $mask = 0
+    if ($Command -in 'Start-TftpServer','Invoke-SnmpServer','Invoke-NtpServer') {
+        $settings.BindIdentity = $identity
+    } else {
+        $mask = 0x2000
+        $caps = '-all,+net_raw'
+        if ($Command -eq 'Invoke-DhcpServer' -and (Get-UdpServerBindAccess).firstUnprivilegedPort -gt 67) {
+            $mask = $mask -bor 0x400
+            $caps += ',+net_bind_service'
+        }
+    }
+    $encodedSettings = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $settings -Depth 12 -Compress)))
     $request = @"
 `$ErrorActionPreference = 'Stop'
 try {
     `$module = Import-Module -Name '$($Manifest.Replace("'", "''"))' -PassThru
-    `$settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::ReadLine())) | ConvertFrom-Json -AsHashtable
-    `$settings = & `$module { param(`$received) ConvertFrom-UdpElevationSettings `$received } `$settings
-    `$namespace = & `$module { Initialize-Tftp }
-    `$serverType = "`$namespace.Server" -as [type]
-    `$stop = `$serverType::StopWhenInputCloses()
-    try {
-        `$settings.StopToken = `$stop.Token
-        $Command @settings 3>&1 | ForEach-Object {
-            `$row = if (`$_ -is [Management.Automation.WarningRecord]) { @{ BindWarning = `$_.Message } } else { `$_ }
-            [Console]::WriteLine((ConvertTo-Json -InputObject `$row -Compress -Depth 8))
-        }
-    } finally { `$stop.Dispose() }
+    & `$module { Invoke-LinuxToolWorker '$Command' @($($identity -join ',')) $mask }
 } catch {
     [Console]::Error.WriteLine(`$_.Exception.Message)
     exit 1
@@ -29551,7 +29615,23 @@ try {
         FileName = $Launcher; UseShellExecute = $false
         RedirectStandardInput = $true; RedirectStandardOutput = $true; RedirectStandardError = $true
     }
-    foreach ($arg in '--disable-internal-agent','--keep-cwd',(Join-Path $PSHOME 'pwsh'),'-NoLogo','-NoProfile','-NonInteractive',
+    $launch.ArgumentList.Add('--disable-internal-agent')
+    $launch.ArgumentList.Add('--keep-cwd')
+    if ($mask) {
+        # Linux capabilities are per thread. Drop privileges before exec so every
+        # PowerShell thread starts with the same restricted capability sets.
+        # Check the polkit caller before changing identity. setpriv resets HOME
+        # (needed by .NET named mutexes) and clears the rest of the environment.
+        $check = 'if [ "$PKEXEC_UID" != "$1" ] || [ "$1" = 0 ]; then ' +
+            'echo "Invalid polkit user. Restart the web UI as a regular user." >&2; exit 1; fi; ' +
+            'shift; exec /usr/bin/setpriv --reset-env --no-new-privs "$@"'
+        $groups = if ($identity.Length -gt 2) { '--groups=' + ($identity[2..($identity.Length - 1)] -join ',') } else { '--clear-groups' }
+        foreach ($arg in '/bin/sh','-c',$check,'network-tools',$identity[0],"--reuid=$($identity[0])","--regid=$($identity[1])",
+            $groups,"--bounding-set=$caps","--inh-caps=$caps","--ambient-caps=$caps") {
+            $launch.ArgumentList.Add($arg)
+        }
+    }
+    foreach ($arg in (Join-Path $PSHOME 'pwsh'),'-NoLogo','-NoProfile','-NonInteractive',
         '-EncodedCommand',([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($request)))) {
         $launch.ArgumentList.Add($arg)
     }
@@ -29571,22 +29651,33 @@ try {
                 $stopping = [Diagnostics.Stopwatch]::StartNew()
             }
             if ($stopping -and $stopping.ElapsedMilliseconds -ge 3000) { break }
+            if (!$stopping -and $Arguments.SendEarly -and $write.IsCompletedSuccessfully -and $Arguments.SendEarly.WaitOne(0)) {
+                $process.StandardInput.WriteLine('send-early')
+            }
             if (!$record.IsCompleted) { Start-Sleep -Milliseconds 50; continue }
             $line = $record.GetAwaiter().GetResult()
             if ($null -eq $line) { break }
-            $event = $line | ConvertFrom-Json
-            if ($event.BindWarning) { Write-Warning $event.BindWarning } else { $event }
+            $event = $line | ConvertFrom-Json -AsHashtable
+            if ($event.BindWarning) { Write-Warning $event.BindWarning }
+            elseif ($event.Approved) { [pscustomobject]@{ PSTypeName = 'NetworkTools.ElevationApproved' } }
+            else {
+                $row = [pscustomobject]$event
+                if ($Command -eq 'Invoke-DhcpServer' -and $event.Contains('Leases')) {
+                    $row.PSObject.TypeNames.Insert(0, 'NetworkTools.DhcpServerSnapshot')
+                }
+                $row
+            }
             $record = $process.StandardOutput.ReadLineAsync()
         }
         if (!$stopToken.IsCancellationRequested) {
-            if (!$process.WaitForExit(1000)) { throw 'The UDP server elevation process did not exit.' }
+            if (!$process.WaitForExit(1000)) { throw 'The Linux elevation process did not exit. Stop the tool and retry.' }
             switch ($process.ExitCode) {
                 0 { [void]$write.GetAwaiter().GetResult() }
                 126 { throw 'Linux elevation was canceled.' }
-                127 { throw 'Linux elevation was unavailable. Open PowerShell with sudo or choose an unprivileged UDP port.' }
+                127 { throw 'Linux elevation was unavailable. Check the desktop polkit agent or start PowerShell with sudo.' }
                 default {
                     $message = $errors.GetAwaiter().GetResult().Trim()
-                    if (!$message) { $message = "The elevated UDP server exited with code $($process.ExitCode)." }
+                    if (!$message) { $message = "The elevated tool exited with code $($process.ExitCode). Check the Linux permissions and retry." }
                     throw $message
                 }
             }
@@ -31916,7 +32007,8 @@ function Start-NetworkToolsWebUI {
     $dhcpServerTool = $catalog.tools.Where({ $_.id -ceq 'dhcpserver' }, 'First')[0]
     $discoverySenderTool = $catalog.tools.Where({ $_.id -ceq 'discovery-sender' }, 'First')[0]
     $dhcpAvailable = Test-DhcpPacketPrivileges
-    $canElevateDhcp = $IsWindows -and !$dhcpAvailable -and [Environment]::UserInteractive
+    $packetLauncher = if ($IsLinux -and [IO.File]::Exists('/usr/bin/setpriv')) { Get-LinuxElevationLauncher }
+    $canElevateDhcp = !$dhcpAvailable -and (($IsWindows -and [Environment]::UserInteractive) -or $packetLauncher)
     $catalog.dhcpAccess = @{ available = $dhcpAvailable; canElevate = $canElevateDhcp; windows = $IsWindows }
     $udpBind = Get-UdpServerBindAccess
     $catalog.udpBind = @{ available = $udpBind.available; firstUnprivilegedPort = $udpBind.firstUnprivilegedPort
@@ -31931,11 +32023,12 @@ function Start-NetworkToolsWebUI {
     }
     $bandwidthTool = $catalog.tools.Where({ $_.id -eq 'bandwidth' }, 'First')[0]
     $npcapFields = @($catalog.fields.UseNpcap, $bandwidthTool.overrides.UseNpcap)
-    $dhcpServerAvailable = $IsWindows -or $dhcpAvailable
+    $dhcpServerAvailable = $IsWindows -or ($dhcpAvailable -and ($udpBind.available -or $udpBind.firstUnprivilegedPort -le 67))
     $dhcpServerUnavailableReason = if (!$dhcpServerAvailable) {
-        'Start Network Tools as root or grant CAP_NET_RAW and permission to bind UDP port 67.'
+        'The DHCP server requires CAP_NET_RAW and permission to bind UDP port 67. Start PowerShell with these permissions or as root.'
     }
-    $catalog.dhcpServerAccess = @{ available = $dhcpServerAvailable; reason = $dhcpServerUnavailableReason }
+    $catalog.dhcpServerAccess = @{ available = $dhcpServerAvailable; reason = $dhcpServerUnavailableReason
+        canElevate = !$dhcpServerAvailable -and $packetLauncher }
     $dhcpTabLimit = 16
     $catalog.dhcpTabLimit = $dhcpTabLimit
     $catalog.discoveryAccess = @{ windows = $IsWindows; raw = $dhcpAvailable; pktmon = $pktmonAvailable
@@ -32021,22 +32114,15 @@ function Start-NetworkToolsWebUI {
         }
     }
     $worker = {
-        param ($module, $command, $arguments, $udpLauncher)
+        param ($module, $command, $arguments, $launcher)
         $ErrorActionPreference = 'Stop'
         $loaded = Import-Module $module -PassThru -ErrorAction Stop
-        if ($udpLauncher) {
+        if ($launcher -or $command -in 'Invoke-DhcpClient','Invoke-DhcpServer') {
             & $loaded {
-                param($launcher, $manifest, $settings, $serverCommand)
-                Start-UdpServerElevation $launcher $manifest $settings $serverCommand
-            } $udpLauncher $module $arguments $command
-            return
-        }
-        if ($command -eq 'Invoke-DhcpClient') {
-            & $loaded { param ($settings) Invoke-DhcpClientSession @settings -AsObject } $arguments
-            return
-        }
-        if ($command -eq 'Invoke-DhcpServer') {
-            Network-Tools\Invoke-DhcpServer @arguments -AsObject -LeaseSnapshot
+                param($launcher, $manifest, $settings, $toolCommand)
+                if ($launcher) { Start-LinuxToolElevation $launcher $manifest $settings $toolCommand }
+                else { Invoke-NetworkToolsWebCommand $toolCommand $settings }
+            } $launcher $module $arguments $command
             return
         }
         if ($command -eq 'Restart-NetworkToolsXdpDriver') {
@@ -32223,6 +32309,11 @@ function Start-NetworkToolsWebUI {
                     if ($msg) { $run.View.message = [string]$msg; $version++ }
                 }
                 foreach ($record in $records) {
+                    if ($record.PSObject.TypeNames -contains 'NetworkTools.ElevationApproved') {
+                        $run.View.elevatedBind = $false
+                        $version++
+                        continue
+                    }
                     if ($null -ne $run.DiscoveryEvidence -and $record.Time -lt $run.DiscoveryResetAfter) { continue }
                     if ($run.View.tool -eq 'snmp') {
                         $run.View.browser = $record
@@ -32663,6 +32754,7 @@ function Start-NetworkToolsWebUI {
                         $adapterName = $request.QueryString['interface']
                         $checkEthernet = $request.Headers['X-Network-Tools'] -ceq '1'
                         $access = Get-DiscoverySenderAccess $adapterName -ProbeTransports:$checkEthernet -PendingRestart:$xdpPendingRestart
+                        if ($IsLinux) { $access.canElevate = $canElevateDhcp -and !$access.adapterReason }
                         & $sendSenderJson $response $access
                         continue
                     }
@@ -32978,7 +33070,7 @@ function Start-NetworkToolsWebUI {
                     }
                     $xdpInstall = @{ Job = $job; Response = $response; RestartDriver = $restartDriver }
                     $isStream = $true
-                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(dhcp|discovery|discovery-sender)/elevate$') {
+                } elseif ($IsWindows -and $request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(dhcp|discovery|discovery-sender)/elevate$') {
                     $initial = $Matches[1]
                     if (!$canElevateDhcp -or $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1') {
                         $response.StatusCode = 403
@@ -32998,10 +33090,14 @@ function Start-NetworkToolsWebUI {
                     # Tab ids are only unique within a tool, so runs are keyed by tool/tab.
                     $runKey = if ($slot -ceq $id) { $id } else { "$id/$slot" }
                     $action = $Matches[3]
-                    $elevateUdp = $action -eq 'elevate'
-                    if ($elevateUdp) {
-                        if ($id -notin 'tftpserver','snmpserver','ntpserver' -or $slot -ne $id) { $response.StatusCode = 404; continue }
-                        if (!$udpBind.launcher -or $request.Headers['Origin'] -cne $address) { $response.StatusCode = 403; continue }
+                    $launcher = $null
+                    if ($action -eq 'elevate') {
+                        if ($id -in 'tftpserver','snmpserver','ntpserver' -and $slot -eq $id) {
+                            $launcher = $udpBind.launcher
+                        } elseif ($IsLinux -and $id -in 'dhcp','dhcpserver','discovery','discovery-sender') {
+                            $launcher = $packetLauncher
+                        } else { $response.StatusCode = 404; continue }
+                        if (!$launcher -or $request.Headers['Origin'] -cne $address) { $response.StatusCode = 403; continue }
                         $action = 'start'
                     }
                     $tool = $catalog.tools.Where({ $_.id -ceq $id }) | Select-Object -First 1
@@ -33026,10 +33122,14 @@ function Start-NetworkToolsWebUI {
                         $owner = $request.Headers['X-Network-Tools-Owner']
                         if ($owner -cnotmatch '^[a-f0-9]{32}$') { $response.StatusCode = 403; continue }
                         $available = if ($id -eq 'dhcpserver') { $dhcpServerAvailable } else { $dhcpAvailable }
-                        if ($action -eq 'start' -and !$available) {
+                        if ($launcher -and $available) { $response.StatusCode = 400; continue }
+                        if ($action -eq 'start' -and !$available -and !$launcher) {
                             $response.StatusCode = 403
                             $response.ContentType = 'text/plain; charset=utf-8'
-                            $reason = if ($id -eq 'dhcpserver') { $dhcpServerUnavailableReason } elseif ($IsWindows) {
+                            $reason = if ($packetLauncher) {
+                                if ($id -eq 'dhcpserver') { 'The DHCP server requires CAP_NET_RAW and access to UDP port 67. Choose Start as administrator.' }
+                                else { 'The DHCP packet socket requires CAP_NET_RAW. Choose Start as administrator.' }
+                            } elseif ($id -eq 'dhcpserver') { $dhcpServerUnavailableReason } elseif ($IsWindows) {
                                 'The DHCP reply socket requires administrator access. Open PowerShell as administrator and restart the web UI.'
                             } else {
                                 'The DHCP packet socket requires CAP_NET_RAW. Run PowerShell as root or with CAP_NET_RAW and restart the web UI.'
@@ -33224,6 +33324,25 @@ function Start-NetworkToolsWebUI {
                         if ($id -eq 'dhcp' -and $argsMap.UseEthernet -and $argsMap.UseNpcap) {
                             throw 'Choose one DHCP Ethernet transport.'
                         }
+                        if ($IsLinux -and $id -in 'discovery','discovery-sender') {
+                            $rawProtocols = if ($id -eq 'discovery') { $script:DiscoveryCaptureProtocols + 'OSPF' } else { 'LLDP','CDP' }
+                            $rawRequested = @($argsMap.Protocol | Where-Object { $_ -in $rawProtocols }).Count -gt 0
+                            # Automatic and PTP can use UDP alone or include Ethernet with approval.
+                            $optionalCapture = !$argsMap.Protocol -or ($id -eq 'discovery' -and 'PTP' -in $argsMap.Protocol)
+                            if ($launcher -and ($dhcpAvailable -or (!$optionalCapture -and !$rawRequested))) {
+                                $response.StatusCode = 400
+                                continue
+                            }
+                            if (!$launcher -and !$dhcpAvailable -and $rawRequested) {
+                                $response.StatusCode = 403
+                                $response.ContentType = 'text/plain; charset=utf-8'
+                                $reason = if ($packetLauncher) { 'Choose Start as administrator or select UDP protocols.' }
+                                    else { 'Start PowerShell with CAP_NET_RAW or select UDP protocols.' }
+                                $bytes = [Text.Encoding]::UTF8.GetBytes("The selected protocols require CAP_NET_RAW. $reason")
+                                $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                                continue
+                            }
+                        }
                         if ($id -eq 'discovery-sender' -and $xdpInstall.RestartDriver) {
                             $response.StatusCode = 409
                             $response.ContentType = 'text/plain; charset=utf-8'
@@ -33236,14 +33355,14 @@ function Start-NetworkToolsWebUI {
                             if ($argsMap.Contains('Port') -and (![int]::TryParse([string]$argsMap.Port, [ref]$requestPort) -or
                                 $requestPort -lt 0 -or $requestPort -gt 65535)) { throw 'Enter a UDP port between 0 and 65535.' }
                             $requiresElevation = !$udpBind.available -and $requestPort -gt 0 -and $requestPort -lt $udpBind.firstUnprivilegedPort
-                            if ($requiresElevation -and !$elevateUdp) {
+                            if ($requiresElevation -and !$launcher) {
                                 $response.StatusCode = 403
                                 $response.ContentType = 'text/plain; charset=utf-8'
                                 $bytes = [Text.Encoding]::UTF8.GetBytes((Get-UdpServerBindMessage $requestPort $udpBind.firstUnprivilegedPort))
                                 $response.OutputStream.Write($bytes, 0, $bytes.Length)
                                 continue
                             }
-                            if ($elevateUdp -and !$requiresElevation) { $response.StatusCode = 400; continue }
+                            if ($launcher -and !$requiresElevation) { $response.StatusCode = 400; continue }
                         }
                         if ($id -eq 'dnsserver') {
                             $mode = $argsMap.Mode ?? 'Forward'
@@ -33388,7 +33507,7 @@ function Start-NetworkToolsWebUI {
                         $reuseBoard = $id -eq 'discovery' -and $null -ne $run.DiscoveryEvidence
                         $resultRows = if ($reuseBoard) { ,$run.View.rows } else { ,[Collections.Generic.Queue[object]]::new() }
                         $workerArgs = @($manifest, $tool.command, $argsMap)
-                        if ($elevateUdp) { $workerArgs += $udpBind.launcher }
+                        if ($launcher) { $workerArgs += $launcher }
                         try { $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $workerArgs -ThrottleLimit $capacity }
                         catch {
                             if ($stopSource) { $stopSource.Dispose() }
@@ -33421,7 +33540,7 @@ function Start-NetworkToolsWebUI {
                                 packetNumber = if ($reuseBoard) { $run.View.packetNumber } elseif ($id -eq 'discovery') { 0 }
                             }
                         }
-                        if ($elevateUdp) { $runs[$runKey].View.elevatedBind = $true }
+                        if ($launcher) { $runs[$runKey].View.elevatedBind = $true }
                         Register-NetworkToolsAgentRunStart $agent $runs[$runKey] $agentTicket
                         $version++
                     }

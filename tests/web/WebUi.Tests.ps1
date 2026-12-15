@@ -12,6 +12,11 @@ Describe 'Web UI shared controls' -Tag 'WebUi' {
         }
     }
 
+    It 'offers Linux approval for DHCP tabs and raw Discovery protocols while keeping UDP available' {
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') linux-elevation 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+
     It 'uses shared tool descriptions and help bubbles while keeping live tool warnings visible' {
         $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }

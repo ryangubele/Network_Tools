@@ -13381,6 +13381,44 @@ Describe 'Network Tools agent prefill tickets' -Tag 'Agent' {
     }
 }
 
+Describe 'Linux web tool elevation' -Tag 'WebUI' {
+    It 'checks the original account, groups and all five capability sets' {
+        InModuleScope Network-Tools {
+            $status = @"
+Uid: 1001 1001 1001 1001
+Gid: 1002 1002 1002 1002
+Groups: 10 1002
+CapInh: 0000000000002000
+CapPrm: 0000000000002000
+CapEff: 0000000000002000
+CapBnd: 0000000000002000
+CapAmb: 0000000000002000
+"@
+            $identity = [uint32[]](1001,1002,10,1002)
+            (Get-LinuxToolIdentity $status) | Should -Be $identity
+            Assert-LinuxToolAccess $status $identity 0x2000
+            Assert-LinuxToolAccess ($status.Replace('2000','2400')) $identity 0x2400
+            { Assert-LinuxToolAccess $status (1001,1002,10) 0x2000 } | Should -Throw '*requesting account*'
+            { Assert-LinuxToolAccess ($status.Replace('1001 1001 1001 1001','1001 1001 0 1001')) $identity 0x2000 } |
+                Should -Throw '*requesting account*'
+            { Get-LinuxToolIdentity ($status.Replace('1001','0')) } | Should -Throw '*regular user*'
+            { Get-LinuxToolIdentity '' } | Should -Throw '*regular user*'
+            foreach ($field in 'CapInh','CapPrm','CapEff','CapBnd','CapAmb') {
+                foreach ($value in '0000','2400') {
+                    $wrong = $status -replace "${field}: [0-9]+", "${field}: $value"
+                    { Assert-LinuxToolAccess $wrong $identity 0x2000 } | Should -Throw "*$field*"
+                }
+            }
+        }
+    }
+
+    It 'rejects commands outside the Linux elevation allowlist before launching anything' {
+        InModuleScope Network-Tools {
+            { Start-LinuxToolElevation '' '' @{} 'Invoke-NetworkScan' } | Should -Throw '*ValidateSet*'
+        }
+    }
+}
+
 Describe 'Network Tools web UI' -Tag 'WebUI' {
     BeforeAll {
         $webFixturePorts = [Collections.Generic.HashSet[int]]::new()
@@ -14591,6 +14629,40 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         }
     }
 
+    It 'restricts elevation to supported tools, same-origin requests and owned DHCP tabs' {
+        $catalog.dhcpAccess.canElevate | Should -BeOfType ([bool])
+        $catalog.dhcpServerAccess.canElevate | Should -BeOfType ([bool])
+        $catalog.discoveryAccess.canElevate | Should -Be $catalog.dhcpAccess.canElevate
+        if ($IsLinux -and !$catalog.udpBind.available -and $catalog.udpBind.firstUnprivilegedPort -gt 67) {
+            $catalog.dhcpServerAccess.available | Should -BeFalse
+        }
+        $request = @{ Method = 'Post'; ContentType = 'application/json'; Body = '{}'; SkipHttpErrorCheck = $true
+            Headers = @{'X-Network-Tools'='1'; Origin=$base} }
+        (Invoke-WebRequest "$base/tools/scan/elevate" @request).StatusCode | Should -Be 404
+        if ($IsLinux -and $catalog.discoveryAccess.canElevate) {
+            $slot = [guid]::NewGuid().ToString('N')
+            foreach ($id in 'dhcp','dhcpserver') {
+                (Invoke-WebRequest "$base/tools/$id/$slot/elevate" @request).StatusCode | Should -Be 403
+            }
+            $request.Headers['X-Network-Tools-Owner'] = $slot
+            $request.Headers.Origin = 'http://other.invalid'
+            foreach ($path in "dhcp/$slot","dhcpserver/$slot",'discovery','discovery-sender') {
+                (Invoke-WebRequest "$base/tools/$path/elevate" @request).StatusCode | Should -Be 403
+            }
+            $request.Headers.Origin = $base
+            foreach ($id in 'discovery','discovery-sender') {
+                $request.Body = '{"Protocol":["MNDP"]}'
+                (Invoke-WebRequest "$base/tools/$id/elevate" @request).StatusCode | Should -Be 400
+            }
+        }
+        if ($IsLinux -and !$catalog.discoveryAccess.raw) {
+            $request.Body = '{"Protocol":["LLDP"]}'
+            foreach ($id in 'discovery','discovery-sender') {
+                (Invoke-WebRequest "$base/tools/$id/start" @request).StatusCode | Should -Be 403
+            }
+        }
+    }
+
     It 'lists the DHCP server under Servers and requires browser ownership of server tabs' {
         $tool = $catalog.tools | Where-Object id -eq dhcpserver
         $tool.group | Should -Be 'Servers'
@@ -14656,7 +14728,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $response = Invoke-WebRequest "$base/tools/dhcp/$owner/start" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
             $response.StatusCode | Should -Be 403
             $response.Content | Should -Match 'requires (administrator access|CAP_NET_RAW)'
-            $response.Content | Should -Match 'restart the web UI'
+            $response.Content | Should -Match 'restart the web UI|Choose Start as administrator'
         }
     }
 
