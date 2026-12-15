@@ -57,9 +57,6 @@ function createHelpBubble(label,description,control) {
         if (note.hidden) show();
         else help.close();
     });
-    element.addEventListener('focusout',event => {
-        if (event.relatedTarget && !element.contains(event.relatedTarget)) help.close();
-    });
     return element;
 }
 function addLabelHelp(input,description) {
@@ -3150,6 +3147,9 @@ async function init() {    const response = await fetch('/tools.json');
         for (const help of document.querySelectorAll('.license-help[open]')) {
             if (!help.contains(event.target)) help.open = false;
         }
+    });
+    document.addEventListener('focusin',event => {
+        if (!activeHelp?.element.contains(event.target)) activeHelp?.close();
     });
     document.addEventListener('keydown',event => {
         if (event.key !== 'Escape' || !activeHelp) return;

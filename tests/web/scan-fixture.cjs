@@ -208,7 +208,6 @@ async function exerciseScan(maskValidation) {
         scanEvent('Running',[]);
         results.limits = {
             explicit, both, prefixOnly, totalOnly, none: notes.textContent,
-            headerRemoved: !document.querySelector('#tool-hint'),
             underTarget: notes.parentElement === Target.closest('.field')
         };
 

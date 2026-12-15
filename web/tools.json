@@ -4,7 +4,7 @@
     "AllowWrite": {"label": "Allow uploads of new files", "type": "switch", "help": "Uploads can create files in existing folders within the share. Existing files are preserved."},
     "TftpHost": {"label": "Server hostname or IP address", "type": "text", "placeholder": "192.0.2.10"},
     "TftpMode": {"label": "Transfer mode", "type": "select", "options": ["octet", "netascii"], "defaultValue": "octet", "help": "Use octet for binary files. Netascii converts line endings for ASCII text."},
-    "TftpRemoteFile": {"label": "Remote file path", "type": "text", "placeholder": "images/router.bin", "help": "Use a path relative to the server’s share. For uploads, leaving it blank uses the local filename."},
+    "TftpRemoteFile": {"label": "Remote file path", "type": "text", "placeholder": "images/router.bin", "help": "Use a path relative to the server’s share. Choosing a file to upload fills in its name."},
     "TftpFolder": {"label": "Local download path", "type": "text", "placeholder": "./firmware/router.bin", "browse": "folder", "confirmOverwrite": true, "help": "Enter a destination file or an existing folder. When you choose a folder, the remote filename is used."},
     "TftpUpload": {"label": "Local file to upload", "type": "text", "placeholder": "./firmware/router.bin", "browse": "file", "help": "Files picked in the browser are staged on this computer for the transfer."},
     "Name": {"label": "DNS name or PTR address", "type": "text", "placeholder": "example.org"},
