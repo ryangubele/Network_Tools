@@ -1,0 +1,993 @@
+{
+ "description": "Crafted DNS replies for parser and display regression tests. Each case lists the records to put on the wire (rdata by type: A and AAAA text, NS/CNAME/PTR name, MX [preference,name], TXT [strings], SRV [priority,weight,port,target], CAA [flags,tag,value], SOA [mname,rname,serial,refresh,retry,expire,minimum]) and what the module must report (expect), which the web UI tests also render. Names are in presentation form: \\. is a dot inside a label.",
+ "cases": [
+  {
+   "name": "soa-high-serial-and-timers",
+   "question": {
+    "name": "example.test.",
+    "type": "SOA"
+   },
+   "flags": [
+    "aa",
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "example.test.",
+     "type": "SOA",
+     "ttl": 3600,
+     "rdata": [
+      "ns1.example.test.",
+      "john\\.doe.example.test.",
+      4294967295,
+      2147483648,
+      3000000000,
+      4294967294,
+      2147483649
+     ]
+    }
+   ],
+   "expect": {
+    "answer": [
+     {
+      "Name": "example.test.",
+      "Type": "SOA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns1.example.test. john\\.doe.example.test. 4294967295 2147483648 3000000000 4294967294 2147483649",
+      "Soa": {
+       "PrimaryNameServer": "ns1.example.test.",
+       "Mailbox": "john\\.doe.example.test.",
+       "Contact": "john.doe@example.test",
+       "Serial": 4294967295,
+       "Refresh": 2147483648,
+       "Retry": 3000000000,
+       "Expire": 4294967294,
+       "Minimum": 2147483649
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "ns-three-in-wire-order-with-glue",
+   "question": {
+    "name": "order.test.",
+    "type": "NS"
+   },
+   "flags": [
+    "aa",
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "order.test.",
+     "type": "NS",
+     "ttl": 300,
+     "rdata": "ns3.order.test."
+    },
+    {
+     "name": "order.test.",
+     "type": "NS",
+     "ttl": 301,
+     "rdata": "ns1.order.test."
+    },
+    {
+     "name": "order.test.",
+     "type": "NS",
+     "ttl": 302,
+     "rdata": "ns2.order.test."
+    }
+   ],
+   "additional": [
+    {
+     "name": "ns1.order.test.",
+     "type": "A",
+     "ttl": 60,
+     "rdata": "192.0.2.1"
+    },
+    {
+     "name": "ns2.order.test.",
+     "type": "A",
+     "ttl": 60,
+     "rdata": "192.0.2.2"
+    },
+    {
+     "name": "ns3.order.test.",
+     "type": "AAAA",
+     "ttl": 60,
+     "rdata": "2001:db8::3"
+    }
+   ],
+   "expect": {
+    "answer": [
+     {
+      "Name": "order.test.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 300,
+      "Data": "ns3.order.test."
+     },
+     {
+      "Name": "order.test.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 301,
+      "Data": "ns1.order.test."
+     },
+     {
+      "Name": "order.test.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 302,
+      "Data": "ns2.order.test."
+     }
+    ],
+    "additional": [
+     {
+      "Name": "ns1.order.test.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 60,
+      "Data": "192.0.2.1"
+     },
+     {
+      "Name": "ns2.order.test.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 60,
+      "Data": "192.0.2.2"
+     },
+     {
+      "Name": "ns3.order.test.",
+      "Type": "AAAA",
+      "Class": "IN",
+      "Ttl": 60,
+      "Data": "2001:db8::3"
+     }
+    ]
+   }
+  },
+  {
+   "name": "three-ns-in-answer-soa-in-authority-pointing-into-the-ns-data",
+   "question": {
+    "name": "example.test.",
+    "type": "NS"
+   },
+   "flags": [
+    "aa",
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "example.test.",
+     "type": "NS",
+     "ttl": 300,
+     "rdata": "ns1.example.test."
+    },
+    {
+     "name": "example.test.",
+     "type": "NS",
+     "ttl": 400,
+     "rdata": "ns2.example.test."
+    },
+    {
+     "name": "example.test.",
+     "type": "NS",
+     "ttl": 500,
+     "rdata": "ns3.example.test."
+    }
+   ],
+   "authority": [
+    {
+     "name": "example.test.",
+     "type": "SOA",
+     "ttl": 3600,
+     "rdata": [
+      "ns2.example.test.",
+      "hostmaster.example.test.",
+      2026121501,
+      7200,
+      900,
+      1209600,
+      300
+     ]
+    }
+   ],
+   "expect": {
+    "answer": [
+     {
+      "Name": "example.test.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 300,
+      "Data": "ns1.example.test."
+     },
+     {
+      "Name": "example.test.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 400,
+      "Data": "ns2.example.test."
+     },
+     {
+      "Name": "example.test.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 500,
+      "Data": "ns3.example.test."
+     }
+    ],
+    "authority": [
+     {
+      "Name": "example.test.",
+      "Type": "SOA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns2.example.test. hostmaster.example.test. 2026121501 7200 900 1209600 300",
+      "Soa": {
+       "PrimaryNameServer": "ns2.example.test.",
+       "Mailbox": "hostmaster.example.test.",
+       "Contact": "hostmaster@example.test",
+       "Serial": 2026121501,
+       "Refresh": 7200,
+       "Retry": 900,
+       "Expire": 1209600,
+       "Minimum": 300
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "soa-and-three-ns-mixed-across-answer-and-authority",
+   "question": {
+    "name": "example.test.",
+    "type": "ANY"
+   },
+   "flags": [
+    "aa",
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "example.test.",
+     "type": "SOA",
+     "ttl": 3600,
+     "rdata": [
+      "ns1.example.test.",
+      "hostmaster.example.test.",
+      2026121501,
+      7200,
+      900,
+      1209600,
+      300
+     ]
+    },
+    {
+     "name": "example.test.",
+     "type": "NS",
+     "ttl": 310,
+     "rdata": "ns1.example.test."
+    },
+    {
+     "name": "example.test.",
+     "type": "NS",
+     "ttl": 320,
+     "rdata": "ns2.example.test."
+    },
+    {
+     "name": "example.test.",
+     "type": "NS",
+     "ttl": 330,
+     "rdata": "ns3.example.test."
+    }
+   ],
+   "authority": [
+    {
+     "name": "example.test.",
+     "type": "NS",
+     "ttl": 310,
+     "rdata": "ns1.example.test."
+    },
+    {
+     "name": "example.test.",
+     "type": "NS",
+     "ttl": 320,
+     "rdata": "ns2.example.test."
+    },
+    {
+     "name": "example.test.",
+     "type": "NS",
+     "ttl": 330,
+     "rdata": "ns3.example.test."
+    },
+    {
+     "name": "example.test.",
+     "type": "SOA",
+     "ttl": 3600,
+     "rdata": [
+      "ns1.example.test.",
+      "hostmaster.example.test.",
+      2026121501,
+      7200,
+      900,
+      1209600,
+      300
+     ]
+    }
+   ],
+   "additional": [
+    {
+     "name": "ns1.example.test.",
+     "type": "A",
+     "ttl": 60,
+     "rdata": "192.0.2.1"
+    }
+   ],
+   "expect": {
+    "answer": [
+     {
+      "Name": "example.test.",
+      "Type": "SOA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns1.example.test. hostmaster.example.test. 2026121501 7200 900 1209600 300",
+      "Soa": {
+       "PrimaryNameServer": "ns1.example.test.",
+       "Mailbox": "hostmaster.example.test.",
+       "Contact": "hostmaster@example.test",
+       "Serial": 2026121501,
+       "Refresh": 7200,
+       "Retry": 900,
+       "Expire": 1209600,
+       "Minimum": 300
+      }
+     },
+     {
+      "Name": "example.test.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 310,
+      "Data": "ns1.example.test."
+     },
+     {
+      "Name": "example.test.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 320,
+      "Data": "ns2.example.test."
+     },
+     {
+      "Name": "example.test.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 330,
+      "Data": "ns3.example.test."
+     }
+    ],
+    "authority": [
+     {
+      "Name": "example.test.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 310,
+      "Data": "ns1.example.test."
+     },
+     {
+      "Name": "example.test.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 320,
+      "Data": "ns2.example.test."
+     },
+     {
+      "Name": "example.test.",
+      "Type": "NS",
+      "Class": "IN",
+      "Ttl": 330,
+      "Data": "ns3.example.test."
+     },
+     {
+      "Name": "example.test.",
+      "Type": "SOA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "ns1.example.test. hostmaster.example.test. 2026121501 7200 900 1209600 300",
+      "Soa": {
+       "PrimaryNameServer": "ns1.example.test.",
+       "Mailbox": "hostmaster.example.test.",
+       "Contact": "hostmaster@example.test",
+       "Serial": 2026121501,
+       "Refresh": 7200,
+       "Retry": 900,
+       "Expire": 1209600,
+       "Minimum": 300
+      }
+     }
+    ],
+    "additional": [
+     {
+      "Name": "ns1.example.test.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 60,
+      "Data": "192.0.2.1"
+     }
+    ]
+   }
+  },
+  {
+   "name": "nodata-with-soa-in-authority",
+   "question": {
+    "name": "www.example.test.",
+    "type": "AAAA"
+   },
+   "flags": [
+    "aa",
+    "rd",
+    "ra"
+   ],
+   "status": "NODATA",
+   "authority": [
+    {
+     "name": "example.test.",
+     "type": "SOA",
+     "ttl": 45,
+     "rdata": [
+      "ns1.example.test.",
+      "hostmaster.example.test.",
+      7,
+      3600,
+      600,
+      86400,
+      45
+     ]
+    }
+   ],
+   "expect": {
+    "answer": [],
+    "authority": [
+     {
+      "Name": "example.test.",
+      "Type": "SOA",
+      "Class": "IN",
+      "Ttl": 45,
+      "Data": "ns1.example.test. hostmaster.example.test. 7 3600 600 86400 45",
+      "Soa": {
+       "PrimaryNameServer": "ns1.example.test.",
+       "Mailbox": "hostmaster.example.test.",
+       "Contact": "hostmaster@example.test",
+       "Serial": 7,
+       "Refresh": 3600,
+       "Retry": 600,
+       "Expire": 86400,
+       "Minimum": 45
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "nxdomain-with-soa-in-authority",
+   "rcode": 3,
+   "question": {
+    "name": "nx.example.test.",
+    "type": "A"
+   },
+   "flags": [
+    "aa",
+    "rd",
+    "ra"
+   ],
+   "status": "NXDOMAIN",
+   "authority": [
+    {
+     "name": "example.test.",
+     "type": "SOA",
+     "ttl": 45,
+     "rdata": [
+      "ns1.example.test.",
+      "hostmaster.example.test.",
+      7,
+      3600,
+      600,
+      86400,
+      45
+     ]
+    }
+   ],
+   "expect": {
+    "answer": [],
+    "authority": [
+     {
+      "Name": "example.test.",
+      "Type": "SOA",
+      "Class": "IN",
+      "Ttl": 45,
+      "Data": "ns1.example.test. hostmaster.example.test. 7 3600 600 86400 45",
+      "Soa": {
+       "PrimaryNameServer": "ns1.example.test.",
+       "Mailbox": "hostmaster.example.test.",
+       "Contact": "hostmaster@example.test",
+       "Serial": 7,
+       "Refresh": 3600,
+       "Retry": 600,
+       "Expire": 86400,
+       "Minimum": 45
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "a-records",
+   "question": {
+    "name": "example.test.",
+    "type": "A"
+   },
+   "flags": [
+    "aa",
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "example.test.",
+     "type": "A",
+     "ttl": 60,
+     "rdata": "192.0.2.10"
+    },
+    {
+     "name": "example.test.",
+     "type": "A",
+     "ttl": 60,
+     "rdata": "198.51.100.20"
+    }
+   ],
+   "expect": {
+    "answer": [
+     {
+      "Name": "example.test.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 60,
+      "Data": "192.0.2.10"
+     },
+     {
+      "Name": "example.test.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 60,
+      "Data": "198.51.100.20"
+     }
+    ]
+   }
+  },
+  {
+   "name": "aaaa-records",
+   "question": {
+    "name": "example.test.",
+    "type": "AAAA"
+   },
+   "flags": [
+    "aa",
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "example.test.",
+     "type": "AAAA",
+     "ttl": 60,
+     "rdata": "2001:db8::1"
+    },
+    {
+     "name": "example.test.",
+     "type": "AAAA",
+     "ttl": 60,
+     "rdata": "2001:db8:0:0:1::1"
+    },
+    {
+     "name": "example.test.",
+     "type": "AAAA",
+     "ttl": 60,
+     "rdata": "fe80::1"
+    }
+   ],
+   "expect": {
+    "answer": [
+     {
+      "Name": "example.test.",
+      "Type": "AAAA",
+      "Class": "IN",
+      "Ttl": 60,
+      "Data": "2001:db8::1"
+     },
+     {
+      "Name": "example.test.",
+      "Type": "AAAA",
+      "Class": "IN",
+      "Ttl": 60,
+      "Data": "2001:db8::1:0:0:1"
+     },
+     {
+      "Name": "example.test.",
+      "Type": "AAAA",
+      "Class": "IN",
+      "Ttl": 60,
+      "Data": "fe80::1"
+     }
+    ]
+   }
+  },
+  {
+   "name": "cname-chain-then-address",
+   "question": {
+    "name": "www.example.test.",
+    "type": "A"
+   },
+   "flags": [
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "www.example.test.",
+     "type": "CNAME",
+     "ttl": 120,
+     "rdata": "web.example.test."
+    },
+    {
+     "name": "web.example.test.",
+     "type": "A",
+     "ttl": 30,
+     "rdata": "192.0.2.80"
+    }
+   ],
+   "expect": {
+    "answer": [
+     {
+      "Name": "www.example.test.",
+      "Type": "CNAME",
+      "Class": "IN",
+      "Ttl": 120,
+      "Data": "web.example.test."
+     },
+     {
+      "Name": "web.example.test.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 30,
+      "Data": "192.0.2.80"
+     }
+    ]
+   }
+  },
+  {
+   "name": "mx-records-in-wire-order",
+   "question": {
+    "name": "example.test.",
+    "type": "MX"
+   },
+   "flags": [
+    "aa",
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "example.test.",
+     "type": "MX",
+     "ttl": 600,
+     "rdata": [
+      20,
+      "mail2.example.test."
+     ]
+    },
+    {
+     "name": "example.test.",
+     "type": "MX",
+     "ttl": 600,
+     "rdata": [
+      10,
+      "mail1.example.test."
+     ]
+    },
+    {
+     "name": "example.test.",
+     "type": "MX",
+     "ttl": 600,
+     "rdata": [
+      10,
+      "backup.mail.example.test."
+     ]
+    }
+   ],
+   "expect": {
+    "answer": [
+     {
+      "Name": "example.test.",
+      "Type": "MX",
+      "Class": "IN",
+      "Ttl": 600,
+      "Data": "20 mail2.example.test.",
+      "Preference": 20,
+      "Exchange": "mail2.example.test."
+     },
+     {
+      "Name": "example.test.",
+      "Type": "MX",
+      "Class": "IN",
+      "Ttl": 600,
+      "Data": "10 mail1.example.test.",
+      "Preference": 10,
+      "Exchange": "mail1.example.test."
+     },
+     {
+      "Name": "example.test.",
+      "Type": "MX",
+      "Class": "IN",
+      "Ttl": 600,
+      "Data": "10 backup.mail.example.test.",
+      "Preference": 10,
+      "Exchange": "backup.mail.example.test."
+     }
+    ]
+   }
+  },
+  {
+   "name": "txt-multi-string-and-escaped-content",
+   "question": {
+    "name": "example.test.",
+    "type": "TXT"
+   },
+   "flags": [
+    "aa",
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "example.test.",
+     "type": "TXT",
+     "ttl": 300,
+     "rdata": [
+      "v=spf1 ip4:192.0.2.0/24",
+      " ~all"
+     ]
+    },
+    {
+     "name": "example.test.",
+     "type": "TXT",
+     "ttl": 300,
+     "rdata": [
+      "say \"hi\"",
+      "back\\slash",
+      "café"
+     ]
+    },
+    {
+     "name": "example.test.",
+     "type": "TXT",
+     "ttl": 300,
+     "rdata": [
+      ""
+     ]
+    }
+   ],
+   "expect": {
+    "answer": [
+     {
+      "Name": "example.test.",
+      "Type": "TXT",
+      "Class": "IN",
+      "Ttl": 300,
+      "Data": "\"v=spf1 ip4:192.0.2.0/24\" \" ~all\""
+     },
+     {
+      "Name": "example.test.",
+      "Type": "TXT",
+      "Class": "IN",
+      "Ttl": 300,
+      "Data": "\"say \\\"hi\\\"\" \"back\\\\slash\" \"caf\\233\""
+     },
+     {
+      "Name": "example.test.",
+      "Type": "TXT",
+      "Class": "IN",
+      "Ttl": 300,
+      "Data": "\"\""
+     }
+    ]
+   }
+  },
+  {
+   "name": "ptr-record",
+   "question": {
+    "name": "1.2.0.192.in-addr.arpa.",
+    "type": "PTR"
+   },
+   "flags": [
+    "aa",
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "1.2.0.192.in-addr.arpa.",
+     "type": "PTR",
+     "ttl": 900,
+     "rdata": "host.example.test."
+    }
+   ],
+   "expect": {
+    "answer": [
+     {
+      "Name": "1.2.0.192.in-addr.arpa.",
+      "Type": "PTR",
+      "Class": "IN",
+      "Ttl": 900,
+      "Data": "host.example.test."
+     }
+    ]
+   }
+  },
+  {
+   "name": "srv-records-with-glue",
+   "question": {
+    "name": "_sip._tcp.example.test.",
+    "type": "SRV"
+   },
+   "flags": [
+    "aa",
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "_sip._tcp.example.test.",
+     "type": "SRV",
+     "ttl": 120,
+     "rdata": [
+      10,
+      60,
+      5060,
+      "sip1.example.test."
+     ]
+    },
+    {
+     "name": "_sip._tcp.example.test.",
+     "type": "SRV",
+     "ttl": 120,
+     "rdata": [
+      10,
+      20,
+      5060,
+      "sip2.example.test."
+     ]
+    }
+   ],
+   "additional": [
+    {
+     "name": "sip1.example.test.",
+     "type": "A",
+     "ttl": 120,
+     "rdata": "192.0.2.51"
+    }
+   ],
+   "expect": {
+    "answer": [
+     {
+      "Name": "_sip._tcp.example.test.",
+      "Type": "SRV",
+      "Class": "IN",
+      "Ttl": 120,
+      "Data": "10 60 5060 sip1.example.test."
+     },
+     {
+      "Name": "_sip._tcp.example.test.",
+      "Type": "SRV",
+      "Class": "IN",
+      "Ttl": 120,
+      "Data": "10 20 5060 sip2.example.test."
+     }
+    ],
+    "additional": [
+     {
+      "Name": "sip1.example.test.",
+      "Type": "A",
+      "Class": "IN",
+      "Ttl": 120,
+      "Data": "192.0.2.51"
+     }
+    ]
+   }
+  },
+  {
+   "name": "caa-records",
+   "question": {
+    "name": "example.test.",
+    "type": "CAA"
+   },
+   "flags": [
+    "aa",
+    "rd",
+    "ra"
+   ],
+   "status": "NOERROR",
+   "answer": [
+    {
+     "name": "example.test.",
+     "type": "CAA",
+     "ttl": 3600,
+     "rdata": [
+      0,
+      "issue",
+      "letsencrypt.org"
+     ]
+    },
+    {
+     "name": "example.test.",
+     "type": "CAA",
+     "ttl": 3600,
+     "rdata": [
+      0,
+      "issuewild",
+      ";"
+     ]
+    },
+    {
+     "name": "example.test.",
+     "type": "CAA",
+     "ttl": 3600,
+     "rdata": [
+      128,
+      "iodef",
+      "mailto:security@example.test"
+     ]
+    }
+   ],
+   "expect": {
+    "answer": [
+     {
+      "Name": "example.test.",
+      "Type": "CAA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "0 issue \"letsencrypt.org\""
+     },
+     {
+      "Name": "example.test.",
+      "Type": "CAA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "0 issuewild \";\""
+     },
+     {
+      "Name": "example.test.",
+      "Type": "CAA",
+      "Class": "IN",
+      "Ttl": 3600,
+      "Data": "128 iodef \"mailto:security@example.test\""
+     }
+    ]
+   }
+  }
+ ]
+}

@@ -99,6 +99,99 @@ function testDns({find, update, window}) {
     assert.equal(rows.filter(([type]) => type === 'SOA').length,1);
     assert.match(soaFields()['Primary name server (MNAME)'],/^ns1\.example\.test\./);
     assert.match(soaFields()['Contact (RNAME)'],/^john\.doe@example\.test/);
+
+    testDnsRecordCases({find, update, window});
+}
+
+// Renders every reply in tests/fixtures/dns-wire-cases.json, which Pester also feeds through the parser and the
+// command, so the page is checked against what the module really reports.
+function testDnsRecordCases({find, update, window}) {
+    const {cases} = JSON.parse(readFileSync(join(__dirname,'../fixtures/dns-wire-cases.json'),'utf8'));
+    const sections = [['answer','Answer'],['authority','Authority'],['additional','Additional']];
+    const open = details => { details.querySelector('summary').click(); details.dispatchEvent(new window.Event('toggle')); };
+    const tableFor = (name,label) => name === 'answer' ? find('.dns-source > table.dns-records') :
+        Array.from(window.document.querySelectorAll('details.dns-extra')).find(d => d.querySelector('summary').textContent.startsWith(label))
+            ?.querySelector('table.dns-records');
+
+    for (const testCase of cases) {
+        const label = testCase.name + ': ';
+        const expected = Object.fromEntries(sections.map(([name]) => [name,testCase.expect[name] || []]));
+        update({Time:nextReading, Name:testCase.question.name, RefreshAt:'2026-01-01T12:01:00Z', Queries:[{
+            Request:testCase.question.type, Name:testCase.question.name, Type:testCase.question.type, Comparison:'Single source',
+            Responses:[{
+                Resolver:'System', Server:'192.0.2.1', Transport:'UDP', Status:testCase.status, ReceivedAt:nextReading,
+                Flags:['qr',...testCase.flags].join(' '), Trace:[], Checks:[],
+                Answer:expected.answer, Authority:expected.authority, Additional:expected.additional
+            }]
+        }]});
+
+        for (const [name,sectionLabel] of sections) {
+            const records = expected[name];
+            const table = tableFor(name,sectionLabel);
+            const shown = name === 'answer' ? records.filter(r => r.Type !== 'TXT') : records;
+            if (!shown.length) {
+                assert.equal(table ?? null,null,label + 'No ' + name + ' table is drawn for an empty ' + name + ' section');
+                continue;
+            }
+            assert.ok(table,label + 'The ' + name + ' records are drawn');
+            const mailOnly = shown.every(r => r.Type === 'MX');
+            const rows = Array.from(table.tBodies[0].rows);
+            assert.equal(rows.length,shown.length,label + 'Every ' + name + ' record has its own row');
+            const key = row => mailOnly ? [row.cells[0].textContent,'MX',row.cells[2].textContent,row.cells[3].textContent] :
+                [row.cells[0].textContent,row.cells[2].textContent,row.cells[3].querySelector('.dns-soa') ? 'SOA fields' : row.cells[3].textContent];
+            const want = shown.map(r => mailOnly ? [r.Name,'MX',String(r.Preference),r.Exchange] :
+                [r.Name,r.Type,r.Soa ? 'SOA fields' : (r.Exchange || r.Data) + (r.Preference != null ? 'Priority ' + r.Preference : '')]);
+            assert.deepEqual(rows.map(key).sort(),want.sort(),label + 'The ' + name + ' rows show each record\'s own type and data');
+            const ns = rows.filter(row => row.cells[2].textContent === 'NS').map(row => row.cells[3].textContent);
+            assert.deepEqual(ns.sort(),shown.filter(r => r.Type === 'NS').map(r => r.Data).sort(),label + 'Every NS record in the ' + name + ' section is listed');
+        }
+
+        // SOA fields come only from the SOA record, whatever else shares the reply.
+        const soaRecords = sections.flatMap(([name]) => expected[name].filter(r => r.Type === 'SOA'));
+        const soaBoxes = Array.from(window.document.querySelectorAll('.dns-soa-box'));
+        assert.equal(soaBoxes.length,soaRecords.length,label + 'Each SOA record gets one set of labeled fields');
+        soaRecords.forEach((record,index) => {
+            const fields = Object.fromEntries(Array.from(soaBoxes[index].querySelectorAll('dt')).map(term => [term.firstChild.textContent,term.nextElementSibling.textContent]));
+            const soa = record.Soa;
+            assert.ok(fields['Primary name server (MNAME)'].startsWith(soa.PrimaryNameServer),label + 'MNAME is the SOA primary name server');
+            assert.ok(fields['Contact (RNAME)'].startsWith(soa.Contact),label + 'The contact is the SOA mailbox as an address');
+            assert.ok(fields['Contact (RNAME)'].includes('Raw ' + soa.Mailbox),label + 'The raw mailbox is shown');
+            assert.ok(fields.Serial.startsWith(String(soa.Serial)),label + 'The serial is shown whole');
+            for (const [field,value] of [['Refresh',soa.Refresh],['Retry',soa.Retry],['Expire',soa.Expire],['Minimum (negative TTL)',soa.Minimum]]) {
+                assert.ok(fields[field].startsWith(value.toLocaleString() + ' s · '),label + field + ' is shown in seconds and as a duration');
+            }
+            assert.equal(soaBoxes[index].querySelector('.dns-record-note code').textContent,record.Data,label + 'The raw SOA text is kept');
+        });
+
+        // TXT answers are grouped, so each record's presentation text shows in the TXT panel instead of the table.
+        const texts = expected.answer.filter(r => r.Type === 'TXT').map(r => r.Data);
+        if (texts.length) {
+            const shownTexts = Array.from(window.document.querySelectorAll('.dns-txt-data')).map(node => node.textContent);
+            assert.deepEqual(shownTexts.sort(),texts.slice().sort(),label + 'Every TXT record is shown with its strings quoted and escaped');
+        }
+
+        // The raw view lists the header and every record in wire order, as dig prints them.
+        const raw = find('details.dns-raw');
+        assert.equal(raw.open,false,label + 'The raw view starts closed');
+        open(raw);
+        const text = raw.querySelector('pre').textContent;
+        const status = ({NODATA:'NOERROR (no data)',REFERRAL:'NOERROR (referral)'})[testCase.status] || testCase.status;
+        assert.ok(text.includes('status: ' + status + ', flags: qr ' + testCase.flags.join(' ') + '; ANSWER: ' + expected.answer.length +
+            ', AUTHORITY: ' + expected.authority.length + ', ADDITIONAL: ' + expected.additional.length),label + 'The raw header has the status, flags and counts');
+        let cursor = 0;
+        for (const [name,sectionLabel] of sections) {
+            if (!expected[name].length) {
+                assert.ok(!text.includes(';; ' + sectionLabel.toUpperCase() + ' SECTION:'),label + 'An empty section is left out of the raw view');
+                continue;
+            }
+            const lines = expected[name].map(r => [r.Name,r.Ttl,r.Class,r.Type,r.Data].join('\t'));
+            const block = ';; ' + sectionLabel.toUpperCase() + ' SECTION:\n' + lines.join('\n');
+            const at = text.indexOf(block,cursor);
+            assert.ok(at >= 0,label + 'The raw ' + name + ' section lists its records in wire order');
+            cursor = at + block.length;
+        }
+        assert.equal(raw.querySelector('.dns-raw-wire'),null,label + 'Without wire bytes there is no hex section');
+    }
 }
 
 function testMonitor({find, update, window}) {

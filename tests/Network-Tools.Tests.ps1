@@ -10930,6 +10930,130 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
     }
 }
 
+Describe 'DNS record parsing and display' -Tag 'Dns' {
+    BeforeDiscovery {
+        $wireCases = @((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixtures/dns-wire-cases.json') -Raw -Encoding utf8 | ConvertFrom-Json).cases |
+            ForEach-Object { @{ Name = $_.name; Case = $_ } })
+    }
+
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'DnsWireCases.ps1')
+        $dnsModule = Get-Module Network-Tools
+        $client = & $dnsModule { Initialize-DnsClient }
+        $typeCodes = @{ A = 1; NS = 2; CNAME = 5; SOA = 6; PTR = 12; MX = 15; TXT = 16; AAAA = 28; SRV = 33; CAA = 257; ANY = 255 }
+
+        # Every expected record's fields must match the record the module produced, in the same order.
+        function Assert-DnsRecordsMatch($Actual, $Expected, [string]$Section) {
+            $Expected = @($Expected | Where-Object { $_ })
+            $Actual = @($Actual | Where-Object { $_ })
+            $Actual.Count | Should -Be $Expected.Count -Because "the $Section section has the expected number of records"
+            for ($i = 0; $i -lt $Expected.Count; $i++) {
+                $want = $Expected[$i]
+                $got = $Actual[$i]
+                foreach ($field in 'Name', 'Type', 'Class', 'Ttl', 'Data', 'Preference', 'Exchange') {
+                    if ($want.PSObject.Properties[$field]) { $got.$field | Should -BeExactly $want.$field -Because "$Section record $($i + 1) $field" }
+                }
+                if ($want.PSObject.Properties['Soa']) {
+                    foreach ($property in $want.Soa.PSObject.Properties) {
+                        $got.Soa.($property.Name) | Should -BeExactly $property.Value -Because "$Section record $($i + 1) SOA $($property.Name)"
+                    }
+                } else {
+                    $got.Soa | Should -BeNullOrEmpty -Because "$Section record $($i + 1) is not an SOA, so it must not carry SOA fields"
+                }
+            }
+        }
+    }
+
+    Context 'crafted wire replies with compression pointers' {
+        It '<Name>: reads every record in wire order with its own fields' -ForEach $wireCases {
+            $packet = ConvertTo-DnsWirePacket $Case
+            $reply = $client::Decode($packet, $Case.question.name, [uint16]$typeCodes[$Case.question.type], [uint16]0x1234, 0)
+            Assert-DnsRecordsMatch $reply.Answer $Case.expect.answer 'answer'
+            Assert-DnsRecordsMatch $reply.Authority $Case.expect.authority 'authority'
+            Assert-DnsRecordsMatch $reply.Additional $Case.expect.additional 'additional'
+        }
+
+        It 'builds packets that really use compression pointers, including pointers to names inside record data' {
+            $case = (Get-DnsWireCase | Where-Object name -like 'three-ns-in-answer*')
+            $packet = ConvertTo-DnsWirePacket $case
+            $uncompressed = 12 + 'example.test'.Length + 2 + 4 + 4 * 0
+            $packet.Length | Should -BeLessThan 260
+            @(0..($packet.Length - 2) | Where-Object { ($packet[$_] -band 0xc0) -eq 0xc0 -and $packet[$_ + 1] -lt $_ }).Count | Should -BeGreaterThan 5
+            # The SOA's primary name points into the second NS record's data, which itself ends in a pointer.
+            $reply = $client::Decode($packet, 'example.test.', [uint16]2, [uint16]0x1234, 0)
+            $reply.Authority[0].Soa.PrimaryNameServer | Should -Be 'ns2.example.test.'
+        }
+
+        It 'keeps the SOA names apart from the NS names when both share compressed names' {
+            $case = (Get-DnsWireCase | Where-Object name -like 'three-ns-in-answer*')
+            $reply = $client::Decode((ConvertTo-DnsWirePacket $case), 'example.test.', [uint16]2, [uint16]0x1234, 0)
+            $reply.Answer.Data | Should -Be @('ns1.example.test.', 'ns2.example.test.', 'ns3.example.test.')
+            $soa = $reply.Authority[0].Soa
+            $soa.PrimaryNameServer | Should -Be 'ns2.example.test.' -Because 'MNAME comes from the SOA, not from the first NS record'
+            $soa.Mailbox | Should -Be 'hostmaster.example.test.' -Because 'RNAME comes from the SOA, not from the second NS record'
+            $soa.Contact | Should -Be 'hostmaster@example.test'
+            $reply.Authority[0].Data | Should -Be 'ns2.example.test. hostmaster.example.test. 2026121501 7200 900 1209600 300'
+        }
+
+        It 'lists SOA and all three NS records when they are mixed across the answer and authority sections' {
+            $case = (Get-DnsWireCase | Where-Object name -like 'soa-and-three-ns-mixed*')
+            $reply = $client::Decode((ConvertTo-DnsWirePacket $case), 'example.test.', [uint16]255, [uint16]0x1234, 0)
+            foreach ($section in $reply.Answer, $reply.Authority) {
+                @($section | Where-Object Type -eq 'NS').Data | Should -Be @('ns1.example.test.', 'ns2.example.test.', 'ns3.example.test.')
+                $soa = @($section | Where-Object Type -eq 'SOA')
+                $soa.Count | Should -Be 1
+                $soa[0].Soa.PrimaryNameServer | Should -Be 'ns1.example.test.'
+                $soa[0].Soa.Contact | Should -Be 'hostmaster@example.test'
+                $soa[0].Soa.Serial | Should -Be 2026121501
+            }
+        }
+    }
+
+    Context 'the Invoke-DnsQuery command against a server that sends the crafted replies' {
+        BeforeAll {
+            $responder = Start-DnsWireResponder (Get-DnsWireCase)
+            function Invoke-WireQuery($Case, [switch]$AsObject) {
+                $parameters = @{ Name = $Case.question.name.TrimEnd('.'); Type = $Case.question.type; Server = "127.0.0.1:$($responder.Port)"; NoUpdate = $true; TimeoutMs = 4000 }
+                Invoke-DnsQuery @parameters -AsObject:$AsObject
+            }
+            function Get-ReportRecords([string]$Report) {
+                $sections = @{ Answer = @(); Authority = @(); Additional = @() }
+                $current = $null
+                foreach ($line in $Report -split '\r?\n') {
+                    if ($line -match '^   (Answer|Authority|Additional)$') { $current = $Matches[1]; continue }
+                    if ($current -and $line -match '^ .  ?\S.*\t') { $sections[$current] += $line.Substring(3); continue }
+                    if ($line -notmatch '^ ') { $current = $null }
+                }
+                $sections
+            }
+        }
+        AfterAll { & $responder.Stop }
+
+        It '<Name>: returns the same records and status as the parser' -ForEach $wireCases {
+            $reply = (Invoke-WireQuery $Case -AsObject).Queries[0].Responses[0]
+            $reply.Error | Should -BeNullOrEmpty
+            $reply.Status | Should -BeExactly $Case.status
+            $reply.Flags | Should -Be ((@('qr') + @($Case.flags | Sort-Object { @('aa', 'rd', 'ra').IndexOf($_) })) -join ' ')
+            Assert-DnsRecordsMatch $reply.Answer $Case.expect.answer 'answer'
+            Assert-DnsRecordsMatch $reply.Authority $Case.expect.authority 'authority'
+            Assert-DnsRecordsMatch $reply.Additional $Case.expect.additional 'additional'
+        }
+
+        It '<Name>: prints every record on its own line, in order, under its section' -ForEach $wireCases {
+            $report = Invoke-WireQuery $Case
+            $report | Should -BeOfType [string]
+            $report | Should -Match ";; $([regex]::Escape($Case.question.name)) IN $($Case.question.type)"
+            $report | Should -Match "\s·\s$($Case.status)\s·"
+            $printed = Get-ReportRecords $report
+            foreach ($section in 'answer', 'authority', 'additional') {
+                $want = @($Case.expect.$section | Where-Object { $_ } | ForEach-Object { "$($_.Name)$([char]9)$($_.Ttl)$([char]9)$($_.Class)$([char]9)$($_.Type)$([char]9)$($_.Data)" })
+                $got = @($printed[(Get-Culture).TextInfo.ToTitleCase($section)])
+                $got | Should -Be $want -Because "the $section section is printed record by record"
+            }
+        }
+    }
+}
+
 Describe 'DNS server' -Tag 'Dns','DnsServer' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'DnsTestServer.ps1')
