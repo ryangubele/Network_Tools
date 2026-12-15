@@ -352,10 +352,10 @@ async function exerciseUi() {
         assert.equal(note.hidden,true);
         const bubble = trigger.parentElement;
         bubble.dispatchEvent(new window.Event('pointerenter'));
-        assert.equal(note.hidden,false);
-        bubble.dispatchEvent(new window.Event('pointerleave'));
         assert.equal(note.hidden,true);
         trigger.focus();
+        assert.equal(note.hidden,true);
+        trigger.click();
         assert.equal(note.hidden,false);
         trigger.dispatchEvent(new window.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
         assert.equal(note.hidden,true);

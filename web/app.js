@@ -28,7 +28,6 @@ function createHelpBubble(label,description,control) {
     describe(button,note.id);
     if (control) describe(control,note.id);
     element.append(button,note);
-    let hovered = false, pinned = false;
     const position = () => {
         const anchor = button.getBoundingClientRect();
         const width = document.documentElement.clientWidth;
@@ -42,7 +41,6 @@ function createHelpBubble(label,description,control) {
         note.style.top = (above ? Math.max(8,anchor.top - note.offsetHeight) : anchor.bottom) + 'px';
     };
     const help = {element,position,close() {
-        pinned = false;
         note.hidden = true;
         button.setAttribute('aria-expanded','false');
         if (activeHelp === help) activeHelp = undefined;
@@ -54,23 +52,13 @@ function createHelpBubble(label,description,control) {
         button.setAttribute('aria-expanded','true');
         position();
     };
-    element.addEventListener('pointerenter',event => {
-        if (event.pointerType === 'touch') return;
-        hovered = true;
-        show();
-    });
-    element.addEventListener('pointerleave',() => {
-        hovered = false;
-        if (!pinned && document.activeElement !== button) help.close();
-    });
-    button.addEventListener('focus',show);
-    button.addEventListener('blur',() => { if (!hovered || pinned) help.close(); });
+    // Help opens only on click (or Enter/Space), so every bubble behaves the same way.
     button.addEventListener('click',() => {
-        if (pinned) help.close();
-        else {
-            pinned = true;
-            show();
-        }
+        if (note.hidden) show();
+        else help.close();
+    });
+    element.addEventListener('focusout',event => {
+        if (event.relatedTarget && !element.contains(event.relatedTarget)) help.close();
     });
     return element;
 }
