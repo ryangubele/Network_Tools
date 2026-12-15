@@ -235,7 +235,8 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 return {ok:true};
             }
             if (path.startsWith('/tools/discovery-sender/capabilities?')) {
-                if (linux) return {ok:true,json:async () => ({canElevate:true,ethernetReason:'Needs CAP_NET_RAW',udpReason:''})};
+                if (linux) return {ok:true,json:async () => ({adapters:['Test adapter'],automaticAdapter:'Test adapter',canElevate:true,
+                    ethernetReason:'Needs CAP_NET_RAW',udpReason:''})};
                 const usable = path.includes('XDP+adapter');
                 return {ok:true,json:async () => ({
                     adapters:['Fallback adapter','XDP adapter'],automaticAdapter:'Fallback adapter',
