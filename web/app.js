@@ -235,6 +235,7 @@ const activeSlot = () => Object.hasOwn(tabs,tool.id) ? selected[tool.id] : tool.
 const forms = new Map();
 const rowFilters = new Map();
 const navLinks = new Map();
+const toolScroll = new Map();
 let monitorView, discoveryView;
 let certificateTools;
 const tftpClient = {id:sessionStorage.getItem('network-tools.tftp'), transfers:[], submitting:false, awaiting:false, stopping:false, error:''};
@@ -1219,6 +1220,8 @@ function buildForm(t,slot) {
             sendTftpTransfer(form,e.submitter?.value || 'get');
         };
         form.append(actions);
+        form.addEventListener('input',() => updateTftpCopyCommands(form));
+        form.addEventListener('change',() => updateTftpCopyCommands(form));
         form.addEventListener('input',checkAddresses);
         form.addEventListener('change',checkAddresses);
         checkAddresses();
@@ -1386,6 +1389,11 @@ function buildForm(t,slot) {
     form.addEventListener('change',checkAddresses);
     checkAddresses();
     addAgentReview(form,protocolPickers);
+    const refreshCopy = () => {
+        if (tool === t && form.isConnected) updateToolCommandCopy(form);
+    };
+    form.addEventListener('input',refreshCopy);
+    form.addEventListener('change',refreshCopy);
     form.onsubmit = async e => {
         e.preventDefault();
         checkAddresses();
@@ -1396,35 +1404,11 @@ function buildForm(t,slot) {
             await submitTlsFile(t,slot,form);
             return;
         }
-        const args = {};
-        for (const key of t.fields) {
-            const picker = protocolPickers.get(key);
-            if (picker) {
-                const protocols = picker.read();
-                if (protocols && !protocols.length) {
-                    byId('problem').textContent = 'Select a protocol or choose Automatic.';
-                    picker.field.querySelector('summary').focus();
-                    return;
-                }
-                if (protocols) args[key] = protocols;
-                continue;
-            }
-            const input = form.elements.namedItem(key), field = fieldDef(t,key), type = field.type;
-            if (input.disabled || input.closest('[hidden]')) continue;
-            if (type === 'switch') {
-                if (input.checked || (t.id !== 'scan' && field.defaultValue === true)) args[key] = input.checked;
-            }
-            else if (key === 'InteropPassword' && form.elements.namedItem('InteropUsername').value.trim()) args[key] = input.value;
-            else if (type === 'textarea') args[key] = input.value;
-            else if (input.value.trim()) {
-                if (type === 'list') args[key] = input.value.trim().split(/[\s,]+/).filter(Boolean);
-                else if (type === 'number') args[key] = Number(input.value);
-                else args[key] = type === 'password' ? input.value : input.value.trim();
-            }
-        }
-        if (t.id === 'snmpserver') {
-            args.Mode = form.elements.Mode.value;
-            if (args.Mode === 'Custom') args.OidJson = form.readSnmpRecords();
+        const {args,emptyPicker} = readToolForm(t,form);
+        if (emptyPicker) {
+            byId('problem').textContent = 'Select a protocol or choose Automatic.';
+            emptyPicker.field.querySelector('summary').focus();
+            return;
         }
         if (t.id === 'bandwidth') {
             if (args.Interop && !args.InteropArgs) {
@@ -1454,6 +1438,34 @@ function buildForm(t,slot) {
     };
     return form;
 }
+function readToolForm(t,form) {
+    const args = {};
+    for (const key of t.fields) {
+        const picker = form.protocolPickers?.get(key);
+        if (picker) {
+            const protocols = picker.read();
+            if (protocols && !protocols.length) return {args,emptyPicker:picker};
+            if (protocols) args[key] = protocols;
+            continue;
+        }
+        const input = form.elements.namedItem(key), field = fieldDef(t,key), type = field.type;
+        if (input.disabled || input.closest('[hidden]')) continue;
+        if (type === 'switch') {
+            if (input.checked || (t.id !== 'scan' && field.defaultValue === true)) args[key] = input.checked;
+        } else if (key === 'InteropPassword' && form.elements.InteropUsername.value.trim()) args[key] = input.value;
+        else if (type === 'textarea') args[key] = input.value;
+        else if (input.value.trim()) {
+            if (type === 'list') args[key] = input.value.trim().split(/[\s,]+/).filter(Boolean);
+            else if (type === 'number') args[key] = Number(input.value);
+            else args[key] = type === 'password' ? input.value : input.value.trim();
+        }
+    }
+    if (t.id === 'snmpserver') {
+        args.Mode = form.elements.Mode.value;
+        if (args.Mode === 'Custom') args.OidJson = form.readSnmpRecords();
+    }
+    return {args};
+}
 async function submitTlsFile(t,slot,form) {
     if (pending || running(runs[slot])) return;
     const file = form.elements.CertificateData.files[0];
@@ -1464,6 +1476,7 @@ async function submitTlsFile(t,slot,form) {
     const password = form.elements.Password;
     const args = {TlsSource:'Local file',FileName:file.name,Password:password.value};
     password.value = '';
+    password.dispatchEvent(new Event('input',{bubbles:true}));
     pending = true;
     controls();
     try {
@@ -1679,7 +1692,12 @@ async function elevateWebTool(id,status) {
     }
 }
 function openTool() {
-    tool = catalog.tools.find(t => '#' + t.id === location.hash) || catalog.tools[0];
+    const next = catalog.tools.find(t => '#' + t.id === location.hash) || catalog.tools[0];
+    const pane = byId('tool-pane');
+    const changed = tool !== next;
+    if (tool && changed) toolScroll.set(tool.id,pane.scrollTop);
+    tool = next;
+    byId('nav-toggle').setAttribute('aria-expanded','false');
     const certificates = tool.id === 'certificate-tools';
     if (certificates && !certificateTools) certificateTools = createCertificateTools(byId('certificate-tools-panel'));
     certificateTools?.setActive(certificates);
@@ -1690,6 +1708,12 @@ function openTool() {
     const command = byId('command');
     command.textContent = tool.command || '';
     command.parentElement.hidden = !tool.command;
+    const copy = byId('tool-copy-command');
+    copy.hidden = !tool.command;
+    copy.value = '';
+    copy.firstElementChild.textContent = 'Copy as command';
+    byId('tool-copy-upload').hidden = true;
+    byId('tool-copy-secrets').hidden = true;
     if (tool.command) labelCopyButton(command.nextElementSibling,'PowerShell command ' + tool.command);
     byId('state').hidden = certificates;
     if (certificates) {
@@ -1697,6 +1721,7 @@ function openTool() {
         byId('tool-content').inert = false;
         byId('dhcp-access').hidden = true;
         renderNav(); renderTabs(); controls();
+        if (changed) pane.scrollTop = toolScroll.get(tool.id) || 0;
         return;
     }
     const resultCard = byId('results').closest('.output');
@@ -1708,6 +1733,7 @@ function openTool() {
     renderTabs();
     byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',snmpserver:'SNMP activity',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices',ntp:'Server replies',ntpserver:'Server activity'})[tool.id] || 'Results';
     renderNav(); render(); controls();
+    if (changed) pane.scrollTop = toolScroll.get(tool.id) || 0;
 }
 function showForm() {
     const slot = tabs[tool.id] && !tabs[tool.id].includes(activeSlot()) ? null : activeSlot();
@@ -1725,6 +1751,8 @@ function showForm() {
     const output = byId('results').closest('.output');
     output.querySelector('.snmp-source')?.remove();
     byId('settings').replaceWith(form);
+    if (tool.id === 'tftpclient') updateTftpCopyCommands(form);
+    else updateToolCommandCopy(form);
     if (form.snmpSource) {
         // Keep the right-hand editor associated with this form across tool switches.
         for (const input of form.snmpSource.querySelectorAll('[name]')) input.setAttribute('form',form.id);
@@ -3135,6 +3163,115 @@ function agentPrompt() {
     return lines.join('\n');
 }
 
+function loadHelpScript(url) {
+    return new Promise((resolve,reject) => {
+        const script = el('script');
+        script.src = url;
+        script.onload = resolve;
+        script.onerror = () => { script.remove(); reject(Error('Could not load Help.')); };
+        document.head.append(script);
+    });
+}
+let toolkitHelp;
+function loadToolkitHelp() {
+    toolkitHelp ??= (async () => {
+        if (typeof createToolkitHelp !== 'function') await loadHelpScript('/help.js');
+        return createToolkitHelp();
+    })().catch(error => { toolkitHelp = null; throw error; });
+    return toolkitHelp;
+}
+function initHelp() {
+    const opener = byId('help-open'), dialog = byId('help-dialog');
+    dialog.addEventListener('close',() => opener.focus());
+    opener.onclick = async () => {
+        const id = tool?.id;
+        dialog.showModal();
+        if (byId('help-controls').hidden) {
+            dialog.querySelector('button').focus();
+            setText(byId('help-status'),'Loading Help…');
+        }
+        try { await (await loadToolkitHelp()).open(id); }
+        catch { if (dialog.open) setText(byId('help-status'),'Help could not be loaded. Close and reopen to try again.'); }
+    };
+    for (const id of ['tool-copy-command','tool-copy-upload']) {
+        const copy = byId(id);
+        copy.onclick = () => copyCurrentToolCommand(copy,byId('settings'),byId('problem'));
+    }
+    const actions = createCommandCopyActions((button,part) =>
+        copyCurrentToolCommand(button,byId('settings'),byId('problem'),part));
+    actions.id = 'tool-copy-secrets';
+    actions.hidden = true;
+    byId('tool-copy-upload').after(actions);
+}
+function createCommandCopyActions(copy) {
+    const actions = el('span',undefined,'command-copy-actions');
+    for (const [part,label] of [['all','Copy all'],['variables','Copy variables'],['command','Copy command']]) {
+        const button = el('button',undefined,'copy-command-link');
+        button.type = 'button';
+        button.dataset.copyPart = part;
+        button.append(el('span',label),el('span','Copied'));
+        button.onclick = () => copy(button,part);
+        actions.append(button);
+    }
+    return actions;
+}
+function showCommandCopyActions(button,actions,hasSecrets) {
+    button.hidden = hasSecrets;
+    actions.hidden = !hasSecrets;
+}
+function configuredToolSecrets(tool,form) {
+    const secrets = {};
+    if (tool.id === 'certificate-tools') {
+        const input = form.querySelector('#certificate-old-passphrase');
+        const output = form.querySelector('#certificate-new-passphrase');
+        if (!input.disabled && input.value) secrets.InputPassword = {password:input.value,label:'Input passphrase'};
+        if (!output.disabled) secrets.OutputPassword = {password:output.value,label:'Output passphrase'};
+        return secrets;
+    }
+    const fields = form.elements;
+    for (const [name,protocol] of [['AuthPassword','AuthProtocol'],['PrivPassword','PrivProtocol'],['Password',null]]) {
+        const input = fields.namedItem(name);
+        if (input && !input.disabled && !input.closest('[hidden]') &&
+            (input.value || input.required || protocol && fields.namedItem(protocol)?.value)) {
+            secrets[name] = {password:input.value};
+        }
+    }
+    const username = fields.namedItem('InteropUsername');
+    if (username && !username.disabled && username.value.trim()) {
+        secrets.InteropCredential = {
+            username:username.value.trim(),password:fields.InteropPassword.value,label:'MikroTik btest credentials'
+        };
+    }
+    return secrets;
+}
+function updateToolCommandCopy(form) {
+    if (!tool.command || tool.id === 'tftpclient') return;
+    showCommandCopyActions(byId('tool-copy-command'),byId('tool-copy-secrets'),
+        Object.keys(configuredToolSecrets(tool,form)).length > 0);
+}
+function updateTftpCopyCommands(form) {
+    if (!form.isConnected) return;
+    const {TftpHost,TftpRemoteFile,TftpFolder,TftpUpload} = form.elements;
+    const upload = Boolean(TftpUpload.files?.[0] || TftpUpload.value.trim());
+    const both = upload && TftpHost.value.trim() && TftpRemoteFile.value.trim() && TftpFolder.value.trim();
+    const copy = byId('tool-copy-command');
+    copy.value = upload && !both ? 'put' : 'get';
+    copy.firstElementChild.textContent = both ? 'Copy download command' : 'Copy as command';
+    byId('tool-copy-upload').hidden = !both;
+}
+async function copyCurrentToolCommand(button,form,status,part = 'all') {
+    const active = tool;
+    const action = button.value;
+    try {
+        const help = await loadToolkitHelp();
+        const command = await help.toolCommand(active,form,action);
+        if (tool === active && form.isConnected && !form.closest('[hidden]') && command[part]) {
+            await copyToClipboard(button,command[part]);
+        }
+    } catch (error) {
+        if (tool === active && form.isConnected && !form.closest('[hidden]')) setText(status,error.message);
+    }
+}
 async function init() {    const response = await fetch('/tools.json');
     if (!response.ok) throw Error('Could not load tool definitions.');
     catalog = await response.json();
@@ -3176,8 +3313,16 @@ async function init() {    const response = await fetch('/tools.json');
     window.addEventListener('resize',() => activeHelp?.position());
     byId('dhcp-elevate').onclick = () => elevateWebTool('dhcp',byId('dhcp-elevation-status'));
     byId('discovery-send-early').onclick = () => send(tool,'discovery-sender','send-early',{});
+    initHelp();
     buildNav();
     openTool();
+    const navToggle = byId('nav-toggle');
+    navToggle.onclick = () => navToggle.setAttribute('aria-expanded',String(navToggle.getAttribute('aria-expanded') !== 'true'));
+    byId('nav').addEventListener('click',event => {
+        if (!event.target.closest('a') || !navToggle.getClientRects().length) return;
+        navToggle.setAttribute('aria-expanded','false');
+        byId('tool-pane').focus({preventScroll:true});
+    });
     window.addEventListener('hashchange',openTool);
     const events = new EventSource('/events?owner=' + dhcpOwner);
     window.addEventListener('pagehide',() => {

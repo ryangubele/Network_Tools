@@ -60,7 +60,7 @@ async function openUi(url) {
 }
 
 async function exercisePrefill() {
-    const ui = await openUi('http://127.0.0.1:13579/#bandwidth');
+    const ui = await openUi('http://127.0.0.1:13579/#tcp');
     try {
         const ticket = 't' + 'a'.repeat(32);
         const agent = {blocked:false,lastSeen:new Date(ui.now()).toISOString(),recent:[{time:new Date(ui.now()).toISOString(),text:'Filled in Subnet calculator'}],
@@ -134,6 +134,18 @@ async function exercisePrefill() {
         const scan = ui.find('#settings');
         assert.equal(scan.elements.TimeoutMs.value,'750');
         assert.equal(scan.elements.TimeoutMs.closest('details').open,true,'the agent changed a field under More options, so it is open');
+
+        const bandwidthTicket = 't' + '1'.repeat(32);
+        await ui.send({agent:{...agent,prefills:[{ticket:bandwidthTicket,tool:'bandwidth',tab:null,values:{Interop:'btest'}}]}});
+        assert.equal(ui.window.location.hash,'#bandwidth');
+        const bandwidth = ui.find('#settings').elements;
+        assert.equal(bandwidth.Interop.value,'btest');
+        for (const [field,value] of [[bandwidth.InteropUsername,'fixture-user'],[bandwidth.InteropPassword,'fixture-password']]) {
+            field.value = value;
+            field.dispatchEvent(new ui.window.Event('input',{bubbles:true}));
+        }
+        assert.equal(ui.find('#tool-copy-secrets').hidden,false,'An agent-created form shows the three copy actions after entering credentials');
+        assert.equal(ui.find('#tool-copy-command').hidden,true);
 
         // A field that another setting hides is reported back, because the user can't see it and it isn't submitted.
         const tlsTicket = 't' + 'd'.repeat(32);

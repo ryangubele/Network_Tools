@@ -28,6 +28,7 @@ async function copyToClipboard(button, value, notice = document.getElementById('
     if (!button.isConnected) return;
     hideCopyNotices();
     notice.textContent = message;
+    if (button.matches('.copy-command-link[data-copy-feedback]')) return;
     const anchor = button.getBoundingClientRect();
     const {clientWidth,clientHeight} = document.documentElement;
     const right = anchor.right + 5;

@@ -6516,6 +6516,7 @@ function Invoke-BandwidthMonitor {
     after its link state changes.
 
     Errors view: the same grid showing in and out errors/discards per port.
+
     List view: one wide row per interface with alias, speed, full rates and error columns.
 
     Header line 1: device name, address, model/OS, uptime, SNMP version and poll latency, with the
@@ -6534,10 +6535,18 @@ function Invoke-BandwidthMonitor {
     over -AverageSeconds, so fast polling against agents that refresh counters about once a
     second (RouterOS) or less often (many switches) stays steady instead of flickering.
 
-    Keys: q/Esc quit, v cycle view (grid/errors/list), s cycle sort (index/name/in/out/total/errors),
-    l toggle log scale, a cycle averaging window, +/- poll faster/slower, d show every interface
-    (not just up or physical ones), e toggle error totals vs since-start, n toggle keeping the
-    start/end of long names, r reset since-start counts and peaks, arrows/PgUp/PgDn/Home/End scroll.
+    Keys:
+    - q/Esc quit
+    - v cycle view (grid/errors/list)
+    - s cycle sort (index/name/in/out/total/errors)
+    - l toggle log scale
+    - a cycle averaging window
+    - +/- poll faster/slower
+    - d show every interface (not just up or physical ones)
+    - e toggle error totals vs since-start
+    - n toggle keeping the start/end of long names
+    - r reset since-start counts and peaks
+    - arrows/PgUp/PgDn/Home/End scroll
 
     The live display requires an interactive terminal. Use -AsObject to stream structured monitor snapshots.
 
@@ -30280,8 +30289,8 @@ function Convert-Certificate {
     .PARAMETER LiteralPath
     Input certificate, binary PFX, or private key. The path is literal.
     .PARAMETER OutputPath
-    Destination file. Use .pem or .crt for certificate PEM, .der or .cer for certificate DER,
-    .b64 for base64 DER, .p7b or .p7c for PKCS#7, .pfx or .p12 for PKCS#12, or .key for a PEM private key.
+    Destination file. Use .pem or .crt for certificate PEM and .der or .cer for certificate DER.
+    Use .b64 for base64 DER, .p7b or .p7c for PKCS#7, .pfx or .p12 for PKCS#12, or .key for a PEM private key.
     .PARAMETER Format
     Explicit output format. Use KeyPem or KeyDer to write a private key to a .pem or .der file.
     .PARAMETER PrivateKeyPath
@@ -30513,6 +30522,81 @@ function Read-NetworkToolsAgentDocument {
     }
     if (!$Name -or !$documents.Contains($Name)) { throw "There is no document named '$Name'. Call read_doc with name 'index' for the list." }
     [IO.File]::ReadAllText($documents[$Name])
+}
+
+function Get-NetworkToolsWebHelp {
+    param ($Catalog, $ToolTopics)
+
+    $module = $ExecutionContext.SessionState.Module
+    $manifest = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'Network-Tools.psd1')
+    $documents = Get-NetworkToolsAgentDocuments
+    # All public functions are in one script. Share the token cache so PowerShell reads its help comments in one pass.
+    $tokenCache = [Collections.Generic.Dictionary[Management.Automation.Language.Ast,Management.Automation.Language.Token[]]]::new()
+    $cachedHelp = [Management.Automation.Language.FunctionDefinitionAst].GetMethod('GetHelpContent', [type[]]@($tokenCache.GetType()))
+    $tools = @(
+        foreach ($tool in $Catalog.tools) {
+            $commandName = if ($tool.id -eq 'certificate-tools') { 'Convert-Certificate' } else { $tool.command }
+            $topic = $ToolTopics[$tool.id]
+            if (!$topic) { throw "Add a web help topic for '$($tool.id)' in web/help-topics.json." }
+            [ordered]@{
+                id = $tool.id; name = $tool.title; group = $tool.group; command = $commandName
+                synopsis = $tool.description; options = $topic.options; requirements = $topic.requirements
+                document = 'web-ui'; section = $topic.section
+            }
+        }
+    )
+    $commands = @(
+        foreach ($name in $manifest.FunctionsToExport) {
+            $command = $module.ExportedFunctions[$name]
+            $tool = $tools.Where({ $_.command -eq $name }, 'First') | Select-Object -First 1
+            $sets = $command.ParameterSets
+            $ast = $command.ScriptBlock.Ast
+            $help = if ($ast -is [Management.Automation.Language.FunctionDefinitionAst]) {
+                if ($cachedHelp) { $ast.GetHelpContent($tokenCache) } else { $ast.GetHelpContent() }
+                $ast = $ast.Body
+            } else { $ast.GetHelpContent() }
+            $helpParameters = $help.Parameters ?? @{}
+            $parameters = @(
+                foreach ($parameter in $ast.ParamBlock.Parameters) {
+                    $key = $parameter.Name.VariablePath.UserPath
+                    $metadata = $command.Parameters[$key]
+                    $type = $metadata.ParameterType
+                    $element = if ($type.IsArray) { $type.GetElementType() } else { $type }
+                    $kind = if ($element -eq [switch] -or $element -eq [bool]) { 'boolean' }
+                        elseif ($element -eq [securestring] -or
+                            ($element -eq [object] -and $key -match 'Password|Secret|Key|Passphrase') -or
+                            ($element -eq [string] -and $key -eq 'Community')) { 'secret' }
+                        elseif ($element -eq [pscredential]) { 'credential' }
+                        elseif ($element -in [string], [Net.IPAddress], [uri], [char] -or $element.IsEnum -or
+                            ($element -eq [object] -and !$type.IsArray)) { 'text' }
+                        elseif ($element.IsPrimitive -or $element -eq [decimal]) { 'number' }
+                        else { 'variable' }
+                    $choices = $metadata.Attributes | Where-Object { $_ -is [Management.Automation.ValidateSetAttribute] } | Select-Object -First 1
+                    [ordered]@{
+                        name = $key; type = $parameter.StaticType.Name; kind = $kind; array = $type.IsArray
+                        multiline = $name -ceq 'Invoke-SnmpServer' -and $key -ceq 'OidJson'
+                        switch = $type -eq [switch]; default = $parameter.DefaultValue.Extent.Text -replace '\r\n', "`n"
+                        aliases = @($metadata.Aliases); description = ([string]$helpParameters[$key.ToUpperInvariant()]).Trim() -replace '\r\n', "`n"
+                        choices = @($(if ($choices) { $choices.ValidValues } elseif ($element.IsEnum) { [Enum]::GetNames($element) }))
+                        validation = @($parameter.Attributes.Where({ $_.TypeName.Name -like 'Validate*' }) | ForEach-Object { $_.Extent.Text -replace '\r\n', "`n" })
+                        sets = @($sets.Where({ $_.Parameters.Name -contains $key }) | ForEach-Object Name)
+                        required = @($sets.Where({ $_.Parameters.Where({ $_.Name -eq $key -and $_.IsMandatory }, 'First').Count }) | ForEach-Object Name)
+                        advanced = [bool]$metadata.Attributes.Where({ $_ -is [Management.Automation.ParameterAttribute] -and $_.DontShow }, 'First').Count
+                    }
+                }
+            )
+            $docName = $script:NetworkToolsAgentDocAliases[$name] ?? $name.ToLowerInvariant()
+            [ordered]@{
+                name = $name; group = $tool.group ?? 'Toolkit and automation'; synopsis = ([string]$help.Synopsis).Trim() -replace '\r\n', "`n"
+                aliases = @($manifest.AliasesToExport.Where({ $module.ExportedAliases[$_].Definition -eq $name }))
+                description = ([string]$help.Description).Trim() -replace '\r\n', "`n"
+                examples = @(foreach ($example in $help.Examples) { $example.Trim() -replace '\r\n', "`n" })
+                parameters = $parameters; sets = @($sets.Name); defaultSet = $sets.Where({ $_.IsDefault }, 'First').Name
+                document = if ($documents.Contains("tools/$docName")) { "tools/$docName" }
+            }
+        }
+    )
+    [ordered]@{ commands = $commands; tools = $tools; documents = @($documents.Keys | Where-Object { $_ -cne 'skill' }) }
 }
 
 function Get-NetworkToolsAgentResources {
@@ -31631,6 +31715,12 @@ function Start-NetworkToolsWebUI {
     $hostJob = $null
     $hostBytes = $null
     $hostCollectedAt = [datetime]::MinValue
+    $helpDocuments = Get-NetworkToolsAgentDocuments
+    $helpDocuments.Remove('skill')
+    foreach ($docName in 'ci-and-testing', 'contributing') {
+        $docPath = Join-Path $PSScriptRoot "docs/$docName.md"
+        if ([IO.File]::Exists($docPath)) { $helpDocuments[$docName] = $docPath }
+    }
     $clients = [Collections.Generic.List[object]]::new()
     $runs = @{}
     $tabLists = @{ monitor = [Collections.Generic.List[string]]::new(); snmp = [Collections.Generic.List[string]]::new()
@@ -32083,7 +32173,11 @@ function Start-NetworkToolsWebUI {
                 }
             }
 
-            if (!$pending.Wait(100)) { continue }
+            if ($downloads.Count) {
+                # Finish the HTTP response as soon as its async copy completes, even without another request.
+                $waiting = [Threading.Tasks.Task[]](@($pending) + @($downloads.Copy))
+                if ([Threading.Tasks.Task]::WaitAny($waiting, 100) -ne 0) { continue }
+            } elseif (!$pending.Wait(100)) { continue }
             $context = $pending.GetAwaiter().GetResult()
             $pending = $listener.GetContextAsync()
             $request = $context.Request
@@ -32100,6 +32194,24 @@ function Start-NetworkToolsWebUI {
                     continue
                 }
                 $path = $request.Url.AbsolutePath
+                if ($path -in '/help/catalog', '/help/document', '/help.html') {
+                    if ($request.HttpMethod -cne 'GET') {
+                        $response.Headers['Allow'] = 'GET'
+                        $response.StatusCode = 405
+                        continue
+                    }
+                    if ($path -ne '/help/catalog') {
+                        $name = $request.QueryString['doc']
+                        if (!$name -or !$helpDocuments.Contains($name)) { $response.StatusCode = 404; continue }
+                        if ($path -eq '/help/document') {
+                            & $sendAgentJson $response @{
+                                markdown = [IO.File]::ReadAllText($helpDocuments[$name])
+                                documents = @($helpDocuments.Keys)
+                            }
+                            continue
+                        }
+                    }
+                }
                 if ($path -ceq '/tools/validate') {
                     if ($request.HttpMethod -cne 'POST') {
                         $response.Headers['Allow'] = 'POST'
@@ -32460,6 +32572,11 @@ function Start-NetworkToolsWebUI {
                     $static['/snmp.js'] = 'snmp.js'
                     $static['/certificate-requests.js'] = 'certificate-requests.js'
                     $static['/ntp.js'] = 'ntp.js'
+                    $static['/help.js'] = 'help.js'
+                    $static['/help/catalog'] = 'help-catalog.json'
+                    $static['/help.html'] = 'help.html'
+                    $static['/help-markdown.js'] = 'help-markdown.js'
+                    $static['/help-document.js'] = 'help-document.js'
                     if ($downloads.Count -ge 32) { $response.StatusCode = 503; continue }
                     $filePath = $null
                     $recording = $null
