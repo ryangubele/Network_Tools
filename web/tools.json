@@ -942,7 +942,6 @@
       "description": "Serve time to devices from this computer's clock, upstream servers, or a custom clock, and send deliberately faulty replies to the devices you test.",
       "group": "Servers",
       "action": "Start server",
-      "hint": "Select a LAN address for other devices. Devices usually expect UDP port 123.",
       "fields": [
         "ListenAddress", "Port", "TimeSource", "Upstream", "Stratum", "ReferenceId",
         "StartTime", "ClockOffsetSeconds", "Frozen", "ClockRatePpm", "UpstreamPollSeconds",
@@ -951,7 +950,7 @@
       "required": [],
       "advanced": 4,
       "overrides": {
-        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "defaultValue": 123, "placeholder": "123"},
+        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "defaultValue": 123, "placeholder": "123", "help": "Devices usually expect UDP port 123. Use 0 to let the operating system choose a free port."},
         "TimeSource": {"label": "Time source", "type": "select", "options": ["System", "Upstream", "Custom"], "defaultValue": "System"},
         "Upstream": {"label": "Upstream servers", "type": "list", "placeholder": "time.cloudflare.com, pool.ntp.org"},
         "Stratum": {"label": "Stratum", "type": "number", "min": 1, "max": 15, "placeholder": "1"},
