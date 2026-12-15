@@ -2,6 +2,57 @@
 <Configuration>
   <ViewDefinitions>
     <View>
+      <Name>NetworkToolsNtpQueryResult</Name>
+      <ViewSelectedBy><TypeName>NetworkTools.NtpQueryResult</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Server</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Address</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Status</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Stratum</Label><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Reference</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Offset (ms)</Label><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Delay (ms)</Label><Alignment>Right</Alignment></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+              <TableColumnItem><PropertyName>Server</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($_.Address) { if ($_.Port -ne 123) { "$($_.Address):$($_.Port)" } else { $_.Address } }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><PropertyName>Status</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Stratum</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>ReferenceId</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($null -ne $_.OffsetMs) { $_.OffsetMs.ToString('0.000') }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($null -ne $_.DelayMs) { $_.DelayMs.ToString('0.000') }</ScriptBlock></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+    <View>
+      <Name>NetworkToolsNtpServerEvent</Name>
+      <ViewSelectedBy><TypeName>NetworkTools.NtpServerEvent</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Time</Label><Width>12</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Event</Label><Width>15</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Client</Label><Width>22</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Summary</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <Wrap />
+            <TableColumnItems>
+              <TableColumnItem><ScriptBlock>$_.Time.ToLocalTime().ToString('HH:mm:ss.fff')</ScriptBlock></TableColumnItem>
+              <TableColumnItem><PropertyName>Event</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($_.Client) { $_.Client } else { $_.Endpoint }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><ScriptBlock>$text = $_.Summary; if ($_.ClientClock) { $text += ". Client clock $($_.ClientClock)." }; if ($_.Event -ne 'Listening' -and $_.Warnings) { $text += [Environment]::NewLine + (($_.Warnings | ForEach-Object { "! $_" }) -join [Environment]::NewLine) }; $text</ScriptBlock></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+    <View>
       <Name>NetworkToolsTlsCertificateReport</Name>
       <ViewSelectedBy><TypeName>NetworkTools.TlsCertificateReport</TypeName></ViewSelectedBy>
       <ListControl>

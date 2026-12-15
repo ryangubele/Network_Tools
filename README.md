@@ -1,6 +1,6 @@
 # Network Tools
 
-A PowerShell 7 module for everyday network checks and lab tasks on Windows and Linux. It includes SNMP bandwidth and error monitoring, an SNMP test server, bandwidth testing, local socket snapshots, DNS queries, a DNS server, DHCPv4 diagnostics and provisioning, TFTP transfers, local discovery, network scanning, TCP port tests, TLS certificate inspection, MAC vendor lookup, subnet calculation, UDP stimulus traffic, and a browser UI.
+A PowerShell 7 module for everyday network checks and lab tasks on Windows and Linux. It includes SNMP bandwidth and error monitoring, an SNMP test server, bandwidth testing, local socket snapshots, DNS queries, a DNS server, NTP queries and an NTP server, DHCPv4 diagnostics and provisioning, TFTP transfers, local discovery, network scanning, TCP port tests, TLS certificate inspection, MAC vendor lookup, subnet calculation, UDP stimulus traffic, and a browser UI.
 
 ## Quick start
 
@@ -31,6 +31,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [DNS client](docs/tools/invoke-dnsquery.md) | `Invoke-DnsQuery` |
 | [SNMP server (Beta)](docs/tools/invoke-snmpserver.md) | `Invoke-SnmpServer` |
 | [DNS server](docs/tools/invoke-dnsserver.md) | `Invoke-DnsServer` |
+| [NTP](docs/tools/ntp.md) | `Invoke-NtpQuery` and `Invoke-NtpServer` |
 | [DHCP client](docs/tools/invoke-dhcpclient.md) | `Invoke-DhcpClient` |
 | [TFTP](docs/tools/tftp.md) | `Start-TftpServer` and `Invoke-TftpClient` |
 | [DHCP server](docs/tools/invoke-dhcpserver.md) | `Invoke-DhcpServer` |

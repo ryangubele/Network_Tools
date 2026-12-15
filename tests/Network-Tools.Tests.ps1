@@ -11315,6 +11315,201 @@ service.test. A 127.0.0.2
     }
 }
 
+Describe 'NTP' -Tag 'Ntp' {
+    BeforeAll {
+        $ntpManifest = (Resolve-Path $modulePath).Path
+        function Start-NtpTestServer([hashtable]$Settings) {
+            $stop = [Threading.CancellationTokenSource]::new()
+            $Settings.Port = 0
+            $Settings.AsObject = $true
+            $Settings.StopToken = $stop.Token
+            $events = [Collections.Concurrent.ConcurrentQueue[object]]::new()
+            $job = Start-ThreadJob -ArgumentList $ntpManifest, $Settings, $events {
+                param ($manifest, $settings, $events)
+                Import-Module $manifest -ErrorAction Stop
+                Invoke-NtpServer @settings | ForEach-Object { $events.Enqueue($_) }
+            }
+            $listening = $null
+            for ($i = 0; $i -lt 100 -and !$listening; $i++) {
+                $item = $null
+                if ($events.TryDequeue([ref]$item)) { $listening = $item }
+                elseif ($job.State -eq 'Failed') { Receive-Job $job -ErrorAction Stop }
+                else { Start-Sleep -Milliseconds 100 }
+            }
+            if (!$listening) { throw 'The NTP test server did not start.' }
+            @{ Stop = $stop; Job = $job; Events = $events; Endpoint = $listening.Endpoint; Listening = $listening }
+        }
+        function Stop-NtpTestServer($Server) {
+            $Server.Stop.Cancel()
+            [void]$Server.Job.Finished.WaitOne(5000)
+            Remove-Job $Server.Job -Force
+            $Server.Stop.Dispose()
+        }
+        function Read-NtpTestEvents($Server, [int]$Count) {
+            $items = [Collections.Generic.List[object]]::new()
+            for ($i = 0; $i -lt 50 -and $items.Count -lt $Count; $i++) {
+                $item = $null
+                while ($events = $Server.Events.TryDequeue([ref]$item)) { $items.Add($item) }
+                if ($items.Count -lt $Count) { Start-Sleep -Milliseconds 100 }
+            }
+            $items
+        }
+    }
+
+    It 'encodes timestamps across the 2036 era boundary' {
+        InModuleScope Network-Tools {
+            $time = "$(Initialize-Ntp).NtpTime" -as [type]
+            $before = [datetime]::new(2036, 2, 7, 6, 28, 15, [DateTimeKind]::Utc)
+            $after = $before.AddSeconds(2)
+            $time::Era($before) | Should -Be 0
+            $time::Era($after) | Should -Be 1
+            ($time::Encode($after) -shr 32) | Should -Be 1
+            $era = 0
+            $time::Decode($time::Encode($after), $before, [ref]$era) | Should -Be $after
+            $era | Should -Be 1
+            $time::Difference($time::Encode($after), $time::Encode($before)) | Should -Be 2
+            $precise = [datetime]::new(2026, 12, 13, 1, 2, 3, [DateTimeKind]::Utc).AddTicks(1234567)
+            $time::Decode($time::Encode($precise), $precise, [ref]$era) | Should -Be $precise
+        }
+    }
+
+    It 'parses fault settings, explains nonconforming values, and suggests corrections' {
+        InModuleScope Network-Tools {
+            $plan = ConvertFrom-NtpFaultText @("kiss RATE", "origin random  # bogus", "delay 200ms jitter 50ms", "rootdelay 4") -Server
+            $plan.Stratum | Should -Be 0
+            $plan.Leap | Should -Be 3
+            $plan.DelayMs | Should -Be 200
+            $plan.JitterMs | Should -Be 50
+            ($plan.Warnings -join "`n") | Should -Match 'kiss-o''-death RATE'
+            ($plan.Warnings -join "`n") | Should -Match 'origin doesn''t echo'
+            ($plan.Warnings -join "`n") | Should -Match 'root distance past 1\.5 s'
+            { ConvertFrom-NtpFaultText 'stratm 0' -Server } | Should -Throw "*Did you mean 'stratum'*"
+            { ConvertFrom-NtpFaultText "version 5`nversion 6" -Server } | Should -Throw '*more than once*'
+            { ConvertFrom-NtpFaultText 'drop 30%' } | Should -Throw '*Invoke-NtpServer -Fault*'
+            { ConvertFrom-NtpFaultText 'transmit soon' -Server } | Should -Throw '*now+SECONDS*'
+            { ConvertFrom-NtpFaultText 'raw 0A1' -Server } | Should -Throw '*complete pairs*'
+            ConvertFrom-NtpFaultText "  `n# only a comment" -Server | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'serves this computer''s clock and checks the reply like a client' {
+        $server = Start-NtpTestServer @{}
+        try {
+            $result = Invoke-NtpQuery $server.Endpoint -AsObject
+            $result.PSObject.TypeNames | Should -Contain 'NetworkTools.NtpQueryResult'
+            $result.Status | Should -Be 'OK'
+            $result.Usable | Should -BeTrue
+            $result.Stratum | Should -Be 1
+            $result.ReferenceId | Should -Be 'LOCL'
+            [Math]::Abs($result.OffsetMs) | Should -BeLessThan 250
+            $result.DelayMs | Should -BeGreaterOrEqual 0
+            $result.Reply.Fields.Name | Should -Contain 'Transmit time'
+            $logged = Read-NtpTestEvents $server 1
+            $logged[0].Event | Should -Be 'Replied'
+            $logged[0].Request.Mode | Should -Be 3
+            $logged[0].Reply.Mode | Should -Be 4
+        } finally { Stop-NtpTestServer $server }
+    }
+
+    It 'answers on every interface address when bound to the wildcard address' {
+        $server = Start-NtpTestServer @{ ListenAddress = [Net.IPAddress]::Any }
+        try {
+            $port = ([Net.IPEndPoint]::Parse($server.Endpoint)).Port
+            (Invoke-NtpQuery "127.0.0.1:$port" -AsObject).Status | Should -Be 'OK'
+        } finally { Stop-NtpTestServer $server }
+    }
+
+    It 'sends faults only to the listed clients' {
+        $server = Start-NtpTestServer @{ Fault = @('origin random', 'duplicate 1', 'sourceport other'); FaultClient = '127.0.0.2' }
+        try {
+            $server.Listening.Warnings -join "`n" | Should -Match '^Fault for 127\.0\.0\.2'
+            $clean = Invoke-NtpQuery $server.Endpoint -AsObject
+            $clean.Status | Should -Be 'OK'
+            $clean.Duplicates | Should -Be 0
+            $faulted = Invoke-NtpQuery $server.Endpoint -LocalAddress 127.0.0.2 -AsObject
+            $faulted.Usable | Should -BeFalse
+            $faulted.Status | Should -Be 'Rejected'
+            $faulted.Duplicates | Should -Be 1
+            $faulted.ReplyFrom | Should -Not -Match ":$(([Net.IPEndPoint]::Parse($server.Endpoint)).Port)$"
+            ($faulted.Warnings -join "`n") | Should -Match 'origin timestamp doesn''t match'
+            $logged = Read-NtpTestEvents $server 2
+            ($logged | Where-Object Faulted).Client | Should -Match '^127\.0\.0\.2:'
+            @($logged | Where-Object { !$_.Faulted }).Count | Should -Be 1
+        } finally { Stop-NtpTestServer $server }
+    }
+
+    It 'serves a custom clock in NTP era 1 and warns about era handling' {
+        $server = Start-NtpTestServer @{ StartTime = '2036-02-07T07:00:00Z'; Frozen = $true }
+        try {
+            ($server.Listening.Warnings -join "`n") | Should -Match 'NTP era 1'
+            $result = Invoke-NtpQuery $server.Endpoint -AsObject
+            $result.ServerTime | Should -Be ([datetime]::new(2036, 2, 7, 7, 0, 0, [DateTimeKind]::Utc))
+            ($result.Warnings -join "`n") | Should -Match 'era 1\. Clients without era handling read 1900-01-01T00:31:44'
+        } finally { Stop-NtpTestServer $server }
+    }
+
+    It 'follows an upstream server without changing the local clock' {
+        $upstream = Start-NtpTestServer @{ ClockOffsetSeconds = 3600; Stratum = 2; ReferenceId = '192.0.2.1' }
+        $server = $null
+        try {
+            $server = Start-NtpTestServer @{ Upstream = $upstream.Endpoint; UpstreamPollSeconds = 16 }
+            $synced = $null
+            for ($i = 0; $i -lt 50 -and !$synced; $i++) {
+                $synced = (Read-NtpTestEvents $server 1) | Where-Object Event -eq 'Synchronized'
+            }
+            $synced | Should -Not -BeNullOrEmpty
+            $result = Invoke-NtpQuery $server.Endpoint -AsObject
+            $result.Stratum | Should -Be 3
+            $result.ReferenceId | Should -Be '127.0.0.1'
+            [Math]::Abs($result.OffsetMs - 3600000) | Should -BeLessThan 500
+            [Math]::Abs(([datetime]::UtcNow - (Get-Date).ToUniversalTime()).TotalSeconds) | Should -BeLessThan 5
+        } finally {
+            if ($server) { Stop-NtpTestServer $server }
+            Stop-NtpTestServer $upstream
+        }
+    }
+
+    It 'reports an unsynchronized upstream server before the first reply' {
+        $silent = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+        $server = $null
+        try {
+            $server = Start-NtpTestServer @{ Upstream = "127.0.0.1:$($silent.Client.LocalEndPoint.Port)" }
+            $result = Invoke-NtpQuery $server.Endpoint -AsObject
+            $result.Status | Should -Be 'Kiss INIT'
+            $result.Leap | Should -Be 3
+            $result.Usable | Should -BeFalse
+        } finally {
+            if ($server) { Stop-NtpTestServer $server }
+            $silent.Dispose()
+        }
+    }
+
+    It 'rejects settings that would mislead every client and guides the fix' {
+        { Invoke-NtpServer -Port 0 -Fault 'kiss DENY' } | Should -Throw '*-FaultClient*'
+        { Invoke-NtpServer -Port 0 -FaultClient 192.0.2.50 } | Should -Throw '*Add -Fault*'
+        { Invoke-NtpServer -Port 0 -Upstream 127.0.0.1:1123 -Stratum 2 } | Should -Throw '*Remove -Stratum*'
+        { Invoke-NtpServer -Port 0 -TimeSource System -StartTime 2030-01-01T00:00:00Z } | Should -Throw '*-TimeSource Custom*'
+        { Invoke-NtpServer -Port 0 -StartTime 2030-01-01T00:00:00Z -ClockOffsetSeconds 5 } | Should -Throw '*Choose -StartTime or -ClockOffsetSeconds*'
+        { Invoke-NtpServer -Port 0 -FaultClient 10.1 -Fault 'drop 10%' } | Should -Throw '*isn''t an IP address*'
+        (Invoke-NtpQuery 10.1 -AsObject).Error | Should -Match 'four decimal octets'
+    }
+
+    It 'sends nonconforming requests and reports how the server treats them' {
+        $server = Start-NtpTestServer @{}
+        try {
+            $ignored = Invoke-NtpQuery $server.Endpoint -Fault 'version 7' -TimeoutMs 400 -AsObject
+            $ignored.Status | Should -Be 'No reply'
+            $ignored.Request.Version | Should -Be 7
+            $zero = Invoke-NtpQuery $server.Endpoint -Fault 'transmit zero' -AsObject
+            $zero.Reply.OriginTime | Should -BeNullOrEmpty
+            $zero.Status | Should -Be 'OK'
+            $logged = Read-NtpTestEvents $server 2
+            ($logged | Where-Object Event -eq 'Ignored').Summary | Should -Match 'version 7'
+            ($logged | Where-Object Event -eq 'Replied').Notes | Should -Match 'transmit timestamp is zero'
+        } finally { Stop-NtpTestServer $server }
+    }
+}
+
 Describe 'DHCP server' -Tag 'Dhcp' {
     BeforeAll {
         if (!('NetworkTools.Dhcp.ServerTests.Fixture' -as [type])) {
@@ -14148,6 +14343,35 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             Send-WebToolRequest "dnsserver/$slot/close" @{}
         }
         [void](Wait-WebTool dnsserver {param($r) $r.status -eq 'Stopped'})
+    }
+
+    It 'serves NTP from a server tab and faults only the listed client' -Tag 'Ntp' {
+        $tool = $catalog.tools | Where-Object id -eq ntpserver
+        $tool.group | Should -Be 'Servers'
+        ($catalog.tools | Where-Object id -eq ntp).group | Should -Be 'Discover'
+        $slot = (Send-WebToolRequest 'ntpserver/add' @{}).slot
+        try {
+            Send-WebToolRequest "ntpserver/$slot/start" @{ Port = 0; TimeSource = 'Custom'; ClockOffsetSeconds = 30; Fault = 'kiss RATE'; FaultClient = @('127.0.0.2') }
+            $run = Wait-WebTool $slot {param($r) $r.status -eq 'Running' -and $r.listening}
+            $endpoint = $run.listening.Endpoint
+            $run.listening.Warnings -join "`n" | Should -Match 'kiss-o''-death RATE'
+            $clean = Invoke-NtpQuery $endpoint -AsObject
+            $clean.Status | Should -Be 'OK'
+            [Math]::Abs($clean.OffsetMs - 30000) | Should -BeLessThan 1000
+            (Invoke-NtpQuery $endpoint -LocalAddress 127.0.0.2 -AsObject).KissCode | Should -Be 'RATE'
+            $log = Wait-WebTool $slot {param($r) @($r.rows.Where({ $_.Event -eq 'Faulted reply' })).Count -eq 1 -and @($r.rows.Where({ $_.Event -eq 'Replied' })).Count -eq 1}
+            $log.rows.Where({ $_.Event -eq 'Faulted reply' })[0].Client | Should -Match '^127\.0\.0\.2:'
+            $log.rows.Where({ $_.Event -eq 'Faulted reply' })[0].Reply.KissCode | Should -Be 'RATE'
+        } finally {
+            Send-WebToolRequest "ntpserver/$slot/stop" @{}
+            [void](Wait-WebTool $slot {param($r) $r.status -in 'Stopped','Completed'})
+            Send-WebToolRequest "ntpserver/$slot/close" @{}
+        }
+        $bad = (Send-WebToolRequest 'ntpserver/add' @{}).slot
+        try {
+            Send-WebToolRequest "ntpserver/$bad/start" @{ Port = 0; Fault = 'kiss DENY' }
+            (Wait-WebTool $bad {param($r) $r.status -eq 'Failed'}).message | Should -Match 'FaultClient'
+        } finally { Send-WebToolRequest "ntpserver/$bad/close" @{} }
     }
 
     It 'lists the DHCP server under Servers and requires browser ownership of server tabs' {
