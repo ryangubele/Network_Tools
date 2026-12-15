@@ -4,6 +4,15 @@ function createCertificateRequestTools(panel) {
     panel.innerHTML = `
         <form id="csr-form" autocomplete="off">
             <fieldset id="csr-fields">
+                <label class="field"><span>Request template</span><select id="csr-profile"><option value="">Custom</option></select></label>
+                <details id="csr-source">
+                    <summary>Start from existing certificate</summary>
+                    <label class="field"><span>Source</span><select id="csr-source-kind"><option value="file">Certificate or CSR file</option><option value="endpoint">TLS endpoint</option></select></label>
+                    <label class="field"><span>PEM or DER file</span><input type="file" id="csr-source-file"></label>
+                    <label class="field"><span>TLS endpoint</span><input id="csr-source-endpoint" placeholder="example.org:443" maxlength="512"></label>
+                    <button type="button" id="csr-source-load">Fill request form</button>
+                    <p id="csr-source-status" role="status"></p>
+                </details>
                 <legend>Request details</legend>
                 <h3>Subject</h3>
                 <div id="csr-subject"></div>
@@ -35,6 +44,9 @@ function createCertificateRequestTools(panel) {
                     </label>
                     <label class="field"><span>CA path length (optional)</span><input id="csr-path" type="number" min="0" max="2147483647" step="1"></label>
                     <label class="check"><input id="csr-ca-critical" type="checkbox"> Mark basic constraints critical</label>
+                    <h4>Additional extensions</h4>
+                    <div id="csr-other-extensions"></div>
+                    <button type="button" id="csr-add-extension">Add extension</button>
                     <label class="field">
                         <span>Subject key identifier</span>
                         <select id="csr-ski">
@@ -116,7 +128,14 @@ function createCertificateRequestTools(panel) {
         dataEncipherment:'Data encipherment', keyAgreement:'Key agreement', keyCertSign:'Certificate signing',
         cRLSign:'CRL signing', encipherOnly:'Encipher only', decipherOnly:'Decipher only'
     };
-    const sanTypes = { dns:'DNS name', ip:'IP address', email:'Email address', uri:'URI' };
+    const sanTypes = { dns:'DNS name', ip:'IP address', email:'Email address', uri:'URI', other:'Other name (base64 DER)' };
+    const profile = field('profile');
+    const source = field('source');
+    const sourceKind = field('source-kind');
+    const sourceFile = field('source-file');
+    const sourceEndpoint = field('source-endpoint');
+    const sourceLoad = field('source-load');
+    const sourceStatus = field('source-status');
     for (const [id, choices] of [['subject-types',subjectTypes],['purpose-types',purposeTypes]])
         field(id).append(...Object.entries(choices).map(([value,label]) => {
             const option = new Option(label,value);
@@ -143,10 +162,23 @@ function createCertificateRequestTools(panel) {
     let draft = null;
     let prepared = null;
     let sanRowNumber = 0;
+    let starter;
+    let loadingProfiles;
+    let newKeyRequired = false;
+    let selectedProfile = '';
+    const rsaEnciphermentProfiles = new Set();
+    const keyEncipherment = field('key-usage').querySelector('[value="keyEncipherment"]');
+    let keyEnciphermentEdited = false;
+    let existingKeyEncipherment;
+    let restoreUsageCritical;
+    const awaitingKeyFile = {};
+    let sourceEndpointCheck;
 
     function addRow(kind, entry = {}, focus = false) {
         const row = document.createElement('div');
         row.className = kind === 'purpose' ? 'csr-row csr-purpose-row' : 'csr-row';
+        if (entry.rdn != null) row.dataset.rdn = entry.rdn;
+        if (entry.encoded) row.dataset.encoded = '';
         if (kind !== 'purpose') {
             const type = document.createElement(kind === 'san' ? 'select' : 'input');
             type.dataset.csrType = '';
@@ -162,7 +194,8 @@ function createCertificateRequestTools(panel) {
         }
         const value = document.createElement('input');
         value.dataset.csrValue = '';
-        value.setAttribute('aria-label',{subject:'Subject value',san:'Alternative name value',purpose:'Key purpose name or OID'}[kind]);
+        value.setAttribute('aria-label',entry.encoded ? 'Subject value (base64 DER)' :
+            {subject:'Subject value',san:'Alternative name value',purpose:'Key purpose name or OID'}[kind]);
         value.placeholder = {subject:'Subject value',san:'Alternative name',purpose:'Key purpose or OID'}[kind];
         if (kind === 'purpose') value.setAttribute('list','csr-purpose-types');
         value.value = entry.value ?? '';
@@ -190,8 +223,27 @@ function createCertificateRequestTools(panel) {
     function getRows(kind) {
         return [...field(kind).children].map(row => ({
             name:row.querySelector('[data-csr-type]')?.value.trim() ?? '',
-            value:row.querySelector('[data-csr-value]').value
+            value:row.querySelector('[data-csr-value]').value,
+            rdn:row.dataset.rdn == null ? null : Number(row.dataset.rdn), encoded:'encoded' in row.dataset
         })).filter(entry => entry.value.trim() || !entry.name && kind !== 'purpose');
+    }
+    function addExtension(entry = {}) {
+        const row = el('div',undefined,'csr-row');
+        const oid = el('input'), der = el('input'), critical = el('input');
+        for (const [input,label,value] of [[oid,'Extension OID',entry.oid],[der,'Extension value (base64 DER)',entry.der]]) {
+            input.placeholder = label;
+            input.setAttribute('aria-label',label);
+            input.value = value ?? '';
+        }
+        critical.type = 'checkbox';
+        critical.checked = Boolean(entry.critical);
+        const label = el('label',undefined,'check');
+        label.append(critical,'Critical');
+        const remove = el('button','Remove');
+        remove.type = 'button';
+        remove.onclick = () => { row.remove(); updateForm(); field('add-extension').focus(); };
+        row.append(oid,der,label,remove);
+        field('other-extensions').append(row);
     }
     function nullableFlag(control) {
         return control.value === '' ? null : control.value === 'true';
@@ -207,7 +259,11 @@ function createCertificateRequestTools(panel) {
             extendedKeyUsage:getRows('purpose').map(entry => entry.value), extendedKeyUsageCritical:field('purpose-critical').checked,
             ca, pathLength:ca === true && path.value !== '' ? Number(path.value) : null,
             basicConstraintsCritical:field('ca-critical').checked, ski:nullableFlag(field('ski')),
-            digest:field('digest').value, rsaBits:Number(field('bits').value)
+            digest:field('digest').value, rsaBits:Number(field('bits').value), profile:selectedProfile, newKeyRequired,
+            otherExtensions:[...field('other-extensions').children].map(row => {
+                const [oid,der,critical] = row.querySelectorAll('input');
+                return {oid:oid.value, der:der.value, critical:critical.checked};
+            }).filter(entry => entry.oid.trim() || entry.der.trim())
         };
     }
     function fillForm(settings) {
@@ -219,6 +275,8 @@ function createCertificateRequestTools(panel) {
         (subject.length ? subject : [{}]).forEach(entry => addRow('subject',entry));
         san.forEach(entry => addRow('san',entry));
         purposes.forEach(value => addRow('purpose',{value}));
+        field('other-extensions').replaceChildren();
+        (settings.otherExtensions ?? []).forEach(addExtension);
         field('san-critical').checked = Boolean(settings.sanCritical);
         field('key-usage').querySelectorAll('input').forEach(input => { input.checked = usages.includes(input.value); });
         field('usage-critical').checked = Boolean(settings.keyUsageCritical);
@@ -229,6 +287,7 @@ function createCertificateRequestTools(panel) {
         field('ski').value = String(settings.ski ?? '');
         field('digest').value = settings.digest ?? 'sha256';
         field('bits').value = String(settings.rsaBits ?? 2048);
+        if (settings.otherExtensions?.length) field('extensions').open = true;
         syncConstraints();
     }
     function syncConstraints() {
@@ -286,7 +345,7 @@ function createCertificateRequestTools(panel) {
             draft = null;
             renderBuffers();
             status.textContent = '';
-            if (!prepared) updateForm();
+            if (!prepared || usesKeyEnciphermentDefault()) updateForm();
             updateControls();
         };
         return editor;
@@ -294,14 +353,17 @@ function createCertificateRequestTools(panel) {
     const editors = [makeEditor('openssl','OpenSSL config','request.cnf'),makeEditor('certtool','GnuTLS certtool config','request.cfg')];
 
     function canSubmit() {
-        return online && !signing && !pending && !draft && Boolean(prepared) && !networkInputBlocked(form);
+        return online && !signing && !starter && !pending && !draft && Boolean(prepared) && !networkInputBlocked(requestFields.querySelector('#csr-san'));
     }
     function updateControls() {
         requestFields.disabled = Boolean(draft || signing);
-        field('download-fields').disabled = Boolean(signing);
+        field('download-fields').disabled = Boolean(signing || starter);
+        profile.disabled = !online || Boolean(starter) || loadingProfiles != null;
+        sourceLoad.disabled = !online || Boolean(starter) || (sourceKind.value === 'endpoint' ?
+            !sourceEndpoint.value.trim() || networkInputBlocked(source) : !sourceFile.files[0]);
         download.disabled = !canSubmit();
         for (const editor of editors) {
-            editor.file.disabled = editor.text.disabled = Boolean(signing || draft && draft !== editor);
+            editor.file.disabled = editor.text.disabled = Boolean(signing || starter || draft && draft !== editor);
             editor.save.disabled = !canSubmit() || !prepared?.[editor.syntax].text;
             editor.discard.hidden = draft !== editor;
         }
@@ -343,23 +405,47 @@ function createCertificateRequestTools(panel) {
         const target = editor?.status ?? status;
         const controller = validation = new AbortController();
         try {
-            const text = editor ? editor.text.value : JSON.stringify(readForm());
+            const lookupKey = !editor && usesKeyEnciphermentDefault() && keyMode.value === 'existing' &&
+                existingKeyEncipherment === undefined ? key.files[0] : undefined;
+            const text = editor ? editor.text.value : JSON.stringify({...readForm(),useRsaKeyUsageDefault:Boolean(lookupKey)});
             const data = new Blob([text]);
             if (!text.trim()) throw Error('Enter a config or restore the values from the form.');
             if (data.size > 65536) throw Error('Keep the request settings within 64 KiB.');
             const headers = {'X-Certificate-Operation':editor ? 'csr-import' : 'csr-prepare', 'X-Certificate-Output':'json'};
             if (editor) headers['X-Csr-Template'] = editor.syntax;
-            const result = await requestCertificateFile([data,undefined,undefined],['',''],headers,controller.signal);
+            if (lookupKey) {
+                if (!lookupKey.size || lookupKey.size > 4 * 1024 * 1024)
+                    throw Error('Choose a nonempty key of 4 MiB or less.');
+                headers['X-Csr-Key'] = 'existing';
+            }
+            const result = await requestCertificateFile([data,lookupKey,undefined],[lookupKey ? oldPassword.value : '',''],headers,controller.signal);
             const checked = JSON.parse(await result.data.text());
             if (token !== revision) return;
             prepared = checked;
             draft = null;
-            if (editor) fillForm(prepared.settings);
+            if (editor) {
+                selectedProfile = profile.value = '';
+                fillForm(prepared.settings);
+            } else if (lookupKey) {
+                existingKeyEncipherment = keyEncipherment.checked = prepared.settings.keyUsage.includes('keyEncipherment');
+                syncConstraints();
+                const critical = field('usage-critical');
+                const restore = restoreUsageCritical === lookupKey && keyEncipherment.checked &&
+                    !critical.disabled && !critical.checked;
+                restoreUsageCritical = undefined;
+                if (restore) {
+                    // The lookup ran with no usages selected, so re-check with the restored critical flag.
+                    critical.checked = true;
+                    startValidation();
+                    return;
+                }
+            }
             renderBuffers(editor);
             if (editor && !prepared[editor.syntax].error) editor.status.textContent = 'Form updated.';
             status.textContent = '';
         } catch (error) {
             if (token === revision) {
+                if (!editor) restoreUsageCritical = undefined;
                 target.textContent = error.message || 'Could not validate the request settings.';
                 if (editor) status.textContent = 'Correct or restore the config before generating.';
             }
@@ -371,7 +457,23 @@ function createCertificateRequestTools(panel) {
             }
         }
     }
+    function usesKeyEnciphermentDefault() {
+        return !keyEnciphermentEdited && rsaEnciphermentProfiles.has(selectedProfile);
+    }
+
     function updateForm() {
+        if (draft) return;
+        if (keyMode.value !== 'existing') restoreUsageCritical = undefined;
+        if (usesKeyEnciphermentDefault()) {
+            const next = keyMode.value === 'rsa' || (keyMode.value === 'existing' && existingKeyEncipherment === true);
+            // Removing key encipherment while an existing key is looked up can leave no usages, which clears
+            // the critical flag. Remember it for this key file and restore it if the key turns out to be RSA.
+            const onlyUsage = !Array.from(field('key-usage').querySelectorAll(':checked')).some(box => box !== keyEncipherment);
+            if (!next && keyEncipherment.checked && onlyUsage && field('usage-critical').checked &&
+                keyMode.value === 'existing' && existingKeyEncipherment === undefined)
+                restoreUsageCritical = key.files[0] ?? awaitingKeyFile;
+            keyEncipherment.checked = next;
+        }
         syncConstraints();
         startValidation();
     }
@@ -402,12 +504,116 @@ function createCertificateRequestTools(panel) {
         }
     }
 
-    requestFields.oninput = updateForm;
+    function showSource() {
+        const endpoint = sourceKind.value === 'endpoint';
+        showCertificateField(sourceFile,!endpoint);
+        showCertificateField(sourceEndpoint,endpoint);
+        sourceEndpointCheck();
+        updateControls();
+    }
+    sourceEndpointCheck = bindNetworkInputValidation(sourceEndpoint,source,'csr-endpoint-error',
+        () => 'tls-endpoint',updateControls,{nativeValidity:false});
+    sourceKind.onchange = () => { sourceStatus.textContent = ''; showSource(); };
+    sourceFile.onchange = updateControls;
+    sourceEndpoint.oninput = () => { sourceEndpointCheck(); updateControls(); };
+
+    async function applyStarter(operation, data, headers, apply, target, fallback) {
+        const controller = starter = new AbortController();
+        target.textContent = '';
+        updateControls();
+        try {
+            const result = await requestCertificateFile([data,undefined,undefined],['',''],
+                {'X-Certificate-Operation':operation,'X-Certificate-Output':'json',...headers},controller.signal);
+            const values = JSON.parse(await result.data.text());
+            if (starter !== controller) return;
+            apply(values);
+            updateForm();
+        } catch (error) {
+            if (starter === controller) target.textContent = error.message || fallback;
+        } finally {
+            if (starter === controller) { starter = null; updateControls(); }
+        }
+    }
+    sourceLoad.onclick = () => {
+        const endpoint = sourceKind.value === 'endpoint';
+        const file = sourceFile.files[0];
+        if (!endpoint && (!file?.size || file.size > 2 * 1024 * 1024)) {
+            sourceStatus.textContent = 'Choose a nonempty PEM or DER file up to 2 MiB.';
+            return;
+        }
+        const headers = endpoint ? {'X-Csr-Endpoint':encodeURIComponent(sourceEndpoint.value.trim())} : {};
+        return applyStarter('csr-source',endpoint ? new Blob(['{}']) : file,headers,values => {
+            selectedProfile = profile.value = '';
+            existingKeyEncipherment = undefined;
+            newKeyRequired = true;
+            keyMode.querySelector('[value="existing"]').disabled = true;
+            keyMode.value = values.keyMode;
+            key.value = sourceFile.value = '';
+            clearPasswords();
+            syncKeyOptions();
+            fillForm(values.settings);
+            sourceStatus.textContent = ['Form filled. A new private key will be generated.', ...values.messages].join(' ');
+        },sourceStatus,'Could not read the source. Check the format or TLS address and try again.');
+    };
+    const profileFields = ['profile','keyUsage','keyUsageCritical','extendedKeyUsage','extendedKeyUsageCritical','ca','pathLength','basicConstraintsCritical'];
+    profile.onchange = async () => {
+        const id = profile.value;
+        if (!id) { selectedProfile = ''; updateForm(); return; }
+        await applyStarter('csr-profile',new Blob(['{}']),{'X-Csr-Template':id,'X-Csr-Key':keyMode.value},values => {
+            const settings = readForm();
+            for (const name of profileFields) settings[name] = values.settings[name];
+            selectedProfile = id;
+            keyEnciphermentEdited = false;
+            fillForm(settings);
+            field('extensions').open = true;
+        },status,'Could not load the request template. Try again.');
+        profile.value = selectedProfile;
+    };
+    async function loadProfiles() {
+        if (profile.options.length > 1 || loadingProfiles) return;
+        const controller = loadingProfiles = new AbortController();
+        updateControls();
+        try {
+            const result = await requestCertificateFile([new Blob(['{}']),undefined,undefined],['',''],
+                {'X-Certificate-Operation':'csr-profiles','X-Certificate-Output':'json'},controller.signal);
+            const profiles = JSON.parse(await result.data.text());
+            if (loadingProfiles === controller && Array.isArray(profiles)) {
+                for (const item of profiles) if (item.rsaEncipherment) rsaEnciphermentProfiles.add(item.id);
+                profile.append(...profiles.map(item => new Option(item.label,item.id)));
+            }
+        } catch (error) {
+            if (loadingProfiles === controller) profile.title = error.message;
+        } finally {
+            if (loadingProfiles === controller) { loadingProfiles = null; updateControls(); }
+        }
+    }
+
+    requestFields.oninput = event => {
+        if (event.target === keyEncipherment) keyEnciphermentEdited = true;
+        if (event.target === field('usage-critical') || field('key-usage').contains(event.target)) restoreUsageCritical = undefined;
+        if (!source.contains(event.target) && event.target !== profile) updateForm();
+    };
     for (const kind of ['subject','san','purpose'])
         field('add-' + kind).onclick = () => addRow(kind,{},true);
-    keyMode.onchange = () => { clearPasswords(); syncKeyOptions(); };
+    field('add-extension').onclick = () => addExtension();
+    function updateExistingKey() {
+        existingKeyEncipherment = undefined;
+        if (usesKeyEnciphermentDefault()) updateForm();
+    }
+    keyMode.onchange = () => {
+        if (keyMode.value !== 'existing') restoreUsageCritical = undefined;
+        clearPasswords();
+        syncKeyOptions();
+        updateExistingKey();
+    };
     protection.onchange = syncKeyOptions;
-    key.onchange = () => { oldPassword.value = ''; };
+    key.onchange = () => {
+        oldPassword.value = '';
+        // A flag cleared before any key was chosen, or by a lookup that hasn't finished, follows the new key.
+        if (restoreUsageCritical !== undefined) restoreUsageCritical = key.files[0] ?? awaitingKeyFile;
+        updateExistingKey();
+    };
+    oldPassword.oninput = updateExistingKey;
     confirm.oninput = newPassword.oninput = () => confirm.setCustomValidity('');
     form.onsubmit = async event => {
         event.preventDefault();
@@ -446,9 +652,20 @@ function createCertificateRequestTools(panel) {
     function reset() {
         signing?.abort();
         signing = null;
+        starter?.abort();
+        loadingProfiles?.abort();
+        starter = loadingProfiles = null;
+        selectedProfile = '';
+        newKeyRequired = false;
+        keyEnciphermentEdited = false;
+        existingKeyEncipherment = undefined;
         cancelValidation();
         draft = prepared = null;
         form.reset();
+        keyMode.querySelector('[value="existing"]').disabled = false;
+        source.open = false;
+        sourceStatus.textContent = '';
+        showSource();
         fillForm({});
         clearPasswords();
         for (const editor of editors) {
@@ -463,9 +680,11 @@ function createCertificateRequestTools(panel) {
     reset();
     return {
         reset,
+        open() { if (online) loadProfiles(); },
         setOnline(connected) {
             if (online === connected) return;
             online = connected;
+            if (online && !panel.closest('[hidden]')) loadProfiles();
             if (online && pending && !scheduled && !validation && !reading) startValidation(draft);
             updateControls();
         }

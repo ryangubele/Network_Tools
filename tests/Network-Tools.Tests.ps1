@@ -1386,6 +1386,17 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             $client.GetStringAsync("$fileExport/all/pem").GetAwaiter().GetResult() | Should -BeExactly ($file.tls.File.Certificates.Pem -join '')
             [Convert]::ToBase64String($client.GetByteArrayAsync("$fileExport/0/der").GetAwaiter().GetResult()) |
                 Should -BeExactly ([Convert]::ToBase64String($issuerPublic.RawData))
+            if ($PSVersionTable.PSVersion -ge [version]'7.1') {
+                $oldId = $file.id
+                $csrDer = $leafRequest.CreateSigningRequest()
+                $csrText = "-----BEGIN CERTIFICATE REQUEST-----`n$([Convert]::ToBase64String($csrDer, 'InsertLineBreaks'))`n-----END CERTIFICATE REQUEST-----"
+                $pasted = Complete-TlsReport @{ TlsSource = 'Pasted text'; FileName = 'Pasted text'
+                    CertificateData = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($csrText)) }
+                $pasted.settings.TlsSource | Should -Be 'Pasted text'
+                $pasted.settings.PSObject.Properties.Name | Should -Not -Contain 'CertificateData'
+                $pasted.tls.File.Request.SignatureValid | Should -BeTrue
+                ($pasted.tls.File.Request.Extensions | Where-Object Oid -eq '2.5.29.17').Value | Should -Match 'dns: tls-fixture.test'
+            }
         } finally {
             if ($events) { $events.Dispose() }
             $client.Dispose()
@@ -1547,6 +1558,13 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         $report.Local.Findings.Message | Should -Contain 'The leaf certificate does not cover mismatch.test.'
     }
 
+    It 'starts a CSR from the leaf of a loopback TLS endpoint' -Skip:($PSVersionTable.PSVersion -lt [version]'7.1') {
+        $draft = New-CertificateRequest -FromEndpoint "127.0.0.1:$completePort" -Sni tls-fixture.test -AsSettings
+        $draft.settings.subject.value | Should -Contain 'tls-fixture.test'
+        $draft.settings.san.value | Should -Contain '127.0.0.1'
+        $draft.settings.extendedKeyUsage | Should -Contain 'serverAuth'
+    }
+
     It 'reports the external leaf separately and compares fingerprints' {
         Mock Invoke-RestMethod -ModuleName Network-Tools {
             $port = [int]([uri]::UnescapeDataString($Uri.Query) -split ':')[-1]
@@ -1581,6 +1599,224 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             $view = Get-TlsInspectorExternalView 'public.example.org' 443 500 30
             $view.ValidityStatus | Should -Be 'Expired'
         }
+    }
+}
+
+Describe 'New-CertificateRequest' -Tag 'CertificateRequests' -Skip:($PSVersionTable.PSVersion -lt [version]'7.1') {
+    BeforeAll {
+        $rsa = [Security.Cryptography.RSA]::Create(1024)
+        $ec = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+        $hash = [Security.Cryptography.HashAlgorithmName]::SHA256
+        $padding = [Security.Cryptography.RSASignaturePadding]::Pkcs1
+        $legacyRequest = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=*.fixture.test,O=Example', $rsa, $hash, $padding)
+        $ecRequest = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=ec.fixture.test', $ec, $hash)
+        $san = [Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+        $san.AddDnsName('*.fixture.test')
+        $san.AddEmailAddress('admin@fixture.test')
+        $legacyRequest.CertificateExtensions.Add($san.Build($true))
+        $legacyRequest.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new('DigitalSignature,KeyEncipherment', $true))
+        $legacyRequest.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false, $false, 0, $true))
+        $purposes = [Security.Cryptography.OidCollection]::new()
+        $null = $purposes.Add([Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.1'))
+        $legacyRequest.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($purposes, $false))
+        $legacyRequest.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension]::new($legacyRequest.PublicKey, $false))
+        $legacyRequest.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509Extension]::new('1.3.6.1.5.5.7.1.24', [byte[]](48,3,2,1,5), $false))
+        $now = [datetimeoffset]::UtcNow
+        $legacy = $legacyRequest.CreateSelfSigned($now.AddDays(-2), $now.AddDays(-1))
+        $legacyPath = Join-Path $TestDrive 'legacy.cer'
+        [IO.File]::WriteAllBytes($legacyPath, $legacy.RawData)
+
+        function Read-CsrZip([IO.FileInfo]$File) {
+            $zip = [IO.Compression.ZipFile]::OpenRead($File.FullName)
+            try {
+                $reader = [IO.StreamReader]::new($zip.GetEntry('request.csr').Open())
+                try { $reader.ReadToEnd() } finally { $reader.Dispose() }
+            } finally { $zip.Dispose() }
+        }
+    }
+
+    AfterAll {
+        foreach ($item in $legacy, $rsa, $ec) { if ($item) { $item.Dispose() } }
+    }
+
+    It 'inspects DER and pasted PKCS#10, including the requested extensions' {
+        $path = Join-Path $TestDrive 'rsa.der'
+        [IO.File]::WriteAllBytes($path, $legacyRequest.CreateSigningRequest())
+        $report = Get-TlsCertificate -LiteralPath $path
+        $report.File.Format | Should -Be 'DER (PKCS#10)'
+        $request = $report.File.Request
+        $request.Subject | Should -Match 'CN=\*\.fixture\.test'
+        $request.KeyAlgorithm | Should -Be 'RSA'
+        $request.KeySize | Should -Be 1024
+        $request.SignatureAlgorithm | Should -Be 'RSA with SHA256'
+        $request.SignatureValid | Should -BeTrue
+        ($request.Extensions | Where-Object Oid -eq '2.5.29.17').Value | Should -Match 'dns: \*\.fixture\.test'
+        ($request.Extensions | Where-Object Oid -eq '2.5.29.15').Value | Should -Match 'keyEncipherment'
+        ($request.Extensions | Where-Object Oid -eq '2.5.29.37').Value | Should -Be 'serverAuth'
+        ($request.Extensions | Where-Object Oid -eq '2.5.29.19').Critical | Should -BeTrue
+        (Get-TlsCertificate -InputText ($request.Pem.Replace('CERTIFICATE REQUEST', 'NEW CERTIFICATE REQUEST')) -As Text) |
+            Should -Match 'Self-signature: Verified'
+    }
+
+    It 'reports the curve and detects a changed ECDSA self-signature' {
+        $path = Join-Path $TestDrive 'ec.csr'
+        $bytes = $ecRequest.CreateSigningRequest()
+        [IO.File]::WriteAllBytes($path, $bytes)
+        $valid = (Get-TlsCertificate -LiteralPath $path).File.Request
+        $valid.KeyAlgorithm | Should -Be 'ECDSA'
+        $valid.Curve | Should -Be 'P-256'
+        $valid.KeySize | Should -Be 256
+        $valid.SignatureValid | Should -BeTrue
+        $bytes[-1] = $bytes[-1] -bxor 1
+        [IO.File]::WriteAllBytes($path, $bytes)
+        (Get-TlsCertificate -LiteralPath $path).File.Request.SignatureValid | Should -BeFalse
+    }
+
+    It 'checks the self-signature of an RSA-PSS request' {
+        $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=pss.fixture.test', $rsa, $hash,
+            [Security.Cryptography.RSASignaturePadding]::Pss)
+        $inspection = (Get-TlsCertificate -InputText ([Convert]::ToBase64String($request.CreateSigningRequest()))).File.Request
+        $inspection.SignatureAlgorithm | Should -Be 'RSA-PSS with SHA256'
+        $inspection.SignatureValid | Should -BeTrue
+    }
+
+    It 'guides the user to recopy a malformed PEM request' {
+        { Get-TlsCertificate -InputText "-----BEGIN CERTIFICATE REQUEST-----`nMIIn" } | Should -Throw '*Copy the complete block*'
+    }
+
+    It 'copies request fields and upgrades an undersized RSA key when starting from a certificate' {
+        $draft = New-CertificateRequest -FromPath $legacyPath -AsSettings
+        $draft.messages | Should -Match '1024-bit RSA.*2048-bit RSA'
+        $draft.settings.keyUsage | Should -Contain 'keyEncipherment'
+        $draft.settings.extendedKeyUsage | Should -Contain 'serverAuth'
+        $draft.settings.ski | Should -BeNullOrEmpty
+        $draft.settings.otherExtensions.oid | Should -Be '1.3.6.1.5.5.7.1.24'
+        $draft.settings.san.value | Should -Contain '*.fixture.test'
+        $draft.settings.sanCritical | Should -BeTrue
+        $draft.settings.ca | Should -BeFalse
+        $draft.settings.subject.Where({ $_.name -eq 'O' })[0].value = 'Edited organization'
+        $zip = New-CertificateRequest -Settings $draft -OutFile (Join-Path $TestDrive 'renew.zip') -UnencryptedPrivateKey
+        $fresh = (Get-TlsCertificate -InputText (Read-CsrZip $zip)).File.Request
+        $fresh.Subject | Should -Match 'O=Edited organization'
+        $fresh.KeySize | Should -Be 2048
+        $fresh.SignatureValid | Should -BeTrue
+        $fresh.Extensions.Oid | Should -Not -Contain '2.5.29.14'
+        $fresh.Extensions.Oid | Should -Contain '1.3.6.1.5.5.7.1.24'
+        (New-CertificateRequest -FromCertificate $legacy -AsSettings).settings.subject.value | Should -Contain 'Example'
+    }
+
+    It 'can reuse a CSR as a source and keep its modern key algorithm for a new key' {
+        $path = Join-Path $TestDrive 'source-ec.der'
+        [IO.File]::WriteAllBytes($path, $ecRequest.CreateSigningRequest())
+        $draft = New-CertificateRequest -FromPath $path -AsSettings
+        $draft.keyMode | Should -Be 'ec256'
+        $zip = New-CertificateRequest -Settings $draft -OutFile (Join-Path $TestDrive 'new-ec.zip') -UnencryptedPrivateKey
+        $csr = Read-CsrZip $zip
+        $der = [Convert]::FromBase64String(($csr -replace '-----[^-]+-----'))
+        $info = [System.Formats.Asn1.AsnReader]::new($der, 'DER').ReadSequence().ReadSequence()
+        $null = $info.ReadInteger()
+        $null = $info.ReadEncodedValue() # Subject
+        $generatedPublicKey = $info.ReadEncodedValue().ToArray()
+        [Convert]::ToBase64String($generatedPublicKey) |
+            Should -Not -BeExactly ([Convert]::ToBase64String($ec.ExportSubjectPublicKeyInfo()))
+        (Get-TlsCertificate -InputText $csr).File.Request.Curve | Should -Be 'P-256'
+    }
+
+    It 'preserves the imported URI SAN spelling in the replacement request' {
+        $uri = 'https://Service.Fixture.Test:443/path/%2f?Case=Keep'
+        $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=uri.fixture.test', $ec, $hash)
+        # A SAN sequence containing one URI GeneralName, using the original IA5String bytes.
+        $encoded = [byte[]](@(0x30, ($uri.Length + 2), 0x86, $uri.Length) + [Text.Encoding]::ASCII.GetBytes($uri))
+        $request.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509Extension]::new('2.5.29.17', $encoded, $false))
+        $source = Join-Path $TestDrive 'uri-source.der'
+        [IO.File]::WriteAllBytes($source, $request.CreateSigningRequest())
+        $draft = New-CertificateRequest -FromPath $source -AsSettings
+        $draft.settings.san[0].value | Should -BeExactly $uri
+        $draft.settings.san += @(
+            @{ name = 'uri'; value = 'https://service.fixture.test/one two' }
+            @{ name = 'uri'; value = 'https://service.fixture.test/path/%ZZ' }
+            @{ name = 'uri'; value = "https://service.fixture.test/caf`u{00E9}" }
+        )
+
+        $zip = New-CertificateRequest -Settings $draft -OutFile (Join-Path $TestDrive 'uri-renewal.zip') -UnencryptedPrivateKey
+        $fresh = Join-Path $TestDrive 'uri-renewal.csr'
+        [IO.File]::WriteAllText($fresh, (Read-CsrZip $zip))
+        $sans = (New-CertificateRequest -FromPath $fresh -AsSettings).settings.san
+        $sans.Count | Should -Be 4
+        $sans[0].value | Should -BeExactly $uri
+        $sans[1].value | Should -BeExactly 'https://service.fixture.test/one%20two'
+        $sans[2].value | Should -BeExactly 'https://service.fixture.test/path/%25ZZ'
+        $sans[3].value | Should -BeExactly 'https://service.fixture.test/caf%C3%A9'
+    }
+
+    It 'replaces a SHA-1 certificate signature digest with SHA-256 for the new request' {
+        # Replace the two SHA-256 signature identifiers and sign the resulting TBSCertificate with SHA-1.
+        $legacyDer = $legacy.RawData
+        $reader = [System.Formats.Asn1.AsnReader]::new($legacyDer, 'DER').ReadSequence()
+        $tbs = $reader.ReadEncodedValue().ToArray()
+        $algorithm = $reader.ReadEncodedValue().ToArray()
+        for ($i = 0; $i -le $tbs.Length - $algorithm.Length; $i++) {
+            if ([Convert]::ToBase64String($tbs, $i, $algorithm.Length) -ceq [Convert]::ToBase64String($algorithm)) { break }
+        }
+        $i | Should -BeLessThan ($tbs.Length - $algorithm.Length)
+        $tbs[$i + 12] = $algorithm[12] = 5
+        $signature = $rsa.SignData($tbs, [Security.Cryptography.HashAlgorithmName]::SHA1, $padding)
+        # The BIT STRING has one unused-bit-count byte plus the 128-byte RSA signature.
+        $encoded = [byte[]](@(3, 129, ($signature.Length + 1), 0) + $signature)
+        $content = [byte[]]($tbs + $algorithm + $encoded)
+        $size = $content.Length
+        $size | Should -BeGreaterThan 255
+        $path = Join-Path $TestDrive 'sha1.cer'
+        [IO.File]::WriteAllBytes($path, [byte[]](@(48, 130, ($size -shr 8), ($size -band 255)) + $content))
+        $draft = New-CertificateRequest -FromPath $path -AsSettings
+        ($draft.messages -join ' ') | Should -Match 'SHA1.*SHA256'
+        $draft.settings.digest | Should -Be 'sha256'
+    }
+
+    It 'uses <Template> defaults' -ForEach @(
+        @{ Template = 'tls-server'; Purposes = 'serverAuth'; Encipherment = $true }
+        @{ Template = 'tls-client'; Purposes = 'clientAuth'; Encipherment = $false }
+        @{ Template = 'tls-server-client'; Purposes = 'serverAuth,clientAuth'; Encipherment = $true }
+        @{ Template = 'code-signing'; Purposes = 'codeSigning'; Encipherment = $false }
+        @{ Template = 'smime'; Purposes = 'emailProtection'; Encipherment = $true }
+    ) {
+        $profile = (New-CertificateRequest -Template $Template -AsSettings).settings
+        $profile.extendedKeyUsage -join ',' | Should -Be $Purposes
+        $profile.keyUsage | Should -Contain 'digitalSignature'
+        ($profile.keyUsage -contains 'keyEncipherment') | Should -Be $Encipherment
+        $profile.ca | Should -BeFalse
+        $profile.basicConstraintsCritical | Should -BeTrue
+    }
+
+    It 'requires a DNS or IP SAN for TLS server requests and mirrors a DNS common name' {
+        $settings = (New-CertificateRequest -Template tls-server -KeyAlgorithm P-256 -AsSettings).settings
+        $settings.keyUsage -join ',' | Should -Be 'digitalSignature'
+        $file = Join-Path $TestDrive 'server.zip'
+        { New-CertificateRequest -Template tls-server -Subject 'CN=Service Display Name' -OutFile $file -UnencryptedPrivateKey } |
+            Should -Throw '*Add a DNS name or IP address*'
+        $zip = New-CertificateRequest -Template tls-server-client -KeyAlgorithm P-256 -Subject 'CN=*.service.test' -OutFile $file -UnencryptedPrivateKey
+        $report = (Get-TlsCertificate -InputText (Read-CsrZip $zip)).File.Request
+        ($report.Extensions | Where-Object Oid -eq '2.5.29.17').Value | Should -Be 'dns: *.service.test'
+        ($report.Extensions | Where-Object Oid -eq '2.5.29.37').Value | Should -Be 'serverAuth, clientAuth'
+        $zip = New-CertificateRequest -Template tls-server -KeyAlgorithm P-256 -Subject 'CN=192.0.2.10' -OutFile $file -UnencryptedPrivateKey -Force
+        $report = (Get-TlsCertificate -InputText (Read-CsrZip $zip)).File.Request
+        ($report.Extensions | Where-Object Oid -eq '2.5.29.17').Value | Should -Be 'ip: 192.0.2.10'
+    }
+
+    It 'requires a valid SAN and skips the ineligible common name <CommonName>' -ForEach @(
+        @{ CommonName = 'service!.example' }
+        @{ CommonName = 'service.*.example' }
+        @{ CommonName = '*.service!.example' }
+        @{ CommonName = '*. example' }
+    ) {
+        $file = Join-Path $TestDrive 'server-with-explicit-san.zip'
+        $params = @{ Template = 'tls-server'; KeyAlgorithm = 'P-256'; Subject = "CN=$CommonName"
+            OutFile = $file; UnencryptedPrivateKey = $true; Force = $true }
+        { New-CertificateRequest @params } | Should -Throw '*Add a DNS name or IP address*'
+        { New-CertificateRequest @params -DnsName $CommonName } | Should -Throw '*DNS SAN*'
+        $zip = New-CertificateRequest @params -DnsName 'valid.example.test'
+        $report = (Get-TlsCertificate -InputText (Read-CsrZip $zip)).File.Request
+        ($report.Extensions | Where-Object Oid -eq '2.5.29.17').Value | Should -BeExactly 'dns: valid.example.test'
     }
 }
 
@@ -14146,8 +14382,9 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $catalog.tools.Where({ $_.navTitle -eq 'DNS' -and $_.group -eq 'Discover' }).id | Should -Be 'dns'
         $catalog.tools.Where({ $_.navTitle -eq 'DHCP' -and $_.group -eq 'Discover' }).id | Should -Be 'dhcp'
         $webCommands = @(Get-Command -Module Network-Tools -CommandType Function).Name.Where({
+            # The Certificate tools panel uses its own upload and download endpoints.
             $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Update-SnmpMib', 'Get-NetworkHostInfo',
-                'Install-NetworkToolsXdp', 'Convert-Certificate', 'Start-NetworkToolsMcpBridge', 'Wait-NetworkToolsRun',
+                'Install-NetworkToolsXdp', 'Convert-Certificate', 'New-CertificateRequest', 'Start-NetworkToolsMcpBridge', 'Wait-NetworkToolsRun',
                 'Watch-NetworkToolsEvent', 'Invoke-NetworkToolsMcpClient'
         })
         $catalogCommands = @($catalog.tools | Where-Object command | ForEach-Object command)

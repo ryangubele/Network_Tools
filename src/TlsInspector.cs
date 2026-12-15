@@ -15,6 +15,9 @@ namespace __NAMESPACE__
 {
     public sealed class Handshake
     {
+        public static byte[] ReadLeaf(string host, string serverName, int port, int timeoutMs, CancellationToken stop) =>
+            Inspect(host, serverName, port, timeoutMs, stop).Leaf;
+
         public byte[][] Presented { get; internal set; }
         public byte[] Leaf { get; internal set; }
         public byte[][] IssuerCandidates { get; internal set; }

@@ -38,6 +38,7 @@ Describe 'Web UI TLS inspection' -Tag 'WebUi', 'WebTls' {
         @{ Case = 'external'; Report = 'the external certificate chain' }
         @{ Case = 'leaf'; Report = 'the peer leaf when the sent list is unavailable' }
         @{ Case = 'bundles'; Report = 'separate peer and trust path downloads' }
+        @{ Case = 'csr'; Report = 'a pasted CSR with requested extensions and a verified self-signature' }
     ) {
         param ($Case, $Report)
         $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') $Case 2>&1

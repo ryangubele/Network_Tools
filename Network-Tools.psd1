@@ -33,6 +33,7 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
 
     FunctionsToExport = @(
         'Get-TlsCertificate',
+        'New-CertificateRequest',
         'Convert-Certificate',
         'Get-NetworkHostInfo',
         'Send-Stimulus',
