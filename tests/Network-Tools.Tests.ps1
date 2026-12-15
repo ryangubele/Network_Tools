@@ -13688,8 +13688,15 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             ($null -ne $heartbeat.Result -and $heartbeat.Result -ceq '') | Should -BeTrue
             Invoke-WebRequest "$base/agent/block" -Method Post -ContentType application/json -Headers $headers -Body '{"blocked":true}' -TimeoutSec 5 | Out-Null
             $blockChanged = $true
-            $line = $firstReader.ReadLineAsync()
-            $line.Wait(5000) | Should -BeTrue
+            # More heartbeats can queue while we wait for all 16 stream slots.
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $remaining = 5000 - $timer.ElapsedMilliseconds
+                if ($remaining -le 0) { throw 'Timed out waiting for agent-blocked.' }
+                $line = $firstReader.ReadLineAsync()
+                if (!$line.Wait([int]$remaining)) { throw 'Timed out waiting for agent-blocked.' }
+                if ($null -eq $line.Result) { throw 'First agent stream closed.' }
+            } while ($line.Result -ceq '')
             ($line.Result | ConvertFrom-Json).type | Should -Be 'agent-blocked'
         } finally {
             if ($firstReader) { $firstReader.Dispose() }
