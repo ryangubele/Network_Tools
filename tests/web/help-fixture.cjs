@@ -26,7 +26,7 @@ async function run() {
         Object.defineProperty(window.navigator,'clipboard',{value:{writeText:async value => { clipboard = value; }}});
         window.EventSource = class {};
         window.fetch = async (url,options) => {
-            if (url === '/tools.json') return {ok:true,json:async () => catalog};
+            if (url === '/tools.json?startup=1') return {ok:true,json:async () => catalog};
             if (url === '/tools/tls/start') {
                 tlsRequest = JSON.parse(options.body);
                 return {ok:true};

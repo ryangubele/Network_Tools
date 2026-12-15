@@ -59,7 +59,7 @@ async function check(html, scripts, catalog, help) {
 
         win.EventSource = class {};
         win.fetch = async url => {
-            if (url === '/tools.json') return {ok:true,json:async () => catalog};
+            if (url === '/tools.json?startup=1') return {ok:true,json:async () => catalog};
             if (url === '/help/catalog') return {ok:true,json:async () => help};
             throw Error('Unexpected request ' + url);
         };

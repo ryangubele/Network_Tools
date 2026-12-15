@@ -31,8 +31,8 @@ async function exerciseScan(maskValidation) {
         });
         let events;
         window.fetch = async (path, options) => {
-            if (path === '/tools.json') return { ok: true, json: async () => catalog };
-            if (path === '/host-info') return { ok: false, status: 503 };
+            if (path === '/tools.json?startup=1') return { ok: true, json: async () => catalog };
+            if (path === '/host-info?wait=1') return { ok: false, status: 503 };
             if (path === '/tools/validate') {
                 const {kind,value} = JSON.parse(options.body);
                 if (kind !== 'scan-target' || options.headers['X-Network-Tools'] !== '1') throw new Error('Bad validation request');

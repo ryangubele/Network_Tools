@@ -24,21 +24,25 @@ async function openUi(url) {
     catalog.dhcpServerAccess = {available:true};
     catalog.discoveryAccess = {windows:true,raw:true,pktmon:true,npcap:{},automaticAdapter:'Adapter'};
     catalog.fields.InterfaceName.options = ['Adapter'];
+    catalog.tools.find(tool => tool.id === 'discovery-sender').overrides.InterfaceName = {
+        ...catalog.fields.InterfaceName,defaultLabel:'Select an adapter',options:[]
+    };
     catalog.agent = {port:13579,defaultPorts:[13579,17080],bridgeCommand,clientCommand,mcpUrl:'',skillUrl:''};
     const requests = [];
     let events, copied;
     Object.defineProperty(window.navigator,'clipboard',{value:{writeText:async value => { copied = value; }}});
     window.fetch = async (path,options = {}) => {
         requests.push({path,method:options.method || 'GET',body:options.body && JSON.parse(options.body),headers:options.headers});
-        if (path === '/tools.json') return {ok:true,json:async () => catalog};
-        if (path === '/host-info') return {ok:false,status:503};
+        if (path === '/tools.json?startup=1') return {ok:true,json:async () => catalog};
+        if (path === '/host-info?wait=1') return {ok:false,status:503};
         if (path.startsWith('/agent/')) return {ok:true,status:204,text:async () => ''};
         if (path === '/tools/validate') return {ok:true,json:async () => ({ok:true})};
         if (path.startsWith('/tools/') && path.endsWith('/start')) return {ok:true,status:202,text:async () => '',headers:{get:() => null}};
         if (path.startsWith('/tools/discovery-sender/capabilities?')) {
             // Answer slowly, like a real adapter check, so overlapping checks can race.
             await new Promise(resolve => setTimeout(resolve,30));
-            return {ok:true,json:async () => ({adapterReason:'',udpReason:'',ethernetReason:'',npcapAvailable:true,xdp:{usable:false}})};
+            return {ok:true,json:async () => ({adapters:['Adapter'],automaticAdapter:'Adapter',
+                adapterReason:'',udpReason:'',ethernetReason:'',npcapAvailable:true,xdp:{usable:false}})};
         }
         throw Error('Unexpected request to ' + path);
     };
@@ -123,6 +127,8 @@ async function exercisePrefill() {
         await flush();
         assert.equal(ui.window.location.hash,'#discovery-sender');
         const sender = ui.find('#settings');
+        assert.equal(sender.elements.InterfaceName.value,'Adapter');
+        assert.equal(sender.elements.InterfaceName.selectedOptions[0].disabled,false);
         assert.equal(sender.elements.UseNpcap.checked,true,'Npcap stays selected after the adapter is applied');
         assert.deepEqual(sender.protocolPickers.get('Protocol').read(),['LLDP']);
         assert.deepEqual(ui.requests.find(request => request.path === '/agent/prefill/' + senderTicket).body.hidden,[]);

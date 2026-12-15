@@ -217,6 +217,7 @@ function printable(key, value) {
 let catalog, tool, online = false, runs = {}, pending = false;
 let agentState = {blocked:false,lastSeen:null,recent:[],prefills:[]};
 const appliedPrefills = new Set();
+const closingTabs = new Set();
 // After an agent changes a form, its start button waits this long so the user sees the change first.
 const agentHoldMs = 3000, agentReviewMs = 9000;
 let elevating = false;
@@ -233,6 +234,22 @@ const selected = {monitor:sessionStorage.getItem('network-tools.monitor'), dns:s
     dhcp:tabs.dhcp[0], dhcpserver:tabs.dhcpserver[0]};
 const activeSlot = () => Object.hasOwn(tabs,tool.id) ? selected[tool.id] : tool.id;
 const forms = new Map();
+let capabilityLoad, capabilityInFlight, capabilityExpiry, serverStopped = false;
+// One capability refresh runs at a time. A fresh request (e.g. after installing XDP) queues behind any earlier
+// probe so it sees the new state; other callers share the request already in flight.
+function refreshToolCapabilities(fresh = false) {
+    if (capabilityInFlight && !fresh) return capabilityInFlight;
+    const queued = capabilityInFlight ? capabilityInFlight.catch(() => {}) : Promise.resolve();
+    const request = queued.then(() => {
+        if (serverStopped) throw Error('The server has stopped.');
+        return loadToolCapabilities();
+    }).finally(() => {
+        if (capabilityInFlight === request) capabilityInFlight = null;
+    });
+    capabilityInFlight = request;
+    capabilityLoad = request.catch(() => {});
+    return request;
+}
 const rowFilters = new Map();
 const navLinks = new Map();
 const toolScroll = new Map();
@@ -487,11 +504,7 @@ function appendXdpInstallAction(note, access) {
             const response = await fetch('/tools/discovery-sender/install-xdp',toolRequest('dhcp',{}));
             message = response.headers.get('content-type')?.includes('application/json')
                 ? (await response.json()).message : await response.text();
-            const updated = await fetch('/tools.json',{cache:'no-store'});
-            if (!updated.ok) throw Error('Reload the page to check XDP availability.');
-            catalog.dhcpAccess.xdp = (await updated.json()).dhcpAccess.xdp;
-            for (const form of forms.values()) form.refreshDhcpTransport?.();
-            if (byId('dhcp-access-hint').dataset.dhcpTool === 'dhcp') refreshDhcpAccess('dhcp');
+            await refreshToolCapabilities(true);
         } catch (error) {
             if (catalog.dhcpAccess.xdp) catalog.dhcpAccess.xdp.canInstall = false;
             if (!message) message = error.message;
@@ -517,7 +530,7 @@ function configureDhcpTransport(form, slot) {
         const xdp = access.xdp;
         const adapter = InterfaceName.value || access.automaticAdapter;
         UseEthernet.disabled = !adapter || !xdp?.available;
-        if (UseEthernet.disabled) UseEthernet.checked = false;
+        if (UseEthernet.disabled && !catalog.capabilitiesPending) UseEthernet.checked = false;
         option.hidden = !access.windows;
         label.classList.toggle('unavailable',UseEthernet.disabled);
         const reason = !adapter ? 'Select a local adapter to use Ethernet framing.' : '';
@@ -572,6 +585,18 @@ function setNpcapVisible(option,visible) {
 }
 
 const fieldCopyRefresh = new WeakMap();
+function setAdapterOptions(input,names,label,selected = input.value) {
+    const options = [new Option(label,''), ...names.map(name => new Option(name,name))];
+    if (selected && !names.includes(selected)) {
+        const unavailable = new Option(selected + ' (unavailable)',selected);
+        unavailable.disabled = true;
+        options.push(unavailable);
+    }
+    input.replaceChildren(...options);
+    input.value = selected;
+    fieldCopyRefresh.get(input)?.();
+}
+
 function fieldCopyButton(input,label) {
     const button = createCopyButton(label,() => input.value);
     const update = () => { button.hidden = !input.value.trim(); };
@@ -607,7 +632,7 @@ function configureDiscoveryAccess(form, picker) {
         const adapter = InterfaceName.value || access.automaticAdapter;
         const npcapReason = access.npcap.reason || (!adapter ? 'Select a local adapter to use Npcap.' : '');
         UseNpcap.disabled = Boolean(npcapReason);
-        if (UseNpcap.disabled) UseNpcap.checked = false;
+        if (UseNpcap.disabled && !catalog.capabilitiesPending) UseNpcap.checked = false;
         setNpcapVisible(option,access.windows);
         option.querySelector('.npcap-reason').textContent = npcapReason;
         label.classList.toggle('unavailable',UseNpcap.disabled);
@@ -633,6 +658,7 @@ function configureDiscoveryAccess(form, picker) {
         if (form.isConnected) controls();
     };
     form.discoveryProtocols = picker;
+    form.refreshDiscoveryAccess = refresh;
     form.addEventListener('change',refresh);
     refresh();
 }
@@ -695,7 +721,8 @@ function configureDiscoverySender(form,picker) {
         if (form.isConnected) controls();
         else syncButtons();
         try {
-            const query = new URLSearchParams({interface:InterfaceName.value});
+            const selectedAdapter = InterfaceName.value;
+            const query = new URLSearchParams({interface:selectedAdapter});
             const response = await fetch('/tools/discovery-sender/capabilities?' + query,{
                 headers:{'X-Network-Tools':'1'},cache:'no-store'
             });
@@ -703,7 +730,8 @@ function configureDiscoverySender(form,picker) {
             const result = await response.json();
             if (requestId !== revision) return;
             access = result;
-            const {adapterReason,ethernetReason,udpReason,xdp,npcapAvailable,pendingRestart} = access;
+            const {adapters,automaticAdapter,adapterReason,ethernetReason,udpReason,xdp,npcapAvailable,pendingRestart} = access;
+            setAdapterOptions(InterfaceName,adapters,automaticAdapter ? 'Automatic' : 'Select an adapter',selectedAdapter);
             adapterNote.textContent = adapterReason;
             adapterNote.hidden = !adapterReason;
             const xdpReady = Boolean(xdp?.usable && !ethernetReason);
@@ -1049,6 +1077,7 @@ function buildForm(t,slot) {
     const snmp = ['interfaces','monitor','snmp'].includes(t.id);
     const protocolPickers = new Map();
     const addressChecks = [];
+    const capabilityUpdates = [];
     for (const [index,key] of t.fields.entries()) {
         const f = fieldDef(t,key);
         const always = snmp ? ['ComputerName','Version','Community','Port','SampleSeconds','IntervalSeconds'].includes(key) :
@@ -1072,6 +1101,9 @@ function buildForm(t,slot) {
             }
             for (const v of f.options) input.append(new Option(snmp && key === 'Version' ? 'v' + v : v,v));
             input.value = f.defaultValue ?? '';
+            if (key === 'InterfaceName' && t.id !== 'discovery-sender') {
+                capabilityUpdates.push(() => setAdapterOptions(input,f.options,f.defaultLabel || 'Default'));
+            }
         } else {
             if (f.type === 'textarea') input.rows = 4;
             else input.type = {switch:'checkbox',number:'number',password:'password',file:'file'}[f.type] || 'text';
@@ -1127,18 +1159,30 @@ function buildForm(t,slot) {
             setNpcapVisible(option,catalog.dhcpAccess?.windows);
             if (option.hidden) input.disabled = true;
             section.append(option);
+            if (t.id === 'dhcp' || t.id === 'bandwidth') {
+                capabilityUpdates.push(() => {
+                    input.disabled = option.hidden || Boolean(f.disabled);
+                    if (input.disabled) input.checked = false;
+                    field.classList.toggle('unavailable',input.disabled);
+                    option.querySelector('.npcap-reason').textContent = f.disabledReason || '';
+                });
+            }
         } else section.append(wrapper);
         if (t.id === 'snmpserver' && key === 'ListenAddress') {
             const address = el('div',undefined,'snmp-address');
             const choices = el('select');
             choices.setAttribute('aria-label','Choose a listen address');
-            choices.append(new Option('Choose an address',''));
-            const addresses = new Map([['127.0.0.1','Loopback'],['::1','Loopback'],
-                ['0.0.0.0','All IPv4 interfaces'],['::','All IPv6 interfaces']]);
-            for (const item of f.suggestions || []) {
-                if (!addresses.has(item.value)) addresses.set(item.value,item.label);
-            }
-            for (const [ip,label] of addresses) choices.append(new Option(ip + ' — ' + label,ip));
+            const refreshAddresses = () => {
+                const addresses = new Map([['127.0.0.1','Loopback'],['::1','Loopback'],
+                    ['0.0.0.0','All IPv4 interfaces'],['::','All IPv6 interfaces']]);
+                for (const item of f.suggestions || []) {
+                    if (!addresses.has(item.value)) addresses.set(item.value,item.label);
+                }
+                choices.replaceChildren(new Option('Choose an address',''),
+                    ...Array.from(addresses,([ip,label]) => new Option(ip + ' — ' + label,ip)));
+            };
+            capabilityUpdates.push(refreshAddresses);
+            refreshAddresses();
             choices.onchange = () => {
                 if (!choices.value) return;
                 input.value = choices.value;
@@ -1148,10 +1192,14 @@ function buildForm(t,slot) {
             };
             address.append(input,choices);
             field.append(address);
-        } else if (f.suggestions?.length) {
+        } else if (key === 'ListenAddress' || f.suggestions?.length) {
             const list = el('datalist');
             list.id = `${slot || t.id}-${key}-choices`;
-            for (const item of f.suggestions) list.append(new Option(item.label,item.value));
+            const refreshSuggestions = () => {
+                list.replaceChildren(...(f.suggestions || []).map(item => new Option(item.label,item.value)));
+            };
+            if (key === 'ListenAddress') capabilityUpdates.push(refreshSuggestions);
+            refreshSuggestions();
             input.setAttribute('list',list.id);
             field.append(list);
         }
@@ -1289,6 +1337,7 @@ function buildForm(t,slot) {
                 : defaultArgumentsHelp);
         };
         protocol.addEventListener('change',updateMode);
+        capabilityUpdates.push(updateMode);
         updateMode();
     }
     if (t.id === 'dns') {
@@ -1421,6 +1470,11 @@ function buildForm(t,slot) {
     };
     form.addEventListener('input',refreshCopy);
     form.addEventListener('change',refreshCopy);
+    form.refreshCapabilities = () => {
+        for (const update of capabilityUpdates) update();
+        form.refreshDhcpTransport?.();
+        form.refreshDiscoveryAccess?.();
+    };
     form.onsubmit = async e => {
         e.preventDefault();
         checkAddresses();
@@ -1797,7 +1851,7 @@ function fillForm(form,settings,monitor = false) {
             form.discoverySenderSelection = value;
             continue;
         }
-        if (form.refreshDiscoverySender && name === 'InterfaceName' && value &&
+        if ((form.refreshDiscoverySender || catalog.capabilitiesPending) && name === 'InterfaceName' && value &&
             !Array.from(input.options).some(option => option.value === value)) {
             const previous = new Option(value + ' (unavailable)',value);
             previous.disabled = true;
@@ -1859,12 +1913,18 @@ function renderTabs() {
         close.title = 'Close ' + names[i];
         close.disabled = !online || pending;
         close.onclick = async () => {
-            if (!await send(t,slot,'close',{}) || !ownsDhcpTabs(t.id)) return;
-            list.splice(list.indexOf(slot),1);
-            delete runs[slot]; forms.delete(slot);
-            if (!list.length) list.push(randomId());
-            if (selected[t.id] === slot) selectTab(t.id,list[Math.min(i,list.length - 1)]);
-            renderTabs(); renderNav();
+            closingTabs.add(slot);
+            try {
+                if (!await send(t,slot,'close',{}) || !ownsDhcpTabs(t.id)) return;
+                list.splice(list.indexOf(slot),1);
+                delete runs[slot]; forms.delete(slot);
+                if (!list.length) list.push(randomId());
+                if (selected[t.id] === slot) selectTab(t.id,list[Math.min(i,list.length - 1)]);
+                renderTabs(); renderNav();
+            } finally {
+                closingTabs.delete(slot);
+            }
+            applyPendingPrefills();
         };
         group.append(pick,close);
         strip.append(group);
@@ -3082,19 +3142,30 @@ function refreshDhcpAccess(id) {
 function prefillSlot(t,prefill) {
     if (ownsDhcpTabs(t.id)) {
         const list = tabs[t.id];
-        const idle = [selected[t.id],...list].find(slot => list.includes(slot) && !running(runs[slot]));
+        const idle = [selected[t.id],...list].find(slot => list.includes(slot) && !closingTabs.has(slot) && !running(runs[slot]));
         if (idle) return idle;
         if (tabs.dhcp.length + tabs.dhcpserver.length >= catalog.dhcpTabLimit) return null;
         const slot = randomId();
         list.push(slot);
         return slot;
     }
-    if (tabs[t.id]) return tabs[t.id].includes(prefill.tab) ? prefill.tab : null;
+    if (tabs[t.id]) return tabs[t.id].includes(prefill.tab) && !closingTabs.has(prefill.tab) ? prefill.tab : null;
     return t.id;
+}
+function applyPendingPrefills() {
+    for (const prefill of agentState.prefills) {
+        if (!appliedPrefills.has(prefill.ticket)) applyAgentPrefill(prefill);
+    }
 }
 async function applyAgentPrefill(prefill) {
     const t = catalog.tools.find(item => item.id === prefill.tool);
-    const slot = t && prefillSlot(t,prefill);
+    if (!t) return;
+    if (capabilityLoad && t.id !== 'discovery-sender' && (t.id === 'discovery' ||
+        ['InterfaceName','UseEthernet','UseNpcap'].some(key => Object.hasOwn(prefill.values,key)))) {
+        await capabilityLoad;
+    }
+    if (appliedPrefills.has(prefill.ticket) || !agentState.prefills.some(item => item.ticket === prefill.ticket)) return;
+    const slot = prefillSlot(t,prefill);
     if (!slot) return;
     appliedPrefills.add(prefill.ticket);
     let form = forms.get(slot);
@@ -3161,9 +3232,13 @@ function holdAgentStart(form) {
     form.dataset.agentHold = String(Date.now() + agentHoldMs);
     setTimeout(controls,agentHoldMs + 50);
 }
+let agentExpiryTimer;
 function renderAgent() {
     const light = byId('agent-light'), block = byId('agent-block');
-    const connected = Boolean(agentState.lastSeen) && Date.now() - Date.parse(agentState.lastSeen) < 90000;
+    const remaining = Date.parse(agentState.lastSeen) + 90000 - Date.now();
+    const connected = remaining > 0;
+    clearTimeout(agentExpiryTimer);
+    if (connected && !agentState.blocked) agentExpiryTimer = setTimeout(renderAgent,remaining);
     setText(light,agentState.blocked ? 'Agents blocked' : connected ? 'Agent connected' : 'No agent');
     light.className = agentState.blocked ? 'blocked' : connected ? 'live' : '';
     const recent = (agentState.recent || []).map(item => new Date(item.time).toLocaleTimeString() + '  ' + item.text);
@@ -3301,9 +3376,32 @@ async function copyCurrentToolCommand(button,form,status,part = 'all') {
         if (tool === active && form.isConnected && !form.closest('[hidden]')) setText(status,error.message);
     }
 }
-async function init() {    const response = await fetch('/tools.json');
-    if (!response.ok) throw Error('Could not load tool definitions.');
-    catalog = await response.json();
+async function loadToolCapabilities() {
+    const response = await fetch('/tools.json?details=1',{cache:'no-store'});
+    if (!response.ok) throw Error('Could not check local network capabilities.');
+    const {adapters,serverAdapters,automaticAdapter,xdp,npcap,listenAddresses} = await response.json();
+    catalog.fields.InterfaceName.options = adapters;
+    catalog.tools.find(t => t.id === 'dhcpserver').overrides.InterfaceName.options = serverAdapters;
+    catalog.fields.ListenAddress.suggestions = listenAddresses;
+    Object.assign(catalog.dhcpAccess,{automaticAdapter,xdp});
+    Object.assign(catalog.discoveryAccess,{automaticAdapter,npcap});
+    for (const field of [catalog.fields.UseNpcap,catalog.tools.find(t => t.id === 'bandwidth').overrides.UseNpcap]) {
+        Object.assign(field,{disabled:!npcap.available,disabledReason:npcap.reason});
+    }
+    catalog.capabilitiesPending = false;
+    for (const form of forms.values()) form.refreshCapabilities?.();
+    if (byId('dhcp-access-hint').dataset.dhcpTool === 'dhcp') refreshDhcpAccess('dhcp');
+    controls();
+}
+
+async function init() {
+    const startup = byId('startup-catalog');
+    if (startup) catalog = JSON.parse(startup.textContent);
+    else {
+        const response = await fetch('/tools.json?startup=1');
+        if (!response.ok) throw Error('Could not load tool definitions.');
+        catalog = await response.json();
+    }
     catalog.dhcpAccess ??= {available:false};
     byId('command').after(createCopyButton('PowerShell command',() => tool?.command));
     const xdp = byId('xdp-current-user');
@@ -3354,6 +3452,32 @@ async function init() {    const response = await fetch('/tools.json');
     });
     window.addEventListener('hashchange',openTool);
     const events = new EventSource('/events?owner=' + dhcpOwner);
+    let startupDetailsStarted = false;
+    const loadStartupDetails = () => {
+        if (startupDetailsStarted) return;
+        startupDetailsStarted = true;
+        clearTimeout(startupDetailsFallback);
+        loadHostSummary();
+        const refreshAfter = catalog.capabilitiesRefreshAfter, now = Date.now();
+        if (!catalog.capabilitiesPending && refreshAfter > now) {
+            // A page opened with a fresh snapshot refreshes it in the background when the snapshot expires.
+            capabilityExpiry = setTimeout(() => {
+                capabilityExpiry = null;
+                if (!serverStopped) refreshToolCapabilities().catch(() => {});
+            },refreshAfter - now);
+        } else if (catalog.capabilitiesPending || now >= (refreshAfter ?? Infinity)) capabilityLoad = refreshToolCapabilities().catch(() => {
+            if (!catalog.capabilitiesPending) return;
+            const reason = 'Could not check Npcap availability.';
+            catalog.capabilitiesPending = false;
+            catalog.discoveryAccess.npcap.reason = reason;
+            for (const field of [catalog.fields.UseNpcap,catalog.tools.find(t => t.id === 'bandwidth').overrides.UseNpcap]) {
+                field.disabledReason = reason;
+            }
+            for (const form of forms.values()) form.refreshCapabilities?.();
+        });
+    };
+    // Give the event connection priority over starting background jobs on a cold server.
+    const startupDetailsFallback = setTimeout(loadStartupDetails,250);
     window.addEventListener('pagehide',() => {
         if ([...tabs.dhcp,...tabs.dhcpserver].some(slot => runs[slot] || forms.has(slot))) {
             fetch('/tools/dhcp/leave',{...toolRequest('dhcp',{}),keepalive:true}).catch(() => {});
@@ -3383,7 +3507,6 @@ async function init() {    const response = await fetch('/tools.json');
             event.target.checked = agentState.blocked;
         } finally { renderAgent(); }
     };
-    setInterval(renderAgent,5000);
     byId('shutdown').onclick = async () => {
         if (!confirm('Shut down Network Tools? Running tools will stop.')) return;
         byId('shutdown').disabled = true;
@@ -3396,6 +3519,9 @@ async function init() {    const response = await fetch('/tools.json');
         }
         events.close();
         online = false;
+        serverStopped = true;
+        clearTimeout(capabilityExpiry);
+        capabilityExpiry = null;
         byId('connection').textContent = 'Server stopped';
         byId('connection').className = '';
         controls();
@@ -3407,6 +3533,7 @@ async function init() {    const response = await fetch('/tools.json');
         byId('connection').className = 'live';
         controls();
         renderAgent();
+        loadStartupDetails();
     };
     events.onerror = () => {
         online = false;
@@ -3450,9 +3577,7 @@ async function init() {    const response = await fetch('/tools.json');
         }
         if (change.agent) {
             agentState = change.agent;
-            for (const prefill of agentState.prefills) {
-                if (!appliedPrefills.has(prefill.ticket)) applyAgentPrefill(prefill);
-            }
+            applyPendingPrefills();
             renderAgent();
         }
         const transfer = activeTftpTransfer();

@@ -19805,16 +19805,30 @@ namespace NetworkTools.DnsClient
         private readonly Dictionary<IPAddress, int> recursiveClients = new Dictionary<IPAddress, int>();
         private long recursiveWindow = -1;
         private readonly Task tcpLoop;
+        private readonly TaskCompletionSource<string> failure = new TaskCompletionSource<string>();
         private DnsServerSettings settings;
         private bool observingInterfaces;
         private int disposed;
         public IPEndPoint Endpoint { get; }
-        public string Error
+        public Task Failure => failure.Task;
+        public string Error => failure.Task.IsCompleted ? failure.Task.Result : null;
+
+        private async Task WatchLoop(Task loop, IPAddress address = null, UdpClient socket = null)
         {
-            get
+            try { await loop.ConfigureAwait(false); }
+            catch (Exception error) when (loop.IsFaulted)
             {
+                if (address == null)
+                {
+                    failure.TrySetResult(error.GetBaseException().Message);
+                    return;
+                }
                 lock (udp)
-                    return (tcpLoop.Exception ?? udp.Values.FirstOrDefault(binding => binding.Loop.IsFaulted).Loop?.Exception)?.GetBaseException().Message;
+                {
+                    // Rebinding can retire a socket while ReceiveAsync is still pending.
+                    if (disposed == 0 && udp.TryGetValue(address, out var binding) && ReferenceEquals(binding.Socket, socket))
+                        failure.TrySetResult(error.GetBaseException().Message);
+                }
             }
         }
 
@@ -19836,7 +19850,7 @@ namespace NetworkTools.DnsClient
                     RefreshUdp(InterfaceAddresses(address.AddressFamily), true);
                 }
                 else RefreshUdp(new[] { address }, true);
-                tcpLoop = AcceptTcp();
+                tcpLoop = WatchLoop(AcceptTcp());
             }
             catch { Dispose(); throw; }
         }
@@ -19886,7 +19900,8 @@ namespace NetworkTools.DnsClient
                         if (address.AddressFamily == AddressFamily.InterNetworkV6) socket.Client.DualMode = false;
                         socket.ExclusiveAddressUse = true;
                         socket.Client.Bind(new IPEndPoint(address, Endpoint.Port));
-                        udp.Add(address, (socket, ReceiveUdp(socket)));
+                        udp.Add(address, (socket, null));
+                        udp[address] = (socket, WatchLoop(ReceiveUdp(socket), address, socket));
                     }
                     catch (SocketException error) when (!starting || observingInterfaces && error.SocketErrorCode == SocketError.AddressNotAvailable)
                     {
@@ -25904,9 +25919,10 @@ function Initialize-DhcpClient {
 }
 
 function Get-DhcpAdapters {
-    param ([switch]$IncludeDown)
+    param ([switch]$IncludeDown,
+        [Net.NetworkInformation.NetworkInterface[]]$NetworkInterfaces = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces())
 
-    [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces().Where({
+    $NetworkInterfaces.Where({
         ($IncludeDown -or $_.OperationalStatus -eq 'Up') -and $_.NetworkInterfaceType -notin 'Loopback','Tunnel' -and
         $_.GetPhysicalAddress().GetAddressBytes().Length -eq 6
     })
@@ -25937,9 +25953,10 @@ function Select-DhcpAutomaticAdapter {
 }
 
 function Get-DhcpAdapter {
-    param ([string]$InterfaceName, [switch]$ForDiscoverySender)
+    param ([string]$InterfaceName, [switch]$ForDiscoverySender, [object[]]$AdapterList)
 
-    $adapters = @(if ($ForDiscoverySender) { Get-DiscoverySenderAdapters } else { Get-DhcpAdapters })
+    $adapters = @(if ($PSBoundParameters.ContainsKey('AdapterList')) { $AdapterList }
+        elseif ($ForDiscoverySender) { Get-DiscoverySenderAdapters } else { Get-DhcpAdapters })
     if ($InterfaceName) {
         $adapters = @($adapters.Where({ $_.Name -eq $InterfaceName -or $_.Id -eq $InterfaceName }))
         if ($adapters.Count -eq 1) { return $adapters[0] }
@@ -27519,10 +27536,12 @@ function New-DiscoveryXdpTransmitter {
 }
 
 function Get-DiscoverySenderAccess {
-    param ([string]$InterfaceName, [switch]$ProbeTransports, [switch]$PendingRestart)
+    param ([string]$InterfaceName, [switch]$ProbeTransports, [switch]$PendingRestart, [object[]]$AdapterList)
 
+    $selection = @{ ForDiscoverySender = $true }
+    if ($PSBoundParameters.ContainsKey('AdapterList')) { $selection.AdapterList = $AdapterList }
     $adapter = $null
-    try { $adapter = Get-DhcpAdapter $InterfaceName -ForDiscoverySender }
+    try { $adapter = Get-DhcpAdapter $InterfaceName @selection }
     catch { $adapterReason = $_.Exception.Message }
     $udpReason = $adapterReason
     if ($adapter -and !$adapter.GetIPProperties().UnicastAddresses.Where({ $_.Address.AddressFamily -eq 'InterNetwork' }, 'First').Count) {
@@ -31327,7 +31346,10 @@ function ConvertTo-NetworkToolsAgentPrefill {
             'select' {
                 if ($isNumber) { $value = [string]$value }
                 if ($value -isnot [string]) { throw "$key must be one of its options." }
-                if ($value -and $field.options -and $value -cnotin $field.options) { throw "$key accepts: $($field.options -join ', ')." }
+                if ($value -and $value -cnotin $field.options) {
+                    if ($field.options) { throw "$key accepts: $($field.options -join ', ')." }
+                    if ($key -ceq 'InterfaceName') { throw 'No local adapters are available for this tool.' }
+                }
             }
             default {
                 if ($isNumber) { $value = [string]$value }
@@ -31375,6 +31397,7 @@ function Invoke-NetworkToolsAgentTool {
         if (!$found) { throw "There is no tool '$id'. Call list_tools for tool IDs." }
         $found
     }
+    $capabilityMessage = $Context.CapabilityCheckError ?? 'Local adapter checks are still running; retry in a moment.'
     switch -CaseSensitive ($Name) {
         'get_status' {
             return [ordered]@{
@@ -31393,7 +31416,13 @@ function Invoke-NetworkToolsAgentTool {
                 [ordered]@{ tool = $tool.id; title = $tool.title; group = $tool.group; description = $tool.description; command = $tool.command }
             }) }
         }
-        'describe_tool' { return Get-NetworkToolsAgentToolDescription $catalog (& $getTool $Arguments['tool']) }
+        'describe_tool' {
+            $tool = & $getTool $Arguments['tool']
+            if ($catalog.capabilitiesPending -and ('InterfaceName' -cin $tool.fields -or 'UseNpcap' -cin $tool.fields)) {
+                throw $capabilityMessage
+            }
+            return Get-NetworkToolsAgentToolDescription $catalog $tool
+        }
         'read_doc' { return [string](Read-NetworkToolsAgentDocument ([string]$Arguments['name'])) }
         'get_run' {
             $found = Find-NetworkToolsAgentRun $Context -Run $Arguments['run'] -Tool $Arguments['tool'] -Tab $Arguments['tab']
@@ -31412,7 +31441,12 @@ function Invoke-NetworkToolsAgentTool {
         'prefill_form' {
             $tool = & $getTool $Arguments['tool']
             if (!$tool.fields) { throw "$($tool.title) works with files in the browser and has no form to fill in. Ask the user to open it." }
-            $values = ConvertTo-NetworkToolsAgentPrefill $catalog $tool $Arguments['values']
+            $requested = $Arguments['values']
+            if ($catalog.capabilitiesPending -and $requested -is [Collections.IDictionary] -and
+                ('InterfaceName' -cin $requested.Keys -or 'UseNpcap' -cin $requested.Keys -or 'UseEthernet' -cin $requested.Keys)) {
+                throw $capabilityMessage
+            }
+            $values = ConvertTo-NetworkToolsAgentPrefill $catalog $tool $requested
             $tab = [string]$Arguments['tab']
             $tabs = $Context.Tabs[$tool.id]
             $note = $null
@@ -31974,6 +32008,70 @@ function Start-NetworkToolsMcpBridge {
 
 #endregion Agent access
 
+function Initialize-NetworkToolsWebWakeup {
+    # Job and file notifications run on threads without a PowerShell runspace.
+    if ('NetworkTools.WebWakeup' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Management.Automation;
+using System.Threading.Tasks;
+
+namespace NetworkTools
+{
+    public sealed class WebWakeup
+    {
+        private readonly object gate = new object();
+        private TaskCompletionSource<bool> changed = new TaskCompletionSource<bool>();
+
+        public Task Observe()
+        {
+            lock (gate)
+            {
+                if (changed.Task.IsCompleted) changed = new TaskCompletionSource<bool>();
+                return changed.Task;
+            }
+        }
+
+        private void Signal()
+        {
+            lock (gate) changed.TrySetResult(true);
+        }
+
+        public void WatchJob(Job job, bool streamOutput)
+        {
+            job.StateChanged += (sender, args) => Signal();
+            if (!streamOutput) return;
+            job.Output.DataAdded += (sender, args) => Signal();
+            job.Error.DataAdded += (sender, args) => Signal();
+            job.Warning.DataAdded += (sender, args) => Signal();
+        }
+
+        public void WatchProcess(Process process)
+        {
+            process.Exited += (sender, args) => Signal();
+            process.EnableRaisingEvents = true;
+        }
+
+        public FileSystemWatcher WatchPlot(string folder)
+        {
+            var watcher = new FileSystemWatcher(folder, "plot.svg")
+            {
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size
+            };
+            watcher.Changed += (sender, args) => Signal();
+            watcher.Created += (sender, args) => Signal();
+            watcher.Renamed += (sender, args) => Signal();
+            watcher.Error += (sender, args) => Signal();
+            watcher.EnableRaisingEvents = true;
+            return watcher;
+        }
+    }
+}
+'@
+}
+
 function Start-NetworkToolsWebUI {
     <#
     .SYNOPSIS
@@ -32002,10 +32100,16 @@ function Start-NetworkToolsWebUI {
     # HttpListener reports 400 for a duplicate prefix or EADDRINUSE for a busy socket.
     $portConflictCodes = if ($IsWindows) { 183, 32, 10048 } else { 400, 98 }
     $assets = Join-Path $PSScriptRoot 'web'
+    Initialize-NetworkToolsWebWakeup
+    $wakeup = [NetworkTools.WebWakeup]::new()
     $manifest = Join-Path $PSScriptRoot 'Network-Tools.psd1'
     $catalog = Get-Content (Join-Path $assets 'tools.json') -Raw | ConvertFrom-Json -AsHashtable
     $dhcpServerTool = $catalog.tools.Where({ $_.id -ceq 'dhcpserver' }, 'First')[0]
     $discoverySenderTool = $catalog.tools.Where({ $_.id -ceq 'discovery-sender' }, 'First')[0]
+    $senderAdapterField = $catalog.fields.InterfaceName.Clone()
+    $senderAdapterField.options = @()
+    $senderAdapterField.defaultLabel = 'Select an adapter'
+    $discoverySenderTool.overrides.InterfaceName = $senderAdapterField
     $dhcpAvailable = Test-DhcpPacketPrivileges
     $packetLauncher = if ($IsLinux -and [IO.File]::Exists('/usr/bin/setpriv')) { Get-LinuxElevationLauncher }
     $canElevateDhcp = !$dhcpAvailable -and (($IsWindows -and [Environment]::UserInteractive) -or $packetLauncher)
@@ -32023,6 +32127,11 @@ function Start-NetworkToolsWebUI {
     }
     $bandwidthTool = $catalog.tools.Where({ $_.id -eq 'bandwidth' }, 'First')[0]
     $npcapFields = @($catalog.fields.UseNpcap, $bandwidthTool.overrides.UseNpcap)
+    $npcapPending = @{ available = $false; reason = 'Checking Npcap availability…' }
+    foreach ($field in $npcapFields) {
+        $field.disabled = $true
+        $field.disabledReason = $npcapPending.reason
+    }
     $dhcpServerAvailable = $IsWindows -or ($dhcpAvailable -and ($udpBind.available -or $udpBind.firstUnprivilegedPort -le 67))
     $dhcpServerUnavailableReason = if (!$dhcpServerAvailable) {
         'The DHCP server requires CAP_NET_RAW and permission to bind UDP port 67. Start PowerShell with these permissions or as root.'
@@ -32032,12 +32141,13 @@ function Start-NetworkToolsWebUI {
     $dhcpTabLimit = 16
     $catalog.dhcpTabLimit = $dhcpTabLimit
     $catalog.discoveryAccess = @{ windows = $IsWindows; raw = $dhcpAvailable; pktmon = $pktmonAvailable
-        captureProtocols = $script:DiscoveryCaptureProtocols; canElevate = $canElevateDhcp }
+        captureProtocols = $script:DiscoveryCaptureProtocols; canElevate = $canElevateDhcp; npcap = $npcapPending }
     $listener = $null
     $xdpInstall = $null
     $xdpPendingRestart = $false
     $elevation = $null
     $hostJob = $null
+    $hostRequests = [Collections.Generic.List[Net.HttpListenerResponse]]::new()
     $hostBytes = $null
     $hostCollectedAt = [datetime]::MinValue
     $helpDocuments = Get-NetworkToolsAgentDocuments
@@ -32055,6 +32165,13 @@ function Start-NetworkToolsWebUI {
     $version = 0L
     $folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
     $downloads = [Collections.Generic.List[object]]::new()
+    $static = @{ '/'='index.html'; '/app.js'='app.js'; '/app.css'='app.css'; '/discovery.js'='discovery.js'
+        '/host-info.js'='host-info.js'; '/host-info.css'='host-info.css'; '/certificate-tools.js'='certificate-tools.js'
+        '/snmp.js'='snmp.js'; '/certificate-requests.js'='certificate-requests.js'; '/ntp.js'='ntp.js'
+        '/help.js'='help.js'; '/help/catalog'='help-catalog.json'; '/help.html'='help.html'
+        '/help-markdown.js'='help-markdown.js'; '/help-document.js'='help-document.js' }
+    $staticCache = @{}
+    $capabilityRequests = [Collections.Generic.List[object]]::new()
     $packetDownloads = [Collections.Generic.List[object]]::new()
     $discoveryPacketLimit = 100000
     $capacity = $catalog.tools.Count - $tabLists.Count + (9 * $tabLists.Count) + $dhcpTabLimit + 1
@@ -32067,6 +32184,17 @@ function Start-NetworkToolsWebUI {
         Agent = $agent; Runs = $runs; Catalog = $catalog; Tabs = $tabLists; Clients = $clients; Transfers = $tftpTransfers
         Waits = $agentWaits; Streams = $agentStreams
         Address = $null; Port = 0; Changed = $false; ChangedRuns = [Collections.Generic.List[object]]::new()
+    }
+    $writeWebBytes = {
+        param ($Response, [byte[]]$Bytes)
+        $Response.ContentLength64 = $Bytes.Length
+        $write = $Response.OutputStream.WriteAsync($Bytes, 0, $Bytes.Length)
+        if ($write.IsCompleted) {
+            [void]$write.GetAwaiter().GetResult()
+            return $false
+        }
+        $downloads.Add(@{ Response = $Response; Copy = $write })
+        $true
     }
     $sendAgentJson = {
         param ($Response, $Value)
@@ -32154,12 +32282,81 @@ function Start-NetworkToolsWebUI {
         }
     }
     $sendSenderJson = {
-        param ($Response, $Value, [int]$StatusCode = 200)
+        param ($Response, $Value, [int]$StatusCode = 200, [int]$Depth = 5)
         $Response.StatusCode = $StatusCode
         $Response.ContentType = 'application/json; charset=utf-8'
         $Response.Headers['Cache-Control'] = 'no-store'
-        $payload = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Value -Depth 5 -Compress))
+        $payload = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Value -Depth $Depth -Compress))
         $Response.OutputStream.Write($payload, 0, $payload.Length)
+    }
+    $startCapabilityRequest = {
+        param ($Response, [string]$Kind, [string]$AdapterName, [bool]$ProbeTransports)
+
+        if ($capabilityRequests.Count -ge 8) {
+            if ($Response) { $Response.StatusCode = 503 }
+            return $false
+        }
+        if ($Response -and $Kind -ne 'sender') {
+            $pendingDetails = $capabilityRequests.Where({ $_.Kind -ne 'sender' }, 'First')[0]
+            if ($pendingDetails) {
+                if ($pendingDetails.Replies.Count -ge 8) { $Response.StatusCode = 503; return $false }
+                $pendingDetails.Replies.Add(@{ Response = $Response; Kind = $Kind })
+                return $true
+            }
+        }
+        $job = Start-ThreadJob -ThrottleLimit ($capacity + 8) -ArgumentList $manifest,$Kind,$AdapterName,$ProbeTransports,$xdpPendingRestart,$namespace,$dhcpAvailable -ScriptBlock {
+            param ($ModulePath, $Kind, $AdapterName, $ProbeTransports, $PendingRestart, $Namespace, $DhcpAvailable)
+            $ErrorActionPreference = 'Stop'
+            $module = Import-Module $ModulePath -PassThru
+            & $module {
+                param ($Kind, $AdapterName, $ProbeTransports, $PendingRestart, $Namespace, $DhcpAvailable)
+                # Adapter enumeration and driver probes can take seconds, even on a warm process.
+                if ($Kind -eq 'sender') {
+                    $adapters = @(Get-DiscoverySenderAdapters | Sort-Object Name)
+                    $result = Get-DiscoverySenderAccess $AdapterName -AdapterList $adapters -ProbeTransports:$ProbeTransports -PendingRestart:$PendingRestart
+                    $result.adapters = @($adapters | ForEach-Object Name)
+                    $result.automaticAdapter = (Select-DhcpAutomaticAdapter $adapters).Name
+                    return $result
+                }
+
+                $networkInterfaces = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+                $allAdapters = @(Get-DhcpAdapters -IncludeDown -NetworkInterfaces $networkInterfaces | Sort-Object Name)
+                $adapters = @($allAdapters.Where({ $_.OperationalStatus -eq 'Up' }))
+                $result = @{
+                    adapters = @($adapters | ForEach-Object Name)
+                    serverAdapters = @($allAdapters | ForEach-Object Name)
+                    automaticAdapter = (Select-DhcpAutomaticAdapter $adapters).Name
+                    xdp = Get-DhcpXdpAccess $Namespace $DhcpAvailable -PendingRestart:$PendingRestart
+                    npcap = Get-NpcapAccess $DhcpAvailable
+                    listenAddresses = @(
+                        foreach ($adapter in $networkInterfaces) {
+                            if ($adapter.OperationalStatus -ne 'Up') { continue }
+                            foreach ($ip in $adapter.GetIPProperties().UnicastAddresses) {
+                                @{ value = $ip.Address.ToString(); label = $adapter.Name }
+                            }
+                        }
+                    )
+                }
+                $senderAdapters = @(Get-DiscoverySenderAdapters $adapters)
+                $result.senderAdapters = @($senderAdapters | ForEach-Object Name)
+                $result.senderAutomaticAdapter = (Select-DhcpAutomaticAdapter $senderAdapters).Name
+                $result
+            } $Kind $AdapterName $ProbeTransports $PendingRestart $Namespace $DhcpAvailable
+        }
+        $wakeup.WatchJob($job, $false)
+        $replies = [Collections.Generic.List[object]]::new()
+        if ($Response) { $replies.Add(@{ Response = $Response; Kind = $Kind }) }
+        $capabilityRequests.Add(@{ Job = $job; Replies = $replies; Kind = $Kind })
+        $true
+    }
+
+    $makeStartupCatalog = {
+        $json = ConvertTo-Json -InputObject $catalog -Depth 10 -Compress
+        # Escape '<' so catalog text cannot close the inert JSON element in the HTML document.
+        @{
+            Bytes = [Text.Encoding]::UTF8.GetBytes($json)
+            Element = '<script id="startup-catalog" type="application/json">' + $json.Replace('<', '\u003c') + '</script>'
+        }
     }
 
     try {
@@ -32199,6 +32396,9 @@ function Start-NetworkToolsWebUI {
             bridgeCommand = Get-NetworkToolsAgentCommandLine 'Start-NetworkToolsMcpBridge'
             clientCommand = Get-NetworkToolsAgentCommandLine 'Invoke-NetworkToolsMcpClient'
         }
+        $catalog.capabilitiesPending = $true
+        $startupCatalog = & $makeStartupCatalog
+        [void](& $startCapabilityRequest $null 'details')
         Write-Host "Network Tools is listening at $address/  (Ctrl+C to stop)"
         if (!$NoBrowser) {
             $browserUrl = if ($InitialTool) { "$address/#$InitialTool" } else { "$address/" }
@@ -32208,6 +32408,69 @@ function Start-NetworkToolsWebUI {
         $pending = $listener.GetContextAsync()
         $shutdownRequested = $false
         while ($listener.IsListening -and !$shutdownRequested) {
+            # Observe before draining so a notification racing this pass cannot be lost.
+            $changed = $wakeup.Observe()
+            if ($hostJob -and $hostJob.State -in 'Completed','Failed','Stopped') {
+                $hostBytes = Receive-Job $hostJob -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
+                Remove-Job $hostJob -Force
+                $hostJob = $null
+                $hostCollectedAt = [datetime]::UtcNow
+                foreach ($hostResponse in $hostRequests) {
+                    try {
+                        if (!$hostBytes) { $hostResponse.StatusCode = 503; $hostResponse.Close(); continue }
+                        $hostResponse.ContentType = 'application/json; charset=utf-8'
+                        if (!(& $writeWebBytes $hostResponse $hostBytes)) { $hostResponse.Close() }
+                    } catch { $hostResponse.Abort() }
+                }
+                $hostRequests.Clear()
+            }
+            foreach ($capabilityRequest in $capabilityRequests.ToArray()) {
+                if ($capabilityRequest.Job.State -notin 'Completed','Failed','Stopped') { continue }
+                $capabilityError = $null
+                try {
+                    $result = Receive-Job $capabilityRequest.Job -ErrorAction Stop
+                    if ($null -eq $result) { throw 'The network capability check returned no result.' }
+                    if ($capabilityRequest.Kind -eq 'sender' -and $IsLinux) {
+                        $result.canElevate = $canElevateDhcp -and !$result.adapterReason
+                    }
+                    if ($capabilityRequest.Kind -in 'details','catalog') {
+                        $catalog.fields.InterfaceName.options = $result.adapters
+                        $dhcpServerTool.overrides.InterfaceName.options = $result.serverAdapters
+                        $catalog.fields.ListenAddress.suggestions = $result.listenAddresses
+                        $catalog.dhcpAccess.automaticAdapter = $catalog.discoveryAccess.automaticAdapter = $result.automaticAdapter
+                        $catalog.dhcpAccess.xdp = $result.xdp
+                        $catalog.discoveryAccess.npcap = $result.npcap
+                        foreach ($npcapField in $npcapFields) {
+                            $npcapField.disabled = !$result.npcap.available
+                            $npcapField.disabledReason = $result.npcap.reason
+                        }
+                        $field = $senderAdapterField.Clone()
+                        $field.options = $result.senderAdapters
+                        if ($result.senderAutomaticAdapter) { $field.defaultLabel = $catalog.fields.InterfaceName.defaultLabel }
+                        $discoverySenderTool.overrides.InterfaceName = $field
+                        [void]$catalog.Remove('capabilitiesPending')
+                        $catalog.capabilitiesRefreshAfter = [datetimeoffset]::UtcNow.AddSeconds(30).ToUnixTimeMilliseconds()
+                        $startupCatalog = & $makeStartupCatalog
+                        $staticCache.Remove('index.html')
+                    }
+                } catch {
+                    $capabilityError = $_.Exception.GetBaseException().Message
+                    if ($catalog.capabilitiesPending -and $capabilityRequest.Kind -ne 'sender') {
+                        $agentContext.CapabilityCheckError = "Local adapter checks failed: $capabilityError"
+                    }
+                } finally {
+                    Remove-Job $capabilityRequest.Job -Force
+                    [void]$capabilityRequests.Remove($capabilityRequest)
+                }
+                foreach ($reply in $capabilityRequest.Replies) {
+                    try {
+                        if ($capabilityError) { & $sendSenderJson $reply.Response @{ message = $capabilityError } 500 }
+                        elseif ($reply.Kind -eq 'catalog') { & $sendSenderJson $reply.Response $catalog -Depth 10 }
+                        else { & $sendSenderJson $reply.Response $result }
+                        $reply.Response.Close()
+                    } catch { $reply.Response.Abort() }
+                }
+            }
             if ($xdpInstall -and $xdpInstall.Job.State -in 'Completed','Failed','Stopped') {
                 try {
                     $result = Receive-Job $xdpInstall.Job -ErrorAction Stop
@@ -32242,7 +32505,7 @@ function Start-NetworkToolsWebUI {
             foreach ($download in $downloads.ToArray()) {
                 if ($download.Copy.IsCompleted) {
                     try { [void]$download.Copy.GetAwaiter().GetResult(); $download.Response.Close() } catch { $download.Response.Abort() }
-                    $download.File.Dispose()
+                    if ($download.File) { $download.File.Dispose() }
                     [void]$downloads.Remove($download)
                 }
             }
@@ -32394,6 +32657,7 @@ function Start-NetworkToolsWebUI {
                     } else { $job.State.ToString() }
                     if ($run.StopSource) { $run.StopSource.Dispose(); $run.StopSource = $null }
                     if ($run.SendEarly) { $run.SendEarly.Dispose(); $run.SendEarly = $null }
+                    if ($run.PlotWatcher) { $run.PlotWatcher.Dispose(); $run.PlotWatcher = $null }
                     $run.Job = $null
                     Register-NetworkToolsAgentRunEnd $agent $run
                     Remove-Job $job -Force
@@ -32496,11 +32760,37 @@ function Start-NetworkToolsWebUI {
                 }
             }
 
-            if ($downloads.Count) {
-                # Finish the HTTP response as soon as its async copy completes, even without another request.
-                $waiting = [Threading.Tasks.Task[]](@($pending) + @($downloads.Copy))
-                if ([Threading.Tasks.Task]::WaitAny($waiting, 100) -ne 0) { continue }
-            } elseif (!$pending.Wait(100)) { continue }
+            if (!$pending.IsCompleted) {
+                $tasks = [Threading.Tasks.Task[]]@(
+                    $pending
+                    $changed
+                    foreach ($download in $downloads) { $download.Copy }
+                    foreach ($client in $clients) { if ($client.Write) { $client.Write } }
+                    foreach ($stream in $agentStreams) { if ($stream.Write) { $stream.Write } }
+                    foreach ($transfer in $tftpTransfers.Values) {
+                        if ($transfer.Task) { $transfer.Task }
+                        if ($transfer.Response -and !$transfer.Staged.Task.IsFaulted -and !$transfer.Staged.Task.IsCanceled) { $transfer.Staged.Task }
+                    }
+                    foreach ($run in $runs.Values) { if ($run.DnsListener) { $run.DnsListener.Failure } }
+                )
+                $deadline = [datetime]::UtcNow.AddSeconds(5) # Owner leases, prefill expiry, and keepalives.
+                foreach ($wait in $agentWaits) {
+                    if ($wait.Deadline -lt $deadline) { $deadline = $wait.Deadline }
+                }
+                foreach ($stream in $agentStreams) {
+                    if (!$stream.Write -and $stream.Deadline -and $stream.Deadline -lt $deadline) { $deadline = $stream.Deadline }
+                    $nextFrame = $stream.Last.AddSeconds($(if ($stream.Write) { 15 } else { 5 }))
+                    if ($nextFrame -lt $deadline) { $deadline = $nextFrame }
+                }
+                foreach ($client in $clients) {
+                    $nextFrame = $client.Last.AddSeconds($(if ($client.Write) { 15 } else { 10 }))
+                    if ($nextFrame -lt $deadline) { $deadline = $nextFrame }
+                }
+                $timeout = [int][Math]::Max(0, [Math]::Ceiling(($deadline - [datetime]::UtcNow).TotalMilliseconds))
+                [void][Threading.Tasks.Task]::WaitAny($tasks, $timeout)
+                # Send queued state and reap any completed writes before handling another request.
+                continue
+            }
             $context = $pending.GetAwaiter().GetResult()
             $pending = $listener.GetContextAsync()
             $request = $context.Request
@@ -32753,19 +33043,11 @@ function Start-NetworkToolsWebUI {
                     if ($path -ceq '/tools/discovery-sender/capabilities') {
                         $adapterName = $request.QueryString['interface']
                         $checkEthernet = $request.Headers['X-Network-Tools'] -ceq '1'
-                        $access = Get-DiscoverySenderAccess $adapterName -ProbeTransports:$checkEthernet -PendingRestart:$xdpPendingRestart
-                        if ($IsLinux) { $access.canElevate = $canElevateDhcp -and !$access.adapterReason }
-                        & $sendSenderJson $response $access
+                        $isStream = & $startCapabilityRequest $response 'sender' $adapterName $checkEthernet
                         continue
                     }
                     if ($path -ceq '/host-info') {
                         if ($request.Headers['X-Network-Tools'] -cne '1') { $response.StatusCode = 403; continue }
-                        if ($hostJob -and $hostJob.State -in 'Completed','Failed','Stopped') {
-                            $hostBytes = Receive-Job $hostJob -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
-                            Remove-Job $hostJob -Force
-                            $hostJob = $null
-                            $hostCollectedAt = [datetime]::UtcNow
-                        }
                         $maxAge = if (!$hostBytes -or $request.QueryString['refresh'] -ceq '1') { 5 } else { 30 }
                         if (!$hostJob -and [datetime]::UtcNow -ge $hostCollectedAt.AddSeconds($maxAge)) {
                             $hostBytes = $null
@@ -32776,16 +33058,18 @@ function Start-NetworkToolsWebUI {
                                 $json = ConvertTo-Json -InputObject (Network-Tools\Get-NetworkHostInfo) -Depth 8 -Compress
                                 ,([Text.Encoding]::UTF8.GetBytes($json))
                             }
+                            $wakeup.WatchJob($hostJob, $false)
                         }
-                        if ($hostJob) { $response.StatusCode = 202; continue }
+                        if ($hostJob) {
+                            if ($request.QueryString['wait'] -cne '1') { $response.StatusCode = 202; continue }
+                            if ($hostRequests.Count + $downloads.Count -ge 32) { $response.StatusCode = 503; continue }
+                            $hostRequests.Add($response)
+                            $isStream = $true
+                            continue
+                        }
                         if (!$hostBytes -or $downloads.Count -ge 32) { $response.StatusCode = 503; continue }
                         $response.ContentType = 'application/json; charset=utf-8'
-                        $response.ContentLength64 = $hostBytes.Length
-                        $file = [IO.MemoryStream]::new($hostBytes, $false)
-                        try {
-                            $downloads.Add(@{ File = $file; Response = $response; Copy = $file.CopyToAsync($response.OutputStream) })
-                            $isStream = $true
-                        } catch { $file.Dispose(); throw }
+                        $isStream = & $writeWebBytes $response $hostBytes
                         continue
                     }
                     if ($path -cin '/tftp/paths', '/tftp/destination') {
@@ -32809,35 +33093,14 @@ function Start-NetworkToolsWebUI {
                         continue
                     }
                     if ($path -eq '/tools.json') {
-                        $adapters = @(Get-DhcpAdapters | Sort-Object -Property Name)
-                        $catalog.fields.InterfaceName.options = @($adapters | ForEach-Object Name)
-                        $senderAdapters = @(Get-DiscoverySenderAdapters $adapters)
-                        $senderAdapterField = $catalog.fields.InterfaceName.Clone()
-                        $senderAdapterField.options = @($senderAdapters | ForEach-Object Name)
-                        if (!(Select-DhcpAutomaticAdapter $senderAdapters)) { $senderAdapterField.defaultLabel = 'Select an adapter' }
-                        $discoverySenderTool.overrides.InterfaceName = $senderAdapterField
-                        $dhcpServerTool.overrides.InterfaceName.options = @(Get-DhcpAdapters -IncludeDown | Sort-Object -Property Name | ForEach-Object Name)
-                        $automatic = Select-DhcpAutomaticAdapter $adapters
-                        $catalog.dhcpAccess.automaticAdapter = $automatic.Name
-                        $catalog.dhcpAccess.xdp = Get-DhcpXdpAccess $namespace $dhcpAvailable -PendingRestart:$xdpPendingRestart
-                        $catalog.fields.ListenAddress.suggestions = @(
-                            foreach ($adapter in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
-                                if ($adapter.OperationalStatus -ne 'Up') { continue }
-                                foreach ($ip in $adapter.GetIPProperties().UnicastAddresses) {
-                                    @{ value = $ip.Address.ToString(); label = $adapter.Name }
-                                }
-                            }
-                        )
-                        $catalog.discoveryAccess.automaticAdapter = $automatic.Name
-                        $npcap = Get-NpcapAccess $dhcpAvailable
-                        $catalog.discoveryAccess.npcap = $npcap
-                        foreach ($field in $npcapFields) {
-                            $field.disabled = !$npcap.available
-                            $field.disabledReason = $npcap.reason
+                        if ($request.QueryString['startup'] -ceq '1') {
+                            $response.ContentType = 'application/json; charset=utf-8'
+                            $response.ContentLength64 = $startupCatalog.Bytes.Length
+                            $response.OutputStream.Write($startupCatalog.Bytes, 0, $startupCatalog.Bytes.Length)
+                        } else {
+                            $kind = if ($request.QueryString['details'] -ceq '1') { 'details' } else { 'catalog' }
+                            $isStream = & $startCapabilityRequest $response $kind
                         }
-                        $response.ContentType = 'application/json; charset=utf-8'
-                        $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $catalog -Depth 10 -Compress))
-                        $response.OutputStream.Write($bytes,0,$bytes.Length)
                         continue
                     }
                     if ($path -eq '/discovery-signatures.json') {
@@ -32866,6 +33129,7 @@ function Start-NetworkToolsWebUI {
                         $response.Headers['Content-Disposition'] = 'attachment; filename="discovery-packets.csv"'
                         $response.SendChunked = $true
                         $job = Start-ThreadJob -ScriptBlock $packetWriter -ThrottleLimit ($capacity + 2) -ArgumentList $response,($archive.ToArray())
+                        $wakeup.WatchJob($job, $false)
                         $packetDownloads.Add(@{ Job = $job; Response = $response })
                         $isStream = $true
                         continue
@@ -32891,22 +33155,36 @@ function Start-NetworkToolsWebUI {
                         $response.OutputStream.Write($bytes, 0, $bytes.Length)
                         continue
                     }
-                    $static = @{ '/'='index.html'; '/app.js'='app.js'; '/app.css'='app.css'; '/discovery.js'='discovery.js'; '/host-info.js'='host-info.js'; '/host-info.css'='host-info.css' }
-                    $static['/certificate-tools.js'] = 'certificate-tools.js'
-                    $static['/snmp.js'] = 'snmp.js'
-                    $static['/certificate-requests.js'] = 'certificate-requests.js'
-                    $static['/ntp.js'] = 'ntp.js'
-                    $static['/help.js'] = 'help.js'
-                    $static['/help/catalog'] = 'help-catalog.json'
-                    $static['/help.html'] = 'help.html'
-                    $static['/help-markdown.js'] = 'help-markdown.js'
-                    $static['/help-document.js'] = 'help-document.js'
                     if ($downloads.Count -ge 32) { $response.StatusCode = 503; continue }
                     $filePath = $null
                     $recording = $null
                     if ($static.ContainsKey($path)) {
                         $name = $static[$path]
-                        $filePath = Join-Path $assets $name
+                        $file = [IO.FileInfo]::new((Join-Path $assets $name))
+                        if (!$file.Exists) { $response.StatusCode = 404; continue }
+                        $asset = $staticCache[$name]
+                        if (!$asset -or $asset.Stamp -ne $file.LastWriteTimeUtc -or $asset.Size -ne $file.Length) {
+                            if ($name -eq 'index.html') {
+                                $payload = [Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($file.FullName).Replace('<!-- startup-catalog -->', $startupCatalog.Element))
+                            } else { $payload = [IO.File]::ReadAllBytes($file.FullName) }
+                            $hash = [Security.Cryptography.SHA256]::Create()
+                            try { $etag = '"' + [Convert]::ToBase64String($hash.ComputeHash($payload)) + '"' }
+                            finally { $hash.Dispose() }
+                            $asset = @{ Bytes = $payload; ETag = $etag; Stamp = $file.LastWriteTimeUtc; Size = $file.Length }
+                            $staticCache[$name] = $asset
+                        }
+                        $response.ContentType = switch ($file.Extension) {
+                            '.html' { 'text/html; charset=utf-8' }
+                            '.js' { 'text/javascript; charset=utf-8' }
+                            '.css' { 'text/css; charset=utf-8' }
+                            '.json' { 'application/json' }
+                        }
+                        $response.Headers['Cache-Control'] = 'no-cache'
+                        $response.Headers['ETag'] = $asset.ETag
+                        $validators = @($request.Headers['If-None-Match'] -split '\s*,\s*' -creplace '^W/')
+                        if ($asset.ETag -cin $validators -or '*' -cin $validators) { $response.StatusCode = 304; continue }
+                        $isStream = & $writeWebBytes $response $asset.Bytes
+                        continue
                     } elseif ($path -cmatch '^/recordings/([a-f0-9]{32})/(plot\.svg|samples\.csv)$' -and
                               $runs.bandwidth -and $runs.bandwidth.View.id -ceq $Matches[1]) {
                         $name = $Matches[2]
@@ -32921,8 +33199,7 @@ function Start-NetworkToolsWebUI {
                     } else { $response.StatusCode = 404; continue }
                     if ($null -eq $recording -and ![IO.File]::Exists($filePath)) { $response.StatusCode = 404; continue }
                     $response.ContentType = switch ([IO.Path]::GetExtension($name)) {
-                        '.html' {'text/html; charset=utf-8'} '.js' {'text/javascript; charset=utf-8'}
-                        '.css' {'text/css; charset=utf-8'} '.json' {'application/json'} '.svg' {'image/svg+xml'} '.csv' {'text/csv'}
+                        '.svg' {'image/svg+xml'} '.csv' {'text/csv'}
                     }
                     $file = if ($null -ne $recording) { [IO.MemoryStream]::new($recording, $false) }
                         else { [IO.FileStream]::new($filePath,'Open','Read',([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)) }
@@ -33068,6 +33345,7 @@ function Start-NetworkToolsWebUI {
                         $setup = @{ Confirm = $false; EnableForCurrentUser = ($request.QueryString['enableForCurrentUser'] -ceq '1') }
                         $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,'Install-NetworkToolsXdp',$setup -ThrottleLimit $capacity
                     }
+                    $wakeup.WatchJob($job, $false)
                     $xdpInstall = @{ Job = $job; Response = $response; RestartDriver = $restartDriver }
                     $isStream = $true
                 } elseif ($IsWindows -and $request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(dhcp|discovery|discovery-sender)/elevate$') {
@@ -33084,6 +33362,7 @@ function Start-NetworkToolsWebUI {
                     $elevation = @{ Process = Start-NetworkToolsWebElevation -Manifest $manifest -OutputPath $folder -Tool $initial
                         Response = $response }
                     $isStream = $true
+                    $wakeup.WatchProcess($elevation.Process)
                 } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(discovery-sender|[a-z]+)(?:/([a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply|reset|send-early|browse)$') {
                     $id = $Matches[1]
                     $slot = if ($Matches[2]) { $Matches[2] } else { $id }
@@ -33508,8 +33787,12 @@ function Start-NetworkToolsWebUI {
                         $resultRows = if ($reuseBoard) { ,$run.View.rows } else { ,[Collections.Generic.Queue[object]]::new() }
                         $workerArgs = @($manifest, $tool.command, $argsMap)
                         if ($launcher) { $workerArgs += $launcher }
+                        $plotWatcher = if ($dir) {
+                            try { $wakeup.WatchPlot($dir) } catch { $null }
+                        }
                         try { $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $workerArgs -ThrottleLimit $capacity }
                         catch {
+                            if ($plotWatcher) { $plotWatcher.Dispose() }
                             if ($stopSource) { $stopSource.Dispose() }
                             if ($sendEarly) { $sendEarly.Dispose() }
                             if ($tlsFile) {
@@ -33518,8 +33801,10 @@ function Start-NetworkToolsWebUI {
                             }
                             throw
                         }
+                        $wakeup.WatchJob($job, $true)
                         $runs[$runKey] = @{
                             Key = $runKey; Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($dir) { Join-Path $dir 'plot.svg' }
+                            PlotWatcher = $plotWatcher
                             StopSource = $stopSource; Recording = @{}; MemoryCsv = $memoryCsv; RequestSettings = $requestSettings
                             SendEarly = $sendEarly
                             BrowserActions = $argsMap.BrowserActions
@@ -33568,6 +33853,11 @@ function Start-NetworkToolsWebUI {
     } finally {
         if ($listener) { $listener.Close() }
         if ($hostJob) { Remove-Job $hostJob -Force -ErrorAction SilentlyContinue }
+        foreach ($hostResponse in $hostRequests) { try { $hostResponse.Abort() } catch {} }
+        foreach ($capabilityRequest in $capabilityRequests) {
+            foreach ($reply in $capabilityRequest.Replies) { try { $reply.Response.Abort() } catch {} }
+            Remove-Job $capabilityRequest.Job -Force -ErrorAction SilentlyContinue
+        }
         $tftpShutdown.Cancel()
         $pendingTftp = @(foreach ($transfer in $tftpTransfers.Values) {
             if ($transfer.Response) { try { $transfer.Response.Abort() } catch {} }
@@ -33581,13 +33871,17 @@ function Start-NetworkToolsWebUI {
         }
         $tftpShutdown.Dispose()
         if ($elevation) { $elevation.Response.Abort(); $elevation.Process.Dispose() }
-        if ($xdpInstall) { $xdpInstall.Response.Abort() }
+        if ($xdpInstall) {
+            $xdpInstall.Response.Abort()
+            Remove-Job $xdpInstall.Job -Force -ErrorAction SilentlyContinue
+        }
         foreach ($wait in $agentWaits) { try { $wait.Response.Abort() } catch {} }
         foreach ($stream in $agentStreams) { try { $stream.Response.Abort() } catch {} }
         $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender','tls','snmpserver','snmp','ntpserver') }))
         foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }
+            if ($r.PlotWatcher) { $r.PlotWatcher.Dispose() }
             if ($r.Job) {
                 if ($r -in $cancelOnClose) {
                     $grace = switch ($r.View.tool) {
@@ -33602,7 +33896,10 @@ function Start-NetworkToolsWebUI {
             if ($r.StopSource) { $r.StopSource.Dispose() }
             if ($r.SendEarly) { $r.SendEarly.Dispose() }
         }
-        foreach ($download in $downloads) { $download.Response.Abort(); $download.File.Dispose() }
+        foreach ($download in $downloads) {
+            $download.Response.Abort()
+            if ($download.File) { $download.File.Dispose() }
+        }
         foreach ($download in $packetDownloads) {
             $download.Response.Abort()
             Remove-Job $download.Job -Force -ErrorAction SilentlyContinue
