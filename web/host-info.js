@@ -75,7 +75,7 @@ function createCopyValue(value, label, text = value, notice, tag = 'span') {
 window.addEventListener('scroll',hideCopyNotices,true);
 window.addEventListener('resize',hideCopyNotices);
 
-const updateHostLinks = (() => {
+const {updateLinks:updateHostLinks, load:loadHostSummary} = (() => {
     const find = id => document.getElementById(id);
     const open = find('host-open');
     const nameCopy = find('host-copy-name');
@@ -280,20 +280,12 @@ const updateHostLinks = (() => {
     async function load(force) {
         const abort = new AbortController();
         const timeout = setTimeout(() => abort.abort(), 20000);
-        let path = force ? '/host-info?refresh=1' : '/host-info';
         try {
-            while (!abort.signal.aborted) {
-                const response = await fetch(path, {
-                    headers: { 'X-Network-Tools': '1' }, signal: abort.signal
-                });
-                if (response.status !== 202) {
-                    if (!response.ok) throw new Error('Host information unavailable');
-                    return await response.json();
-                }
-                path = '/host-info';
-                await new Promise(resolve => setTimeout(resolve, 400));
-            }
-            throw new Error('Host information timed out');
+            const response = await fetch(force ? '/host-info?wait=1&refresh=1' : '/host-info?wait=1', {
+                headers: { 'X-Network-Tools': '1' }, signal: abort.signal
+            });
+            if (!response.ok) throw new Error('Host information unavailable');
+            return await response.json();
         } finally {
             clearTimeout(timeout);
         }
@@ -333,6 +325,5 @@ const updateHostLinks = (() => {
     });
     refresh.addEventListener('click', () => update(true));
     dialog.addEventListener('close', hideCopyNotices);
-    update();
-    return updateLinks;
+    return {updateLinks,load:update};
 })();

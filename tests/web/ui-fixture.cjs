@@ -123,16 +123,16 @@ async function testDhcp({find, update, startDhcp}) {
 
 const rendererTests = {dns:testDns, monitor:testMonitor, bandwidth:testBandwidth, dhcp:testDhcp};
 
-async function exerciseUi() {
-    const isRendererTest = process.argv[2] === '--renderer';
+async function exerciseUi(fixture, catalogSnapshot) {
+    const isRendererTest = fixture === '--renderer';
     const renderer = isRendererTest ? process.argv[3] : undefined;
     if (isRendererTest) assert.ok(Object.hasOwn(rendererTests,renderer),'Unknown renderer test: ' + renderer);
+    const initialTool = renderer || (catalogSnapshot ? 'dhcpserver' : fixture === 'startup-capabilities' ? 'tftpclient' : 'bandwidth');
     const {window} = new JSDOM(readAsset('index.html'),{
-        url:'http://127.0.0.1/#' + (renderer || 'bandwidth'),
+        url:'http://127.0.0.1/#' + initialTool,
         runScripts:'outside-only'
     });
     try {
-        const fixture = process.argv[2];
         const catalog = JSON.parse(readAsset('tools.json'));
         catalog.fields.ListenAddress.suggestions = [{value:'192.0.2.8',label:'Test adapter'}];
         catalog.udpBind = {available:true,firstUnprivilegedPort:1024,canElevate:true};
@@ -140,6 +140,30 @@ async function exerciseUi() {
         catalog.dhcpServerAccess = {available:true};
         catalog.discoveryAccess = {windows:true,raw:true,pktmon:true,npcap:{},automaticAdapter:'Fallback adapter'};
         catalog.fields.InterfaceName.options = ['Fallback adapter','XDP adapter'];
+        let finishCapabilities;
+        let capabilityRequests = 0;
+        const capabilities = new Promise(resolve => { finishCapabilities = resolve; });
+        if (fixture === 'startup-capabilities') {
+            catalog.dhcpTabLimit = 2;
+            catalog.dhcpAccess = {available:false,windows:true,canElevate:true};
+            if (catalogSnapshot) {
+                catalog.capabilitiesRefreshAfter = Date.now() +
+                    {warm:30000,queue:150,expiring:150,'expiring-shutdown':150,'expiring-reconnect':150,
+                        'queue-shutdown':-1,stale:-1}[catalogSnapshot];
+                if (catalogSnapshot === 'queue' || catalogSnapshot === 'queue-shutdown')
+                    catalog.dhcpAccess.xdp = {available:false,canInstall:true,reason:'XDP is not installed.'};
+                catalog.tools.find(tool => tool.id === 'dhcpserver').overrides.InterfaceName.options = ['Test adapter'];
+            } else {
+                catalog.capabilitiesPending = true;
+                catalog.fields.InterfaceName.options = [];
+            }
+            catalog.tools.find(tool => tool.id === 'bandwidth').overrides.UseNpcap.disabled = true;
+            const startup = window.document.createElement('script');
+            startup.id = 'startup-catalog';
+            startup.type = 'application/json';
+            startup.textContent = JSON.stringify(catalog);
+            window.document.head.append(startup);
+        }
 
         const linux = fixture === 'linux-elevation';
         const launches = [];
@@ -150,6 +174,9 @@ async function exerciseUi() {
             catalog.tools.find(t => t.id === 'dhcpserver').overrides.InterfaceName.options = ['Test adapter'];
         }
         let events, dhcpSlot, copied, clipboardAvailable = true;
+        const prefillAcks = [];
+        let closedDhcpSlot, finishDhcpClose;
+        const dhcpClose = new Promise(resolve => { finishDhcpClose = resolve; });
         Object.defineProperty(window.navigator,'clipboard',{
             value:{writeText:async value => {
                 if (!clipboardAvailable) throw Error('Clipboard denied');
@@ -169,8 +196,26 @@ async function exerciseUi() {
                 snmpActions.push(JSON.parse(options.body));
                 return {ok:true};
             }
-            if (path === '/tools.json') return {ok:true,json:async () => catalog};
-            if (path === '/host-info') {
+            if (path === '/tools.json?startup=1' && fixture !== 'startup-capabilities') return {ok:true,json:async () => catalog};
+            if (path === '/shutdown') return {ok:true};
+            if (path === '/tools/discovery-sender/install-xdp')
+                return {ok:true,headers:{get:() => 'application/json'},json:async () => ({message:'XDP installed.'})};
+            if (path === '/tools.json?details=1') {
+                capabilityRequests++;
+                return {ok:true,json:() => capabilities};
+            }
+            if (fixture === 'startup-capabilities') {
+                const close = /^\/tools\/dhcpserver\/([^/]+)\/close$/.exec(path);
+                if (close) {
+                    closedDhcpSlot = close[1];
+                    return dhcpClose;
+                }
+                if (path.startsWith('/agent/prefill/')) {
+                    prefillAcks.push({ticket:path.split('/').at(-1),tab:JSON.parse(options.body).tab});
+                    return {ok:true};
+                }
+            }
+            if (path === '/host-info?wait=1') {
                 if (fixture !== 'result-numbers') return {ok:false,status:503};
                 return {ok:true,json:async () => ({
                     Hostname:'Fixture host', CapturedAt:'2026-01-01T00:00:00Z', Interfaces:[],
@@ -193,6 +238,7 @@ async function exerciseUi() {
                 if (linux) return {ok:true,json:async () => ({canElevate:true,ethernetReason:'Needs CAP_NET_RAW',udpReason:''})};
                 const usable = path.includes('XDP+adapter');
                 return {ok:true,json:async () => ({
+                    adapters:['Fallback adapter','XDP adapter'],automaticAdapter:'Fallback adapter',
                     adapterReason:'',udpReason:'',ethernetReason:usable ? '' : 'XDP unavailable.',
                     npcapAvailable:true,xdp:{usable}
                 })};
@@ -201,12 +247,146 @@ async function exerciseUi() {
         };
         window.EventSource = class {
             constructor() { events = this; }
+            close() {}
         };
         window.eval(['host-info.js','discovery.js','snmp.js','certificate-tools.js','certificate-requests.js','app.js'].map(readAsset).join('\n'));
         await flush();
         const find = selector => window.document.querySelector(selector);
         assert.ok(events?.onopen,'The web app did not initialize: ' + find('#problem').textContent);
+        if (catalogSnapshot) {
+            const hasAdapter = name => Array.from(find('#settings').elements.InterfaceName.options).some(option => option.value === name);
+            assert.equal(hasAdapter('Test adapter'),true);
+            assert.equal(capabilityRequests,0);
+            events.onopen();
+            await flush();
+            assert.equal(capabilityRequests,['stale','queue-shutdown'].includes(catalogSnapshot) ? 1 : 0);
+            if (catalogSnapshot === 'expiring-reconnect') {
+                events.onerror?.();
+                await new Promise(resolve => setTimeout(resolve,400));
+                assert.equal(capabilityRequests,1,'A snapshot that expired during a reconnect was not refreshed.');
+            }
+            if (catalogSnapshot === 'queue-shutdown') {
+                window.history.replaceState(null,'','#dhcp');
+                window.dispatchEvent(new window.Event('hashchange'));
+                await flush();
+                find('#dhcp-access-hint a').onclick(new window.Event('click',{cancelable:true}));
+                await flush(); await flush();
+                window.confirm = () => true;
+                await find('#shutdown').onclick();
+                finishCapabilities({adapters:['New adapter'],serverAdapters:['New adapter'],
+                    automaticAdapter:'New adapter',npcap:{available:true},listenAddresses:[],xdp:{available:true}});
+                await new Promise(resolve => setTimeout(resolve,50));
+                assert.equal(capabilityRequests,1,'A queued capability refresh started after the server was shut down.');
+            }
+            if (catalogSnapshot === 'expiring-shutdown') {
+                window.confirm = () => true;
+                await find('#shutdown').onclick();
+                await new Promise(resolve => setTimeout(resolve,400));
+                assert.equal(capabilityRequests,0,'The snapshot refresh ran after the server was shut down.');
+            }
+            if (catalogSnapshot === 'queue') {
+                // Installing XDP starts a fresh refresh; the snapshot expiry must share it, not start another.
+                const navigateTo = async id => {
+                    window.history.replaceState(null,'','#' + id);
+                    window.dispatchEvent(new window.Event('hashchange'));
+                    await flush();
+                };
+                await navigateTo('dhcp');
+                const install = find('#dhcp-access-hint a');
+                assert.equal(install?.textContent,'Install XDP');
+                install.onclick(new window.Event('click',{cancelable:true}));
+                await flush(); await flush();
+                assert.equal(capabilityRequests,1);
+                await new Promise(resolve => setTimeout(resolve,400));
+                assert.equal(capabilityRequests,1,'The snapshot expiry started a second capability request.');
+                finishCapabilities({adapters:['New adapter'],serverAdapters:['New adapter'],
+                    automaticAdapter:'New adapter',npcap:{available:true},listenAddresses:[],xdp:{available:true,installed:true}});
+                await new Promise(resolve => setTimeout(resolve,50));
+                assert.equal(capabilityRequests,1);
+            }
+            if (catalogSnapshot === 'expiring') {
+                await new Promise(resolve => setTimeout(resolve,400));
+                assert.equal(capabilityRequests,1,'An open page did not refresh its expired capability snapshot.');
+            }
+            if (catalogSnapshot === 'stale') {
+                assert.equal(hasAdapter('Test adapter'),true);
+                finishCapabilities({adapters:['New adapter'],serverAdapters:['New adapter'],
+                    automaticAdapter:'New adapter',npcap:{available:true},listenAddresses:[],xdp:{available:true}});
+                await flush();
+                assert.equal(hasAdapter('New adapter'),true);
+            }
+            return;
+        }
+        if (fixture === 'startup-capabilities') {
+            assert.ok(find('#nav a[href="#bandwidth"]'));
+            assert.ok(find('#settings').elements.TftpRemoteFile);
+            assert.equal(capabilityRequests,0);
+        }
         events.onopen();
+
+        const navigate = async id => {
+            window.history.replaceState(null,'','#' + id);
+            window.dispatchEvent(new window.Event('hashchange'));
+            await flush();
+        };
+        if (fixture === 'startup-capabilities') {
+            assert.ok(find('#settings').elements.TftpRemoteFile);
+            await navigate('bandwidth');
+            const form = find('#settings');
+            assert.equal(capabilityRequests,1);
+            assert.equal(form.elements.UseNpcap.disabled,true);
+            form.elements.Peer.value = '192.0.2.1';
+
+            await navigate('dhcpserver');
+            const prefill = (ticket,dhcpSlotsAvailable = 0) => events.onmessage({data:JSON.stringify({
+                monitors:[],dnsTabs:[],runs:[],dhcpSlotsAvailable,
+                agent:{prefills:[{ticket,tool:'dhcpserver',values:{InterfaceName:'Test adapter'}}]}
+            })});
+            prefill('older-ticket');
+            prefill('current-ticket');
+            const closedForm = find('#settings');
+            find('#tool-tabs .tab-close').click();
+            await flush();
+            assert.ok(closedDhcpSlot);
+            assert.equal(find('#settings'),closedForm);
+            assert.deepEqual(prefillAcks,[]);
+
+            await navigate('dhcp');
+            const access = find('#dhcp-access-hint');
+            assert.equal(find('#dhcp-access').hidden,false);
+            assert.equal(access.querySelector('a'),null);
+            finishCapabilities({adapters:['Test adapter'],serverAdapters:['Test adapter'],
+                automaticAdapter:'Test adapter',npcap:{available:true},listenAddresses:[],
+                xdp:{available:false,canInstall:true,reason:'XDP is not installed.'}});
+            await flush();
+            assert.match(access.textContent,/XDP is not installed/);
+            assert.equal(access.querySelector('a').textContent,'Install XDP');
+            assert.deepEqual(prefillAcks,[]);
+            prefill('current-ticket',1);
+            await flush();
+            assert.deepEqual(prefillAcks,[]);
+            assert.equal(closedForm.dataset.agentTicket,undefined);
+
+            finishDhcpClose({ok:true});
+            await flush();
+            assert.equal(prefillAcks.length,1);
+            assert.equal(prefillAcks[0].ticket,'current-ticket');
+            assert.notEqual(prefillAcks[0].tab,closedDhcpSlot);
+            assert.equal(closedForm.dataset.agentTicket,undefined);
+
+            await navigate('dhcpserver');
+            const replacement = find('#settings');
+            assert.notEqual(replacement,closedForm);
+            assert.equal(replacement.elements.InterfaceName.value,'Test adapter');
+            assert.equal(find('#tool-tabs').querySelectorAll('.tab-close').length,1);
+            assert.equal(replacement.dataset.agentTicket,'current-ticket');
+
+            await navigate('bandwidth');
+            assert.equal(find('#settings'),form);
+            assert.equal(form.elements.Peer.value,'192.0.2.1');
+            assert.equal(form.elements.UseNpcap.disabled,false);
+            return;
+        }
 
         if (renderer) {
             const payload = {dns:'dns', monitor:'monitor', bandwidth:'live', dhcp:'rows'}[renderer];
@@ -225,11 +405,6 @@ async function exerciseUi() {
             return;
         }
 
-        const navigate = async id => {
-            window.history.replaceState(null,'','#' + id);
-            window.dispatchEvent(new window.Event('hashchange'));
-            await flush();
-        };
         if (linux) {
             for (const id of ['dhcp','dhcpserver','discovery','discovery-sender']) {
                 await navigate(id);
@@ -815,7 +990,18 @@ async function exerciseUi() {
     }
 }
 
-exerciseUi().catch(error => {
+const fixture = process.argv[2];
+exerciseUi(fixture).then(async () => {
+    if (fixture === 'startup-capabilities') {
+        await exerciseUi(fixture,'warm');
+        await exerciseUi(fixture,'expiring');
+        await exerciseUi(fixture,'expiring-shutdown');
+        await exerciseUi(fixture,'queue');
+        await exerciseUi(fixture,'expiring-reconnect');
+        await exerciseUi(fixture,'queue-shutdown');
+        await exerciseUi(fixture,'stale');
+    }
+}).catch(error => {
     console.error(error);
     process.exitCode = 1;
 });

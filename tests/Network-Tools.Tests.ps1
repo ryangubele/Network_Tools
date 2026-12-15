@@ -11129,10 +11129,14 @@ ns.child IN A 192.0.2.30
             $boundAddresses | Should -Not -Contain '0.0.0.0'
             $sync = $listener.GetType().GetMethod('RefreshUdp', $flags)
             $sync | Should -Not -BeNullOrEmpty
+            $retired = $binds[$addresses[0]].Item2
             $sync.Invoke($listener, @([ipaddress[]]@([ipaddress]::Loopback), $false))
             $binds.ContainsKey($addresses[0]) | Should -BeFalse
             $sync.Invoke($listener, @([ipaddress[]]@([ipaddress]::Loopback, $addresses[0]), $false))
             $binds.ContainsKey($addresses[0]) | Should -BeTrue
+            [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]@($retired), 5000) | Should -Be 0
+            $listener.Error | Should -BeNullOrEmpty
+            $listener.Failure.IsCompleted | Should -BeFalse
             $peer = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new($addresses[0], 0))
             try {
                 $destination = [Net.IPEndPoint]::new($addresses[0], $listener.Endpoint.Port)
@@ -13467,6 +13471,31 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         if ($server) { Stop-Job $server; Remove-Job $server -Force }
     }
 
+    It 'serves idle assets promptly with a content length and conditional caching' -Tag 'WebStartup' {
+        $initial = $http.GetAsync("$base/app.js").GetAwaiter().GetResult()
+        try {
+            $initial.EnsureSuccessStatusCode() | Out-Null
+            $initial.Content.Headers.ContentLength | Should -BeGreaterThan 0
+            $initial.Headers.TransferEncodingChunked | Should -Not -BeTrue
+            $initial.Headers.CacheControl.NoCache | Should -BeTrue
+            $initial.Headers.ETag | Should -Not -BeNullOrEmpty
+            $check = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, "$base/app.js")
+            try {
+                $check.Headers.IfNoneMatch.Add($initial.Headers.ETag)
+                $result = $http.SendAsync($check).GetAwaiter().GetResult()
+                try { $result.StatusCode | Should -Be ([Net.HttpStatusCode]::NotModified) }
+                finally { $result.Dispose() }
+            } finally { $check.Dispose() }
+        } finally { $initial.Dispose() }
+        $times = @(1..5 | ForEach-Object {
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $null = $http.GetByteArrayAsync("$base/app.js").GetAwaiter().GetResult()
+            $watch.Elapsed.TotalMilliseconds
+        } | Sort-Object)
+        $times[2] | Should -BeLessThan 75
+        $http.GetStringAsync("$base/").GetAwaiter().GetResult() | Should -Match '<script id="startup-catalog" type="application/json">\{'
+    }
+
     It 'selects web bandwidth ports that accept UDP as well as TCP' {
         for ($i = 0; $i -lt 256; $i++) {
             $port = Get-WebTestPort
@@ -14231,6 +14260,198 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         (Invoke-RestMethod "$base/discovery-signatures.json" -TimeoutSec 5).schemaVersion | Should -Be 1
     }
 
+    It 'serves startup requests while local capability checks populate the headless MCP catalog' -Tag 'WebStartup' {
+        $fixtureRoot = Join-Path $TestDrive 'slow-sender-adapters'
+        [void][IO.Directory]::CreateDirectory((Join-Path $fixtureRoot 'web'))
+        $source = Split-Path -Parent $manifest
+        foreach ($file in 'Network-Tools.psd1','Network-Tools.psm1','Network-Tools.Format.ps1xml','web/tools.json','web/app.js','web/index.html') {
+            [IO.File]::Copy((Join-Path $source $file), (Join-Path $fixtureRoot $file))
+        }
+        Copy-Item -LiteralPath (Join-Path $source 'src') -Destination $fixtureRoot -Recurse
+        $fixture = @'
+function Wait-FixtureRelease ($Name) {
+    $release = Join-Path $PSScriptRoot $Name
+    $deadline = [datetime]::UtcNow.AddSeconds(15)
+    while (![IO.File]::Exists($release)) {
+        if ([datetime]::UtcNow -ge $deadline) { throw "The fixture did not create $Name." }
+        Start-Sleep -Milliseconds 5
+    }
+}
+function Wait-FixtureCapabilityCheck ($Marker) {
+    [IO.File]::AppendAllText((Join-Path $PSScriptRoot $Marker), '1')
+    Wait-FixtureRelease 'probe-release'
+}
+function Get-DiscoverySenderAdapters ($Adapters) {
+    if ($Adapters) { [pscustomobject]@{ Name = 'Fixture sender adapter' } }
+    else { Wait-FixtureCapabilityCheck 'sender-started' }
+}
+function Get-DhcpAdapters {
+    Wait-FixtureCapabilityCheck 'details-started'
+    [pscustomobject]@{ Name = 'Fixture adapter'; OperationalStatus = 'Up' }
+}
+function Get-NpcapAccess { @{ available = $false; reason = 'Fixture Npcap status.' } }
+function Get-LocalSocket {
+    Wait-FixtureRelease 'result-release'
+    [pscustomobject]@{ EmittedTicks = [datetime]::UtcNow.Ticks }
+    Wait-FixtureRelease 'completion-release'
+}
+'@
+        $fixtureModule = Join-Path $fixtureRoot 'Network-Tools.psm1'
+        # Record when a live worker reaches the event loop's long idle wait.
+        $wait = '[void][Threading.Tasks.Task]::WaitAny($tasks, $timeout)'
+        $observeWait = @'
+if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
+                    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'waiting-for-result'), '')
+                }
+'@
+        $fixtureSource = [IO.File]::ReadAllText($fixtureModule).Replace($wait, "$observeWait`n                $wait")
+        [IO.File]::WriteAllText($fixtureModule, "$fixtureSource`n$fixture`n")
+        $fixturePort = Get-WebTestPort
+        $fixtureBase = "http://127.0.0.1:$fixturePort"
+        $fixtureServer = Start-ThreadJob -ArgumentList (Join-Path $fixtureRoot 'Network-Tools.psd1'),$fixturePort {
+            param ($ModulePath, $Port)
+            Import-Module $ModulePath -ErrorAction Stop
+            Start-NetworkToolsWebUI -Port $Port -NoBrowser
+        }
+        $client = [Net.Http.HttpClient]::new()
+        $client.Timeout = [timespan]::FromSeconds(8)
+        $senderStarted = Join-Path $fixtureRoot 'sender-started'
+        $detailsStarted = Join-Path $fixtureRoot 'details-started'
+        $release = Join-Path $fixtureRoot 'probe-release'
+        try {
+            for ($i = 0; $i -lt 60; $i++) {
+                try { $null = $client.GetStringAsync("$fixtureBase/agent/info").GetAwaiter().GetResult(); break }
+                catch {
+                    if ($fixtureServer.State -eq 'Failed' -or $i -eq 59) { Receive-Job $fixtureServer; throw }
+                    Start-Sleep -Milliseconds 100
+                }
+            }
+            $deadline = [datetime]::UtcNow.AddSeconds(4)
+            while (![IO.File]::Exists($detailsStarted) -and [datetime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 25
+            }
+            [IO.File]::Exists($detailsStarted) | Should -BeTrue
+            $retry = 'Local adapter checks are still running; retry in a moment.'
+            {
+                Invoke-NetworkToolsMcpClient describe_tool @{ tool = 'dhcp' } -Port $fixturePort
+            } | Should -Throw $retry
+            {
+                Invoke-NetworkToolsMcpClient describe_tool @{ tool = 'discovery-sender' } -Port $fixturePort
+            } | Should -Throw $retry
+            {
+                Invoke-NetworkToolsMcpClient prefill_form @{ tool = 'dhcp'; values = @{ InterfaceName = 'Unknown adapter' } } -Port $fixturePort
+            } | Should -Throw $retry
+            (Invoke-NetworkToolsMcpClient describe_tool @{ tool = 'tcp' } -Port $fixturePort | ConvertFrom-Json).tool | Should -Be 'tcp'
+            (Invoke-NetworkToolsMcpClient get_status -Port $fixturePort | ConvertFrom-Json).browserOpen | Should -BeFalse
+
+            $capabilities = $client.GetStringAsync("$fixtureBase/tools/discovery-sender/capabilities")
+            $deadline = [datetime]::UtcNow.AddSeconds(4)
+            while (![IO.File]::Exists($senderStarted) -and !$capabilities.IsCompleted -and [datetime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 25
+            }
+            [IO.File]::Exists($senderStarted) | Should -BeTrue
+
+            $asset = $client.GetStringAsync("$fixtureBase/app.js")
+            $startup = $client.GetStringAsync("$fixtureBase/tools.json?startup=1")
+            $asset.GetAwaiter().GetResult() | Should -Match 'function openTool'
+            $fastCatalog = $startup.GetAwaiter().GetResult() | ConvertFrom-Json
+            $fastCatalog.tools.id | Should -Contain 'discovery-sender'
+            $fastCatalog.fields.InterfaceName.options | Should -BeNullOrEmpty
+            $capabilities.IsCompleted | Should -BeFalse
+            $catalogPattern = '<script id="startup-catalog" type="application/json">(.*?)</script>'
+            $coldPage = $client.GetAsync("$fixtureBase/").GetAwaiter().GetResult()
+            try {
+                $coldTag = $coldPage.Headers.ETag
+                $coldHtml = $coldPage.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                $coldCatalog = [regex]::Match($coldHtml, $catalogPattern).Groups[1].Value | ConvertFrom-Json
+                $coldCatalog.capabilitiesPending | Should -BeTrue
+            } finally { $coldPage.Dispose() }
+
+            [IO.File]::WriteAllText($release, '')
+            ($capabilities.GetAwaiter().GetResult() | ConvertFrom-Json).adapterReason | Should -Match 'No active Ethernet adapter'
+            $deadline = [datetime]::UtcNow.AddSeconds(4)
+            while ($true) {
+                try {
+                    $dhcpFields = (Invoke-NetworkToolsMcpClient describe_tool '{"tool":"dhcp"}' -Port $fixturePort | ConvertFrom-Json).fields
+                    break
+                } catch {
+                    if ($_.Exception.Message -ne $retry -or [datetime]::UtcNow -ge $deadline) { throw }
+                    Start-Sleep -Milliseconds 25
+                }
+            }
+            ($dhcpFields | Where-Object name -eq 'InterfaceName').options | Should -Be @('Fixture adapter')
+            ($dhcpFields | Where-Object name -eq 'UseNpcap').disabledReason | Should -Be 'Fixture Npcap status.'
+            $reload = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, "$fixtureBase/")
+            try {
+                $reload.Headers.IfNoneMatch.Add($coldTag)
+                $warmPage = $client.SendAsync($reload).GetAwaiter().GetResult()
+                try {
+                    $warmPage.StatusCode | Should -Be ([Net.HttpStatusCode]::OK)
+                    $warmTag = $warmPage.Headers.ETag
+                    $warmTag | Should -Not -Be $coldTag
+                    $warmHtml = $warmPage.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    $warmCatalog = [regex]::Match($warmHtml, $catalogPattern).Groups[1].Value | ConvertFrom-Json
+                    $warmCatalog.capabilitiesPending | Should -Not -BeTrue
+                    $warmCatalog.capabilitiesRefreshAfter | Should -BeGreaterThan ([datetimeoffset]::UtcNow.ToUnixTimeMilliseconds())
+                    $warmCatalog.fields.InterfaceName.options | Should -Be @('Fixture adapter')
+                } finally { $warmPage.Dispose() }
+            } finally { $reload.Dispose() }
+            $reload = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, "$fixtureBase/")
+            try {
+                $reload.Headers.IfNoneMatch.Add($warmTag)
+                $cachedPage = $client.SendAsync($reload).GetAwaiter().GetResult()
+                try { $cachedPage.StatusCode | Should -Be ([Net.HttpStatusCode]::NotModified) }
+                finally { $cachedPage.Dispose() }
+            } finally { $reload.Dispose() }
+            {
+                Invoke-NetworkToolsMcpClient prefill_form '{"tool":"dhcp","values":{"InterfaceName":"Unknown adapter"}}' -Port $fixturePort
+            } | Should -Throw '*InterfaceName accepts: Fixture adapter*'
+
+            $describeSender = {
+                $senderFields = (Invoke-NetworkToolsMcpClient describe_tool '{"tool":"discovery-sender"}' -Port $fixturePort | ConvertFrom-Json).fields
+                ($senderFields | Where-Object name -eq 'InterfaceName').options
+            }
+            & $describeSender | Should -Be @('Fixture sender adapter')
+            (Invoke-NetworkToolsMcpClient get_status -Port $fixturePort | ConvertFrom-Json).browserOpen | Should -BeFalse
+
+            & {
+                $base = $fixtureBase
+                $observed = @{}
+                $reader = [IO.StreamReader]::new($client.GetStreamAsync("$base/events").GetAwaiter().GetResult())
+                try {
+                    Send-WebToolRequest 'sockets/start' @{ Protocol = 'TCP' }
+                    $null = Wait-WebTool sockets { param($run) $run.status -eq 'Running' }
+                    $waiting = Join-Path $fixtureRoot 'waiting-for-result'
+                    $deadline = [datetime]::UtcNow.AddSeconds(4)
+                    while (![IO.File]::Exists($waiting) -and [datetime]::UtcNow -lt $deadline) {
+                        Start-Sleep -Milliseconds 10
+                    }
+                    [IO.File]::Exists($waiting) | Should -BeTrue
+                    [IO.File]::WriteAllText((Join-Path $fixtureRoot 'result-release'), '')
+                    $update = Wait-WebTool sockets { param($run) $run.rows.Count -eq 1 }
+                    $received = [datetime]::UtcNow
+                    $update.status | Should -Be 'Running'
+                    ($received - [datetime]::new([long]$update.rows[0].EmittedTicks, [DateTimeKind]::Utc)).TotalMilliseconds | Should -BeLessThan 1000
+                    [IO.File]::WriteAllText((Join-Path $fixtureRoot 'completion-release'), '')
+                    $null = Wait-WebTool sockets { param($run) $run.status -eq 'Completed' }
+                } finally { $reader.Dispose() }
+            }
+
+            [IO.File]::ReadAllText($detailsStarted) | Should -Be '1'
+            ($client.GetStringAsync("$fixtureBase/tools.json?details=1").GetAwaiter().GetResult() | ConvertFrom-Json).adapters |
+                Should -Be @('Fixture adapter')
+            $fullCatalog = $client.GetStringAsync("$fixtureBase/tools.json").GetAwaiter().GetResult() | ConvertFrom-Json
+            ($fullCatalog.tools | Where-Object id -eq 'discovery-sender').overrides.InterfaceName.options | Should -Be @('Fixture sender adapter')
+            & $describeSender | Should -Be @('Fixture sender adapter')
+        } finally {
+            [IO.File]::WriteAllText($release, '')
+            [IO.File]::WriteAllText((Join-Path $fixtureRoot 'result-release'), '')
+            [IO.File]::WriteAllText((Join-Path $fixtureRoot 'completion-release'), '')
+            $client.Dispose()
+            Remove-Job $fixtureServer -Force
+        }
+    }
+
     It 'puts the sender under Servers and reports capability and route errors without sending' -Tag 'DiscoverySender' {
         $sender = $catalog.tools.Where({ $_.id -eq 'discovery-sender' })[0]
         $sender.group | Should -Be 'Servers'
@@ -14287,11 +14508,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $otherOrigin = @{ 'X-Network-Tools' = '1'; Origin = 'http://other.invalid' }
         (Invoke-WebRequest "$base/host-info" -Headers $otherOrigin -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode | Should -Be 403
         (Invoke-WebRequest "$base/host-info" -Headers $headers -Method Post -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode | Should -Be 404
-        $deadline = [datetime]::UtcNow.AddSeconds(20)
-        do {
-            $response = Invoke-WebRequest "$base/host-info" -Headers $headers -TimeoutSec 5
-            if ($response.StatusCode -eq 202) { Start-Sleep -Milliseconds 200 }
-        } while ($response.StatusCode -eq 202 -and [datetime]::UtcNow -lt $deadline)
+        $response = Invoke-WebRequest "$base/host-info?wait=1" -Headers $headers -TimeoutSec 20
         $response.StatusCode | Should -Be 200
         $response.Headers['Cache-Control'] | Should -Be 'no-store'
         $hostInfo = $response.Content | ConvertFrom-Json

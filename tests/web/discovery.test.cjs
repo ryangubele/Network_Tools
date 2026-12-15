@@ -239,9 +239,9 @@ test('updates local host links and exports the grouped inventory from the discov
             InterfaceName, Status: 'Up', Type: 'Ethernet', Addresses: []
         }));
         window.fetch = async path => {
-            if (path === '/tools.json') return { ok: true, json: async () => JSON.parse(asset('tools.json')) };
+            if (path === '/tools.json?startup=1') return { ok: true, json: async () => JSON.parse(asset('tools.json')) };
             if (path === '/discovery-signatures.json') return { ok: true, json: async () => ({ schemaVersion: 1 }) };
-            if (path === '/host-info') return { ok: true, json: async () => ({
+            if (path === '/host-info?wait=1') return { ok: true, json: async () => ({
                 Hostname: 'test-host', Primary: { InterfaceName: 'Ethernet', IPAddress: '192.0.2.5' },
                 Interfaces: adapters, Routes: [], Dns: {}, Dhcp: [], System: { Disks: [] }
             }) };
@@ -251,6 +251,8 @@ test('updates local host links and exports the grouped inventory from the discov
         window.eval(['discovery.js', 'host-info.js', 'app.js'].map(asset).join('\n'));
         await delay(0);
         assert.ok(events?.onmessage, window.document.querySelector('#problem').textContent);
+        events.onopen();
+        await delay(0);
 
         const find = id => window.document.getElementById(id);
         const send = discovery => events.onmessage({ data: JSON.stringify({

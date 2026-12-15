@@ -40,7 +40,7 @@ async function exerciseCsrForm() {
         };
         window.EventSource = class { constructor() { eventStream = this; } };
         window.fetch = async (path, options = {}) => {
-            if (path === '/host-info') return {ok:false};
+            if (path === '/host-info?wait=1') return {ok:false};
             if (path !== '/certificate-tools/convert') return fetch(base + path,options);
             const headers = new Headers(options.headers);
             headers.set('Origin',base);
