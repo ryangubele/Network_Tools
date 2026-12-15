@@ -20,7 +20,7 @@ The module provides network tools, local host information, and a browser UI.
 | `Invoke-SnmpBrowser` | | Discover | Browse a device's SNMP tree and watch selected OIDs. | [SNMP browser (Beta)](tools/invoke-snmpbrowser.md) |
 | `Update-SnmpMib` | | Discover | Refresh standard MIBs and optionally download vendor modules. | [MIB updates](tools/invoke-snmpbrowser.md#update-snmpmib) |
 | `Test-TcpPort` | | Discover | Tests TCP connectivity to one or more ports with timeout and latency details. | [TCP ports](tools/test-tcpport.md) |
-| `Get-TlsCertificate` | | Discover | Inspects a server's TLS certificates and compares local and optional public handshakes. | [TLS certificate inspector](tools/get-tlscertificate.md) |
+| `Get-TlsCertificate` | | Discover | Inspects a server's TLS certificates, checks post-quantum readiness, and compares local and optional public handshakes. | [TLS certificate inspector](tools/get-tlscertificate.md) |
 | `Convert-Certificate` | | Utilities | Converts local certificates, bundles, and private keys between formats. | [Certificate conversion](tools/convert-certificate.md) |
 | `Resolve-MacVendor` | | Utilities | Normalizes MAC addresses and maps OUI prefixes to likely vendors. | [MAC lookup](tools/resolve-macvendor.md) |
 | `Invoke-SubnetCalculator` | | Utilities | Calculates network, broadcast, and usable host addresses, masks, and other notations for an IPv4 address and prefix. | [Subnet calculator](tools/invoke-subnetcalculator.md) |

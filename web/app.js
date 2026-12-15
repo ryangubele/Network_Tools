@@ -2753,6 +2753,10 @@ function renderTls(box,run) {
         for (const [index,cert] of Certificates.entries()) file.append(tlsCertificate(cert,index === 0,run.id,index));
         panel.append(file);
     } else appendTlsHandshakeReport(panel,report,run.id);
+    const readiness = tlsPostQuantum(report.PostQuantum,report.File?.Certificates ?? tlsChainCertificates(report.Local));
+    const views = panel.querySelector(':scope > .tls-views');
+    if (readiness && views) views.after(readiness);
+    else if (readiness) panel.append(readiness);
     if (priorDetails) {
         for (const node of panel.querySelectorAll('details[data-detail]')) {
             if (priorDetails.has(node.dataset.detail)) node.open = priorDetails.get(node.dataset.detail);
@@ -2858,6 +2862,68 @@ function appendTlsHandshakeReport(panel,report,runId) {
         }
         panel.append(chain);
     }
+}
+
+const tlsKeyExchangeTones = {Preferred:'Good',LargeHelloBlocked:'Warning'};
+const tlsChainTones = {PostQuantum:'Good',Mixed:'Good',Unacceptable:'Error'};
+const tlsCertificateTones = {PostQuantum:'Good',Unacceptable:'Error'};
+
+function tlsChainCertificates(local) {
+    const certificates = local?.Certificates ?? [];
+    const path = certificates.filter(cert => cert.PathPosition != null).sort((a,b) => a.PathPosition - b.PathPosition);
+    return path.length ? path : certificates.filter(cert => cert.Role !== 'Extra certificate');
+}
+
+function tlsPostQuantum(readiness,certificates) {
+    if (!readiness?.Summary?.length) return null;
+    const section = el('section',undefined,'tls-chain tls-pq');
+    const heading = el('div',undefined,'field-caption');
+    heading.append(el('h3','Post-quantum readiness'),createHelpBubble('Post-quantum readiness',
+        'Hybrid key exchange combines ML-KEM with a classical group, so recorded traffic stays protected against a future quantum computer. ' +
+        'NIST IR 8547 deprecates RSA, ECDSA, and EdDSA after 2030 and disallows them after 2035. ' +
+        'Public certificate authorities do not issue post-quantum certificates yet, so a classical-only chain is expected today ' +
+        'and is not something the server operator can change.'));
+    section.append(heading);
+    const {KeyExchange,Chain} = readiness;
+    const verdicts = el('div',undefined,'tls-pq-verdicts');
+    for (const [part,tones] of [[KeyExchange,tlsKeyExchangeTones],[Chain,tlsChainTones]]) {
+        if (!part?.Summary) continue;
+        const [label,...rest] = part.Summary.split(': ');
+        const line = el('p',undefined,'tls-pq-verdict');
+        line.append(el('span',label),tlsBadge(rest.join(': ') || part.Status,tones[part.Status] || 'Neutral'));
+        verdicts.append(line);
+    }
+    section.append(verdicts);
+    for (const advice of KeyExchange?.Advice ?? []) section.append(el('p',advice,'tls-endpoint tls-pq-advice'));
+    if (KeyExchange?.Groups?.length) {
+        const groups = el('details',undefined,'tls-raw tls-pq-groups');
+        groups.dataset.detail = 'pq-groups';
+        groups.append(el('summary','Key exchange groups'),tlsFields([
+            ...KeyExchange.Groups.map(group => [`${group.Group} (${group.Code})`,
+                [group.Obsolete && group.Result === 'Supported' ? 'Supported, obsolete draft' : group.Result,group.Detail].filter(Boolean).join(' · ')]),
+            ['Chosen when offered with X25519',KeyExchange.PreferredGroup]
+        ]));
+        section.append(groups);
+    }
+    const audited = certificates.filter(cert => cert.PostQuantum);
+    if (audited.length) {
+        const chain = el('details',undefined,'tls-raw tls-pq-chain');
+        chain.dataset.detail = 'pq-chain';
+        chain.open = Chain?.Status === 'Unacceptable';
+        chain.append(el('summary','Certificate algorithms'));
+        const list = tlsFields(audited.map(cert => {
+            const audit = cert.PostQuantum;
+            const signature = audit.SignatureStatus === 'Not relied on (self-signed)' ? audit.Signature + ' (self-signed, not relied on)' : audit.Signature;
+            return [[cert.Role,cert.Name || cert.Subject].filter(Boolean).join(' · '),
+                ['Key ' + audit.Key,'Signature ' + signature,[audit.Timeline,...(audit.Reasons ?? [])].join(' · ')].join('\n')];
+        }));
+        for (const [index,value] of Array.from(list.querySelectorAll('dd')).entries()) {
+            value.dataset.tone = tlsCertificateTones[audited[index].PostQuantum.Status] || 'Neutral';
+        }
+        chain.append(list);
+        section.append(chain);
+    }
+    return section;
 }
 
 function render() {
