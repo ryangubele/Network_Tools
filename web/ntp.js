@@ -8,6 +8,24 @@ const ntpSourceFields = {
     Custom:['Stratum','ReferenceId','StartTime','ClockOffsetSeconds','Frozen','ClockRatePpm']
 };
 
+function ntpToggle(form,keys,shown) {
+    for (const key of keys) {
+        const wrapper = form.elements.namedItem(key)?.closest('.field, .check');
+        if (wrapper) wrapper.hidden = !shown;
+    }
+}
+
+function setupNtpClientForm(form) {
+    const update = () => {
+        const nts = form.elements.Nts.checked;
+        ntpToggle(form,['NtsPort','CertificateFingerprint','SkipCertificateCheck'],nts);
+        ntpToggle(form,['Key','KeyId'],!nts);
+    };
+    form.addEventListener('input',update);
+    form.addEventListener('change',update);
+    update();
+}
+
 function setupNtpServerForm(form) {
     const source = form.elements.TimeSource;
     const update = () => {
@@ -16,6 +34,7 @@ function setupNtpServerForm(form) {
             const wrapper = form.elements.namedItem(key)?.closest('.field, .check');
             if (wrapper) wrapper.hidden = !shown.has(key);
         }
+        ntpToggle(form,['NtsPort','Certificate','CertificateKey','CertificatePassword'],form.elements.Nts.checked);
         const custom = source.value === 'Custom';
         const start = form.elements.StartTime, offset = form.elements.ClockOffsetSeconds;
         if (custom) {
@@ -68,13 +87,36 @@ function ntpPacketTable(title,packet) {
     return wrapper;
 }
 
+function ntpKeExchange(item) {
+    const nts = item.Nts;
+    const wrapper = el('div',undefined,'ntp-packet');
+    wrapper.append(el('h4','NTS key exchange'));
+    const lines = [];
+    if (nts?.Tls) lines.push(nts.Tls + (nts.Alpn ? ', ' + nts.Alpn : ', no ALPN'));
+    if (nts?.CertificateSubject) lines.push('Certificate ' + nts.CertificateSubject + (nts.CertificateExpires ? ', expires ' + new Date(nts.CertificateExpires).toISOString().slice(0,10) : ''));
+    if (nts?.NtpServer || nts?.NtpPort) lines.push('NTP at ' + (nts.NtpServer || 'the same host') + (nts.NtpPort ? ' port ' + nts.NtpPort : ''));
+    for (const line of lines) wrapper.append(el('p',line,'dhcp-meta'));
+    if (nts?.CertificateFingerprint) {
+        const fingerprint = el('p','SHA-256 ','dhcp-meta');
+        fingerprint.append(createCopyValue(nts.CertificateFingerprint,'certificate fingerprint'));
+        wrapper.append(fingerprint);
+    }
+    const request = nts?.Request || item.KeRequest, response = nts?.Response || item.KeResponse;
+    if (request?.length) wrapper.append(el('p','Request records','dhcp-meta'),ntpList(request,'ntp-notes'));
+    if (response?.length) wrapper.append(el('p','Response records','dhcp-meta'),ntpList(response,'ntp-notes'));
+    if (nts?.Notes?.length) wrapper.append(ntpList(nts.Notes,'ntp-notes'));
+    return wrapper;
+}
+
 function ntpEntryBody(entry,item) {
     if (item.Error) entry.append(el('p',item.Error,'ntp-error'));
+    if (item.Authentication && item.Authentication !== 'None') entry.append(el('p','Authentication: ' + item.Authentication,'dhcp-meta'));
     if (item.Faults?.length) entry.append(el('p','Faults applied: ' + item.Faults.join(' · '),'ntp-faults'));
     if (item.Warnings?.length) entry.append(ntpList(item.Warnings,'ntp-warnings','What a client would notice'));
     if (item.Notes?.length) entry.append(ntpList(item.Notes,'ntp-notes','Notes'));
     if (item.Request) entry.append(ntpPacketTable('Request',item.Request));
     if (item.Reply) entry.append(ntpPacketTable('Reply',item.Reply));
+    if (item.Nts || item.KeRequest?.length || item.KeResponse?.length) entry.append(ntpKeExchange(item));
 }
 
 function ntpExpanded(box) {
@@ -127,7 +169,15 @@ function ntpServerReadings(run,box) {
         const line = el('p');
         line.append('Listening on ',createCopyValue(listening.Endpoint,'listening address'),' · ' + listening.Summary.replace(/^Listening on \S+ over UDP\. /,''));
         status.append(line);
-        if (listening.Notes?.length) status.append(el('p',listening.Notes.join(' '),'ntp-faults'));
+        if (listening.NtsEndpoint) {
+            const nts = el('p');
+            nts.append('NTS key exchange on ',createCopyValue(listening.NtsEndpoint,'NTS key exchange address'),' · fingerprint ',
+                createCopyValue(listening.CertificateFingerprint,'certificate fingerprint'));
+            if (listening.CertificatePem) nts.append(' · ',createCopyValue(listening.CertificatePem,'PEM certificate','Copy PEM certificate'));
+            status.append(nts);
+        }
+        const notes = (listening.Notes || []).filter(note => !note.startsWith('NTS certificate SHA-256'));
+        if (notes.length) status.append(ntpList(notes,'ntp-notes'));
         if (listening.Faults?.length) status.append(el('p','Faults: ' + listening.Faults.join(' · '),'ntp-faults'));
         if (listening.Warnings?.length) status.append(ntpList(listening.Warnings,'ntp-warnings','Configuration warnings'));
         nodes.push(status);

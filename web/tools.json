@@ -911,20 +911,27 @@
       "description": "Compare NTP servers' offset, delay, and stratum, and check each reply as a client would, without changing this computer's clock.",
       "group": "Discover",
       "action": "Query servers",
-      "fields": ["Server", "Port", "Version", "TimeoutMs", "LocalAddress", "Fault"],
+      "fields": ["Server", "Nts", "Port", "Version", "TimeoutMs", "LocalAddress", "NtsPort", "CertificateFingerprint", "SkipCertificateCheck", "Key", "KeyId", "Fault"],
       "required": [],
-      "advanced": 1,
+      "advanced": 2,
       "overrides": {
         "Server": {"label": "NTP servers", "type": "list", "placeholder": "local, time.cloudflare.com, 192.0.2.123:123"},
         "Port": {"label": "Default UDP port", "type": "number", "min": 1, "max": 65535, "placeholder": "123"},
         "Version": {"label": "NTP version", "type": "select", "options": ["4", "3", "2", "1"], "defaultValue": "4"},
         "TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 100, "max": 60000, "placeholder": "2000"},
         "LocalAddress": {"label": "Send from local address", "type": "text", "placeholder": "Automatic"},
+        "Nts": {"label": "Use NTS (Network Time Security)", "type": "switch"},
+        "NtsPort": {"label": "NTS key exchange port (TCP)", "type": "number", "min": 1, "max": 65535, "placeholder": "4460"},
+        "CertificateFingerprint": {"label": "Trusted certificate fingerprint (SHA-256)", "type": "text", "placeholder": "Check the chain and name instead"},
+        "SkipCertificateCheck": {"label": "Accept any NTS certificate (lab servers only)", "type": "switch"},
+        "Key": {"label": "Symmetric key", "type": "password", "placeholder": "1 SHA1 HEX:0123…",
+          "help": "ID TYPE SECRET. Types: MD5, SHA1, SHA256, AES128CMAC, AES256CMAC. Separate several keys with ; and pick one with the key ID."},
+        "KeyId": {"label": "Key ID", "type": "number", "min": 1, "placeholder": "The only key"},
         "Fault": {
           "label": "Test settings for the request",
           "type": "textarea",
           "placeholder": "version 7\ntransmit zero",
-          "hint": "One per line: leap, version, mode, stratum, poll, precision, rootdelay, rootdispersion, refid, reference, origin, receive, transmit, length, append, or raw. Each nonconforming value is explained in the results."
+          "help": "One per line: leap, version, mode, stratum, poll, precision, rootdelay, rootdispersion, refid, reference, origin, receive, transmit, length, append, raw, mac, keyid, nts cookie|uid|auth|placeholders, or ke aead|protocol|end|alpn. Each nonconforming value is explained in the results."
         }
       }
     },
@@ -935,15 +942,15 @@
       "description": "Serve time to devices from this computer's clock, upstream servers, or a custom clock, and send deliberately faulty replies to the devices you test.",
       "group": "Servers",
       "action": "Start server",
-      "hint": "Select a LAN address for other devices. Devices usually expect UDP port 123.",
       "fields": [
         "ListenAddress", "Port", "TimeSource", "Upstream", "Stratum", "ReferenceId",
-        "StartTime", "ClockOffsetSeconds", "Frozen", "ClockRatePpm", "UpstreamPollSeconds", "FaultClient", "Fault"
+        "StartTime", "ClockOffsetSeconds", "Frozen", "ClockRatePpm", "UpstreamPollSeconds",
+        "Nts", "NtsPort", "Certificate", "CertificateKey", "CertificatePassword", "Key", "RequireAuthentication", "FaultClient", "Fault"
       ],
       "required": [],
       "advanced": 4,
       "overrides": {
-        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "defaultValue": 123, "placeholder": "123"},
+        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "defaultValue": 123, "placeholder": "123", "help": "Devices usually expect UDP port 123. Use 0 to let the operating system choose a free port."},
         "TimeSource": {"label": "Time source", "type": "select", "options": ["System", "Upstream", "Custom"], "defaultValue": "System"},
         "Upstream": {"label": "Upstream servers", "type": "list", "placeholder": "time.cloudflare.com, pool.ntp.org"},
         "Stratum": {"label": "Stratum", "type": "number", "min": 1, "max": 15, "placeholder": "1"},
@@ -953,12 +960,20 @@
         "Frozen": {"label": "Freeze the clock", "type": "switch"},
         "ClockRatePpm": {"label": "Clock rate error (ppm)", "type": "number", "placeholder": "0"},
         "UpstreamPollSeconds": {"label": "Upstream poll interval (seconds)", "type": "number", "min": 16, "max": 86400, "placeholder": "64"},
+        "Nts": {"label": "Offer NTS (Network Time Security)", "type": "switch"},
+        "NtsPort": {"label": "NTS key exchange port (TCP)", "type": "number", "min": 0, "max": 65535, "placeholder": "4460"},
+        "Certificate": {"label": "Certificate (PFX or PEM)", "type": "text", "placeholder": "A temporary self-signed certificate", "browse": "file"},
+        "CertificateKey": {"label": "PEM private key", "type": "text", "placeholder": "Included in the PEM file", "browse": "file"},
+        "CertificatePassword": {"label": "PFX password", "type": "password"},
+        "Key": {"label": "Symmetric keys", "type": "password", "placeholder": "1 SHA1 HEX:0123…; 2 AES128CMAC HEX:…",
+          "help": "ID TYPE SECRET, separated by ;. Types: MD5, SHA1, SHA256, AES128CMAC, AES256CMAC. Signed requests get signed replies."},
+        "RequireAuthentication": {"label": "Ignore unauthenticated requests", "type": "switch"},
         "FaultClient": {"label": "Clients that get faults", "type": "list", "placeholder": "192.0.2.50, 192.0.2.64/28"},
         "Fault": {
           "label": "Faults for those clients",
           "type": "textarea",
           "placeholder": "kiss RATE\norigin random\ndrop 30%\ndelay 200ms jitter 50ms",
-          "hint": "One per line. Packet: leap, version, mode, stratum, poll, precision, rootdelay, rootdispersion, refid, kiss, reference, origin, receive, transmit, length, append, raw. Behaviour: drop, delay, hold, duplicate, sourceport. Other clients keep getting correct replies."
+          "help": "One per line. Packet: leap, version, mode, stratum, poll, precision, rootdelay, rootdispersion, refid, kiss, reference, origin, receive, transmit, length, append, raw. Behaviour: drop, delay, hold, duplicate, sourceport. Authentication: mac, keyid, nts nak|uid|auth|cookies, ke error|aead|protocol|cookies|port|server|end|alpn. Other clients keep getting correct replies."
         }
       }
     }

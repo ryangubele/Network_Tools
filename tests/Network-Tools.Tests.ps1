@@ -11493,6 +11493,206 @@ Describe 'NTP' -Tag 'Ntp' {
         (Invoke-NtpQuery 10.1 -AsObject).Error | Should -Match 'four decimal octets'
     }
 
+    It 'computes the AES-CMAC and AES-SIV test vectors from RFC 4493 and RFC 5297' {
+        InModuleScope Network-Tools {
+            $ns = Initialize-Ntp
+            function ConvertFrom-NtpTestHex([string]$Text) {
+                $clean = $Text -replace '\s', ''
+                [byte[]]@(for ($i = 0; $i -lt $clean.Length; $i += 2) { [Convert]::ToByte($clean.Substring($i, 2), 16) })
+            }
+            function ConvertTo-NtpTestHex([byte[]]$Bytes) { [BitConverter]::ToString($Bytes).Replace('-', '') }
+            $cmac = ("$ns.AesCmac" -as [type])::new((ConvertFrom-NtpTestHex '2b7e151628aed2a6abf7158809cf4f3c'))
+            ConvertTo-NtpTestHex $cmac.Compute([byte[]]@()) | Should -Be 'BB1D6929E95937287FA37D129B756746'
+            ConvertTo-NtpTestHex $cmac.Compute((ConvertFrom-NtpTestHex '6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411')) |
+                Should -Be 'DFA66747DE9AE63030CA32611497C827'
+            $siv = "$ns.AesSiv" -as [type]
+            $key = ConvertFrom-NtpTestHex '7f7e7d7c7b7a79787776757473727170404142434445464748494a4b4c4d4e4f'
+            $ad1 = ConvertFrom-NtpTestHex '00112233445566778899aabbccddeeffdeaddadadeaddadaffeeddccbbaa99887766554433221100'
+            $ad2 = ConvertFrom-NtpTestHex '102030405060708090a0'
+            $nonce = ConvertFrom-NtpTestHex '09f911029d74e35bd84156c5635688c0'
+            $plain = ConvertFrom-NtpTestHex '7468697320697320736f6d6520706c61696e7465787420746f20656e6372797074207573696e67205349562d414553'
+            $sealed = $siv::Seal($key, $nonce, $plain, [byte[][]]@($ad1, $ad2))
+            ConvertTo-NtpTestHex $sealed | Should -Be '7BDB6E3B432667EB06F4D14BFF2FBD0FCB900F2FDDBE404326601965C889BF17DBA77CEB094FA663B7A3F748BA8AF829EA64AD544A272E9C485B62A3FD5C0D'
+            ConvertTo-NtpTestHex $siv::Open($key, $nonce, $sealed, [byte[][]]@($ad1, $ad2)) | Should -Be (ConvertTo-NtpTestHex $plain)
+            $sealed[20] = $sealed[20] -bxor 1
+            $siv::Open($key, $nonce, $sealed, [byte[][]]@($ad1, $ad2)) | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'reads ntpd and chrony key formats and explains invalid keys' {
+        InModuleScope Network-Tools {
+            $keys = Read-NtpKeys -Key "1 M lab-secret; 2 SHA1 HEX:00112233445566778899AABBCCDDEEFF00112233`n3 AES128 HEX:00112233445566778899AABBCCDDEEFF # comment" -KeyFile $null
+            $keys.Count | Should -Be 3
+            $keys[[uint32]1].Type | Should -Be 'MD5'
+            $keys[[uint32]2].DigestLength | Should -Be 20
+            $keys[[uint32]3].Type | Should -Be 'AES128CMAC'
+            $keys[[uint32]1].Mac([byte[]]::new(48), 1).Length | Should -Be 20
+            { Read-NtpKeys -Key '4 AES128 HEX:0011' } | Should -Throw '*16-byte key*'
+            { Read-NtpKeys -Key '5 SHA512 abc' } | Should -Throw '*supported key type*'
+            { Read-NtpKeys -Key '6 MD5 a; 6 MD5 b' } | Should -Throw '*listed twice*'
+        }
+    }
+
+    It 'signs replies with the request''s key and sends a crypto-NAK for a key it doesn''t have' {
+        $key = '7 AES128CMAC HEX:00112233445566778899AABBCCDDEEFF'
+        $server = Start-NtpTestServer @{ Key = @($key, '3 SHA1 HEX:00112233445566778899AABBCCDDEEFF00112233'); RequireAuthentication = $true }
+        try {
+            $signed = Invoke-NtpQuery $server.Endpoint -Key $key -AsObject
+            $signed.Status | Should -Be 'OK'
+            $signed.Authentication | Should -Be 'Key 7 (AES128CMAC) verified'
+            ($signed.Reply.Fields | Where-Object Name -eq 'MAC').Value | Should -Match '^Key ID 7, 16-byte digest'
+            $wrong = Invoke-NtpQuery $server.Endpoint -Key '7 AES128CMAC HEX:00112233445566778899AABBCCDDEEF0' -AsObject
+            $wrong.Status | Should -Be 'Not authenticated'
+            $wrong.Authentication | Should -Be 'Key 7: crypto-NAK'
+            $wrong.Usable | Should -BeFalse
+            (Invoke-NtpQuery $server.Endpoint -TimeoutMs 400 -AsObject).Status | Should -Be 'No reply'
+            $logged = Read-NtpTestEvents $server 3
+            ($logged | Where-Object Event -eq 'Ignored').Summary | Should -Match 'unauthenticated'
+            ($logged | Where-Object Authentication -eq 'Key 7: MAC failed').Notes | Should -Match 'crypto-NAK'
+        } finally { Stop-NtpTestServer $server }
+    }
+
+    It 'runs NTS key exchange and authenticated NTP with a pinned temporary certificate' {
+        $server = Start-NtpTestServer @{ Nts = $true; NtsPort = 0 }
+        try {
+            $server.Listening.CertificateFingerprint | Should -Match '^[0-9A-F]{64}$'
+            $server.Listening.CertificatePem | Should -Match 'BEGIN CERTIFICATE'
+            $ntsPort = ([Net.IPEndPoint]::Parse($server.Listening.NtsEndpoint)).Port
+            $result = Invoke-NtpQuery $server.Endpoint -Nts -NtsPort $ntsPort -CertificateFingerprint $server.Listening.CertificateFingerprint -AsObject
+            $result.Status | Should -Be 'OK'
+            $result.Authentication | Should -Be 'NTS verified, 1 new cookie'
+            $result.Nts.CookieCount | Should -Be 8
+            $result.Nts.Alpn | Should -Be 'ntske/1'
+            $result.Nts.NtpPort | Should -Be ([Net.IPEndPoint]::Parse($server.Endpoint)).Port
+            $result.Reply.Fields.Name | Should -Contain 'NTS Authenticator and Encrypted Extension Fields'
+            $untrusted = Invoke-NtpQuery $server.Endpoint -Nts -NtsPort $ntsPort -AsObject
+            $untrusted.Status | Should -Be 'NTS-KE failed'
+            $untrusted.Error | Should -Match "CertificateFingerprint $($server.Listening.CertificateFingerprint)"
+            (Invoke-NtpQuery $server.Endpoint -Nts -NtsPort $ntsPort -SkipCertificateCheck -AsObject).Status | Should -Be 'OK'
+            $badCookie = Invoke-NtpQuery $server.Endpoint -Nts -NtsPort $ntsPort -SkipCertificateCheck -Fault 'nts cookie bad' -AsObject
+            $badCookie.Status | Should -Be 'Kiss NTSN'
+            $logged = Read-NtpTestEvents $server 6
+            @($logged | Where-Object Event -eq 'NTS-KE').Count | Should -Be 3
+            ($logged | Where-Object Event -eq 'NTS-KE failed').Summary | Should -Match 'bad_certificate'
+        } finally { Stop-NtpTestServer $server }
+    }
+
+    It 'retries the TLS handshake when the client opens with a key share the server can''t use' {
+        $server = Start-NtpTestServer @{ Nts = $true; NtsPort = 0 }
+        $field = $null
+        try {
+            $tls = "$(& (Get-Module Network-Tools) { Initialize-Ntp }).Tls13" -as [type]
+            $field = $tls.GetField('FirstShareGroup', [Reflection.BindingFlags]'NonPublic, Static')
+            $field.SetValue($null, 29)
+            $ntsPort = ([Net.IPEndPoint]::Parse($server.Listening.NtsEndpoint)).Port
+            $result = Invoke-NtpQuery $server.Endpoint -Nts -NtsPort $ntsPort -CertificateFingerprint $server.Listening.CertificateFingerprint -AsObject
+            $result.Status | Should -Be 'OK'
+            $result.Nts.Tls | Should -Match 'P-256 after a HelloRetryRequest'
+        } finally {
+            if ($field) { $field.SetValue($null, 23) }
+            Stop-NtpTestServer $server
+        }
+    }
+
+    It 'sends NTS and key exchange faults only to the listed clients' {
+        $server = Start-NtpTestServer @{ Nts = $true; NtsPort = 0; Fault = @('nts nak', 'ke cookies 2'); FaultClient = '127.0.0.2' }
+        try {
+            $ntsPort = ([Net.IPEndPoint]::Parse($server.Listening.NtsEndpoint)).Port
+            $settings = @{ Nts = $true; NtsPort = $ntsPort; SkipCertificateCheck = $true; AsObject = $true }
+            $clean = Invoke-NtpQuery $server.Endpoint @settings
+            $clean.Status | Should -Be 'OK'
+            $clean.Nts.CookieCount | Should -Be 8
+            $faulted = Invoke-NtpQuery $server.Endpoint @settings -LocalAddress 127.0.0.2
+            $faulted.Status | Should -Be 'Kiss NTSN'
+            $faulted.Nts.CookieCount | Should -Be 2
+            ($faulted.Warnings -join "`n") | Should -Match 'sent 2 cookies'
+        } finally { Stop-NtpTestServer $server }
+    }
+
+    It 'reports key exchange errors and refuses TLS without the ntske/1 protocol' {
+        $server = Start-NtpTestServer @{ Nts = $true; NtsPort = 0; Fault = 'ke error 1'; FaultClient = '127.0.0.2' }
+        try {
+            $ntsPort = ([Net.IPEndPoint]::Parse($server.Listening.NtsEndpoint)).Port
+            $settings = @{ Nts = $true; NtsPort = $ntsPort; SkipCertificateCheck = $true; AsObject = $true }
+            $error1 = Invoke-NtpQuery $server.Endpoint @settings -LocalAddress 127.0.0.2
+            $error1.Status | Should -Be 'NTS-KE failed'
+            $error1.Error | Should -Match 'Bad Request'
+            $noAlpn = Invoke-NtpQuery $server.Endpoint @settings -Fault 'ke alpn none'
+            $noAlpn.Status | Should -Be 'NTS-KE failed'
+            $noAlpn.Error | Should -Match 'no_application_protocol'
+        } finally { Stop-NtpTestServer $server }
+        $silent = Start-NtpTestServer @{ Nts = $true; NtsPort = 0; Fault = 'ke alpn none'; FaultClient = '127.0.0.1' }
+        try {
+            $ntsPort = ([Net.IPEndPoint]::Parse($silent.Listening.NtsEndpoint)).Port
+            $result = Invoke-NtpQuery $silent.Endpoint -Nts -NtsPort $ntsPort -SkipCertificateCheck -AsObject
+            $result.Error | Should -Match 'without selecting the ntske/1'
+        } finally { Stop-NtpTestServer $silent }
+    }
+
+    It 'serves NTS with a password-protected PFX and with a PEM certificate and separate key' {
+        $ecdsa = [Security.Cryptography.ECDsa]::Create()
+        $ecdsa.GenerateKey([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+        $rsa = [Security.Cryptography.RSA]::Create(2048)
+        $san = [Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+        $san.AddIpAddress([Net.IPAddress]::Loopback)
+        $now = [DateTimeOffset]::UtcNow
+        $ecdsaRequest = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=ntp-pfx', $ecdsa, [Security.Cryptography.HashAlgorithmName]::SHA256)
+        $ecdsaRequest.CertificateExtensions.Add($san.Build())
+        $pfxCertificate = $ecdsaRequest.CreateSelfSigned($now.AddMinutes(-5), $now.AddDays(1))
+        $pfxPath = Join-Path $TestDrive 'ntp.pfx'
+        [IO.File]::WriteAllBytes($pfxPath, $pfxCertificate.Export('Pfx', 'lab "pass", 1'))
+        $rsaRequest = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=ntp-pem', $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $rsaRequest.CertificateExtensions.Add($san.Build())
+        $pemCertificate = $rsaRequest.CreateSelfSigned($now.AddMinutes(-5), $now.AddDays(1))
+        $pemPath = Join-Path $TestDrive 'ntp.crt'
+        $keyPath = Join-Path $TestDrive 'ntp.key'
+        Set-Content -LiteralPath $pemPath -Value ("-----BEGIN CERTIFICATE-----`n" + [Convert]::ToBase64String($pemCertificate.RawData, 'InsertLineBreaks') + "`n-----END CERTIFICATE-----")
+        Set-Content -LiteralPath $keyPath -Value ("-----BEGIN PRIVATE KEY-----`n" + [Convert]::ToBase64String($rsa.ExportPkcs8PrivateKey(), 'InsertLineBreaks') + "`n-----END PRIVATE KEY-----")
+        $password = ConvertTo-SecureString -String 'lab "pass", 1' -AsPlainText -Force
+        foreach ($case in @(@{ Certificate = $pfxPath; CertificatePassword = $password; Expected = $pfxCertificate }, @{ Certificate = $pemPath; CertificateKey = $keyPath; Expected = $pemCertificate })) {
+            $expected = $case.Expected
+            $case.Remove('Expected')
+            $server = Start-NtpTestServer (@{ Nts = $true; NtsPort = 0 } + $case)
+            try {
+                $server.Listening.CertificateFingerprint | Should -Be $expected.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256)
+                $ntsPort = ([Net.IPEndPoint]::Parse($server.Listening.NtsEndpoint)).Port
+                $result = Invoke-NtpQuery $server.Endpoint -Nts -NtsPort $ntsPort -CertificateFingerprint $server.Listening.CertificateFingerprint -AsObject
+                $result.Authentication | Should -Be 'NTS verified, 1 new cookie'
+            } finally { Stop-NtpTestServer $server }
+        }
+        { Invoke-NtpServer -Port 0 -Nts -NtsPort 0 -Certificate $pfxPath -CertificatePassword (ConvertTo-SecureString 'wrong' -AsPlainText -Force) } |
+            Should -Throw '*Check -CertificatePassword*'
+        $otherKey = Join-Path $TestDrive 'other.key'
+        Set-Content -LiteralPath $otherKey -Value ("-----BEGIN PRIVATE KEY-----`n" + [Convert]::ToBase64String([Security.Cryptography.RSA]::Create(2048).ExportPkcs8PrivateKey(), 'InsertLineBreaks') + "`n-----END PRIVATE KEY-----")
+        { Invoke-NtpServer -Port 0 -Nts -NtsPort 0 -Certificate $pemPath -CertificateKey $otherKey } | Should -Throw '*doesn''t belong*'
+    }
+
+    It 'carries a PFX password to the elevated helper and rebuilds it as a SecureString' {
+        InModuleScope Network-Tools {
+            $token = [Threading.CancellationTokenSource]::new()
+            $arguments = @{ Nts = $true; Port = 123; StopToken = $token.Token
+                CertificatePassword = ConvertTo-SecureString -String 'lab "pass", 1' -AsPlainText -Force }
+            $wire = ConvertTo-Json -InputObject (ConvertTo-UdpElevationSettings $arguments) -Compress
+            $wire | Should -Not -Match 'StopToken'
+            $settings = ConvertFrom-UdpElevationSettings ($wire | ConvertFrom-Json -AsHashtable)
+            $settings.CertificatePassword | Should -BeOfType ([securestring])
+            [Net.NetworkCredential]::new('', $settings.CertificatePassword).Password | Should -Be 'lab "pass", 1'
+            $settings.Port | Should -Be 123
+            $token.Dispose()
+        }
+    }
+
+    It 'explains authentication settings that can''t work' {
+        { Invoke-NtpServer -Port 0 -RequireAuthentication } | Should -Throw '*Add -Key, -KeyFile, or -Nts*'
+        { Invoke-NtpServer -Port 0 -Certificate ./missing.pfx } | Should -Throw '*Add -Nts*'
+        { Invoke-NtpServer -Port 0 -Fault 'nts nak' -FaultClient 192.0.2.50 } | Should -Throw '*Add -Nts*'
+        { Invoke-NtpServer -Port 0 -Fault 'mac bad' -FaultClient 192.0.2.50 } | Should -Throw '*Add -Key or -KeyFile*'
+        { Invoke-NtpQuery 127.0.0.1 -Nts -Key '1 MD5 secret' } | Should -Throw '*Choose -Nts or a symmetric key*'
+        { Invoke-NtpQuery 127.0.0.1 -Key '1 MD5 a; 2 MD5 b' } | Should -Throw '*Choose one with -KeyId*'
+        { Invoke-NtpQuery 127.0.0.1 -Fault 'nts auth bad' } | Should -Throw '*Add -Nts*'
+        { Invoke-NtpQuery 127.0.0.1 -Fault 'nts nak' } | Should -Throw '*Invoke-NtpServer -Fault*'
+    }
+
     It 'sends nonconforming requests and reports how the server treats them' {
         $server = Start-NtpTestServer @{}
         try {
@@ -14370,6 +14570,25 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             Send-WebToolRequest "ntpserver/$bad/start" @{ Port = 0; Fault = 'kiss DENY' }
             (Wait-WebTool $bad {param($r) $r.status -eq 'Failed'}).message | Should -Match 'FaultClient'
         } finally { Send-WebToolRequest "ntpserver/$bad/close" @{} }
+    }
+
+    It 'offers NTS from a server tab without sharing key or password fields' -Tag 'Ntp' {
+        $slot = (Send-WebToolRequest 'ntpserver/add' @{}).slot
+        try {
+            Send-WebToolRequest "ntpserver/$slot/start" @{ Port = 0; Nts = $true; NtsPort = 0; Key = '7 SHA1 HEX:00112233445566778899AABBCCDDEEFF00112233' }
+            $run = Wait-WebTool $slot {param($r) $r.status -eq 'Running' -and $r.listening}
+            $run.settings.Nts | Should -BeTrue
+            $run.settings.PSObject.Properties.Name | Should -Not -Contain 'Key'
+            $run.listening.CertificateFingerprint | Should -Match '^[0-9A-F]{64}$'
+            $ntsPort = ([Net.IPEndPoint]::Parse($run.listening.NtsEndpoint)).Port
+            $result = Invoke-NtpQuery $run.listening.Endpoint -Nts -NtsPort $ntsPort -CertificateFingerprint $run.listening.CertificateFingerprint -AsObject
+            $result.Authentication | Should -Be 'NTS verified, 1 new cookie'
+            (Invoke-NtpQuery $run.listening.Endpoint -Key '7 SHA1 HEX:00112233445566778899AABBCCDDEEFF00112233' -AsObject).Authentication | Should -Be 'Key 7 (SHA1) verified'
+        } finally {
+            Send-WebToolRequest "ntpserver/$slot/stop" @{}
+            [void](Wait-WebTool $slot {param($r) $r.status -in 'Stopped','Completed'})
+            Send-WebToolRequest "ntpserver/$slot/close" @{}
+        }
     }
 
     It 'lists the DHCP server under Servers and requires browser ownership of server tabs' {

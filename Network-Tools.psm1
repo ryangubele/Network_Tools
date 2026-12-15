@@ -21802,7 +21802,17 @@ function Invoke-DnsServer {
 
 #region NTP
 
-$script:NtpSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/Ntp.cs'))
+$script:NtpSource = & {
+    # Merge the NTP sources into one compilation unit, with every using directive at the top.
+    $usings = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    $bodies = foreach ($file in 'Ntp.cs', 'NtpSecurity.cs', 'Nts.cs') {
+        $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$file"))
+        $start = $text.IndexOf('namespace NetworkTools.Ntp')
+        foreach ($line in $text.Substring(0, $start) -split "`r?`n") { if ($line.Trim()) { [void]$usings.Add($line.Trim()) } }
+        $text.Substring($start)
+    }
+    (@($usings) -join "`n") + "`n`n" + ($bodies -join "`n")
+}
 
 function Initialize-Ntp {
     if ($script:NtpNamespace) { return $script:NtpNamespace }
@@ -21931,6 +21941,70 @@ function Get-NtpPortOwnerMessage {
     "UDP port $Port is in use by $name.$service"
 }
 
+function Read-NtpKeys {
+    # Returns key ID -> key from -Key entries and an ntpd or chrony key file.
+    param ([string[]]$Key, [string]$KeyFile)
+    $keyType = "$(Initialize-Ntp).NtpKey" -as [type]
+    $text = [Collections.Generic.List[string]]::new()
+    if ($KeyFile) {
+        $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($KeyFile)
+        if (![IO.File]::Exists($path)) { throw "The key file $path doesn't exist." }
+        $text.Add([IO.File]::ReadAllText($path))
+    }
+    foreach ($entry in $Key) { if ($entry) { $text.Add($entry) } }
+    Invoke-NtpParser { $keyType::ParseKeys(($text -join "`n")) }
+}
+
+function Get-NtsServerCertificate {
+    # Loads a PFX or PEM certificate and its private key, or makes an in-memory certificate for a lab.
+    # Nothing is written to disk or to a certificate store.
+    param ([string]$Certificate, [string]$CertificateKey, [securestring]$CertificatePassword, [Net.IPAddress]$ListenAddress)
+    $certificates = "$(Initialize-Ntp).NtsCertificates" -as [type]
+    if (!$Certificate) {
+        if ($CertificateKey) { throw '-CertificateKey needs -Certificate with the matching certificate.' }
+        $names = [Collections.Generic.List[string]]::new()
+        $wildcard = $ListenAddress.Equals([Net.IPAddress]::Any) -or $ListenAddress.Equals([Net.IPAddress]::IPv6Any)
+        if ($wildcard) {
+            foreach ($adapter in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+                foreach ($ip in $adapter.GetIPProperties().UnicastAddresses) {
+                    if ($ip.Address.AddressFamily -eq $ListenAddress.AddressFamily -and !$ip.Address.IsIPv6LinkLocal) { $names.Add($ip.Address.ToString()) }
+                }
+            }
+        } else { $names.Add($ListenAddress.ToString()) }
+        foreach ($name in [Net.Dns]::GetHostName(), 'localhost', '127.0.0.1', '::1') { if (!$names.Contains($name)) { $names.Add($name) } }
+        $key = $null
+        $leaf = $certificates::CreateEphemeral([string[]]$names, [ref]$key)
+        return @{ Chain = [Security.Cryptography.X509Certificates.X509Certificate2[]]@($leaf); Key = $key; Ephemeral = $true; Names = $names }
+    }
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Certificate)
+    if (![IO.File]::Exists($path)) { throw "The certificate file $path doesn't exist." }
+    $extension = [IO.Path]::GetExtension($path).ToLowerInvariant()
+    if ($extension -in '.pfx', '.p12') {
+        if ($CertificateKey) { throw 'A PFX file already holds its private key. Remove -CertificateKey.' }
+        $password = if ($CertificatePassword) { [Net.NetworkCredential]::new('', $CertificatePassword).Password } else { $null }
+        $key = $null
+        try { $chain = $certificates::LoadPfx($path, $password, [ref]$key) }
+        catch {
+            $detail = $_.Exception.GetBaseException()
+            if ($detail -is [FormatException]) { throw $detail.Message }
+            throw "Could not open $path. $($detail.Message) Check -CertificatePassword."
+        }
+        return @{ Chain = $chain; Key = $key; Ephemeral = $false }
+    }
+    $text = [IO.File]::ReadAllText($path)
+    if ($CertificateKey) {
+        $keyPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CertificateKey)
+        if (![IO.File]::Exists($keyPath)) { throw "The key file $keyPath doesn't exist." }
+        $text += "`n" + [IO.File]::ReadAllText($keyPath)
+    }
+    $key = $null
+    $chain = Invoke-NtpParser { $certificates::ReadPem($text, [ref]$key) }
+    if (!$chain.Count) { throw "$path has no PEM certificate. Use a PEM file with a CERTIFICATE block, or a PFX file." }
+    if (!$key) { throw "No private key was found for $path. Add the key to the PEM file, or pass it with -CertificateKey." }
+    if (!$certificates::KeyMatches($chain[0], $key)) { throw "The private key doesn't belong to the first certificate in $path." }
+    @{ Chain = $chain; Key = $key; Ephemeral = $false }
+}
+
 function Invoke-NtpQuery {
     <#
     .SYNOPSIS
@@ -21952,12 +22026,31 @@ function Invoke-NtpQuery {
     Test settings that change the request, one per line, such as 'version 7' or 'transmit zero'. See the NTP documentation.
     .PARAMETER LocalAddress
     Send from this local address, such as a lab interface or a test address that a server's fault list matches.
+    .PARAMETER Key
+    A symmetric key as ID TYPE SECRET, such as '1 SHA1 HEX:0123...'. The request is signed and the reply's MAC is checked.
+    Types are MD5, SHA1, SHA256, AES128CMAC, and AES256CMAC.
+    .PARAMETER KeyFile
+    An ntpd (ntp.keys) or chrony (chrony.keys) key file. Use -KeyId to choose a key when the file has several.
+    .PARAMETER KeyId
+    The key to sign with from -Key or -KeyFile.
+    .PARAMETER Nts
+    Use Network Time Security: run NTS key exchange over TLS 1.3, then send an authenticated request.
+    .PARAMETER NtsPort
+    TCP port for NTS key exchange. Defaults to 4460.
+    .PARAMETER CertificateFingerprint
+    Trust the NTS-KE server certificate with this SHA-256 fingerprint instead of checking its chain and name.
+    .PARAMETER SkipCertificateCheck
+    Accept any NTS-KE server certificate. Use only for lab servers.
     .PARAMETER AsObject
     Return the results without writing warnings.
     .EXAMPLE
     Invoke-NtpQuery time.cloudflare.com, pool.ntp.org
     .EXAMPLE
     Invoke-NtpQuery 192.0.2.123 -Fault 'version 5'
+    .EXAMPLE
+    Invoke-NtpQuery nts.netnod.se -Nts
+    .EXAMPLE
+    Invoke-NtpQuery 192.0.2.123 -Key '1 SHA1 HEX:5A1C9EDB4F2B3C9D8E7F6A5B4C3D2E1F0A9B8C7D'
     #>
     [CmdletBinding()]
     param (
@@ -21967,6 +22060,13 @@ function Invoke-NtpQuery {
         [ValidateRange(100, 60000)][int]$TimeoutMs = 2000,
         [string[]]$Fault,
         [Net.IPAddress]$LocalAddress,
+        [string]$Key,
+        [string]$KeyFile,
+        [ValidateRange(1, [uint32]::MaxValue)][uint32]$KeyId,
+        [switch]$Nts,
+        [ValidateRange(1, 65535)][int]$NtsPort = 4460,
+        [string]$CertificateFingerprint,
+        [switch]$SkipCertificateCheck,
         [switch]$AsObject,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
@@ -21974,6 +22074,34 @@ function Invoke-NtpQuery {
     $ErrorActionPreference = 'Stop'
     $namespace = Initialize-Ntp
     $plan = ConvertFrom-NtpFaultText $Fault
+    $options = ("$namespace.NtpQueryOptions" -as [type])::new()
+    $options.Version = $Version
+    $options.TimeoutMs = $TimeoutMs
+    $options.Fault = $plan
+    $options.LocalAddress = $LocalAddress
+    $options.Nts = $Nts.IsPresent
+    $options.NtsPort = $NtsPort
+    $options.CertificateFingerprint = $CertificateFingerprint
+    $options.SkipCertificateCheck = $SkipCertificateCheck.IsPresent
+    if ($Key -or $KeyFile) {
+        if ($Nts) { throw 'Choose -Nts or a symmetric key. NTS replaces the MAC with its own authentication.' }
+        $keys = Read-NtpKeys -Key $Key -KeyFile $KeyFile
+        if ($KeyId) {
+            if (!$keys.ContainsKey($KeyId)) { throw "Key ID $KeyId isn't in the key list. Available IDs: $(@($keys.Keys | Sort-Object) -join ', ')." }
+            $options.Key = $keys[$KeyId]
+        } elseif ($keys.Count -eq 1) { $options.Key = @($keys.Values)[0] }
+        elseif ($keys.Count -eq 0) { throw 'The key list is empty. Add an entry such as 1 SHA1 HEX:0123456789ABCDEF0123456789ABCDEF01234567.' }
+        else { throw "The key list has $($keys.Count) keys. Choose one with -KeyId: $(@($keys.Keys | Sort-Object) -join ', ')." }
+    } elseif ($KeyId) { throw '-KeyId selects a key from -Key or -KeyFile. Add one of them.' }
+    if (!$Nts -and ($CertificateFingerprint -or $SkipCertificateCheck -or $PSBoundParameters.ContainsKey('NtsPort'))) {
+        throw 'Certificate and NTS port settings apply to NTS. Add -Nts.'
+    }
+    if ($plan) {
+        $ntsRules = @($plan.Rules | Where-Object { $_.Keyword -match '^(nts|ke) ' })
+        $macRules = @($plan.Rules | Where-Object { $_.Keyword -in 'mac', 'keyid' })
+        if ($ntsRules.Count -and !$Nts) { throw "'$($ntsRules[0].Text)' changes an NTS request. Add -Nts." }
+        if ($macRules.Count -and !$options.Key) { throw "'$($macRules[0].Text)' changes the MAC. Add -Key or -KeyFile." }
+    }
     if ($plan -and !$AsObject) { foreach ($warning in $plan.Warnings) { Write-Warning $warning } }
     $names = [Collections.Generic.List[string]]::new()
     foreach ($entry in $Server) {
@@ -22003,7 +22131,7 @@ function Invoke-NtpQuery {
         $clientType = "$namespace.NtpClient" -as [type]
         $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
         try {
-            $task = $clientType::QueryAll([string[]]$targets.Name, [Net.IPEndPoint[]]$targets.Endpoint, $Version, $TimeoutMs, $plan, $LocalAddress, $cancel.Token)
+            $task = $clientType::QueryAll([string[]]$targets.Name, [Net.IPEndPoint[]]$targets.Endpoint, $options, $cancel.Token)
             while (!$task.Wait(100)) {}
             $index = 0
             foreach ($result in $task.Result) { $results[$targets[$index++].Name] = $result }
@@ -22024,6 +22152,10 @@ function Invoke-NtpQuery {
             $result.Error = $failed[$name]
             $result.Warnings = [string[]]@()
             $result.Faults = [string[]]@()
+            $result.Authentication = 'None'
+        }
+        if ($Nts -and $result.Status -eq 'No reply' -and $result.Port -eq 123) {
+            $result.Error += ' Key exchange succeeded, so the server is reachable. Some networks drop NTP packets larger than 48 bytes on UDP port 123, which blocks NTS but not plain NTP. Try another network, or a server that negotiates a different port.'
         }
         $output = [psobject]::AsPSObject($result)
         $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpQueryResult')
@@ -22039,7 +22171,8 @@ function New-NtpServerSettings {
     param (
         [string]$TimeSource, [string[]]$Upstream, [int]$Stratum, [string]$ReferenceId, [double]$ClockOffsetSeconds,
         $StartTime, [bool]$Frozen, [double]$ClockRatePpm, [int]$UpstreamPollSeconds, [string[]]$Fault, [string[]]$FaultClient,
-        [Collections.IDictionary]$Bound, [int]$Port
+        [Collections.IDictionary]$Bound, [int]$Port, [string[]]$Key, [string]$KeyFile, [bool]$RequireAuthentication, [bool]$Nts,
+        [int]$NtsPort, [string]$Certificate, [string]$CertificateKey, [securestring]$CertificatePassword, [Net.IPAddress]$ListenAddress
     )
     $namespace = Initialize-Ntp
     $settings = ("$namespace.NtpServerSettings" -as [type])::new()
@@ -22101,7 +22234,34 @@ function New-NtpServerSettings {
         $settings.Upstreams = [Net.IPEndPoint[]]@($endpoints)
         $settings.UpstreamNames = [string[]]@($Upstream)
     }
+    if ($Key -or $KeyFile) { $settings.Keys = Read-NtpKeys -Key $Key -KeyFile $KeyFile }
+    $settings.RequireAuthentication = $RequireAuthentication
+    if ($RequireAuthentication -and !$settings.Keys.Count -and !$Nts) {
+        throw '-RequireAuthentication needs a way to authenticate. Add -Key, -KeyFile, or -Nts.'
+    }
+    $ntsCertificate = $null
+    if ($Nts) {
+        $settings.Nts = $true
+        $settings.NtsPort = $NtsPort
+        $ntsCertificate = Get-NtsServerCertificate -Certificate $Certificate -CertificateKey $CertificateKey -CertificatePassword $CertificatePassword -ListenAddress $ListenAddress
+        $settings.CertificateChain = $ntsCertificate.Chain
+        $settings.CertificateKey = $ntsCertificate.Key
+        if ($ntsCertificate.Ephemeral) {
+            $warnings.Add("NTS uses a temporary self-signed certificate for $($ntsCertificate.Names -join ', '). Clients must trust its fingerprint, shown with the listening address, or the PEM certificate in the output.")
+        } else {
+            $leaf = $ntsCertificate.Chain[0]
+            if ($leaf.NotAfter.ToUniversalTime() -lt [datetime]::UtcNow) { $warnings.Add("The NTS certificate expired on $($leaf.NotAfter.ToUniversalTime().ToString('u')). Clients reject it.") }
+        }
+    } elseif ($Certificate -or $CertificateKey -or $CertificatePassword) {
+        throw 'Certificate settings apply to NTS. Add -Nts.'
+    }
     $plan = ConvertFrom-NtpFaultText $Fault -Server
+    if ($plan) {
+        $ntsRules = @($plan.Rules | Where-Object { $_.Keyword -match '^(nts|ke) ' })
+        if ($ntsRules.Count -and !$Nts) { throw "'$($ntsRules[0].Text)' changes NTS replies. Add -Nts." }
+        $macRules = @($plan.Rules | Where-Object { $_.Keyword -in 'mac', 'keyid' -and $_.Text -notmatch '^mac\s+nak' })
+        if ($macRules.Count -and !$settings.Keys.Count) { throw "'$($macRules[0].Text)' changes signed replies. Add -Key or -KeyFile with the keys clients use." }
+    }
     if ($plan -and !$FaultClient) {
         throw 'Faults apply only to the clients you list, so other clients keep getting correct time. Add -FaultClient with the device under test, for example -FaultClient 192.0.2.50.'
     }
@@ -22119,7 +22279,7 @@ function New-NtpServerSettings {
         $clients = ($prefixes | ForEach-Object ToString) -join ', '
         foreach ($warning in $plan.Warnings) { $warnings.Add("Fault for $clients - $warning") }
     }
-    @{ Settings = $settings; Warnings = $warnings.ToArray(); TimeSource = $TimeSource }
+    @{ Settings = $settings; Warnings = $warnings.ToArray(); TimeSource = $TimeSource; Certificate = $ntsCertificate }
 }
 
 function Format-NtpDuration {
@@ -22163,10 +22323,30 @@ function Invoke-NtpServer {
     Test settings, one per line, such as 'stratum 0', 'origin random', or 'drop 30%'. See the NTP documentation.
     .PARAMETER FaultClient
     Client addresses or prefixes that get faulted replies. Required with -Fault.
+    .PARAMETER Key
+    Symmetric keys as ID TYPE SECRET entries, such as '1 SHA1 HEX:0123...'. Requests signed with a listed key get signed replies.
+    .PARAMETER KeyFile
+    An ntpd (ntp.keys) or chrony (chrony.keys) key file.
+    .PARAMETER RequireAuthentication
+    Ignore requests that aren't signed with a configured key or protected by NTS.
+    .PARAMETER Nts
+    Offer Network Time Security: NTS key exchange over TLS 1.3 on -NtsPort, and authenticated NTP.
+    .PARAMETER NtsPort
+    TCP port for NTS key exchange. Defaults to 4460.
+    .PARAMETER Certificate
+    PFX or PEM certificate for NTS key exchange. Without it, the server makes a temporary self-signed certificate in memory.
+    .PARAMETER CertificateKey
+    PEM private key for a PEM certificate that doesn't include its key.
+    .PARAMETER CertificatePassword
+    Password for a PFX certificate.
     .PARAMETER AsObject
     Write events without writing configuration warnings to the warning stream.
     .EXAMPLE
     Invoke-NtpServer -ListenAddress 192.0.2.1
+    .EXAMPLE
+    Invoke-NtpServer -ListenAddress 192.0.2.1 -Nts -Certificate ./ntp.pfx -CertificatePassword (Read-Host -AsSecureString)
+    .EXAMPLE
+    Invoke-NtpServer -ListenAddress 192.0.2.1 -KeyFile ./ntp.keys -RequireAuthentication
     .EXAMPLE
     Invoke-NtpServer -ListenAddress 192.0.2.1 -Upstream time.cloudflare.com, pool.ntp.org
     .EXAMPLE
@@ -22189,6 +22369,14 @@ function Invoke-NtpServer {
         [ValidateRange(16, 86400)][int]$UpstreamPollSeconds = 64,
         [string[]]$Fault,
         [string[]]$FaultClient,
+        [string[]]$Key,
+        [string]$KeyFile,
+        [switch]$RequireAuthentication,
+        [switch]$Nts,
+        [ValidateRange(0, 65535)][int]$NtsPort = 4460,
+        [string]$Certificate,
+        [string]$CertificateKey,
+        [securestring]$CertificatePassword,
         [switch]$AsObject,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
         [Parameter(DontShow)][uint32[]]$BindIdentity
@@ -22196,15 +22384,17 @@ function Invoke-NtpServer {
 
     $ErrorActionPreference = 'Stop'
     $bound = @{}
-    foreach ($key in $PSBoundParameters.Keys) {
-        $value = $PSBoundParameters[$key]
+    foreach ($parameter in $PSBoundParameters.Keys) {
+        $value = $PSBoundParameters[$parameter]
         if ($null -eq $value -or ($value -is [string] -and $value -eq '') -or ($value -is [switch] -and !$value)) { continue }
-        $bound[$key] = $value
+        $bound[$parameter] = $value
     }
     $Upstream = @($Upstream | ForEach-Object { $_ -split ',' } | ForEach-Object Trim | Where-Object { $_ })
     $config = New-NtpServerSettings -TimeSource $TimeSource -Upstream $Upstream -Stratum $Stratum -ReferenceId $ReferenceId `
         -ClockOffsetSeconds $ClockOffsetSeconds -StartTime $StartTime -Frozen $Frozen.IsPresent -ClockRatePpm $ClockRatePpm `
-        -UpstreamPollSeconds $UpstreamPollSeconds -Fault $Fault -FaultClient $FaultClient -Bound $bound -Port $Port
+        -UpstreamPollSeconds $UpstreamPollSeconds -Fault $Fault -FaultClient $FaultClient -Bound $bound -Port $Port `
+        -Key $Key -KeyFile $KeyFile -RequireAuthentication $RequireAuthentication.IsPresent -Nts $Nts.IsPresent -NtsPort $NtsPort `
+        -Certificate $Certificate -CertificateKey $CertificateKey -CertificatePassword $CertificatePassword -ListenAddress $ListenAddress
     $namespace = Initialize-Ntp
     foreach ($endpoint in $config.Settings.Upstreams) {
         $self = $endpoint.Port -eq $Port -and ($endpoint.Address.Equals($ListenAddress) -or
@@ -22227,7 +22417,12 @@ function Invoke-NtpServer {
         if ($cause -is [Net.Sockets.SocketException]) {
             $endpointText = [Net.IPEndPoint]::new($ListenAddress, $Port)
             switch ($cause.SocketErrorCode) {
-                'AddressAlreadyInUse' { throw "Could not start NTP on $endpointText. $(Get-NtpPortOwnerMessage $Port) Or choose a different -Port." }
+                'AddressAlreadyInUse' {
+                    $udpFree = $true
+                    try { $probe = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new($ListenAddress, $Port)); $probe.Dispose() } catch { $udpFree = $Port -eq 0 }
+                    if ($Nts -and $udpFree) { throw "Could not start NTS key exchange on TCP $([Net.IPEndPoint]::new($ListenAddress, $NtsPort)). Another program is using the port. Choose a different -NtsPort." }
+                    throw "Could not start NTP on $endpointText. $(Get-NtpPortOwnerMessage $Port) Or choose a different -Port."
+                }
                 'AccessDenied' {
                     if ($IsLinux) {
                         $access = Get-UdpServerBindAccess
@@ -22247,10 +22442,25 @@ function Invoke-NtpServer {
         $listening.Event = 'Listening'
         $listening.Endpoint = $server.Endpoint.ToString()
         $listening.Summary = "Listening on $($server.Endpoint) over UDP. $($server.Describe())."
+        $notes = [Collections.Generic.List[string]]::new()
+        if ($server.NtsEndpoint) {
+            $listening.NtsEndpoint = $server.NtsEndpoint.ToString()
+            $fingerprint = ("$namespace.NtsCertificates" -as [type])::Fingerprint($config.Certificate.Chain[0])
+            $listening.Summary += " NTS key exchange on TCP $($server.NtsEndpoint)."
+            $notes.Add("NTS certificate SHA-256 fingerprint: $fingerprint")
+        }
+        if ($config.Settings.Keys.Count) {
+            $notes.Add("Keys: $(@($config.Settings.Keys.Values | Sort-Object Id | ForEach-Object { "$($_.Id) ($($_.Type))" }) -join ', ')$(if ($RequireAuthentication) { '. Unauthenticated requests are ignored.' })")
+        }
         $listening.Warnings = $config.Warnings
         $listening.Faults = if ($config.Settings.Fault) { [string[]]$config.Settings.Fault.Rules.Text } else { [string[]]@() }
-        $listening.Notes = if ($config.Settings.Fault) { [string[]]@("Faulted clients: $(($config.Settings.FaultClients | ForEach-Object ToString) -join ', ')") } else { [string[]]@() }
+        if ($config.Settings.Fault) { $notes.Add("Faulted clients: $(($config.Settings.FaultClients | ForEach-Object ToString) -join ', ')") }
+        $listening.Notes = $notes.ToArray()
         $output = [psobject]::AsPSObject($listening)
+        if ($server.NtsEndpoint) {
+            $output | Add-Member -NotePropertyName CertificateFingerprint -NotePropertyValue $fingerprint
+            $output | Add-Member -NotePropertyName CertificatePem -NotePropertyValue (("$namespace.NtsCertificates" -as [type])::Pem($config.Certificate.Chain[0]))
+        }
         $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpServerEvent')
         $output
         while (!$StopToken.IsCancellationRequested) {
@@ -29270,15 +29480,36 @@ function Get-UdpServerBindMessage {
     "UDP port $Port requires CAP_NET_BIND_SERVICE on Linux. Start PowerShell with sudo or use -Port 0 or a port at or above $FirstUnprivilegedPort."
 }
 
+function ConvertTo-UdpElevationSettings {
+    # A SecureString doesn't survive JSON, so it travels as text through the helper's stdin, never its command line.
+    param([Collections.IDictionary]$Arguments)
+    $settings = @{}
+    foreach ($name in $Arguments.Keys) {
+        if ($name -eq 'StopToken') { continue }
+        $value = $Arguments[$name]
+        if ($value -is [securestring]) { $value = @{ SecureString = [Net.NetworkCredential]::new('', $value).Password } }
+        $settings[$name] = $value
+    }
+    $settings
+}
+
+function ConvertFrom-UdpElevationSettings {
+    param([Collections.IDictionary]$Settings)
+    foreach ($name in @($Settings.Keys)) {
+        $value = $Settings[$name]
+        if ($value -is [Collections.IDictionary] -and $value.Count -eq 1 -and $value.Contains('SecureString')) {
+            $Settings[$name] = ConvertTo-SecureString -String $value['SecureString'] -AsPlainText -Force
+        }
+    }
+    $Settings
+}
+
 function Start-UdpServerElevation {
     param([string]$Launcher, [string]$Manifest, [Collections.IDictionary]$Arguments,
         [ValidateSet('Start-TftpServer','Invoke-SnmpServer','Invoke-NtpServer')][string]$Command)
 
     $stopToken = $Arguments.StopToken
-    $settings = @{}
-    foreach ($key in $Arguments.Keys) {
-        if ($key -ne 'StopToken') { $settings[$key] = $Arguments[$key] }
-    }
+    $settings = ConvertTo-UdpElevationSettings $Arguments
     $status = [IO.File]::ReadAllText('/proc/self/status')
     $uid = [regex]::Match($status, '(?m)^Uid:[ \t]+\d+[ \t]+(\d+)').Groups[1].Value
     $gid = [regex]::Match($status, '(?m)^Gid:[ \t]+\d+[ \t]+(\d+)').Groups[1].Value
@@ -29291,6 +29522,7 @@ function Start-UdpServerElevation {
 try {
     `$module = Import-Module -Name '$($Manifest.Replace("'", "''"))' -PassThru
     `$settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::ReadLine())) | ConvertFrom-Json -AsHashtable
+    `$settings = & `$module { param(`$received) ConvertFrom-UdpElevationSettings `$received } `$settings
     `$namespace = & `$module { Initialize-Tftp }
     `$serverType = "`$namespace.Server" -as [type]
     `$stop = `$serverType::StopWhenInputCloses()
@@ -32998,7 +33230,8 @@ function Start-NetworkToolsWebUI {
                         } elseif ($tlsFile) { $settings.TlsSource = 'Local file' }
                         elseif ($null -ne $tabs -or $owner -or $id -in 'discovery','discovery-sender','tls') {
                             foreach ($key in $argsMap.Keys) {
-                                if ($catalog.fields[$key].type -ne 'password') { $settings[$key] = $argsMap[$key] }
+                                $definition = if ($tool.overrides -and $tool.overrides[$key]) { $tool.overrides[$key] } else { $catalog.fields[$key] }
+                                if ($definition.type -ne 'password') { $settings[$key] = $argsMap[$key] }
                             }
                         }
                         if ($id -eq 'monitor') {
@@ -33014,6 +33247,9 @@ function Start-NetworkToolsWebUI {
                         }
                         if ($id -eq 'scan') { $argsMap.StreamLookups = $true }
                         if ($id -in 'ntp','ntpserver') { $argsMap.AsObject = $true }
+                        if ($id -eq 'ntpserver' -and $argsMap.CertificatePassword) {
+                            $argsMap.CertificatePassword = ConvertTo-SecureString -String $argsMap.CertificatePassword -AsPlainText -Force
+                        }
                         if ($owner) {
                             if (!$run -and $runs.Values.Where({ $_.Owner }).Count -ge $dhcpTabLimit) {
                                 throw 'The DHCP session limit is full. Close a DHCP tab with a session to start another.'
