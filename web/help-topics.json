@@ -1,0 +1,185 @@
+{
+  "bandwidth": {
+    "section": "bandwidth-test",
+    "options": [
+      "Compare inbound and outbound rates by peer. Loss, latency and jitter update during the run.",
+      "Choose a direction and stream count, or open More options to set the rate or save SVG and CSV recordings."
+    ],
+    "requirements": [
+      "Choose the same protocol at both endpoints. Start a compatible listener before connecting the client.",
+      "On Windows, Use Npcap requires an existing Npcap installation. The built-in capture and socket counters work without that option."
+    ]
+  },
+  "monitor": {
+    "section": "bandwidth-monitor",
+    "options": [
+      "Watch inbound and outbound rates alongside link status, errors and discards.",
+      "Open another tab to monitor a second device. Filter or sort interfaces, enable Log scale, or download the displayed table as CSV."
+    ],
+    "requirements": [
+      "The device must allow SNMP polling. Choose v1, v2c or v3 and supply the corresponding community or credentials."
+    ]
+  },
+  "interfaces": {
+    "section": "snmp-interfaces",
+    "options": [
+      "Filter by interface name, index or alias. Set a sampling interval to measure traffic rates."
+    ],
+    "requirements": [
+      "The device must allow SNMP polling with the chosen version and credentials."
+    ]
+  },
+  "sockets": {
+    "section": "local-sockets",
+    "options": [
+      "Refresh the snapshot, filter by address, port or process, and export the displayed rows as CSV."
+    ]
+  },
+  "dns": {
+    "section": "dns-client",
+    "options": [
+      "Compare results from multiple resolvers, trace a lookup or enable DNSSEC queries.",
+      "Add a watch to refresh answers as their TTL expires."
+    ]
+  },
+  "dhcp": {
+    "section": "dhcp-client",
+    "options": [
+      "Select an adapter to view offers, lease timing and network options. The web tool leaves the host network configuration alone."
+    ],
+    "requirements": [
+      "Windows requires administrator access. Ethernet mode uses XDP and Packet Monitor, with Npcap available as an alternative. Linux requires root or CAP_NET_RAW."
+    ]
+  },
+  "scan": {
+    "section": "network-scan",
+    "options": [
+      "Enter an IPv4 subnet or use the attached networks. Toggle DNS and MAC vendor lookups to control what appears in the results."
+    ]
+  },
+  "dhcpserver": {
+    "section": "dhcp-server",
+    "options": [
+      "Select an adapter and enter the lease pool. Add router, DNS, time server or boot options as needed. Inspect individual packets in the activity log."
+    ],
+    "requirements": [
+      "Serving DHCP requires elevated privileges on Windows or root or the appropriate capabilities on Linux."
+    ]
+  },
+  "snmp": {
+    "section": "snmp-browser-beta",
+    "options": [
+      "Expand a branch to read its OIDs. Pin values with Auto, or load local MIBs for symbolic labels."
+    ],
+    "requirements": [
+      "The device must allow SNMP reads with the chosen version and credentials."
+    ]
+  },
+  "tcp": {
+    "section": "tcp-ports",
+    "options": [
+      "Enter one or more ports. Review connection status and time, and enable DNS resolution to display the resolved name."
+    ]
+  },
+  "tls": {
+    "section": "tls-certificates",
+    "options": [
+      "Inspect a live server or upload a local certificate. For live servers, set the SNI name or compare a public handshake."
+    ]
+  },
+  "discovery": {
+    "section": "discovery",
+    "options": [
+      "Choose an adapter and protocol filters. Open sightings to inspect the packets and use Reset inventory to clear the accumulated results."
+    ],
+    "requirements": [
+      "Windows Ethernet capture uses Packet Monitor with administrator access, with Npcap available as an alternative. On Linux, raw capture requires root or CAP_NET_RAW."
+    ]
+  },
+  "discovery-sender": {
+    "section": "discovery",
+    "options": [
+      "Select a local adapter and protocols, or let Automatic choose the available protocols. Send early transmits scheduled announcements immediately."
+    ],
+    "requirements": [
+      "On Windows, LLDP and CDP use XDP when available, with usable Npcap as an alternative. Linux raw Ethernet transmission requires root or the appropriate capabilities."
+    ]
+  },
+  "vendor": {
+    "section": "mac-vendor",
+    "options": [
+      "Enter one or more addresses. Use the bundled vendor data or enable the online lookup."
+    ]
+  },
+  "subnetcalc": {
+    "section": "subnet-calculator",
+    "options": [
+      "Enter an IPv4 address with a prefix length or mask. Expand the network and host lists when needed."
+    ]
+  },
+  "certificate-tools": {
+    "section": "certificate-tools",
+    "options": [
+      "Convert certificates, bundles or keys, or open Generate CSR to build a signing request and download it with a generated key."
+    ],
+    "requirements": [
+      "Certificate tools require PowerShell 7.1 or later. Files are processed on the local dashboard host."
+    ]
+  },
+  "stimulus": {
+    "section": "udp-stimulus",
+    "options": [
+      "Choose the local IPv4 address and source port, then choose the number of broadcasts and the delay between them."
+    ]
+  },
+  "snmpserver": {
+    "section": "snmp-server-beta",
+    "options": [
+      "Choose Host data or Custom OIDs. Custom mode supports JSON import and optional SNMP SET requests."
+    ],
+    "requirements": [
+      "On Linux, low UDP ports may require elevated bind access. Choose a higher port if needed."
+    ]
+  },
+  "tftpserver": {
+    "section": "tftp",
+    "options": [
+      "Choose a host file or folder to share. Allow writes only for a folder when clients should upload."
+    ],
+    "requirements": [
+      "On Linux, binding a protected UDP port requires elevated bind access. A higher port can be used instead."
+    ]
+  },
+  "tftpclient": {
+    "section": "tftp",
+    "options": [
+      "Enter the remote filename and pick a local destination or upload source. Use octet for byte-for-byte transfers or netascii for text."
+    ]
+  },
+  "dnsserver": {
+    "section": "dns-server",
+    "options": [
+      "Choose a local listener address and resolution mode. Import, edit and apply a zone from the browser."
+    ],
+    "requirements": [
+      "On Linux, low ports may require elevated bind access. Choose a higher port if needed."
+    ]
+  },
+  "ntp": {
+    "section": "ntp",
+    "options": [
+      "Enter NTP servers, or use local for the servers this computer's time service uses. Each reply shows offset, delay, stratum and reference, and every problem with the reply is reported.",
+      "Choose the NTP version, default port and timeout, send from a chosen local address, or add test settings that change the request. The local clock is never changed."
+    ]
+  },
+  "ntpserver": {
+    "section": "ntp",
+    "options": [
+      "Choose a listen address and port, then serve this computer's clock, a custom clock, or this computer's clock corrected by the offset measured from upstream servers. The local clock is never changed.",
+      "Add faults for the clients listed under Clients that get faults. Other clients keep getting correct replies."
+    ],
+    "requirements": [
+      "On Linux, low UDP ports may require elevated bind access. Choose a higher port if needed."
+    ]
+  }
+}

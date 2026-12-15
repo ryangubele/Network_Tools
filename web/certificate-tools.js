@@ -61,6 +61,7 @@ function createCertificateTools(panel) {
             <button type="button" id="certificate-show-csr" aria-pressed="false">Generate CSR</button>
         </div>
         <form id="certificate-converter" autocomplete="off">
+            <button id="certificate-copy-command" class="copy-command-link" type="button"><span>Copy as command</span><span>Copied</span></button>
             <label class="field">
                 <span>Input file</span>
                 <input type="file" id="certificate-source" aria-describedby="certificate-status" required>
@@ -136,6 +137,14 @@ function createCertificateTools(panel) {
     addLabelHelp(source,'Choose a file up to 4 MiB. The converter checks the file to suggest an input type.');
     addLabelHelp(chain,'Add issuer certificates to include them in the exported PKCS#12 bundle.');
     describe(format,field('format-note').id);
+    const copyCommand = field('copy-command');
+    copyCommand.onclick = () => copyCurrentToolCommand(copyCommand,form,status);
+    const copyActions = createCommandCopyActions((button,part) => copyCurrentToolCommand(button,form,status,part));
+    copyCommand.after(copyActions);
+    const refreshCopy = () => showCommandCopyActions(copyCommand,copyActions,
+        Object.keys(configuredToolSecrets({id:'certificate-tools'},form)).length > 0);
+    form.addEventListener('input',refreshCopy);
+    form.addEventListener('change',refreshCopy);
     const download = field('download');
     const save = field('save');
     save.hidden = typeof window.showSaveFilePicker !== 'function';
@@ -147,6 +156,7 @@ function createCertificateTools(panel) {
     function clearPasswords() {
         oldPassword.value = newPassword.value = confirm.value = '';
         confirm.setCustomValidity('');
+        refreshCopy();
     }
     function syncProtection() {
         const encrypted = !protection.disabled && protection.value !== 'plain';
@@ -154,6 +164,7 @@ function createCertificateTools(panel) {
         showCertificateField(confirm, encrypted, true);
         confirm.setCustomValidity('');
         field('plain-note').hidden = protection.disabled || protection.value !== 'plain';
+        refreshCopy();
     }
     function syncFiles() {
         const assemble = format.value === 'pfx' && input.value !== 'pfx';
@@ -198,6 +209,7 @@ function createCertificateTools(panel) {
         }
         form.querySelectorAll('[data-input]').forEach(button => { button.disabled = locked; });
         updateButtons();
+        refreshCopy();
     }
     function reset() {
         request?.abort();

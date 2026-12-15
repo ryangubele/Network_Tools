@@ -21,9 +21,19 @@ Press Ctrl+C in the PowerShell session, or select **Shut down** at the bottom of
 
 The tool menu groups the tools as **Measure**, **Discover**, **Utilities**, and **Servers**. The form fields and available result columns are defined in `web/tools.json`.
 
-The header explains the selected tool and shows its PowerShell command and run status. Use the copy icon beside a command, filled-in field, or result value to copy it to the clipboard.
+The tool menu and workspace scroll independently. **Help**, **Connect an agent**, and **Shut down** stay visible below the menu. On a narrow screen, select **Tools** above the workspace to expand the menu. The menu collapses when you select a tool.
+
+The header shows the selected tool's PowerShell command and run status. Use the copy icon beside a command name, filled-in field, or result value to copy it to the clipboard. **Copy as command** in Configuration builds a PowerShell command from the current form. It prompts in PowerShell for full paths to files selected through the browser. Copied commands include any passwords you entered. **Copy all** copies the setters and command together, and **Copy variables** and **Copy command** copy them separately using reusable `$NetworkTools<Command><Parameter>` names (`$NetworkToolsSnmpAuthPassword` and `$NetworkToolsSnmpPrivPassword` across SNMP). When both TFTP transfers are configured, **Copy download command** and **Copy upload command** build the corresponding commands.
 
 Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is running and the SNMP monitor is polling. Switching tools keeps runs alive. Refreshing the browser ends the DHCP sessions on that page. Closing the PowerShell server stops all runs.
+
+### Toolkit Help
+
+Select **Help** beside the agent and shutdown controls. **Web tools** shows what each tool does, which PowerShell function backs it, and the local documentation for options and platform requirements. **PowerShell commands** lists the module's public functions and aliases. Search by name, alias, description, or parameter name.
+
+Choose a PowerShell command to see its help and build an invocation. The live preview stays visible above the parameters as you scroll. Use the copy icon beside **PowerShell command** to copy the invocation. If the command has multiple parameter sets, choose one to see its fields. Select the **?** beside a parameter for its description, type and default. Enter one value per line for arrays. An empty field leaves the parameter out and lets PowerShell apply its default.
+
+Expand **Documentation** to read the guide in Help, or choose **Open in a new tab**. Press Escape or select **Close** to return to the tool.
 
 ### Local host information
 
@@ -43,13 +53,17 @@ The bandwidth monitor and SNMP interfaces forms start with **v2c** selected. Cho
 
 Use **+** to open another monitor and **×** to close it. Each tab polls its own device and has its own sort, interface filter, and scale settings. **Download table CSV** exports the displayed rows in their current order, with numeric rates in bits per second.
 
+### SNMP interfaces
+
+Enter the device address and the SNMP version and credentials. The results show each matching interface's name, status, link speed and counters. Set a sample interval to include traffic rates in the snapshot. [SNMP interface reference](tools/get-snmpinterface.md)
+
 ### Bandwidth test
 
 The bandwidth test shows each peer's inbound and outbound rates on a shared meter. The center mark indicates an even split. Loss, RTT, jitter, and stream counts update once per second. The live SVG refreshes every three seconds.
 
 Download the SVG and CSV from the results after the test finishes or you click **Stop**. These downloads are available until you start another bandwidth test or close the dashboard server.
 
-To also keep copies on disk, check **Save SVG and CSV to disk** under **More options** before starting the test. The dashboard saves both files in a new folder under the current directory. Use `-OutputPath` to choose another directory.
+To also keep copies on disk, check **Save SVG and CSV to disk** under **More options** before starting the test. The dashboard saves both files in a new folder under the current directory.
 
 See [Bandwidth test](tools/invoke-bandwidthtest.md) for how the test works and how to read its results.
 
@@ -66,6 +80,26 @@ Select a column header to sort by that field. Use **Download table CSV** to save
 ### DNS client
 
 See [DNS client](tools/invoke-dnsquery.md#watch-queries-in-the-web-ui) for using and refreshing query watches.
+
+### TCP ports
+
+Enter a hostname or IP address and the ports to check. The results show whether each connection opened and how long it took. [TCP port reference](tools/test-tcpport.md)
+
+### TLS certificates
+
+Choose a server connection or a local certificate file. For a server connection, use **Server name** to set SNI when it differs from the connection address. The results show the certificate chain, expiry and trust information. [TLS certificate reference](tools/get-tlscertificate.md)
+
+### MAC vendor
+
+Enter one or more MAC addresses to look up the registered vendors. Enable the online lookup to query a service in addition to the bundled data. [MAC vendor reference](tools/resolve-macvendor.md)
+
+### Subnet calculator
+
+Enter an IPv4 address with a prefix length or mask to see the network and broadcast addresses, usable range and masks. The options below the address let you list networks or hosts. [Subnet calculator reference](tools/invoke-subnetcalculator.md)
+
+### UDP stimulus
+
+Select a local IPv4 address and source port, then set the count and delay. The tool reports how many broadcast packets it sent. [UDP stimulus reference](tools/send-stimulus.md)
 
 ### Certificate tools
 
@@ -136,6 +170,10 @@ Open **Discover → NTP client** to compare servers and check their replies. Ope
 Under **Measure**, open **Local sockets** to see which ports are in use on the computer running the web UI and which processes own them. Select **Refresh sockets** to take a snapshot of TCP connections, TCP listeners, and bound UDP sockets. The table shows local and remote endpoints, TCP state, and process details where available.
 
 Use **Filter sockets** to find an address, port, or process in the snapshot. Sort by column, copy individual values, or save the displayed rows with **Download table CSV**. See [Local sockets](tools/get-localsocket.md) for the PowerShell command and field details.
+
+### DHCP client
+
+Select the local adapter and start a session to inspect DHCP offers and lease options. Open a packet in the activity log for its fields and options. The session does not apply the offer to the host's network settings. [DHCP client requirements](tools/invoke-dhcpclient.md#requirements)
 
 ### DHCP server
 

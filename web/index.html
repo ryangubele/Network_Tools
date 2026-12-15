@@ -59,14 +59,27 @@
 <section id="host-links" class="host-section" hidden><h3>Link neighbors</h3></section>
 <div id="host-details"></div>
 </dialog>
-<div class="layout"><aside><nav id="nav" aria-label="Tools"></nav><button id="agent-connect" type="button" aria-haspopup="dialog" aria-controls="agent-dialog" title="Get a prompt that connects an AI agent to this web UI">Connect an agent (Alpha)</button><button id="shutdown" type="button" title="Stop the web UI server and all running tools">Shut down</button></aside>
-<main aria-labelledby="title">
+<div class="layout"><aside aria-label="Toolkit">
+<button id="nav-toggle" type="button" aria-controls="nav" aria-expanded="false">Tools</button>
+<nav id="nav" aria-label="Tools"></nav>
+<div class="sidebar-actions">
+<button id="help-open" type="button" aria-haspopup="dialog" aria-controls="help-dialog">Help</button>
+<button id="agent-connect" type="button" aria-haspopup="dialog" aria-controls="agent-dialog" title="Get a prompt that connects an AI agent to this web UI">Connect an agent (Alpha)</button>
+<button id="shutdown" type="button" title="Stop the web UI server and all running tools">Shut down</button>
+</div></aside>
+<main id="tool-pane" aria-labelledby="title" tabindex="0">
 <div class="tool-panel">
 <div id="tool-content">
 <div id="tool-tabs" role="group" hidden></div>
 <div id="tool-workspace" class="workspace">
 <section class="card settings" aria-labelledby="settings-title">
-<div class="section-head"><h2 id="settings-title">Configuration</h2></div><form id="settings"></form>
+<div class="section-head"><div>
+<h2 id="settings-title">Configuration</h2>
+<div class="tool-copy-commands">
+<button id="tool-copy-command" class="copy-command-link" type="button" hidden><span>Copy as command</span><span>Copied</span></button>
+<button id="tool-copy-upload" class="copy-command-link" type="button" value="put" hidden><span>Copy upload command</span><span>Copied</span></button>
+</div>
+</div></div><form id="settings"></form>
 </section>
 <section class="card output" aria-labelledby="result-title"><div class="section-head"><h2 id="result-title">Results</h2>
 <div class="result-meta"><span id="scan-progress" role="status"></span><span id="updated"></span></div>
@@ -85,6 +98,22 @@
 </section>
 </div></main></div>
 <span id="copy-status" class="copy-notice" role="status"></span>
+<dialog id="help-dialog" aria-labelledby="help-title">
+<div class="help-heading">
+<h2 id="help-title">Toolkit Help</h2>
+<form method="dialog"><button type="submit">Close</button></form>
+</div>
+<div class="help-heading" id="help-controls" hidden>
+<label>Search <input id="help-search" type="search" autofocus></label>
+<label>Browse <select id="help-view"><option value="tools">Web tools</option><option value="commands">PowerShell commands</option></select></label>
+</div>
+<p id="help-status" role="status"></p>
+<div id="help-body" hidden>
+<div id="help-list" aria-label="Help topics"></div>
+<section id="help-topic" aria-label="Selected help topic" tabindex="0"></section>
+</div>
+<span id="help-copy-status" class="copy-notice" role="status"></span>
+</dialog>
 <dialog id="path-chooser" aria-labelledby="path-chooser-title">
 <h2 id="path-chooser-title"></h2>
 <div class="path-nav">
