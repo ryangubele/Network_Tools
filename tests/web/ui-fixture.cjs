@@ -38,6 +38,23 @@ function testDns({find, update}) {
     assert.equal(aQuestion().open,true,'The A question stays open after refresh');
     assert.equal(result(),'192.0.2.20','The refreshed A record is displayed');
     assert.ok(!find('#results').textContent.includes('192.0.2.10'),'The previous A record disappears');
+
+    // The SOA from an NXDOMAIN reply arrives in Authority and is shown exactly as the module formatted it,
+    // including an escaped dot in the mailbox and 32-bit values above 2^31.
+    const soa = 'ns1.example.test. john\\.doe.example.test. 4294967295 2147483648 3000000000 4294967294 2147483649';
+    update({
+        Time:nextReading, Name:name, RefreshAt:'2026-01-01T12:01:00Z',
+        Queries:[{
+            Request:'A', Name:name, Type:'A', Comparison:'Single source',
+            Responses:[{
+                Resolver:'System', Status:'NXDOMAIN', ReceivedAt:nextReading, Answer:[], Trace:[], Checks:[],
+                Authority:[{Name:name, Type:'SOA', Data:soa, Ttl:45}], Additional:[]
+            }]
+        }]
+    });
+    const authority = find('details.dns-extra');
+    assert.match(authority.querySelector('summary').textContent,/^Authority \(1\)$/);
+    assert.equal(authority.querySelector('.dns-records tbody td:last-child').textContent,soa,'The SOA data is shown unchanged');
 }
 
 function testMonitor({find, update, window}) {

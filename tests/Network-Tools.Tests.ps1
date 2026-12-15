@@ -11169,6 +11169,83 @@ ns.child IN A 192.0.2.30
         $read.Invoke($null, @($reader, [uint16]35)) | Should -Be @(0,1,0,1,0,0,0,3,108,97,98,0)
     }
 
+    Context 'SOA records with compressed names and a mailbox label that contains a dot' {
+        BeforeAll {
+            $script:soaData = 'ns1.example.test. john\.doe.example.test. 4294967295 2147483648 3000000000 4294967294 2147483649'
+            # A reply for example.test SOA. The question name is at offset 12. MNAME is ns1 plus a pointer to it
+            # (offset 42), and RNAME is the one label "john.doe" plus a pointer to the pointer inside MNAME.
+            function New-SoaPacket([int]$Rcode, [switch]$InAuthority) {
+                $u32 = { param([uint32]$Value) [byte[]]@((($Value -shr 24) -band 255), (($Value -shr 16) -band 255), (($Value -shr 8) -band 255), ($Value -band 255)) }
+                $rdata = [byte[]]@(3) + [Text.Encoding]::ASCII.GetBytes('ns1') + [byte[]]@(0xc0, 12) +
+                    [byte[]]@(8) + [Text.Encoding]::ASCII.GetBytes('john.doe') + [byte[]]@(0xc0, 46) +
+                    (& $u32 4294967295) + (& $u32 2147483648) + (& $u32 3000000000) + (& $u32 4294967294) + (& $u32 2147483649)
+                $record = [byte[]]@(0xc0, 12, 0, 6, 0, 1) + (& $u32 3600) + [byte[]]@(0, $rdata.Length) + $rdata
+                $answers, $authority = $(if ($InAuthority) { 0, 1 } else { 1, 0 })
+                [byte[]]@(0x12, 0x34, 0x84, $Rcode, 0, 1, 0, $answers, 0, $authority, 0, 0) +
+                    [byte[]]@(7) + [Text.Encoding]::ASCII.GetBytes('example') + [byte[]]@(4) + [Text.Encoding]::ASCII.GetBytes('test') + [byte[]]@(0, 0, 6, 0, 1) +
+                    $record
+            }
+        }
+
+        It 'reads all five 32-bit fields above 2^31 and follows pointers, including a pointer to a pointer' {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $reply = $client::Decode([byte[]](New-SoaPacket 0), 'example.test.', [uint16]6, [uint16]0x1234, 0)
+            $reply.Answer.Count | Should -Be 1
+            $reply.Answer[0].Name | Should -Be 'example.test.'
+            $reply.Answer[0].Data | Should -Be $soaData
+        }
+
+        It 'shows the SOA in the authority section of an NXDOMAIN reply and uses the unsigned minimum' {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $reply = $client::Decode([byte[]](New-SoaPacket 3 -InAuthority), 'example.test.', [uint16]6, [uint16]0x1234, 0)
+            $reply.Answer.Count | Should -Be 0
+            $reply.Authority[0].Data | Should -Be $soaData
+            $reply.Ttl | Should -Be 3600
+        }
+
+        It 'expands both SOA names when rebuilding the record for a forwarded reply' {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $readerType = $client.GetNestedType('Reader', [Reflection.BindingFlags]::NonPublic)
+            $flags = [Reflection.BindingFlags]'Instance, NonPublic'
+            $reader = $readerType.GetConstructors($flags)[0].Invoke(@(,[byte[]](New-SoaPacket 0)))
+            $readerType.GetField('Position', $flags).SetValue($reader, 42)
+            $read = $client.GetMethod('ReadWireData', [Reflection.BindingFlags]'Static, NonPublic')
+            $wire = [byte[]]$read.Invoke($null, @($reader, [uint16]6))
+            $names = [byte[]]@(3) + [Text.Encoding]::ASCII.GetBytes('ns1') + [byte[]]@(7) + [Text.Encoding]::ASCII.GetBytes('example') + [byte[]]@(4) + [Text.Encoding]::ASCII.GetBytes('test') + [byte[]]@(0) +
+                [byte[]]@(8) + [Text.Encoding]::ASCII.GetBytes('john.doe') + [byte[]]@(7) + [Text.Encoding]::ASCII.GetBytes('example') + [byte[]]@(4) + [Text.Encoding]::ASCII.GetBytes('test') + [byte[]]@(0)
+            $wire.Length | Should -Be ($names.Length + 20)
+            [Convert]::ToHexString($wire[0..($names.Length - 1)]) | Should -Be ([Convert]::ToHexString($names))
+            [Convert]::ToHexString($wire[$names.Length..($wire.Length - 1)]) | Should -Be 'FFFFFFFF80000000B2D05E00FFFFFFFE80000001'
+        }
+
+        It 'serves a zone SOA whose mailbox has an escaped dot in its local part' {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
+            $zone = "`$ORIGIN lab.test.`n@ IN SOA ns john\.doe ( 4294967295 7200 3600 1209600 45 )`n  IN NS ns`nns IN A 192.0.2.53"
+            $settings = $settingsType::new('Authoritative', @($zone), @(), @())
+            $listener = & $dnsModule { param($settings) Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings } $settings
+            try {
+                $endpoint = $listener.Endpoint.ToString()
+                $expected = 'ns.lab.test. john\.doe.lab.test. 4294967295 7200 3600 1209600 45'
+                (Read-DnsServerAnswer $endpoint lab.test SOA).Answer.Data | Should -Be $expected
+                $missing = Read-DnsServerAnswer $endpoint missing.lab.test A
+                $missing.Status | Should -Be 'NXDOMAIN'
+                $missing.Authority[0].Data | Should -Be $expected
+                (Read-DnsServerAnswer $endpoint lab.test SOA -Tcp).Answer.Data | Should -Be $expected
+            } finally { $listener.Dispose() }
+        }
+
+        It 'rejects an SOA mailbox label that is empty or longer than 63 bytes' {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
+            $long = 'a' * 64
+            foreach ($mailbox in "$long\.b", '.a\.b') {
+                $zone = "lab.test. SOA ns.lab.test. $mailbox.lab.test. (1 300 300 300 30)"
+                { $settingsType::new('Authoritative', @($zone), @(), @()) } | Should -Throw '*Invalid DNS label*'
+            }
+        }
+    }
+
     It 'recurses through referrals and rebuilds a CNAME chain without recursion desired upstream' {
         $root = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 1, $false)
         try {

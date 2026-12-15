@@ -18407,6 +18407,17 @@ namespace NetworkTools.DnsClient
             Write16(stream, (int)(value & 65535));
         }
 
+        // The end of the label that begins at start: the next dot that is not escaped with a backslash.
+        internal static int LabelEnd(string name, int start)
+        {
+            for (int i = start; i < name.Length; i++)
+            {
+                if (name[i] == '\\') i++;
+                else if (name[i] == '.') return i;
+            }
+            return name.Length;
+        }
+
         internal static void WriteName(Stream stream, string name, Dictionary<string, int> offsets = null)
         {
             for (int start = 0; start < name.Length - 1;)
@@ -18421,7 +18432,7 @@ namespace NetworkTools.DnsClient
                     }
                     if (stream.Position <= 0x3fff) offsets.Add(suffix, (int)stream.Position);
                 }
-                int end = name.IndexOf('.', start);
+                int end = LabelEnd(name, start);
                 byte[] bytes = DnsZone.ReadText(name.Substring(start, end - start));
                 stream.WriteByte((byte)bytes.Length);
                 stream.Write(bytes, 0, bytes.Length);
@@ -18524,11 +18535,13 @@ namespace NetworkTools.DnsClient
             {
                 char ch = (char)code;
                 if (label && ch >= 'A' && ch <= 'Z') ch = char.ToLowerInvariant(ch);
-                if (ch < 32 || ch >= 127 || label && " .;()@".Contains(ch))
+                if (ch < 32 || ch >= 127 || label && ch == ' ')
                     result.Append('\\').Append(code.ToString("D3", CultureInfo.InvariantCulture));
                 else
                 {
-                    if (ch == '\\' || ch == '"') result.Append('\\');
+                    // A dot inside a label stays \. so it cannot be read as a label separator, as in an SOA mailbox
+                    // such as first\.last.example.com.
+                    if (ch == '\\' || ch == '"' || label && ".;()@".Contains(ch)) result.Append('\\');
                     result.Append(ch);
                 }
             }
@@ -19569,6 +19582,24 @@ namespace NetworkTools.DnsClient
             return Client.Normalize(value + "." + (origin == "." ? "" : origin));
         }
 
+        // An SOA mailbox name. Its first label is the local part of the address and may hold escaped characters,
+        // such as a literal dot written as first\.last, which the hostname rules in Domain would reject.
+        private static string Mailbox(string value, string origin)
+        {
+            if (!value.Contains('\\')) return Domain(value, origin);
+            int slashes = 0;
+            for (int i = value.Length - 2; i >= 0 && value[i] == '\\'; i--) slashes++;
+            bool rooted = value.EndsWith(".", StringComparison.Ordinal) && slashes % 2 == 0;
+            string full = rooted ? value : value + "." + (origin == "." ? "" : origin);
+            int end = Client.LabelEnd(full, 0);
+            string first = full.Substring(0, end), rest = end < full.Length ? full.Substring(end + 1) : "";
+            int length = DnsZone.ReadText(first).Length;
+            if (length < 1 || length > 63) throw new FormatException("Invalid DNS label: " + first);
+            if (rest.Length > 0) rest = Client.Normalize(rest);
+            if (length + 1 + (rest.Length > 0 ? rest.Length : 0) + 1 > 255) throw new FormatException("DNS names are limited to 255 wire bytes.");
+            return first + "." + rest;
+        }
+
         private static uint Number(string value, uint max)
         {
             if (uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out uint number) && number <= max) return number;
@@ -19674,7 +19705,7 @@ namespace NetworkTools.DnsClient
                         break;
                     case 6:
                         Client.WriteName(output, Domain(data[0], origin));
-                        Client.WriteName(output, Domain(data[1], origin));
+                        Client.WriteName(output, Mailbox(data[1], origin));
                         Client.Write32(output, Number(data[2], uint.MaxValue));
                         for (int part = 3; part < 7; part++) Client.Write32(output, Duration(data[part]));
                         record.Minimum = Duration(data[6]);
