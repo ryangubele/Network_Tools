@@ -945,12 +945,11 @@
       "description": "Read a device's NTP state with mode 6 control queries, as ntpq does: what it synchronizes to, and the offset, delay, and reachability of each peer.",
       "group": "Discover",
       "action": "Read variables",
-      "hint": "Many servers only answer control queries from their own host or a configured address.",
       "fields": ["Server", "Port", "AssociationId", "Variable", "Version", "TimeoutMs", "Key", "KeyId"],
       "required": ["Server"],
       "advanced": 2,
       "overrides": {
-        "Server": {"label": "NTP server", "type": "text", "placeholder": "192.0.2.123"},
+        "Server": {"label": "NTP server", "type": "text", "placeholder": "192.0.2.123", "help": "Many servers only answer control queries from their own host or a configured address."},
         "Port": {"label": "UDP port", "type": "number", "min": 1, "max": 65535, "placeholder": "123"},
         "AssociationId": {"label": "Association IDs", "type": "list", "placeholder": "Every association"},
         "Variable": {"label": "Variables", "type": "list", "placeholder": "Every variable, or offset, stratum, refid"},
