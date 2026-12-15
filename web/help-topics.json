@@ -164,5 +164,22 @@
     "requirements": [
       "On Linux, low ports may require elevated bind access. Choose a higher port if needed."
     ]
+  },
+  "ntp": {
+    "section": "ntp",
+    "options": [
+      "Enter NTP servers, or use local for the servers this computer's time service uses. Each reply shows offset, delay, stratum and reference, and every problem with the reply is reported.",
+      "Choose the NTP version, default port and timeout, send from a chosen local address, or add test settings that change the request. The local clock is never changed."
+    ]
+  },
+  "ntpserver": {
+    "section": "ntp",
+    "options": [
+      "Choose a listen address and port, then serve this computer's clock, a custom clock, or this computer's clock corrected by the offset measured from upstream servers. The local clock is never changed.",
+      "Add faults for the clients listed under Clients that get faults. Other clients keep getting correct replies."
+    ],
+    "requirements": [
+      "On Linux, low UDP ports may require elevated bind access. Choose a higher port if needed."
+    ]
   }
 }
