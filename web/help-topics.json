@@ -181,5 +181,22 @@
     "requirements": [
       "On Linux, low UDP ports may require elevated bind access. Choose a higher port if needed."
     ]
+  },
+  "ntpcontrol": {
+    "section": "ntp",
+    "options": [
+      "Enter an NTP server to read its system and peer variables with mode 6 control queries, as ntpq does: what it synchronizes to, and the reachability, offset, delay and jitter of each association.",
+      "Limit the query to chosen association IDs or variables, or add a symmetric key and key ID for servers that require authenticated control queries. Nothing on the server or this computer is changed."
+    ],
+    "requirements": [
+      "Many servers only answer control queries from their own host or a configured address."
+    ]
+  },
+  "ntplistener": {
+    "section": "ntp",
+    "options": [
+      "Receive broadcast and multicast NTP packets on a UDP port and check each one: its source, decoded fields, and the checks a broadcast client applies. The local clock is never changed.",
+      "List multicast groups to join and the interface for IPv4 multicast, or add keys to check signed broadcasts. The offset shown is the sender's time minus this computer's receive time, without a delay correction."
+    ]
   }
 }
