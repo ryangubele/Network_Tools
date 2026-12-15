@@ -1,30 +1,32 @@
 {
   "fields": {
-    "Path": {"label": "File or folder on this computer", "type": "text", "placeholder": "./firmware", "browse": "file-or-folder"},
-    "AllowWrite": {"label": "Allow uploads of new files", "type": "switch"},
+    "Path": {"label": "File or folder on this computer", "type": "text", "placeholder": "./firmware", "browse": "file-or-folder", "help": "For a folder share, clients request paths relative to that folder."},
+    "AllowWrite": {"label": "Allow uploads of new files", "type": "switch", "help": "Uploads can create files in existing folders within the share. Existing files are preserved."},
     "TftpHost": {"label": "Server hostname or IP address", "type": "text", "placeholder": "192.0.2.10"},
-    "TftpMode": {"label": "Transfer mode", "type": "select", "options": ["octet", "netascii"], "defaultValue": "octet"},
-    "TftpRemoteFile": {"label": "Remote file path", "type": "text", "placeholder": "images/router.bin"},
-    "TftpFolder": {"label": "Local download path", "type": "text", "placeholder": "./firmware/router.bin", "browse": "folder", "confirmOverwrite": true},
-    "TftpUpload": {"label": "Local file to upload", "type": "text", "placeholder": "./firmware/router.bin", "browse": "file"},
+    "TftpMode": {"label": "Transfer mode", "type": "select", "options": ["octet", "netascii"], "defaultValue": "octet", "help": "Use octet for binary files. Netascii converts line endings for ASCII text."},
+    "TftpRemoteFile": {"label": "Remote file path", "type": "text", "placeholder": "images/router.bin", "help": "Use a path relative to the server’s share. Choosing a file to upload fills in its name unless you’ve entered your own path."},
+    "TftpFolder": {"label": "Local download path", "type": "text", "placeholder": "./firmware/router.bin", "browse": "folder", "confirmOverwrite": true, "help": "Enter a destination file or an existing folder. When you choose a folder, the remote filename is used."},
+    "TftpUpload": {"label": "Local file to upload", "type": "text", "placeholder": "./firmware/router.bin", "browse": "file", "help": "Files picked in the browser are staged on this computer for the transfer."},
     "Name": {"label": "DNS name or PTR address", "type": "text", "placeholder": "example.org"},
     "Type": {
+      "help": "The Common records option queries A, AAAA, MX, NS, TXT, and the domain’s DMARC policy.",
       "label": "Record type", "type": "select", "defaultLabel": "Common records",
       "options": ["A", "AAAA", "MX", "NS", "TXT", "SPF", "DKIM", "DMARC", "SRV", "CNAME", "PTR", "SOA", "CAA", "HTTPS", "SVCB", "NAPTR", "SSHFP", "TLSA", "URI", "DS", "DNSKEY", "RRSIG", "NSEC", "NSEC3", "NSEC3PARAM", "ANY"]
     },
-    "Selector": {"label": "DKIM selector", "type": "text", "placeholder": "selector1"},
-    "Service": {"label": "SRV service", "type": "text", "placeholder": "sip, or enter the full DNS name"},
-    "Protocol": {"label": "SRV protocol", "type": "text", "placeholder": "tcp"},
-    "Server": {"label": "Resolver IPs or DoH URLs", "type": "list", "placeholder": "local, https://dns.google/dns-query"},
-    "LocalOnly": {"label": "Use only local DNS servers", "type": "switch"},
-    "Trace": {"label": "Trace from the root servers", "type": "switch"},
-    "Dnssec": {"label": "Request DNSSEC records", "type": "switch"},
-    "Tcp": {"label": "Use TCP for plain DNS", "type": "switch"},
-    "ListenAddress": {"label": "Listen address", "type": "text", "defaultValue": "127.0.0.1", "suggestions": []},
-    "Mode": {"label": "Resolution mode", "type": "select", "defaultValue": "Forward", "options": ["Forward", "Recursive", "Authoritative"]},
-    "Forwarder": {"label": "Forwarders", "type": "list", "placeholder": "System DNS (or enter IP addresses)"},
-    "ZoneText": {"label": "Zone records", "type": "textarea", "placeholder": "adopt.lab.test. 60 IN A 192.0.2.10"},
+    "Selector": {"label": "DKIM selector", "type": "text", "placeholder": "selector1", "help": "Enter the selector that appears before _domainkey in the DKIM record name."},
+    "Service": {"label": "SRV service", "type": "text", "placeholder": "sip, or enter the full DNS name", "help": "Enter the service name, such as sip. If the DNS name already includes the service and protocol, leave both fields blank."},
+    "Protocol": {"label": "SRV protocol", "type": "text", "placeholder": "tcp", "help": "Enter a transport such as tcp or udp. When a service is set and this field is blank, tcp is used."},
+    "Server": {"label": "Resolver IPs or DoH URLs", "type": "list", "placeholder": "local, https://dns.google/dns-query", "help": "Leave blank to query system DNS, Cloudflare, Google, and Quad9. Enter local to include system DNS in a custom list."},
+    "LocalOnly": {"label": "Use only local DNS servers", "type": "switch", "help": "Use this for internal names you want to send only to your configured DNS servers."},
+    "Trace": {"label": "Trace from the root servers", "type": "switch", "help": "Follows delegations from the public root servers. This uses direct DNS on port 53."},
+    "Dnssec": {"label": "Request DNSSEC records", "type": "switch", "help": "Requests DNSSEC records and shows whether the resolver marked the answer as authenticated."},
+    "Tcp": {"label": "Use TCP for plain DNS", "type": "switch", "help": "Starts plain DNS queries over TCP instead of trying UDP first. DNS over HTTPS works the same either way."},
+    "ListenAddress": {"label": "Listen address", "type": "text", "defaultValue": "127.0.0.1", "suggestions": [], "help": "Use a local interface address to accept requests from other devices. The default, 127.0.0.1, is only reachable from this computer."},
+    "Mode": {"label": "Resolution mode", "type": "select", "defaultValue": "Forward", "options": ["Forward", "Recursive", "Authoritative"], "help": "Forward sends unanswered queries to resolvers. Recursive starts at the public roots, and Authoritative serves only local records."},
+    "Forwarder": {"label": "Forwarders", "type": "list", "placeholder": "System DNS (or enter IP addresses)", "help": "Leave blank to use system DNS. With several forwarders, the first successful or name-error reply wins."},
+    "ZoneText": {"label": "Zone records", "type": "textarea", "placeholder": "adopt.lab.test. 60 IN A 192.0.2.10", "help": "Use $ORIGIN for relative names. An SOA marks a zone as authoritative."},
     "Target": {
+      "help": "Leave blank to scan active local IPv4 networks. A single IPv4 address scans just that host.",
       "label": "Subnet or address and mask",
       "type": "text",
       "placeholder": "192.0.2.0/24"
@@ -38,7 +40,7 @@
       "label": "IPv4 address and prefix or subnet mask",
       "type": "text",
       "placeholder": "192.168.1.1/24",
-      "hint": "Enter an address with a prefix or mask, for example 192.168.1.1/24 or 192.168.1.1/255.255.255.0."
+      "help": "Enter an address with a prefix or mask, for example 192.168.1.1/24 or 192.168.1.1/255.255.255.0."
     },
     "SubnetPrefix": {
       "label": "Prefix length",
@@ -53,10 +55,12 @@
       "placeholder": "255.255.255.0"
     },
     "ShowAllNetworks": {
+      "help": "Lists up to 256 networks of this size within the enclosing /24, /16, /8, or /0 block.",
       "label": "List networks of this size",
       "type": "switch"
     },
     "ShowAllHosts": {
+      "help": "Lists each usable host address. This is available for networks with up to 65,536 addresses.",
       "label": "List usable hosts",
       "type": "switch"
     },
@@ -66,6 +70,7 @@
       "placeholder": "00:50:56:11:22:33"
     },
     "InterfaceName": {
+      "help": "Automatic uses the sole active adapter or the only active adapter with an IPv4 gateway.",
       "label": "Local adapter",
       "type": "select",
       "defaultLabel": "Automatic",
@@ -77,6 +82,7 @@
       "help": "Send DHCP packets and capture replies as Ethernet frames on Windows."
     },
     "UseEthernet": {
+      "help": "XDP sends Ethernet frames and Packet Monitor reads replies. Choose this or Npcap.",
       "label": "Use XDP with Packet Monitor",
       "type": "switch"
     },
@@ -92,6 +98,7 @@
       "max": 65535
     },
     "LocalPort": {
+      "help": "Use 0 to let the operating system pick the source port.",
       "label": "Source port",
       "type": "number",
       "min": 0,
@@ -128,6 +135,7 @@
       "type": "switch"
     },
     "UseOnlineApi": {
+      "help": "Sends a MAC address to api.macvendors.com when the local map has no match.",
       "label": "Use online lookup for unknown vendors",
       "type": "switch"
     },
@@ -138,6 +146,7 @@
       "max": 1024
     },
     "DnsTimeout": {
+      "help": "Sets the time limit for each reverse lookup when Resolve hostnames is enabled.",
       "label": "DNS timeout (s)",
       "type": "number",
       "min": 1
@@ -153,6 +162,7 @@
       ]
     },
     "Community": {
+      "help": "Case-sensitive shared string used by SNMPv1 and v2c. Defaults to public.",
       "label": "Community",
       "type": "password",
       "placeholder": "public"
@@ -162,6 +172,7 @@
       "type": "text"
     },
     "AuthProtocol": {
+      "help": "Choose the authentication algorithm configured for this SNMPv3 user. Encryption requires authentication.",
       "label": "Authentication",
       "type": "select",
       "options": [
@@ -177,6 +188,7 @@
       "type": "password"
     },
     "PrivProtocol": {
+      "help": "Use the encryption algorithm configured for this SNMPv3 user.",
       "label": "Privacy protocol",
       "type": "select",
       "options": [
@@ -191,6 +203,7 @@
       "type": "password"
     },
     "Context": {
+      "help": "Choose a named SNMPv3 context, such as a VLAN or VRF on supported devices. Leave blank for the default context.",
       "label": "SNMP context",
       "type": "text"
     },
@@ -201,11 +214,13 @@
       "max": 10
     },
     "Interface": {
+      "help": "Matches an interface index, name, description, or alias. Wildcards such as Gi* are accepted.",
       "label": "Interface filter",
       "type": "list",
       "placeholder": "Gi*, Te*"
     },
     "SampleSeconds": {
+      "help": "Use a positive duration to read counters twice and calculate rates and changes. Use 0 for a single reading.",
       "label": "Sample duration (s)",
       "type": "number",
       "min": 0,
@@ -218,17 +233,20 @@
       "step": "any"
     },
     "AverageSeconds": {
+      "help": "Smooths traffic rates over this window. Use 0 to show each new sample without averaging.",
       "label": "Averaging window (s)",
       "type": "number",
       "min": 0,
       "step": "any"
     },
     "Peer": {
+      "help": "Run the test on both endpoints and enter the other endpoint as a peer. Use [address]:port for IPv6 with a port.",
       "label": "Peers",
       "type": "list",
       "placeholder": "192.0.2.20:5301"
     },
     "LocalAddress": {
+      "help": "Binds the test to a local IP address. In multicast mode this picks the sending interface.",
       "label": "Local address",
       "type": "text"
     },
@@ -249,26 +267,31 @@
       "placeholder": "Until stopped"
     },
     "Bandwidth": {
+      "help": "Caps outgoing traffic per peer in bits per second, such as 10M. It also caps UDP when a packet rate is set.",
       "label": "TCP bandwidth cap",
       "type": "text",
       "placeholder": "Unlimited, or e.g. 10M"
     },
     "PacketRate": {
+      "help": "Setting a packet rate switches a peer test from TCP to UDP.",
       "label": "UDP packets per second",
       "type": "number",
       "min": 1
     },
     "Streams": {
+      "help": "Fixes the number of outgoing TCP streams per peer within both stream limits. Leave blank to let the test adjust it.",
       "label": "Fixed TCP streams",
       "type": "number",
       "min": 1
     },
     "MaxStreams": {
+      "help": "Caps incoming and outgoing TCP streams combined across all peers. The default is 128.",
       "label": "Stream budget",
       "type": "number",
       "min": 1
     },
     "MaxPerPeer": {
+      "help": "Caps incoming and outgoing TCP streams combined for each peer. The default is 128.",
       "label": "Streams per peer",
       "type": "number",
       "min": 1
@@ -278,19 +301,23 @@
       "type": "switch"
     },
     "Goodput": {
+      "help": "Shows the rate of test payload delivered, excluding protocol overhead and repeated TCP bytes.",
       "label": "Plot payload goodput",
       "type": "switch"
     },
     "Multicast": {
+      "help": "Enter a multicast group with an optional port to run a UDP group test. Leave Peers blank.",
       "label": "Multicast group",
       "type": "text"
     },
     "Interop": {
+      "help": "Choose the protocol the other endpoint uses. Network Tools mode requires Network Tools on both ends.",
       "label": "Protocol",
       "type": "select",
       "options": ["iperf3", "iperf2", "btest"]
     },
     "InteropArgs": {
+      "help": "Use -s to listen or -c HOST to connect. Add -R to receive from the server.",
       "label": "Protocol arguments",
       "type": "list"
     },
@@ -303,18 +330,21 @@
       "type": "password"
     },
     "MulticastTtl": {
+      "help": "Limits how many router hops multicast traffic can cross. The default is 16.",
       "label": "Multicast TTL",
       "type": "number",
       "min": 0,
       "max": 255
     },
     "PacketSize": {
+      "help": "Sets UDP payload bytes, including the test header. The default is 1,200 bytes.",
       "label": "UDP packet size (bytes)",
       "type": "number",
       "min": 52,
       "max": 65000
     },
     "ProbeRate": {
+      "help": "Sets UDP timing probes per second during a TCP peer test. Leave blank to adjust the rate automatically.",
       "label": "Probes per second",
       "type": "number",
       "min": 1,
@@ -494,7 +524,7 @@
       "fields": ["Name", "Type", "Selector", "Service", "Protocol", "LocalOnly", "Trace", "Dnssec", "Server", "Tcp", "TimeoutMs"],
       "required": ["Name"],
       "advanced": 8,
-      "overrides": {"TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 100, "max": 60000}}
+      "overrides": {"TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 100, "max": 60000, "help": "Sets the time limit per resolver in comparison mode, or per question in trace mode."}}
     },
     {
       "id": "dhcp",
@@ -546,7 +576,7 @@
       "description": "Assign IPv4 leases and send DHCP options to clients on a selected adapter.",
       "group": "Servers",
       "action": "Start server",
-      "hint": "Select an adapter on the provisioning link and a dedicated address pool.",
+      "warning": "Serve DHCP only on the provisioning link and use a dedicated address pool.",
       "fields": [
         "InterfaceName", "PoolStart", "PoolEnd", "LeaseSeconds", "ServerAddress",
         "Router", "DnsServer", "DomainName", "NtpServer", "NextServer", "TftpServerName", "BootFileName", "CustomOptions"
@@ -555,23 +585,23 @@
       "advanced": 4,
       "columns": [],
       "overrides": {
-        "InterfaceName": {"label": "Local interface", "type": "select", "defaultLabel": "Select an interface", "options": []},
-        "PoolStart": {"label": "First pool address", "type": "text", "placeholder": "192.0.2.100"},
+        "InterfaceName": {"label": "Local interface", "type": "select", "defaultLabel": "Select an interface", "options": [], "help": "Each running DHCP server needs its own adapter."},
+        "PoolStart": {"label": "First pool address", "type": "text", "placeholder": "192.0.2.100", "help": "Choose addresses in the selected adapter’s subnet."},
         "PoolEnd": {"label": "Last pool address", "type": "text", "placeholder": "192.0.2.120"},
         "LeaseSeconds": {"label": "Lease duration (seconds)", "type": "number", "min": 60, "max": 2592000, "placeholder": "600"},
-        "ServerAddress": {"label": "Server IPv4 address", "type": "text", "placeholder": "Use the interface IPv4 address"},
+        "ServerAddress": {"label": "Server IPv4 address", "type": "text", "placeholder": "Use the interface IPv4 address", "help": "Choose one of the IPv4 addresses already configured on the selected adapter."},
         "Router": {"label": "Gateways", "type": "list", "placeholder": "192.0.2.1"},
         "DnsServer": {"label": "DNS servers", "type": "list", "placeholder": "192.0.2.53"},
         "DomainName": {"label": "DNS domain", "type": "text", "placeholder": "lab.example"},
         "NtpServer": {"label": "NTP servers", "type": "list", "placeholder": "192.0.2.123"},
-        "NextServer": {"label": "Next server (IPv4)", "type": "text", "placeholder": "192.0.2.10"},
+        "NextServer": {"label": "Next server (IPv4)", "type": "text", "placeholder": "192.0.2.10", "help": "Fills the BOOTP next-server address for clients that boot over the network."},
         "TftpServerName": {"label": "TFTP server name (66)", "type": "text", "placeholder": "192.0.2.10"},
-        "BootFileName": {"label": "Boot file name (67)", "type": "text", "placeholder": "bootx64.efi"},
+        "BootFileName": {"label": "Boot file name (67)", "type": "text", "placeholder": "bootx64.efi", "help": "Enter a boot filename or URL. A value shorter than 128 bytes also fills the BOOTP file field."},
         "CustomOptions": {
           "label": "Custom DHCP options",
           "type": "textarea",
           "placeholder": "150 ipv4 192.0.2.10\n43 hex 01:04:C0:00:02:0A",
-          "hint": "One per line in CODE ENCODING VALUE format. Use text, hex, ipv4, uint8, uint16, or uint32."
+          "help": "One per line in CODE ENCODING VALUE format. Use text, hex, ipv4, uint8, uint16, or uint32."
         }
       }
     },
@@ -587,7 +617,7 @@
       "columns": [],
       "overrides": {
         "Port": {"label":"UDP port","type":"number","min":1,"max":65535,"placeholder":"161"},
-        "IntervalSeconds": {"label":"Auto refresh (s)","type":"number","min":1,"max":86400,"placeholder":"5"}
+        "IntervalSeconds": {"label":"Auto refresh (s)","type":"number","min":1,"max":86400,"placeholder":"5", "help": "Sets how often the browser rereads OIDs marked for auto refresh."}
       }
     },
     {
@@ -616,6 +646,7 @@
       ],
       "overrides": {
         "Port": {
+          "help": "Separate multiple port numbers with commas.",
           "label": "TCP ports",
           "type": "list",
           "placeholder": "80, 443"
@@ -635,12 +666,12 @@
       "advanced": 5,
       "overrides": {
         "TlsSource": {"label": "Source", "type": "select", "options": ["Server", "Local file"], "defaultValue": "Server"},
-        "ComputerName": {"label": "Address", "type": "text", "placeholder": "https://example.org:8443"},
-        "External": {"label": "Compare with an external handshake", "type": "switch", "hint": "Sends the public DNS name and port to Domainee."},
-        "CertificateData": {"label": "Certificate file", "type": "file"},
+        "ComputerName": {"label": "Address", "type": "text", "placeholder": "https://example.org:8443", "help": "Enter a hostname, IP address, or direct TLS URL. Use brackets around an IPv6 address with a port."},
+        "External": {"label": "Compare with an external handshake", "type": "switch", "help": "Domainee runs the handshake using the public DNS name and port. An explicit TLS server name takes precedence."},
+        "CertificateData": {"label": "Certificate file", "type": "file", "help": "Accepts PEM, DER, base64 DER, PKCS#7, or PKCS#12 files up to 2 MiB."},
         "Password": {"label": "PKCS#12 password", "type": "password", "placeholder": "If required"},
-        "ServerName": {"label": "TLS server name (SNI)", "type": "text", "placeholder": "Defaults to the hostname"},
-        "FetchIssuers": {"label": "Download missing issuer certificates", "type": "switch", "hint": "Lets the operating system contact issuer URLs listed in the certificates."},
+        "ServerName": {"label": "TLS server name (SNI)", "type": "text", "placeholder": "Defaults to the hostname", "help": "Overrides the name used for the TLS handshake and hostname check while connecting to the address above."},
+        "FetchIssuers": {"label": "Download missing issuer certificates", "type": "switch", "help": "Lets the operating system contact issuer URLs listed in the certificates."},
         "TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 100, "max": 60000, "placeholder": "10000"}
       }
     },
@@ -656,7 +687,7 @@
       "required": [],
       "columns": ["Time", "Protocol", "Source", "Name", "PortId", "TtlSeconds", "Summary", "Details"],
       "overrides": {
-        "Protocol": {"label": "Protocols", "type": "list", "options": [
+        "Protocol": {"help": "Automatic listens for every protocol the selected adapter supports.", "label": "Protocols", "type": "list", "options": [
           {"label": "LLDP", "value": "LLDP"}, {"label": "CDP", "value": "CDP"},
           {"label": "mDNS / DNS-SD", "value": "MDNS"}, {"label": "SSDP", "value": "SSDP"},
           {"label": "WS-Discovery", "value": "WSD"}, {"label": "MikroTik (MNDP)", "value": "MNDP"},
@@ -684,8 +715,8 @@
           {"label": "SLP", "value": "SLP"}, {"label": "AllJoyn Name Service", "value": "ALLJOYN"}
         ]},
         "UseNpcap": {"label": "Use Npcap", "type": "switch", "help": "Use Npcap on Windows when a discovery protocol needs packet capture."},
-        "Probe": {"label": "Send discovery probes", "type": "switch", "defaultValue": true},
-        "ProbeIntervalSeconds": {"label": "Probe interval (seconds)", "type": "number", "min": 10, "max": 3600, "placeholder": "60"}
+        "Probe": {"label": "Send discovery probes", "type": "switch", "defaultValue": true, "help": "Sends supported discovery queries to find devices that may stay silent. Turn it off to listen passively."},
+        "ProbeIntervalSeconds": {"label": "Probe interval (seconds)", "type": "number", "min": 10, "max": 3600, "placeholder": "60", "help": "Applies only when Send discovery probes is enabled."}
       }
     },
     {
@@ -703,6 +734,7 @@
         "DurationSeconds": {"label": "Stop after (seconds)", "type": "number", "min": 0, "max": 86400, "placeholder": "Until stopped"},
         "UseNpcap": {"label": "Use Npcap", "type": "switch", "help": "Send LLDP and CDP frames with an existing Npcap installation when XDP is unavailable."},
         "Protocol": {
+          "help": "Automatic chooses every protocol the adapter supports. Ubiquiti replies to discovery probes.",
           "label": "Protocols",
           "type": "list",
           "options": [
@@ -712,7 +744,7 @@
             {"value": "UBNT", "label": "Ubiquiti (UBDP)"}
           ]
         },
-        "IntervalSeconds": {"label": "Announcement interval (seconds)", "type": "number", "min": 1, "max": 85, "placeholder": "30"}
+        "IntervalSeconds": {"label": "Announcement interval (seconds)", "type": "number", "min": 1, "max": 85, "placeholder": "30", "help": "LLDP and CDP announce a hold time equal to three announcement intervals."}
       }
     },
     {
@@ -820,11 +852,11 @@
       "fields": ["ListenAddress", "Port", "Version", "Community", "UserName", "AuthProtocol", "AuthPassword", "PrivProtocol", "PrivPassword", "Context", "Mode", "AllowWrite", "OidJson"],
       "required": ["ListenAddress", "Mode"],
       "overrides": {
-        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "placeholder": "161"},
+        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "placeholder": "161", "help": "Use 0 to let the operating system choose a free port."},
         "Version": {"label": "SNMP version", "type": "select", "options": ["1/2c","3"], "defaultValue": "1/2c"},
-        "AllowWrite": {"label": "Allow SET to update and create OIDs", "type": "switch"},
+        "AllowWrite": {"label": "Allow SET to update and create OIDs", "type": "switch", "help": "Available with custom OIDs only. Host data is read-only."},
         "Mode": {"label": "Data source", "type": "select", "defaultValue": "Host", "options": ["Host", "Custom"]},
-        "OidJson": {"label": "OID records (JSON)", "type": "textarea"}
+        "OidJson": {"label": "OID records (JSON)", "type": "textarea", "help": "Use JSON to specify exact octet-string bytes with Hex. In read-only mode, invalid values can be served with a warning."}
       },
       "columns": ["Time", "Operation", "Endpoint", "Oid", "Type", "OldValue", "NewValue", "Result", "Version", "Mode", "Count"]
     },
@@ -836,13 +868,12 @@
       "description": "Serve a file or folder over TFTP and track transfers from connected clients.",
       "group": "Servers",
       "action": "Start server",
-      "hint": "For a folder share, use paths relative to that folder. Select one LAN address to serve other devices.",
       "fields": ["Path", "LocalAddress", "Port", "AllowWrite", "TimeoutMs", "Retries"],
       "required": ["Path"],
       "advanced": 4,
       "overrides": {
-        "LocalAddress": {"label": "Bind address", "type": "text", "placeholder": "127.0.0.1"},
-        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "placeholder": "69"},
+        "LocalAddress": {"label": "Bind address", "type": "text", "placeholder": "127.0.0.1", "help": "Use one LAN address to serve other devices. The default, 127.0.0.1, is only reachable from this computer."},
+        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "placeholder": "69", "help": "Use 0 to let the operating system choose a request port. Transfers use separate UDP ports."},
         "TimeoutMs": {"label": "Block timeout (ms)", "type": "number", "min": 100, "max": 60000, "placeholder": "1000"},
         "Retries": {"label": "Retries per block", "type": "number", "min": 0, "max": 20, "placeholder": "4"}
       },
@@ -855,7 +886,6 @@
       "command": "Invoke-TftpClient",
       "description": "Download or upload a file on a TFTP server using binary or netascii mode.",
       "group": "Discover",
-      "hint": "Downloads are saved in the local folder. Browser uploads are staged there for the transfer.",
       "fields": ["TftpHost", "Port", "TftpRemoteFile", "TftpMode", "TftpFolder", "TftpUpload"],
       "required": ["TftpHost", "TftpRemoteFile"],
       "overrides": {

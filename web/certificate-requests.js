@@ -80,7 +80,7 @@ function createCertificateRequestTools(panel) {
                 </label>
                 <label class="field"><span>New key passphrase</span><input type="password" id="csr-new" autocomplete="new-password" maxlength="1024"></label>
                 <label class="field"><span>Confirm key passphrase</span><input type="password" id="csr-confirm" autocomplete="new-password" maxlength="1024"></label>
-                <p id="csr-plain-note" class="field-note" hidden>Anyone with the ZIP can use the private key.</p>
+                <p id="csr-plain-note" class="field-note field-warning" hidden>Anyone with the ZIP can use the private key.</p>
                 <div class="actions"><button type="submit" class="primary" id="csr-download"></button></div>
             </fieldset>
             <p class="csr-status" role="status"></p>
@@ -98,6 +98,9 @@ function createCertificateRequestTools(panel) {
     const newPassword = field('new');
     const confirm = field('confirm');
     const download = field('download');
+    addLabelHelp(field('ca'),'Use End entity for a server or client certificate. Choose Certificate authority for a request to issue certificates.');
+    addLabelHelp(field('path'),'Limits the number of subordinate certificate authority levels in a chain. Use 0 to disallow subordinate authorities.');
+    addLabelHelp(keyMode,'Generate a key to download it with the CSR as a ZIP. Choose an existing key to download only the CSR.');
     const status = panel.querySelector('.csr-status');
     const subjectTypes = {
         CN:'Common name', O:'Organization', OU:'Organizational unit', C:'Country', ST:'State or province', L:'Locality',

@@ -294,6 +294,7 @@ async function exerciseUi() {
         serverEvent('Running',remote);
         for (const tool of catalog.tools) {
             await navigate(tool.id);
+            assert.equal(find('#tool-hint, .tool-hint'),null,tool.id);
             assert.equal(find('header h1').textContent,tool.title);
             assert.equal(find('header #state').hidden,tool.id === 'certificate-tools');
             assert.equal(find('nav a[href="#' + tool.id + '"]').textContent,tool.title);
@@ -329,7 +330,7 @@ async function exerciseUi() {
         await find('#certificate-converter').onsubmit(new window.Event('submit'));
         const converterStatus = find('#certificate-status');
         assert.equal(converterStatus.textContent,truncationError);
-        assert.equal(source.getAttribute('aria-describedby'),converterStatus.id);
+        assert.ok(source.getAttribute('aria-describedby').split(' ').includes(converterStatus.id));
         assert.equal(converterStatus.previousElementSibling.querySelector('input').id,'certificate-chain');
         find('#certificate-show-csr').click();
         assert.equal(find('#certificate-csr').hidden,false);
@@ -337,9 +338,52 @@ async function exerciseUi() {
 
         await navigate('tls');
         const inspectorForm = find('#settings');
+        const external = inspectorForm.elements.External;
+        const externalOption = external.closest('.switch-option');
+        const trigger = externalOption.querySelector('.help-trigger');
+        const note = window.document.getElementById(trigger.getAttribute('aria-describedby'));
+        assert.equal(trigger.type,'button');
+        assert.equal(trigger.closest('label'),null);
+        assert.equal(trigger.getAttribute('aria-label'),'Help for Compare with an external handshake');
+        assert.equal(external.getAttribute('aria-describedby'),note.id);
+        assert.equal(note.getAttribute('role'),'tooltip');
+        assert.match(note.textContent,/Domainee/);
+        assert.equal(externalOption.querySelector('.field-hint'),null);
+        assert.equal(note.hidden,true);
+        const bubble = trigger.parentElement;
+        bubble.dispatchEvent(new window.Event('pointerenter'));
+        assert.equal(note.hidden,true);
+        trigger.focus();
+        assert.equal(note.hidden,true);
+        trigger.click();
+        assert.equal(note.hidden,false);
+        trigger.dispatchEvent(new window.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+        assert.equal(note.hidden,true);
+        assert.equal(window.document.activeElement,trigger);
+        Object.defineProperties(window.document.documentElement,{
+            clientWidth:{value:320},
+            clientHeight:{value:500}
+        });
+        Object.defineProperties(note,{offsetWidth:{value:205},offsetHeight:{value:90}});
+        trigger.getBoundingClientRect = () => ({left:289,top:457,bottom:481});
+        trigger.click();
+        assert.equal(note.hidden,false);
+        assert.equal(trigger.getAttribute('aria-expanded'),'true');
+        assert.equal(note.style.left,'107px');
+        assert.equal(note.style.top,'367px');
+        trigger.click();
+        assert.equal(note.hidden,true);
+        assert.equal(external.checked,false);
+        trigger.click();
+        inspectorForm.dispatchEvent(new window.Event('pointerdown',{bubbles:true}));
+        assert.equal(note.hidden,true);
+        trigger.click();
         inspectorForm.elements.TlsSource.value = 'Local file';
         inspectorForm.elements.TlsSource.dispatchEvent(new window.Event('change',{bubbles:true}));
         const fileInput = inspectorForm.elements.CertificateData;
+        assert.equal(externalOption.hidden,true);
+        assert.equal(note.hidden,true);
+        assert.match(fileInput.closest('.field').querySelector('.help-text').textContent,/2 MiB/);
         const failedUpload = {runs:[{id:'failed-file',tool:'tls',slot:'tls',status:'Failed',rows:[],
             settings:{TlsSource:'Local file'},message:truncationError}],monitors:[],dnsTabs:[]};
         events.onmessage({data:JSON.stringify(failedUpload)});
@@ -352,6 +396,7 @@ async function exerciseUi() {
 
         await navigate('dnsserver');
         assert.equal(find('.workspace').classList.contains('dns-server-workspace'),true);
+        assert.match(find('.zone-bar .help-text').textContent,/\$ORIGIN.*SOA/);
         await navigate('bandwidth');
         const bandwidth = find('#settings');
         const bandwidthOption = bandwidth.querySelector('.npcap-option');
@@ -361,6 +406,25 @@ async function exerciseUi() {
         bandwidth.elements.Interop.dispatchEvent(new window.Event('change',{bubbles:true}));
         assert.ok(bandwidthOption.hidden);
         assert.equal(bandwidthHelp.open,false);
+        assert.match(bandwidth.elements.InteropArgs.closest('.field').querySelector('.help-text').textContent,/Add -R/);
+        bandwidth.elements.Interop.value = 'btest';
+        bandwidth.elements.Interop.dispatchEvent(new window.Event('change',{bubbles:true}));
+        assert.match(bandwidth.elements.InteropArgs.closest('.field').querySelector('.help-text').textContent,/Use -t to transmit/);
+
+        const publishDhcpCapacity = dhcpSlotsAvailable => events.onmessage({data:JSON.stringify({
+            monitors:['monitor'],dnsTabs:['dns'],runs:[],dhcpSlotsAvailable
+        })});
+        for (const id of ['dhcp','dhcpserver']) {
+            await navigate(id);
+            const capacity = find('#settings [data-dhcp-capacity]');
+            assert.equal(capacity.hidden,true,id);
+            publishDhcpCapacity(0);
+            assert.equal(capacity.hidden,false,id);
+            assert.match(capacity.textContent,/Close a DHCP tab/);
+            assert.equal(find('#settings .actions button[type=submit]').disabled,true,id);
+            publishDhcpCapacity(1);
+            assert.equal(capacity.hidden,true,id);
+        }
 
         for (const id of ['dhcp','discovery','discovery-sender']) {
             await navigate(id);
@@ -637,7 +701,9 @@ async function exerciseUi() {
         await navigate('subnetcalc');
         const subnet = find('#settings');
         assert.deepEqual(Array.from(subnet.querySelectorAll('input:not([type=checkbox])'),input => input.name),['SubnetAddress']);
-        assert.match(subnet.textContent,/192\.168\.1\.1\/24.*192\.168\.1\.1\/255\.255\.255\.0/);
+        const subnetHelp = subnet.querySelector('.help-text');
+        assert.equal(subnetHelp.hidden,true);
+        assert.match(subnetHelp.textContent,/192\.168\.1\.1\/24.*192\.168\.1\.1\/255\.255\.255\.0/);
         const field = subnet.elements.SubnetAddress;
         const button = field.closest('.field').querySelector('.copy-button');
         assert.equal(button.hidden,true);

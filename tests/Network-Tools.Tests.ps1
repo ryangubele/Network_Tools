@@ -799,7 +799,6 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
         $tool = $catalog.tools | Where-Object id -eq 'scan'
         $tool.fields | Should -Contain 'Target'
         $tool.required | Should -BeNullOrEmpty
-        $tool.hint | Should -BeNullOrEmpty
     }
 
     It 'rejects a noncontiguous explicit mask before starting a worker or probing' {
@@ -13981,7 +13980,6 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $listener = $catalog.tools.Where({ $_.id -eq 'discovery' })[0]
         $listener.group | Should -Be 'Discover'
         $listener.overrides.Probe.defaultValue | Should -BeTrue
-        $listener.overrides.Probe.hint | Should -BeNullOrEmpty
         $options = @($listener.overrides.Protocol.options.value | Sort-Object)
         $cli = (Get-Command Invoke-DiscoveryListener).Parameters['Protocol'].Attributes |
             Where-Object { $_ -is [Management.Automation.ValidateSetAttribute] }
@@ -14382,7 +14380,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $catalog.dhcpServerAccess.available | Should -BeOfType ([bool])
         if ($IsWindows) {
             $catalog.dhcpServerAccess.available | Should -BeTrue
-            $tool.hint | Should -Match 'Allow inbound UDP 67'
+            $tool.warning | Should -Match 'Allow inbound UDP 67'
         }
         $catalog.dhcpTabLimit | Should -Be 16
         $slot = [guid]::NewGuid().ToString('N')

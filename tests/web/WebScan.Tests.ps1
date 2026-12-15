@@ -101,7 +101,6 @@ Describe 'Web network scan' -Tag 'WebScan' {
     }
 
     It 'shows only applied automatic limits under the blank subnet field' {
-        $scan.limits.headerHidden | Should -BeTrue
         $scan.limits.underTarget | Should -BeTrue
         $scan.limits.explicit | Should -BeNullOrEmpty
         $scan.limits.both | Should -BeExactly "Auto selection capped at /22`nAuto scan list capped at 4096"

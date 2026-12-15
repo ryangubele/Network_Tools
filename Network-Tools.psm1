@@ -30942,17 +30942,18 @@ function Get-NetworkToolsAgentToolDescription {
         $entry = [ordered]@{ name = $key; label = $field.label; type = $field.type ?? 'text' }
         if ($key -cin $Tool.required) { $entry.required = $true }
         if ($index -ge $advancedFrom) { $entry.advanced = $true }
-        foreach ($attribute in 'options', 'defaultValue', 'placeholder', 'min', 'max', 'hint', 'disabledReason') {
+        foreach ($attribute in 'options', 'defaultValue', 'placeholder', 'min', 'max', 'disabledReason') {
             $value = $field[$attribute]
             if ($null -ne $value -and !($value -is [string] -and !$value)) { $entry[$attribute] = $value }
         }
+        if ($field.help) { $entry.hint = $field.help }
         if ($field.type -eq 'password') { $entry.note = 'The user types this. Prefill can''t set passwords.' }
         elseif ($field.type -eq 'file') { $entry.note = 'The user picks this file in the browser. Prefill can''t set it.' }
         $entry
     }
     [ordered]@{
         tool = $Tool.id; title = $Tool.title; group = $Tool.group; description = $Tool.description; command = $Tool.command
-        startButton = $Tool.action; hint = $Tool.hint; fields = @($fields); document = Get-NetworkToolsAgentToolDocName $Tool
+        startButton = $Tool.action; hint = $Tool.warning; fields = @($fields); document = Get-NetworkToolsAgentToolDocName $Tool
     }
 }
 
@@ -31607,7 +31608,7 @@ function Start-NetworkToolsWebUI {
     $catalog.tftpBind = $catalog.udpBind
     $pktmonAvailable = $false
     if ($IsWindows) {
-        $dhcpServerTool.hint += ' Allow inbound UDP 67 for PowerShell on the selected adapter.'
+        $dhcpServerTool.warning += ' Allow inbound UDP 67 for PowerShell on the selected adapter.'
         $namespace = Initialize-DhcpClient
         $pktmonType = "$namespace.PktmonDiscoveryLink" -as [type]
         $pktmonAvailable = $pktmonType::IsAvailable
