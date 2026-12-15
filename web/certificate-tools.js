@@ -19,7 +19,7 @@ const certificateConversions = {
 };
 
 function showCertificateField(input, visible, required = false) {
-    input.closest('label').hidden = !visible;
+    input.closest('.field,.check').hidden = !visible;
     input.disabled = !visible;
     input.required = visible && required;
     if (!visible && input.type !== 'select-one') input.value = '';
@@ -100,8 +100,8 @@ function createCertificateTools(panel) {
                 <span>Confirm output passphrase</span>
                 <input type="password" id="certificate-confirm" autocomplete="new-password" maxlength="1024">
             </label>
-            <p id="certificate-plain-note" class="field-note" hidden>Anyone with the output file can use the private key.</p>
-            <p id="certificate-format-note" class="field-note" hidden></p>
+            <p id="certificate-plain-note" class="field-note field-warning" hidden>Anyone with the output file can use the private key.</p>
+            <p id="certificate-format-note" class="field-note field-warning" hidden></p>
             <div class="actions">
                 <button id="certificate-download" type="submit" class="primary">Download</button>
                 <button id="certificate-save" type="submit" hidden>Save as…</button>
@@ -133,6 +133,9 @@ function createCertificateTools(panel) {
     const format = field('format');
     const protection = field('protection');
     const status = field('status');
+    addLabelHelp(source,'Choose a file up to 4 MiB. The converter checks the file to suggest an input type.');
+    addLabelHelp(chain,'Add issuer certificates to include them in the exported PKCS#12 bundle.');
+    describe(format,field('format-note').id);
     const download = field('download');
     const save = field('save');
     save.hidden = typeof window.showSaveFilePicker !== 'function';
@@ -191,7 +194,7 @@ function createCertificateTools(panel) {
     }
     function lockForm(locked) {
         for (const control of [source,input,format,companion,chain,oldPassword,protection,newPassword,confirm]) {
-            control.disabled = locked || control.closest('label').hidden || (control === format && !input.value);
+            control.disabled = locked || control.closest('.field').hidden || (control === format && !input.value);
         }
         form.querySelectorAll('[data-input]').forEach(button => { button.disabled = locked; });
         updateButtons();

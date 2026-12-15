@@ -186,7 +186,6 @@ h1,h2,p{margin:0}
 .tool-command .copy-button{width:28px;height:28px;border:1px solid var(--line)}
 /* Reserve room for the longest command and its copy button. */
 @container (min-width:240px){.tool-command code{display:block}}
-.tool-hint{margin-bottom:14px;padding:9px 12px;border-inline-start:2px solid var(--line);background:var(--rail);color:var(--sub);font-size:13px;overflow-wrap:anywhere}
 #state{border:1px solid var(--line);border-radius:20px;padding:3px 10px;white-space:nowrap}
 #state:empty{display:none}
 #state::before,.result-state[data-tone]::before{content:"";display:inline-block;width:7px;height:7px;margin-inline-end:6px;border-radius:50%;background:currentColor;vertical-align:1px}
@@ -206,6 +205,14 @@ h1,h2,p{margin:0}
 .field{display:grid;gap:4px;margin-bottom:12px}
 .field-heading{display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:24px}
 .field-heading label,summary{font-size:13px;font-weight:550}
+.field-caption{display:inline-flex;align-items:center;gap:6px}
+.protocol-field legend .help-bubble{margin-inline-start:6px;vertical-align:middle}
+.help-bubble{display:inline-flex;flex:none}
+.help-trigger{display:grid;place-items:center;width:24px;height:24px;padding:0;border:1px solid var(--line);border-radius:50%;color:var(--ink);font-size:12px;font-weight:600}
+.help-trigger:hover,.help-trigger[aria-expanded=true]{border-color:var(--accent)}
+.help-trigger:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.help-text{position:fixed;z-index:12;box-sizing:border-box;width:max-content;max-width:min(18rem,calc(100vw - 16px));overflow:auto;overflow-wrap:anywhere;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);box-shadow:0 4px 14px #0005;font:400 13px/1.45 Inter,"Segoe UI",sans-serif;white-space:normal}
+@media(prefers-color-scheme:light){.help-text{background:#fff;color:#19212a;border-color:#788797}}
 input,select{color:var(--ink);background:#111820;border:1px solid #475565;border-radius:4px;padding:8px 10px;width:100%;min-width:0}
 input::placeholder{color:#93a0b0}input[type=checkbox]{width:auto;accent-color:var(--accent)}
 .check{display:flex;align-items:baseline;gap:8px;font-size:13px;margin:8px 0}
@@ -224,6 +231,7 @@ button:disabled{opacity:.48;cursor:default}
 @media(max-width:680px){header{padding:10px var(--workspace-inset)}.brand{padding:0}.layout{display:block}aside{border:0;border-bottom:1px solid var(--line);padding:8px}nav{display:flex;gap:3px;overflow-x:auto}nav h2{display:none}nav a{white-space:nowrap;padding:7px 10px}.settings>form{display:block}.subnet-results{grid-template-columns:max-content minmax(0,1fr)}.empty{min-height:145px}}
 
 .field-note{font-size:12px;line-height:1.5;color:var(--sub)}.filterbar{gap:18px;font-size:13px}.filterbar label{display:flex;align-items:center;gap:6px}.filterbar select{width:auto;padding:4px 8px;font-size:13px}.filterbar input{margin:0}
+.field-warning{grid-column:1/-1;color:var(--pending)}
 .check.unavailable{color:var(--sub)}
 #certificate-tools-panel{max-width:640px}
 #certificate-tools-panel .field:first-child,#certificate-status,#certificate-tools-panel .field-note,.csr-status{grid-column:1/-1}
@@ -261,8 +269,7 @@ button:disabled{opacity:.48;cursor:default}
 .snmp-tabs{display:flex;gap:4px}
 .snmp-tabs button{border-color:transparent;color:var(--sub)}
 .snmp-tabs [aria-selected=true]{background:#203644;border-color:var(--accent);color:var(--accent);opacity:1}
-.snmp-host,.snmp-custom{margin:0;padding:14px 18px}
-.snmp-host{font-size:14px;color:var(--sub)}
+.snmp-custom{margin:0;padding:14px 18px}
 .snmp-custom .check{margin:0}
 .snmp-editor{margin:14px 0 0;grid-template-columns:minmax(0,1fr)}
 .snmp-record{display:grid;grid-template-columns:minmax(0,1fr) 10rem minmax(0,1fr) auto;align-items:start;gap:8px;padding-block:10px;border-top:1px solid var(--line)}
@@ -284,7 +291,7 @@ button:disabled{opacity:.48;cursor:default}
 .protocol-picker .check{margin:8px 10px}
 .discovery-history-actions{display:flex;gap:8px;margin-top:8px}
 .discovery-history-actions[hidden]{display:none}
-.field-hint{margin-inline-start:21px;color:#ffd392}
+.field-hint{margin-inline-start:21px;color:var(--pending)}
 .field-hint a{color:var(--accent);text-underline-offset:2px}
 .field-hint a[aria-disabled=true]{opacity:.55;cursor:default}
 .npcap-option{position:relative}

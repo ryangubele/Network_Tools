@@ -10,6 +10,81 @@ function setText(node,value) {
     const text = String(value ?? '');
     if (node.textContent !== text) node.textContent = text;
 }
+function describe(control,id) {
+    const previous = control.getAttribute('aria-describedby');
+    control.setAttribute('aria-describedby',previous ? previous + ' ' + id : id);
+}
+let activeHelp, helpId = 0;
+function createHelpBubble(label,description,control) {
+    const element = el('span',undefined,'help-bubble');
+    const button = el('button','?','help-trigger');
+    button.type = 'button';
+    button.setAttribute('aria-label','Help for ' + label);
+    button.setAttribute('aria-expanded','false');
+    const note = el('span',description,'help-text');
+    note.id = 'help-' + ++helpId;
+    note.hidden = true;
+    note.setAttribute('role','tooltip');
+    describe(button,note.id);
+    if (control) describe(control,note.id);
+    element.append(button,note);
+    let hovered = false, pinned = false;
+    const position = () => {
+        const anchor = button.getBoundingClientRect();
+        const width = document.documentElement.clientWidth;
+        const height = document.documentElement.clientHeight;
+        note.style.maxHeight = '';
+        const left = Math.max(8,Math.min(anchor.left,width - note.offsetWidth - 8));
+        const above = height - anchor.bottom < note.offsetHeight + 8 && anchor.top > height - anchor.bottom;
+        const space = above ? anchor.top : height - anchor.bottom;
+        if (space > 8) note.style.maxHeight = (space - 8) + 'px';
+        note.style.left = left + 'px';
+        note.style.top = (above ? Math.max(8,anchor.top - note.offsetHeight) : anchor.bottom) + 'px';
+    };
+    const help = {element,position,close() {
+        pinned = false;
+        note.hidden = true;
+        button.setAttribute('aria-expanded','false');
+        if (activeHelp === help) activeHelp = undefined;
+    }};
+    const show = () => {
+        if (activeHelp !== help) activeHelp?.close();
+        activeHelp = help;
+        note.hidden = false;
+        button.setAttribute('aria-expanded','true');
+        position();
+    };
+    element.addEventListener('pointerenter',event => {
+        if (event.pointerType === 'touch') return;
+        hovered = true;
+        show();
+    });
+    element.addEventListener('pointerleave',() => {
+        hovered = false;
+        if (!pinned && document.activeElement !== button) help.close();
+    });
+    button.addEventListener('focus',show);
+    button.addEventListener('blur',() => { if (!hovered || pinned) help.close(); });
+    button.addEventListener('click',() => {
+        if (pinned) help.close();
+        else {
+            pinned = true;
+            show();
+        }
+    });
+    return element;
+}
+function addLabelHelp(input,description) {
+    const field = input.closest('label.field');
+    const caption = field.firstElementChild;
+    const label = el('label',caption.textContent);
+    label.htmlFor = input.id;
+    const heading = el('span',undefined,'field-caption');
+    heading.append(label,createHelpBubble(label.textContent,description,input));
+    const wrapper = el('div',undefined,'field');
+    wrapper.append(heading,input);
+    field.replaceWith(wrapper);
+}
 const networkInputKinds = {
     bandwidth:{Peer:'peer-list',LocalAddress:'address',Multicast:'multicast'},
     dhcpserver:{ServerAddress:'dhcp-address',PoolStart:'dhcp-address',PoolEnd:'dhcp-address',
@@ -37,7 +112,7 @@ function bindNetworkInputValidation(input,container,id,getKind,onChange) {
     note.id = id;
     note.hidden = true;
     note.setAttribute('aria-live','polite');
-    input.setAttribute('aria-describedby',[input.getAttribute('aria-describedby'),id].filter(Boolean).join(' '));
+    describe(input,id);
     container.append(note);
     let timer, request, previous, revision = 0;
     const show = message => {
@@ -322,12 +397,6 @@ function configureTftpOverwrite(form) {
     remoteFile.addEventListener('input',refresh);
     form.refreshTftpOverwrite = refresh;
 }
-function renderToolHint(form) {
-    const hint = byId('tool-hint');
-    hint.textContent = dhcpCapacityReached(tool.id,activeSlot()) ?
-        'Close a DHCP tab with a session to start another.' : form.dataset.hint;
-    hint.hidden = !hint.textContent;
-}
 function createProtocolPicker(config) {
     const field = el('fieldset',undefined,'field protocol-field');
     const menu = el('details',undefined,'protocol-picker');
@@ -364,7 +433,9 @@ function createProtocolPicker(config) {
         refresh();
     };
     refresh();
-    field.append(el('legend',config.label),menu);
+    const legend = el('legend',config.label);
+    if (config.help) legend.append(createHelpBubble(config.label,config.help,summary));
+    field.append(legend,menu);
     return {
         field,
         read:() => automatic.checked ? null : selected(),
@@ -425,21 +496,22 @@ function configureDhcpTransport(form, slot) {
     const {InterfaceName,UseEthernet,UseNpcap} = form.elements;
     const access = catalog.dhcpAccess;
     const label = UseEthernet.closest('label');
-    const hint = el('p',undefined,'field-note field-hint');
-    hint.id = `${slot}-UseEthernet-hint`;
-    UseEthernet.setAttribute('aria-describedby',hint.id);
-    label.after(hint);
+    const notice = el('p',undefined,'field-note field-hint');
+    notice.id = `${slot}-UseEthernet-access`;
+    describe(UseEthernet,notice.id);
+    const option = label.closest('.switch-option');
+    option.after(notice);
     const refresh = event => {
         const xdp = access.xdp;
         const adapter = InterfaceName.value || access.automaticAdapter;
         UseEthernet.disabled = !adapter || !xdp?.available;
         if (UseEthernet.disabled) UseEthernet.checked = false;
-        label.hidden = hint.hidden = !access.windows;
+        option.hidden = !access.windows;
         label.classList.toggle('unavailable',UseEthernet.disabled);
         const reason = !adapter ? 'Select a local adapter to use Ethernet framing.' : '';
-        const transport = xdp?.available ? 'Uses XDP to send frames and Packet Monitor to read replies.' : xdp?.reason;
-        hint.textContent = [reason,transport].filter(Boolean).join(' ');
-        appendXdpInstallAction(hint, xdp);
+        notice.textContent = [reason,xdp?.available ? '' : xdp?.reason].filter(Boolean).join(' ');
+        appendXdpInstallAction(notice,xdp);
+        notice.hidden = !access.windows || !notice.hasChildNodes();
         if (event?.target === UseEthernet && UseEthernet.checked) UseNpcap.checked = false;
         if (event?.target === UseNpcap && UseNpcap.checked) UseEthernet.checked = false;
     };
@@ -476,7 +548,7 @@ function createNpcapOption(label,input,field,id) {
         'Npcap licensing terms','https://npcap.com/guide/#npcap-license');
     const reason = el('p',field.disabledReason || '', 'field-note field-hint npcap-reason');
     reason.id = id + '-UseNpcap-hint';
-    input.setAttribute('aria-describedby',reason.id);
+    describe(input,reason.id);
     row.append(label,help);
     option.append(row,reason);
     return option;
@@ -505,7 +577,7 @@ function configureDiscoveryAccess(form, picker) {
     const option = label.closest('.npcap-option');
     const note = el('p',undefined,'field-note field-hint');
     note.id = 'discovery-access-hint';
-    picker.field.querySelector('summary').setAttribute('aria-describedby',note.id);
+    describe(picker.field.querySelector('summary'),note.id);
     option.after(note);
     let elevation, status;
     if (access.canElevate) {
@@ -559,7 +631,7 @@ function configureDiscoverySender(form,picker) {
     adapterNote.id = 'discovery-sender-adapter';
     adapterNote.hidden = true;
     adapterNote.setAttribute('role','status');
-    InterfaceName.setAttribute('aria-describedby',adapterNote.id);
+    describe(InterfaceName,adapterNote.id);
     InterfaceName.closest('.field').after(adapterNote);
     const npcapOption = UseNpcap.closest('.npcap-option');
     UseNpcap.disabled = true;
@@ -568,7 +640,7 @@ function configureDiscoverySender(form,picker) {
     note.id = 'discovery-sender-access';
     note.setAttribute('role','status');
     picker.field.after(note);
-    picker.field.querySelector('summary').setAttribute('aria-describedby',note.id);
+    describe(picker.field.querySelector('summary'),note.id);
     const actions = el('div',undefined,'discovery-access-actions field-note field-hint');
     const install = el('button','Install XDP','inline-link');
     install.type = 'button';
@@ -751,7 +823,7 @@ function configureDiscoverySender(form,picker) {
     form.refreshDiscoverySender = refresh;
 }
 
-function configureSnmpServer(form,setHint) {
+function configureSnmpServer(form) {
     const {Mode,OidJson,AllowWrite,Version,Community,UserName,AuthProtocol,AuthPassword,PrivProtocol,PrivPassword,Context} = form.elements;
     AuthProtocol.options[0].text = 'No authentication';
     PrivProtocol.options[0].text = 'No encryption';
@@ -763,6 +835,8 @@ function configureSnmpServer(form,setHint) {
     };
     const editor = OidJson.closest('.field');
     editor.classList.add('snmp-editor');
+    editor.querySelector('.field-heading label').replaceWith(el('strong','OID records'));
+    editor.querySelector('.copy-button').remove();
     OidJson.setAttribute('aria-label','OID records (JSON)');
     OidJson.spellcheck = false;
     OidJson.rows = 12;
@@ -779,7 +853,7 @@ function configureSnmpServer(form,setHint) {
     const tabs = el('div',undefined,'snmp-tabs');
     tabs.setAttribute('role','tablist');
     tabs.setAttribute('aria-label','Data source');
-    const host = el('p','Read-only host name, operating system, agent uptime and live interface counters.','snmp-host');
+    const host = el('div');
     const custom = el('div',undefined,'snmp-custom');
     const locked = el('span','Stop the server to change the data source.','field-note');
     const panels = {Host:host,Custom:custom};
@@ -805,8 +879,19 @@ function configureSnmpServer(form,setHint) {
         };
         tabs.append(tab);
     }
-    head.append(el('h2','Data source'),tabs,locked);
-    custom.append(AllowWrite.closest('.check'),editor);
+    const dataHeading = el('div',undefined,'field-caption');
+    dataHeading.append(el('h2','Data source'),createHelpBubble('Data source',
+        'Host serves read-only system details and live interface counters. Custom serves the OIDs you enter.'));
+    const writeNotice = el('p','SET changes or creates OIDs until the server stops. The activity log shows submitted values.',
+        'field-note field-warning');
+    writeNotice.id = 'snmp-write-notice';
+    describe(AllowWrite,writeNotice.id);
+    const securityNotice = el('p',undefined,'field-note field-warning');
+    securityNotice.id = 'snmp-security-notice';
+    describe(Version,securityNotice.id);
+    Version.closest('.field').after(securityNotice);
+    head.append(dataHeading,tabs,locked);
+    custom.append(AllowWrite.closest('.switch-option'),writeNotice,editor);
     source.append(head,host,custom);
     form.append(source);
     form.snmpSource = source;
@@ -894,14 +979,12 @@ function configureSnmpServer(form,setHint) {
         OidJson.hidden = !records.hidden;
         addRow.hidden = records.hidden;
         useJson.textContent = records.hidden ? 'Back to rows' : 'Edit JSON';
-        const access = !v3 ? 'Communities travel in clear text.' : !auth ? 'This user has no authentication.' :
-            privacy ? 'Authenticated and encrypted.' : 'Authenticated without encryption.';
-        const hint = editor.hidden ? '' : AllowWrite.checked ?
-            'SET can change or create OIDs in memory until stopped. The log shows submitted values. ' :
-            'Invalid values are sent with a warning. Use JSON for exact Hex bytes. ';
-        setHint(hint + access + ' Use a trusted test network.');
+        writeNotice.hidden = editor.hidden || !AllowWrite.checked;
+        const access = !v3 ? 'Community strings travel in clear text.' : !auth ? 'This user has no authentication.' :
+            privacy ? '' : 'SNMP traffic is authenticated but unencrypted.';
+        setText(securityNotice,access ? access + ' Use a trusted test network.' : '');
+        securityNotice.hidden = !access;
     };
-    editor.querySelector('.field-heading').replaceWith(el('strong','OID records'));
     editor.append(records,bar);
     form.readSnmpRecords = read;
     let activeId, draft;
@@ -943,11 +1026,6 @@ function addAgentReview(form,protocolPickers) {
 function buildForm(t,slot) {
     const form = el('form');
     form.id = 'settings';
-    const setHint = text => {
-        form.dataset.hint = text;
-        if (form.isConnected) renderToolHint(form);
-    };
-    setHint(t.hint ?? '');
     const advanced = el('details');
     advanced.append(el('summary','More options'));
     advanced.addEventListener('toggle',() => {
@@ -973,6 +1051,8 @@ function buildForm(t,slot) {
         const field = isSwitch ? el('label',undefined,'check') : el('div',undefined,'field');
         const input = el(['select','textarea'].includes(f.type) ? f.type : 'input');
         input.name = key;
+        const help = f.help && key !== 'UseNpcap' ? createHelpBubble(f.label,f.help,input) : null;
+        let wrapper = field;
         if (f.type === 'select') {
             if (f.defaultValue === undefined) {
                 input.append(new Option(f.defaultLabel || (key === 'Interop' ? 'Network Tools' : 'Default'),''));
@@ -990,12 +1070,22 @@ function buildForm(t,slot) {
         input.required = t.required.includes(key);
         if (isSwitch) {
             field.append(input,el('span',f.label));
+            if (help || f.disabledReason) {
+                wrapper = el('div',undefined,'switch-option');
+                const row = el('div',undefined,'field-caption');
+                row.append(field);
+                if (help) row.append(help);
+                wrapper.append(row);
+            }
         } else {
             input.id = `${slot || t.id}-${key}`;
             const caption = el('label',f.label);
             caption.htmlFor = input.id;
             const heading = el('div',undefined,'field-heading');
-            heading.append(caption);
+            const captionGroup = el('span',undefined,'field-caption');
+            captionGroup.append(caption);
+            if (help) captionGroup.append(help);
+            heading.append(captionGroup);
             if (['text','list','number','string','textarea'].includes(f.type) || key === 'InterfaceName') {
                 heading.append(fieldCopyButton(input,f.label));
             }
@@ -1024,7 +1114,7 @@ function buildForm(t,slot) {
             setNpcapVisible(option,catalog.dhcpAccess?.windows);
             if (option.hidden) input.disabled = true;
             section.append(option);
-        } else section.append(field);
+        } else section.append(wrapper);
         if (t.id === 'snmpserver' && key === 'ListenAddress') {
             const address = el('div',undefined,'snmp-address');
             const choices = el('select');
@@ -1052,11 +1142,11 @@ function buildForm(t,slot) {
             input.setAttribute('list',list.id);
             field.append(list);
         }
-        if (key !== 'UseNpcap' && (f.disabledReason || f.hint)) {
-            const hint = el('p',f.disabledReason || f.hint,'field-note field-hint');
-            hint.id = `${slot || t.id}-${key}-hint`;
-            input.setAttribute('aria-describedby',hint.id);
-            (isSwitch ? section : field).append(hint);
+        if (key !== 'UseNpcap' && f.disabledReason) {
+            const notice = el('p',f.disabledReason,'field-note field-hint');
+            notice.id = `${slot || t.id}-${key}-access`;
+            describe(input,notice.id);
+            wrapper.append(notice);
         }
         const kind = networkInputKinds[t.id]?.[key];
         if (kind) addressChecks.push(bindNetworkInputValidation(input,field,input.id + '-error',
@@ -1085,23 +1175,19 @@ function buildForm(t,slot) {
         const fileProblem = el('p',undefined,'field-note');
         fileProblem.id = 'tls-file-problem';
         fileProblem.setAttribute('role','status');
-        CertificateData.setAttribute('aria-describedby',fileProblem.id);
+        describe(CertificateData,fileProblem.id);
         CertificateData.after(fileProblem);
         const showSource = () => {
             const fromFile = TlsSource.value === 'Local file';
             for (const input of [ComputerName,form.elements.External,CertificateData,Password]) {
                 const fileField = input === CertificateData || input === Password;
                 input.disabled = fromFile !== fileField;
-                input.closest('.field,.check').hidden = input.disabled;
-                const hint = input.getAttribute('aria-describedby');
-                if (hint) form.querySelector('#' + hint).hidden = input.disabled;
+                input.closest('.field,.switch-option').hidden = input.disabled;
             }
             advanced.hidden = fromFile;
             CertificateData.required = fromFile;
             ComputerName.required = !fromFile;
             if (!fromFile) Password.value = '';
-            setHint(fromFile ? 'PEM, DER, base64 DER, PKCS#7, or PKCS#12. Up to 2 MiB.' :
-                'Enter a hostname, IP address, or direct TLS URL. Put brackets around an IPv6 address with a port.');
         };
         CertificateData.onchange = () => {
             Password.value = '';
@@ -1156,7 +1242,7 @@ function buildForm(t,slot) {
         const limits = el('span',undefined,'scan-limits');
         limits.id = 'scan-limits';
         limits.setAttribute('role','status');
-        target.setAttribute('aria-describedby',[target.getAttribute('aria-describedby'),limits.id].filter(Boolean).join(' '));
+        describe(target,limits.id);
         target.closest('.field').append(limits);
         target.addEventListener('input',() => renderScanLimits(form));
     }
@@ -1165,6 +1251,9 @@ function buildForm(t,slot) {
         const nativeFields = ['Peer','Duration','Port','LocalAddress','Direction','Bandwidth','Streams',
             'MaxStreams','MaxPerPeer','PacketRate','PacketSize','ProbeRate','Multicast','MulticastTtl'];
         const protocol = form.elements.namedItem('Interop');
+        const argumentsField = form.elements.namedItem('InteropArgs');
+        const argumentsHelp = argumentsField.closest('.field').querySelector('.help-text');
+        const defaultArgumentsHelp = argumentsHelp.textContent;
         const npcap = form.elements.namedItem('UseNpcap');
         const npcapOption = npcap.closest('.npcap-option');
         const updateMode = () => {
@@ -1178,12 +1267,11 @@ function buildForm(t,slot) {
             }
             setNpcapVisible(npcapOption,!interop && catalog.dhcpAccess?.windows);
             npcap.disabled = npcapOption.hidden || Boolean(fieldDef(t,'UseNpcap').disabled);
-            form.elements.namedItem('InteropArgs').placeholder = interop === 'btest'
+            argumentsField.placeholder = interop === 'btest'
                 ? '-c 192.0.2.20 -r -d 10' : '-c 192.0.2.20 -R -t 10';
-            setHint(interop === 'btest'
+            setText(argumentsHelp,interop === 'btest'
                 ? 'Use -s to listen or -c HOST to connect. Use -t to transmit, -r to receive, or both flags.'
-                : interop ? 'Use -s to listen or -c HOST to connect. Add -R to receive from the server.'
-                : 'Start a bandwidth test on each endpoint and list the other endpoint as its peer.');
+                : defaultArgumentsHelp);
         };
         protocol.addEventListener('change',updateMode);
         updateMode();
@@ -1200,15 +1288,12 @@ function buildForm(t,slot) {
             fields.LocalOnly.disabled = fields.Trace.checked || custom;
             fields.Trace.disabled = fields.LocalOnly.checked || custom;
             fields.Server.disabled = fields.LocalOnly.checked || fields.Trace.checked;
-            setHint(fields.Trace.checked ? 'Starts at the public root servers and follows delegations.' :
-                fields.LocalOnly.checked ? 'Sends queries only to your configured DNS servers.' : custom ?
-                    'Sends queries to the listed resolvers.' : 'Sends queries to your configured DNS servers, Cloudflare, Google, and Quad9.');
         };
         form.addEventListener('input',update);
         form.addEventListener('change',update);
         update();
     }
-    if (t.id === 'snmpserver') configureSnmpServer(form,setHint);
+    if (t.id === 'snmpserver') configureSnmpServer(form);
     if (t.id === 'dnsserver') {
         const {ListenAddress,Port,Mode,Forwarder,ZoneText} = form.elements;
         const listenerFields = el('div',undefined,'dns-listener-fields');
@@ -1217,22 +1302,16 @@ function buildForm(t,slot) {
         const update = () => {
             Forwarder.disabled = Mode.value !== 'Forward';
             Forwarder.closest('.field').hidden = Forwarder.disabled;
-            setHint({Forward:'Queries without a local answer go to the forwarders. Leave them blank to use system DNS.',
-                Recursive:'Queries without a local answer are resolved from the public roots.',
-                Authoritative:'Only local records are served.'}[Mode.value]);
         };
         const zoneField = ZoneText.closest('.field');
         const zoneEditor = el('div',undefined,'zone-editor');
         const zoneBar = el('div',undefined,'zone-bar');
-        const zoneLabel = el('label',fieldDef(t,'ZoneText').label);
+        const zoneCaption = zoneField.querySelector('.field-caption');
         ZoneText.id = (slot || 'dnsserver-loading') + '-zone';
-        zoneLabel.htmlFor = ZoneText.id;
+        zoneCaption.querySelector('label').htmlFor = ZoneText.id;
         ZoneText.rows = 15;
         ZoneText.wrap = 'off';
         ZoneText.spellcheck = false;
-        const zoneHint = el('p','Use $ORIGIN for relative names. An SOA marks an authoritative zone.','field-note');
-        zoneHint.id = ZoneText.id + '-hint';
-        ZoneText.setAttribute('aria-describedby',zoneHint.id);
         const zoneActions = el('div',undefined,'zone-actions');
         const file = el('input');
         file.type = 'file';
@@ -1261,8 +1340,8 @@ function buildForm(t,slot) {
             setTimeout(() => URL.revokeObjectURL(url),1000);
         };
         zoneActions.append(zoneField.querySelector('.copy-button'),open,save,file);
-        zoneBar.append(zoneLabel,zoneActions);
-        zoneEditor.append(zoneBar,ZoneText,zoneHint);
+        zoneBar.append(zoneCaption,zoneActions);
+        zoneEditor.append(zoneBar,ZoneText);
         zoneField.replaceWith(zoneEditor);
         form.addEventListener('input',() => {
             form.dataset.edits = Number(form.dataset.edits || 0) + 1;
@@ -1306,6 +1385,14 @@ function buildForm(t,slot) {
         buttons.append(reset);
     }
     form.append(buttons);
+    if (ownsDhcpTabs(t.id)) {
+        const capacity = el('p','Close a DHCP tab with a session to start another.','field-note field-warning');
+        capacity.dataset.dhcpCapacity = '';
+        capacity.setAttribute('role','status');
+        capacity.hidden = true;
+        buttons.before(capacity);
+    }
+    if (t.warning) buttons.before(el('p',t.warning,'field-note field-warning'));
     form.addEventListener('input',checkAddresses);
     form.addEventListener('change',checkAddresses);
     checkAddresses();
@@ -1581,7 +1668,8 @@ function controls() {
     byId('dhcp-access').hidden = !locked;
     if (locked && byId('dhcp-access-hint').dataset.dhcpTool !== tool.id) refreshDhcpAccess(tool.id);
     byId('dhcp-elevate').disabled = !online || elevating;
-    renderToolHint(form);
+    const capacity = form.querySelector('[data-dhcp-capacity]');
+    if (capacity) capacity.hidden = !dhcpCapacityReached(tool.id,activeSlot());
     const discoveryElevate = form.querySelector('[data-discovery-elevate]');
     if (discoveryElevate) discoveryElevate.setAttribute('aria-disabled',String(!online || elevating));
     renderTabs();
@@ -1616,7 +1704,7 @@ function openTool() {
     if (tool.command) labelCopyButton(command.nextElementSibling,'PowerShell command ' + tool.command);
     byId('state').hidden = certificates;
     if (certificates) {
-        byId('tool-hint').hidden = true;
+        activeHelp?.close();
         byId('tool-content').inert = false;
         byId('dhcp-access').hidden = true;
         renderNav(); renderTabs(); controls();
@@ -1643,6 +1731,7 @@ function showForm() {
     }
     const form = forms.get(key);
     hideCopyNotices();
+    activeHelp?.close();
     for (const help of document.querySelectorAll('.license-help[open]')) help.open = false;
     const output = byId('results').closest('.output');
     output.querySelector('.snmp-source')?.remove();
@@ -1654,7 +1743,6 @@ function showForm() {
     }
     form.refreshTftpOverwrite?.();
     if (!form.discoverySenderReady && !running(runs[slot])) form.refreshDiscoverySender?.();
-    renderToolHint(form);
 }
 function fillForm(form,settings,monitor = false) {
     for (const [name,value] of Object.entries(settings || {})) {
@@ -1684,7 +1772,6 @@ function syncDnsServer(form,run) {
     fillForm(form,run.settings);
     form.dataset.revision = revision;
     form.dataset.syncedRevision = revision;
-    if (form.isConnected) renderToolHint(form);
 }
 function dnsServerRevision(run) { return run.id + ':' + run.revision; }
 function selectTab(id,slot) {
@@ -3059,11 +3146,37 @@ async function init() {    const response = await fetch('/tools.json');
     catalog = await response.json();
     catalog.dhcpAccess ??= {available:false};
     byId('command').after(createCopyButton('PowerShell command',() => tool?.command));
+    const xdp = byId('xdp-current-user');
+    xdp.closest('label').after(createHelpBubble('Enable XDP for this Windows account',
+        'Lets apps under this account use XDP without running as administrator. Windows asks for approval to make the change.',xdp));
+    const agentBlock = byId('agent-block');
+    agentBlock.closest('label').after(createHelpBubble('Block agents',
+        'Blocks agent access except for stopping runs.',agentBlock));
+    const agentTitle = byId('agent-dialog-title');
+    const agentHeading = el('div',undefined,'field-caption');
+    agentTitle.replaceWith(agentHeading);
+    agentHeading.append(agentTitle,createHelpBubble('Connect an agent',
+        'Agents can read results, fill in forms, and stop runs. Only you can start a run.'));
     document.addEventListener('pointerdown',event => {
+        if (!activeHelp?.element.contains(event.target)) activeHelp?.close();
         for (const help of document.querySelectorAll('.license-help[open]')) {
             if (!help.contains(event.target)) help.open = false;
         }
     });
+    document.addEventListener('keydown',event => {
+        if (event.key !== 'Escape' || !activeHelp) return;
+        activeHelp.close();
+        event.preventDefault();
+        event.stopPropagation();
+    },true);
+    document.addEventListener('toggle',event => {
+        if (!event.target.open && activeHelp && event.target.contains(activeHelp.element)) activeHelp.close();
+    },true);
+    document.addEventListener('change',() => activeHelp?.close());
+    document.addEventListener('scroll',event => {
+        if (!activeHelp?.element.contains(event.target)) activeHelp?.position();
+    },true);
+    window.addEventListener('resize',() => activeHelp?.position());
     byId('dhcp-elevate').onclick = () => elevateWebTool('dhcp',byId('dhcp-elevation-status'));
     byId('discovery-send-early').onclick = () => send(tool,'discovery-sender','send-early',{});
     buildNav();

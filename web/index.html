@@ -25,7 +25,7 @@
 <span id="connection" role="status">Connecting…</span>
 <div class="agent-status">
 <span id="agent-light" role="status">No agent</span>
-<label class="agent-block" title="Block agents from everything except stopping runs"><input id="agent-block" type="checkbox"><span>Block agents</span></label>
+<label class="agent-block"><input id="agent-block" type="checkbox"><span>Block agents</span></label>
 </div>
 <div class="host-summary">
 <div class="host-summary-line">
@@ -62,7 +62,6 @@
 <main aria-labelledby="title">
 <div class="tool-panel">
 <div id="tool-content">
-<p id="tool-hint" class="tool-hint" hidden></p>
 <div id="tool-tabs" role="group" hidden></div>
 <div id="tool-workspace" class="workspace">
 <section class="card settings" aria-labelledby="settings-title">
@@ -105,8 +104,7 @@
 <dialog id="xdp-setup" aria-labelledby="xdp-setup-title">
 <form method="dialog">
 <h2 id="xdp-setup-title">Install XDP</h2>
-<label class="check"><input id="xdp-current-user" type="checkbox" aria-describedby="xdp-current-user-help"><span>Enable XDP for this Windows account</span></label>
-<p id="xdp-current-user-help" class="field-note">Lets apps under this account use XDP without running as administrator. Windows asks for administrator approval to make the change.</p>
+<div class="field-caption"><label class="check"><input id="xdp-current-user" type="checkbox"><span>Enable XDP for this Windows account</span></label></div>
 <div class="path-nav">
 <button value="cancel" autofocus>Cancel</button>
 <button id="xdp-setup-apply" value="apply" class="primary">Install</button>
@@ -115,7 +113,7 @@
 </dialog>
 <dialog id="agent-dialog" aria-labelledby="agent-dialog-title">
 <h2 id="agent-dialog-title">Connect an agent (Alpha)</h2>
-<p class="field-note">Paste this prompt into an AI agent that runs on this computer. Agents can read results, fill in forms for you to review, and stop runs. Only you can start a run. Agent access is an early alpha, so its tools and prompts may change.</p>
+<p class="field-note">Paste this prompt into an AI agent running on this computer. Review any changes it makes to the form before you start a run.</p>
 <textarea id="agent-prompt" readonly rows="12" aria-label="Agent prompt"></textarea>
 <div class="path-nav">
 <span id="agent-copy-status" class="copy-notice" role="status"></span>

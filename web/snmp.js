@@ -35,7 +35,11 @@ function createSnmpView() {
     const upload = el('input');
     upload.type = 'file';
     upload.setAttribute('aria-label','Add a text MIB');
-    const hint = el('p','Update IANA and common Net-SNMP modules, or add a text MIB up to 2 MiB for this user. Adding the same module again replaces your copy.');
+    const updateRow = el('div',undefined,'field-caption');
+    updateRow.append(update,createHelpBubble('Update MIBs','Downloads IANA and common Net-SNMP modules.',update));
+    const uploadRow = el('div',undefined,'field-caption');
+    uploadRow.append(upload,createHelpBubble('Add a text MIB','Accepts a text MIB up to 2 MiB for this user.',upload));
+    const replaceNotice = el('p','Adding the same module again replaces your copy.','field-note field-warning');
     const vendors = el('input');
     vendors.type = 'checkbox';
     const optIn = el('label',undefined,'check');
@@ -47,7 +51,7 @@ function createSnmpView() {
     const row = el('div',undefined,'license-row');
     row.append(optIn,help);
     tools.addEventListener('toggle',() => { if (!tools.open) help.open = false; });
-    tools.append(el('summary','MIBs'),hint,row,update,upload);
+    tools.append(el('summary','MIBs'),row,updateRow,uploadRow,replaceNotice);
     bar.append(search,types,paths);
     const scroll = el('div',undefined,'scroll');
     const table = el('table');

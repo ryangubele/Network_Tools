@@ -14151,7 +14151,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $catalog.dhcpServerAccess.available | Should -BeOfType ([bool])
         if ($IsWindows) {
             $catalog.dhcpServerAccess.available | Should -BeTrue
-            $tool.hint | Should -Match 'Allow inbound UDP 67'
+            $tool.warning | Should -Match 'Allow inbound UDP 67'
         }
         $catalog.dhcpTabLimit | Should -Be 16
         $slot = [guid]::NewGuid().ToString('N')
