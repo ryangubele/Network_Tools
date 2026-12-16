@@ -91,6 +91,18 @@ function networkInputBlocked(form) {
         !input.disabled && !input.closest('[hidden]') &&
         (input.dataset.networkValidation || input.required && !input.value.trim()));
 }
+const snmpValidationHeaders = editor => ({
+    'X-Network-Tools':'1','X-Network-Tools-Validation':editor,'X-Network-Tools-Owner':clientOwner
+});
+async function validateNetworkInput(kind,value,signal,editor) {
+    const headers = {'Content-Type':'application/json',...(editor ? snmpValidationHeaders(editor) : {'X-Network-Tools':'1'})};
+    const reply = await fetch('/tools/validate',{
+        method:'POST', headers,
+        body:JSON.stringify({kind,value}), signal
+    });
+    if (!reply.ok) throw Object.assign(new Error(),{status:reply.status});
+    return reply.json();
+}
 function bindNetworkInputValidation(input,container,id,getKind,onChange,{nativeValidity = true} = {}) {
     input.dataset.networkInput = '';
     const note = el('p','','field-note input-validation-error');
@@ -125,12 +137,7 @@ function bindNetworkInputValidation(input,container,id,getKind,onChange,{nativeV
                 const controller = request = new AbortController();
                 let message;
                 try {
-                    const reply = await fetch('/tools/validate',{
-                        method:'POST', headers:{'Content-Type':'application/json','X-Network-Tools':'1'},
-                        body:JSON.stringify({kind,value}), signal:controller.signal
-                    });
-                    if (!reply.ok) throw Error();
-                    const result = await reply.json();
+                    const result = await validateNetworkInput(kind,value,controller.signal);
                     message = result.ok ? '' : result.message;
                 } catch {
                     message = 'Could not validate this field. Edit the value to retry.';
@@ -226,7 +233,7 @@ let elevating = false;
 let dhcpSlotsAvailable;
 let xdpInstalling = false;
 const randomId = () => crypto.randomUUID().replaceAll('-','');
-const dhcpOwner = randomId();
+const clientOwner = randomId();
 const dhcpTabTools = ['dhcp','dhcpserver'];
 const ownsDhcpTabs = id => dhcpTabTools.includes(id);
 const tabs = {monitor:[], snmp:[], dns:[], dnsserver:[], ntpserver:[], dhcp:[randomId()], dhcpserver:[randomId()]};
@@ -866,8 +873,62 @@ function configureDiscoverySender(form,picker) {
     form.refreshDiscoverySender = refresh;
 }
 
+function bindSnmpValidation(control,read,show) {
+    let editor, previous, timer, request, inFlight = false;
+    return (visible = true) => {
+        const shown = visible && control.isConnected && !control.closest('[hidden]');
+        if (shown && !online) {
+            // Offline: keep a finished result for unchanged input, but interrupt work in flight so it reruns on reconnect.
+            if (inFlight) {
+                clearTimeout(timer);
+                request?.abort();
+                inFlight = false;
+                previous = undefined;
+                show([],true);
+            }
+            return;
+        }
+        const value = shown ? read() : null;
+        if (previous === value) return;
+        previous = value;
+        clearTimeout(timer);
+        request?.abort();
+        show([],value !== null);
+        inFlight = value !== null;
+        if (value === null) {
+            if (editor) {
+                fetch('/tools/validate',{method:'DELETE',headers:snmpValidationHeaders(editor),keepalive:true}).catch(() => {});
+                editor = undefined;
+            }
+            return;
+        }
+        timer = setTimeout(async () => {
+            const controller = request = new AbortController();
+            editor ??= randomId();
+            for (const delay of [0,100,250,500,1000]) {
+                if (delay) await new Promise(resolve => setTimeout(resolve,delay));
+                if (controller.signal.aborted) return;
+                try {
+                    const result = await validateNetworkInput('snmp-records',value,controller.signal,editor);
+                    if (!controller.signal.aborted) {
+                        inFlight = false;
+                        show(result.issues ?? (result.ok ? [] : [{message:result.message}]),false,result.blocking,result.total);
+                    }
+                    return;
+                } catch (error) {
+                    if (error.status !== 429) break;
+                }
+            }
+            if (!controller.signal.aborted) {
+                inFlight = false;
+                show([{message:'Could not validate the OID records. Edit to retry.'}]);
+            }
+        },150);
+    };
+}
+
 function configureSnmpServer(form) {
-    const {Mode,OidJson,AllowWrite,Version,Community,UserName,AuthProtocol,AuthPassword,PrivProtocol,PrivPassword,Context} = form.elements;
+    const {Mode,OidJson,AllowWrite,AllowFaults,Version,Community,UserName,AuthProtocol,AuthPassword,PrivProtocol,PrivPassword,Context} = form.elements;
     AuthProtocol.options[0].text = 'No authentication';
     PrivProtocol.options[0].text = 'No encryption';
     AuthProtocol.value = 'SHA256';
@@ -898,6 +959,32 @@ function configureSnmpServer(form) {
     tabs.setAttribute('aria-label','Data source');
     const host = el('div');
     const custom = el('div',undefined,'snmp-custom');
+    const warning = el('p',undefined,'field-note snmp-value-warning');
+    const warningIcon = el('span','\u26a0\ufe0e');
+    warningIcon.setAttribute('aria-hidden','true');
+    warning.append(warningIcon,el('span',
+        'Faults mode is on. Invalid values are served as entered so you can test how clients handle them.'));
+    warning.hidden = true;
+    const warningStatus = el('div');
+    warningStatus.setAttribute('role','status');
+    warningStatus.append(warning);
+    const blocking = issue => !issue.advisory || !AllowFaults.checked;
+    const validation = (control,read,render) => {
+        let issues = [], pending = false, hardBlock = false, total = 0;
+        const refresh = () => render(issues,hardBlock,total);
+        return {
+            check: bindSnmpValidation(control,read,(result,checking = false,blocked = false,count = result.length) => {
+                issues = result;
+                pending = checking;
+                hardBlock = blocked;
+                total = count;
+                refresh();
+                if (form.isConnected) queueMicrotask(() => { if (form.isConnected) controls(); });
+            }),
+            refresh,
+            blocks: () => pending || hardBlock || issues.some(blocking)
+        };
+    };
     const locked = el('span','Stop the server to change the data source.','field-note');
     const panels = {Host:host,Custom:custom};
     Mode.closest('.field').hidden = true;
@@ -934,10 +1021,31 @@ function configureSnmpServer(form) {
     describe(Version,securityNotice.id);
     Version.closest('.field').after(securityNotice);
     head.append(dataHeading,tabs,locked);
-    custom.append(AllowWrite.closest('.switch-option'),writeNotice,editor);
+    custom.append(warningStatus,AllowFaults.closest('.switch-option'),AllowWrite.closest('.switch-option'),writeNotice,editor);
     source.append(head,host,custom);
     form.append(source);
     form.snmpSource = source;
+    const validationNote = (container,id,input) => {
+        const note = el('div',undefined,'field-note snmp-validation');
+        note.id = id;
+        note.hidden = true;
+        note.setAttribute('aria-live','polite');
+        if (input) {
+            input.setAttribute('aria-describedby',[input.getAttribute('aria-describedby'),id].filter(Boolean).join(' '));
+        }
+        container.append(note);
+        return (issues,hardBlock,total,shown = issues.length) => {
+            note.replaceChildren(...issues.map(issue =>
+                el('div',issue.message,blocking(issue) ? 'input-validation-error' : 'snmp-validation-advisory')));
+            if (total > shown) note.append(el('div','Showing ' + shown + ' of ' + total + ' issues.'));
+            note.hidden = !note.childElementCount;
+            if (input) {
+                if (hardBlock || issues.some(blocking)) input.setAttribute('aria-invalid','true');
+                else input.removeAttribute('aria-invalid');
+            }
+        };
+    };
+    let nextRow = 0;
     const add = (name = '',text = '') => {
         const row = el('div',undefined,'snmp-record');
         const oid = el('input'), type = el('select'), value = el('textarea');
@@ -956,14 +1064,28 @@ function configureSnmpServer(form) {
         const remove = button('Remove',() => {
             row.remove();
             if (!records.children.length) add();
+            validateRecords();
         });
         row.append(oid,type,value,remove);
         row.read = () => ({Oid:oid.value.trim(),Type:type.value,Value:value.value});
         records.append(row);
+        const prefix = 'snmp-record-' + ++nextRow;
+        const notes = Object.entries({Oid:oid,Type:type,Value:value,Record:null}).map(([field,input]) =>
+            [field,validationNote(row,prefix + '-' + field,input)]);
+        row.showValidation = issues => {
+            for (const [field,showNote] of notes) {
+                showNote(issues.filter(issue => (issue.field ?? 'Record') === field));
+            }
+        };
+        for (const [input,event] of [[oid,'input'],[type,'change'],[value,'input']]) {
+            input.addEventListener(event,() => validateRecords());
+        }
         return oid;
     };
-    add('1.3.6.1.2.1.1.5.0','lab-switch');
-    const addRow = button('Add OID',() => add().focus());
+    const addRow = button('Add OID',() => {
+        add().focus();
+        validateRecords();
+    });
     const serializeRows = () => JSON.stringify(Array.from(records.children,row => row.read()),null,2);
     const useJson = button('Edit JSON',() => {
         if (!records.hidden) OidJson.value = serializeRows();
@@ -973,6 +1095,11 @@ function configureSnmpServer(form) {
         records.hidden = !records.hidden;
         update();
     });
+    const showJson = value => {
+        OidJson.value = value;
+        records.hidden = true;
+        update();
+    };
     const file = el('input');
     file.type = 'file';
     file.accept = '.json,application/json';
@@ -983,9 +1110,7 @@ function configureSnmpServer(form) {
         if (!source) return;
         try {
             if (source.size > 1048576) throw Error('Choose a JSON file up to 1 MiB.');
-            OidJson.value = new TextDecoder('utf-8',{fatal:true}).decode(await source.arrayBuffer());
-            records.hidden = true;
-            update();
+            showJson(new TextDecoder('utf-8',{fatal:true}).decode(await source.arrayBuffer()));
             if (form.isConnected) byId('problem').textContent = '';
         } catch (error) {
             if (form.isConnected) byId('problem').textContent = error.message;
@@ -998,6 +1123,33 @@ function configureSnmpServer(form) {
         setTimeout(() => URL.revokeObjectURL(url),1000);
     });
     bar.append(addRow,useJson,button('Import JSON',() => file.click()),save,file);
+    editor.append(records);
+    const showRowErrors = validationNote(editor,'snmp-row-errors');
+    const rowValidation = validation(records,serializeRows,(issues,hardBlock,total) => {
+        const byRecord = new Map();
+        for (const issue of issues) {
+            const index = issue.record ?? 0;
+            if (!byRecord.has(index)) byRecord.set(index,[]);
+            byRecord.get(index).push(issue);
+        }
+        Array.from(records.children).forEach((row,index) =>
+            row.showValidation(byRecord.get(index + 1) ?? []));
+        showRowErrors(byRecord.get(0) ?? [],hardBlock,total,issues.length);
+    });
+    const showJsonErrors = validationNote(editor,'snmp-json-errors',OidJson);
+    const jsonValidation = validation(OidJson,() => OidJson.value,(issues,hardBlock,total) => {
+        showJsonErrors(issues.map(issue => {
+            const {record,field,message} = issue;
+            return {...issue,message:record ? 'Record ' + record + (field === 'Record' ? '' : ' (' + field + ')') + ' · ' + message : message};
+        }),hardBlock,total);
+    });
+    OidJson.addEventListener('input',() => validateRecords());
+    const validateRecords = visible => {
+        rowValidation.check(visible);
+        jsonValidation.check(visible);
+    };
+    form.snmpRecordsBlocked = () => !editor.hidden && (records.hidden ? jsonValidation : rowValidation).blocks();
+    let activeId, draft;
     const update = () => {
         const v3 = Version.value === '3';
         const auth = v3 && Boolean(AuthProtocol.value);
@@ -1016,9 +1168,15 @@ function configureSnmpServer(form) {
             tab.tabIndex = selected ? 0 : -1;
             panels[tab.textContent].hidden = !selected;
         }
-        editor.hidden = custom.hidden;
-        show(AllowWrite,!editor.hidden);
-        if (editor.hidden) AllowWrite.checked = false;
+        editor.hidden = Boolean(activeId) || custom.hidden;
+        show(AllowWrite,!custom.hidden);
+        show(AllowFaults,!custom.hidden);
+        if (custom.hidden) AllowWrite.checked = AllowFaults.checked = false;
+        if (activeId) {
+            AllowWrite.disabled = AllowFaults.disabled = true;
+            for (const input of form.querySelectorAll('.field input,.field select')) input.disabled = true;
+        }
+        warning.hidden = custom.hidden || !AllowFaults.checked;
         OidJson.hidden = !records.hidden;
         addRow.hidden = records.hidden;
         useJson.textContent = records.hidden ? 'Back to rows' : 'Edit JSON';
@@ -1027,10 +1185,12 @@ function configureSnmpServer(form) {
             privacy ? '' : 'SNMP traffic is authenticated but unencrypted.';
         setText(securityNotice,access ? access + ' Use a trusted test network.' : '');
         securityNotice.hidden = !access;
+        validateRecords();
     };
-    editor.append(records,bar);
+    editor.append(bar);
+    form.showSnmpJson = showJson;
     form.readSnmpRecords = read;
-    let activeId, draft;
+    form.validateSnmpRecords = validateRecords;
     form.syncSnmpRun = run => {
         const active = Boolean(running(run));
         const id = active ? run.id : null;
@@ -1039,7 +1199,7 @@ function configureSnmpServer(form) {
         // Live settings omit credentials and OIDs. Never reuse them to start a new listener.
         if (active) {
             draft ??= {ListenAddress:form.elements.ListenAddress.value,Port:form.elements.Port.value,
-                Mode:Mode.value,Version:Version.value,AllowWrite:AllowWrite.checked};
+                Mode:Mode.value,Version:Version.value,AllowWrite:AllowWrite.checked,AllowFaults:AllowFaults.checked};
             fillForm(form,run.settings);
         } else if (draft) {
             fillForm(form,draft);
@@ -1048,14 +1208,20 @@ function configureSnmpServer(form) {
         update();
         locked.hidden = !active;
         for (const tab of tabs.children) tab.disabled = active;
-        // A draft may differ from the live table after SET or a page reload.
-        editor.hidden = active || custom.hidden;
-        AllowWrite.disabled = active || custom.hidden;
-        for (const input of form.querySelectorAll('.field input,.field select')) {
-            input.disabled = active || input.closest('.field').hidden;
+        if (!active) {
+            for (const input of form.querySelectorAll('.field input,.field select')) {
+                input.disabled = input.closest('.field').hidden;
+            }
         }
     };
     for (const field of [Mode,AllowWrite,Version,AuthProtocol,PrivProtocol]) field.addEventListener('change',update);
+    AllowFaults.addEventListener('change',() => {
+        warning.hidden = custom.hidden || !AllowFaults.checked;
+        rowValidation.refresh();
+        jsonValidation.refresh();
+        controls();
+    });
+    add('1.3.6.1.2.1.1.5.0','lab-switch');
     update();
 }
 
@@ -1491,7 +1657,8 @@ function buildForm(t,slot) {
     form.onsubmit = async e => {
         e.preventDefault();
         checkAddresses();
-        if (networkInputBlocked(form) || dhcpLocked(t.id) || dhcpCapacityReached(t.id,slot)) return;
+        form.validateSnmpRecords?.();
+        if (networkInputBlocked(form) || form.snmpRecordsBlocked?.() || dhcpLocked(t.id) || dhcpCapacityReached(t.id,slot)) return;
         const elevate = e.submitter?.name === 'LinuxElevate';
         const access = linuxElevation(t.id,form);
         if (elevate ? !access?.canElevate || e.submitter.disabled : access?.required) return;
@@ -1683,7 +1850,7 @@ async function stopTftpTransfer() {
 }
 function toolRequest(id,args) {
     const headers = {'Content-Type':'application/json','X-Network-Tools':'1'};
-    if (ownsDhcpTabs(id)) headers['X-Network-Tools-Owner'] = dhcpOwner;
+    if (ownsDhcpTabs(id)) headers['X-Network-Tools-Owner'] = clientOwner;
     return {method:'POST',headers,body:JSON.stringify(args)};
 }
 function renderScanLimits(form) {
@@ -1737,6 +1904,7 @@ function controls() {
         state = tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status;
         if (tool.id === 'snmpserver') {
             form.syncSnmpRun(run);
+            start.disabled ||= form.snmpRecordsBlocked();
             if (run?.status === 'Running') state = run.rows.length ? 'Listening' : 'Starting';
         }
         const elevate = form.elements.LinuxElevate;
@@ -1797,6 +1965,7 @@ function openTool() {
     const changed = tool !== next;
     if (tool && changed) toolScroll.set(tool.id,pane.scrollTop);
     tool = next;
+    if (tool.id !== 'snmpserver') byId('settings').validateSnmpRecords?.(false);
     byId('nav-toggle').setAttribute('aria-expanded','false');
     const certificates = tool.id === 'certificate-tools';
     if (certificates && !certificateTools) certificateTools = createCertificateTools(byId('certificate-tools-panel'));
@@ -1857,6 +2026,7 @@ function showForm() {
         // Keep the right-hand editor associated with this form across tool switches.
         for (const input of form.snmpSource.querySelectorAll('[name]')) input.setAttribute('form',form.id);
         output.prepend(form.snmpSource);
+        form.validateSnmpRecords();
     }
     form.refreshTftpOverwrite?.();
     if (!form.discoverySenderReady && !running(runs[slot])) form.refreshDiscoverySender?.();
@@ -3284,6 +3454,7 @@ function applyPendingPrefills() {
         if (!appliedPrefills.has(prefill.ticket)) applyAgentPrefill(prefill);
     }
 }
+let deferredSnmpTicket;
 async function applyAgentPrefill(prefill) {
     const t = catalog.tools.find(item => item.id === prefill.tool);
     if (!t) return;
@@ -3294,7 +3465,25 @@ async function applyAgentPrefill(prefill) {
     if (appliedPrefills.has(prefill.ticket) || !agentState.prefills.some(item => item.ticket === prefill.ticket)) return;
     const slot = prefillSlot(t,prefill);
     if (!slot) return;
+    const snmp = t.id === 'snmpserver';
+    const defer = snmp && running(runs[slot]);
+    if (defer && deferredSnmpTicket === prefill.ticket) return;
+    if (snmp && tool !== t) {
+        history.pushState(null,'','#' + t.id);
+        openTool();
+    }
+    // Leave the ticket pending in the agent snapshot while the listener owns the form.
+    if (defer) {
+        deferredSnmpTicket = prefill.ticket;
+        return;
+    }
+    if (snmp) {
+        deferredSnmpTicket = undefined;
+        byId('settings').syncSnmpRun(runs[slot]);
+    }
     appliedPrefills.add(prefill.ticket);
+    const snmpJson = snmp && Object.hasOwn(prefill.values,'OidJson');
+    const values = snmpJson ? {...prefill.values,Mode:'Custom'} : prefill.values;
     let form = forms.get(slot);
     if (!form) {
         form = buildForm(t,slot);
@@ -3304,16 +3493,17 @@ async function applyAgentPrefill(prefill) {
     }
     // Apply fields in the form's own order and run each field's listeners before the next one, so a field
     // that depends on an earlier one (for example, Npcap after the adapter) keeps the agent's value.
-    const keys = [...t.fields.filter(key => Object.hasOwn(prefill.values,key)),
-        ...Object.keys(prefill.values).filter(key => !t.fields.includes(key))];
+    const keys = [...t.fields.filter(key => Object.hasOwn(values,key)),
+        ...Object.keys(values).filter(key => !t.fields.includes(key))];
     const changed = [];
     for (const key of keys) {
         const picker = form.protocolPickers?.get(key);
         const field = picker?.field || form.elements.namedItem(key);
         if (!field) continue;
         // The discovery sender holds its protocol selection until its capability check finishes.
-        if (picker && !form.refreshDiscoverySender) picker.select(prefill.values[key]);
-        else fillForm(form,{[key]:prefill.values[key]});
+        if (picker && !form.refreshDiscoverySender) picker.select(values[key]);
+        else if (snmpJson && key === 'OidJson') form.showSnmpJson(values.OidJson);
+        else fillForm(form,{[key]:values[key]});
         field.dispatchEvent(new Event('input',{bubbles:true}));
         field.dispatchEvent(new Event('change',{bubbles:true}));
         changed.push(field);
@@ -3578,7 +3768,7 @@ async function init() {
         byId('tool-pane').focus({preventScroll:true});
     });
     window.addEventListener('hashchange',openTool);
-    const events = new EventSource('/events?owner=' + dhcpOwner);
+    const events = new EventSource('/events?owner=' + clientOwner);
     let startupDetailsStarted = false;
     const loadStartupDetails = () => {
         if (startupDetailsStarted) return;
@@ -3606,12 +3796,14 @@ async function init() {
     // Give the event connection priority over starting background jobs on a cold server.
     const startupDetailsFallback = setTimeout(loadStartupDetails,250);
     window.addEventListener('pagehide',() => {
+        byId('settings').validateSnmpRecords?.(false);
         if ([...tabs.dhcp,...tabs.dhcpserver].some(slot => runs[slot] || forms.has(slot))) {
             fetch('/tools/dhcp/leave',{...toolRequest('dhcp',{}),keepalive:true}).catch(() => {});
         }
     });
     window.addEventListener('pageshow',event => {
         if (!event.persisted) return;
+        if (tool.id === 'snmpserver') byId('settings').validateSnmpRecords();
         for (const slot of [...tabs.dhcp,...tabs.dhcpserver]) delete runs[slot];
         renderNav(); render(); controls();
     });
@@ -3656,6 +3848,7 @@ async function init() {
     };
     events.onopen = () => {
         online = true;
+        if (tool.id === 'snmpserver') byId('settings').validateSnmpRecords();
         byId('connection').textContent = 'Connected';
         byId('connection').className = 'live';
         controls();
@@ -3664,6 +3857,7 @@ async function init() {
     };
     events.onerror = () => {
         online = false;
+        byId('settings').validateSnmpRecords?.();
         byId('connection').textContent = 'Reconnecting…';
         byId('connection').className = '';
         controls();
@@ -3702,11 +3896,9 @@ async function init() {
             if (!next.includes(selected[id])) selectTab(id,next[0]);
             else if (change.reset && tool.id === id) showForm();
         }
-        if (change.agent) {
-            agentState = change.agent;
-            applyPendingPrefills();
-            renderAgent();
-        }
+        if (change.agent) agentState = change.agent;
+        applyPendingPrefills();
+        if (change.agent) renderAgent();
         const transfer = activeTftpTransfer();
         if (tool.id === 'tftpclient' && transfer?.operation === 'get' && oldTftp?.status !== transfer.status &&
             ['Completed','Failed','Stopped'].includes(transfer.status)) byId('settings').refreshTftpOverwrite?.();
