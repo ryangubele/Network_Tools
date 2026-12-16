@@ -288,6 +288,82 @@ async function testDhcp({find, update, startDhcp}) {
 
 const rendererTests = {dns:testDns, monitor:testMonitor, bandwidth:testBandwidth, dhcp:testDhcp};
 
+function testPostQuantum({find, deliver, variant}) {
+    const audit = (key, signature, status, extra = {}) => ({Key:key, Signature:signature, Status:status,
+        SignatureStatus:status, Reasons:[], Timeline:{Classical:'Acceptable now; deprecated after 2030; disallowed after 2035',
+            Unacceptable:'Unacceptable now', PostQuantum:'Quantum-resistant'}[status], ...extra});
+    const classical = 'Certificate chain: classical only (deprecated after 2030, disallowed after 2035)';
+    const section = () => find('.tls-results > section.tls-pq');
+    const verdicts = () => Array.from(section().querySelectorAll('.tls-pq-verdict'),line =>
+        [line.querySelector('span').textContent,line.querySelector('.tls-badge').textContent,line.querySelector('.tls-badge').dataset.tone]);
+    if (variant === 'file') {
+        const weak = {Name:'Weak leaf',Fingerprint:'AA',Source:'File',
+            PostQuantum:audit('RSA 1024 bits','sha1RSA','Unacceptable',{Reasons:['RSA key under 2048 bits (1024)','SHA-1 signature']})};
+        const summary = 'Certificate chain: already unacceptable (RSA key under 2048 bits (1024), SHA-1 signature on Weak leaf)';
+        deliver({File:{Name:'weak.pem',Format:'PEM',Certificates:[weak]},
+            PostQuantum:{Summary:[summary],KeyExchange:null,Chain:{Status:'Unacceptable',Summary:summary}}});
+        assert.equal(find('.tls-results').lastElementChild,section(),'A file report ends with the readiness section');
+        assert.deepEqual(verdicts(),[['Certificate chain','already unacceptable (RSA key under 2048 bits (1024), SHA-1 signature on Weak leaf)','Error']]);
+        assert.equal(section().querySelector('.tls-pq-groups'),null,'A file has no key exchange groups');
+        const chain = section().querySelector('.tls-pq-chain');
+        assert.ok(chain.open,'Unacceptable algorithms open the certificate list');
+        assert.equal(chain.querySelector('dd').dataset.tone,'Error');
+        assert.match(chain.querySelector('dd').textContent,/Key RSA 1024 bits\nSignature sha1RSA\nUnacceptable now · RSA key under 2048 bits \(1024\) · SHA-1 signature/);
+        return;
+    }
+    const leaf = {Name:'pq.test',Role:'Leaf',Fingerprint:'AA',Source:'Presented',PresentedPosition:[1],PathPosition:1,
+        PostQuantum:audit('ECDSA P-256','sha256ECDSA','Classical')};
+    const issuer = {Name:'Fixture issuer',Role:'Intermediate',Fingerprint:'BB',Source:'Presented',PresentedPosition:[2],PathPosition:2,
+        PostQuantum:audit('RSA 2048 bits','sha256RSA','Classical')};
+    const root = {Name:'Fixture root',Role:'Root',Fingerprint:'CC',Source:'Local root',PathPosition:3,
+        PostQuantum:audit('RSA 4096 bits','sha1RSA','Classical',{SignatureStatus:'Not relied on (self-signed)'})};
+    const extra = {Name:'Unrelated extra',Role:'Extra certificate',Fingerprint:'DD',Source:'Presented',PresentedPosition:[3],
+        PostQuantum:audit('RSA 1024 bits','sha1RSA','Unacceptable')};
+    const blocked = variant === 'blocked';
+    const advice = 'A 1444-byte ClientHello carrying an X25519MLKEM768 key share ended with: Connection reset.';
+    const keyExchange = blocked
+        ? {Status:'LargeHelloBlocked',Summary:'Hybrid PQ key exchange: supported, but a browser-sized ClientHello got no reply',
+            PreferredGroup:null,Advice:[advice],Groups:[{Group:'X25519MLKEM768',Code:'0x11EC',Result:'Supported',Obsolete:false}]}
+        : {Status:'Preferred',Summary:'Hybrid PQ key exchange: supported, preferred',PreferredGroup:'X25519MLKEM768',Advice:[],
+            Groups:[{Group:'X25519MLKEM768',Code:'0x11EC',Result:'Supported',Obsolete:false},
+                {Group:'SecP256r1MLKEM768',Code:'0x11EB',Result:'Not supported',Obsolete:false,Detail:'handshake_failure alert'},
+                {Group:'X25519Kyber768Draft00',Code:'0x6399',Result:'Supported',Obsolete:true}]};
+    deliver({ComputerName:'pq.test',Port:443,Local:{Endpoint:'pq.test:443',Leaf:leaf,PresentedCount:3,
+        Certificates:[leaf,issuer,extra,root],Findings:[]},
+        PostQuantum:{Summary:[keyExchange.Summary,classical],KeyExchange:keyExchange,Chain:{Status:'Classical',Summary:classical}}});
+
+    assert.ok(section(),'Expected a post-quantum readiness section');
+    assert.ok(find('.tls-results > .tls-views').nextElementSibling === section(),'The readiness section follows the handshake summaries');
+    assert.equal(section().querySelector('h3').textContent,'Post-quantum readiness');
+    assert.equal(section().querySelector('.tls-findings'),null,'Readiness is reported as plain text, not as findings');
+    const help = section().querySelector('.help-bubble');
+    assert.equal(help.querySelector('.help-trigger').getAttribute('aria-label'),'Help for Post-quantum readiness');
+    assert.match(help.querySelector('.help-text').textContent,/NIST IR 8547/);
+    assert.match(help.querySelector('.help-text').textContent,/Public certificate authorities do not issue post-quantum certificates yet/);
+    assert.match(help.querySelector('.help-text').textContent,/not something the server operator can change/);
+    assert.equal(section().querySelector('.license-help'),null,'Readiness help uses the shared help bubble');
+    const chain = section().querySelector('.tls-pq-chain');
+    assert.equal(chain.open,false,'A classical chain keeps the certificate list closed');
+    assert.deepEqual(Array.from(chain.querySelectorAll('dt'),term => term.textContent),
+        ['Leaf · pq.test','Intermediate · Fixture issuer','Root · Fixture root'],'The list follows the trust path and skips extra certificates');
+    assert.match(chain.querySelectorAll('dd')[2].textContent,/Signature sha1RSA \(self-signed, not relied on\)/);
+    if (blocked) {
+        assert.deepEqual(verdicts()[0],['Hybrid PQ key exchange','supported, but a browser-sized ClientHello got no reply','Warning']);
+        assert.equal(section().querySelector('.tls-pq-advice').textContent,advice);
+        return;
+    }
+    assert.deepEqual(verdicts(),[
+        ['Hybrid PQ key exchange','supported, preferred','Good'],
+        ['Certificate chain','classical only (deprecated after 2030, disallowed after 2035)','Neutral']
+    ]);
+    assert.equal(section().querySelector('.tls-pq-advice'),null);
+    const groups = section().querySelector('.tls-pq-groups');
+    assert.deepEqual(Array.from(groups.querySelectorAll('dt'),term => term.textContent),
+        ['X25519MLKEM768 (0x11EC)','SecP256r1MLKEM768 (0x11EB)','X25519Kyber768Draft00 (0x6399)','Chosen when offered with X25519']);
+    assert.deepEqual(Array.from(groups.querySelectorAll('dd'),value => value.textContent),
+        ['Supported','Not supported · handshake_failure alert','Supported, obsolete draft','X25519MLKEM768']);
+}
+
 async function exerciseUi(fixture, catalogSnapshot) {
     const isRendererTest = fixture === '--renderer';
     const renderer = isRendererTest ? process.argv[3] : undefined;
@@ -676,6 +752,14 @@ async function exerciseUi(fixture, catalogSnapshot) {
             return;
         }
         const tlsCase = fixture;
+        if (tlsCase?.startsWith('post-quantum')) {
+            await navigate('tls');
+            const deliver = report => events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[
+                {id:'c'.repeat(32),slot:'tls',tool:'tls',status:'Completed',tls:report}
+            ]})});
+            testPostQuantum({find,deliver,variant:tlsCase.slice('post-quantum-'.length)});
+            return;
+        }
         if (['external','leaf','bundles'].includes(tlsCase)) {
             await navigate('tls');
             if (tlsCase === 'csr') {

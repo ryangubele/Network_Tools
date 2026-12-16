@@ -429,6 +429,10 @@ button:disabled{opacity:.48;cursor:default}
 .tls-external-chain .tls-fields+.tls-fields{padding-top:10px;border-top:1px solid var(--line)}
 .tls-raw pre{max-height:28rem;overflow:auto;margin:6px 0 0;padding:10px;background:#121b23;font:12px/1.5 var(--mono)}
 .tls-alt-names pre{max-height:16rem;white-space:pre-wrap;overflow-wrap:anywhere}
+.tls-pq-verdicts{display:grid;gap:6px;margin-top:10px}
+.tls-pq-verdict{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;margin:0;font-size:13px}
+.tls-pq-advice{margin:8px 0 0}
+.tls-pq .tls-fields dd[data-tone=Error]{color:#ffb5c0}
 
 .socket-toolbar{justify-content:space-between}
 .socket-toolbar label{flex-wrap:wrap}

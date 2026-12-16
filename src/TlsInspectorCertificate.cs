@@ -83,7 +83,8 @@ namespace __NAMESPACE__
             if (bits > 0) text.Append($" ({bits} bits)");
             text.AppendLine();
             AppendHex(text, "Public key", cert.PublicKey.EncodedKeyValue.RawData);
-            AppendHex(text, "Public key parameters", cert.PublicKey.EncodedParameters.RawData);
+            // Post-quantum keys such as ML-DSA omit the parameters field.
+            AppendHex(text, "Public key parameters", cert.PublicKey.EncodedParameters?.RawData ?? Array.Empty<byte>());
             foreach (X509Extension extension in cert.Extensions)
             {
                 text.AppendLine($"  {DescribeOid(extension.Oid)}{(extension.Critical ? " (critical)" : "")}");

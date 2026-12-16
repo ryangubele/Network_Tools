@@ -44,6 +44,9 @@ Describe 'Web UI TLS inspection' -Tag 'WebUi', 'WebTls' {
         @{ Case = 'leaf'; Report = 'the peer leaf when the sent list is unavailable' }
         @{ Case = 'bundles'; Report = 'separate peer and trust path downloads' }
         @{ Case = 'csr'; Report = 'a pasted CSR with requested extensions and a verified self-signature' }
+        @{ Case = 'post-quantum-server'; Report = 'post-quantum readiness for a server with a help bubble and certificate algorithms' }
+        @{ Case = 'post-quantum-blocked'; Report = 'post-quantum advice when a browser-sized ClientHello is blocked' }
+        @{ Case = 'post-quantum-file'; Report = 'an unacceptable certificate file in the post-quantum section' }
     ) {
         param ($Case, $Report)
         $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') $Case 2>&1

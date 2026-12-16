@@ -30525,7 +30525,7 @@ function Resolve-TlsInspectorEndpoint {
 function Initialize-TlsInspector {
     if ($script:TlsInspectorNamespace) { return $script:TlsInspectorNamespace }
     $source = @(
-        foreach ($file in 'TlsInspector.cs','TlsInspectorTls13.cs','TlsInspectorCertificate.cs') {
+        foreach ($file in 'TlsInspector.cs','TlsInspectorTls13.cs','TlsInspectorCertificate.cs','TlsInspectorPostQuantum.cs') {
             [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$file"))
         }
         $script:NetworkInputSource.Replace('namespace NetworkTools', 'namespace __NAMESPACE__')
@@ -30636,6 +30636,7 @@ function Get-TlsInspectorCertificate {
         ExtendedKeyUsage = $extensions['2.5.29.37']; BasicConstraints = $extensions['2.5.29.19']
         AuthorityInformationAccess = $extensions['1.3.6.1.5.5.7.1.1']
         ChainStatus = @($ChainStatus | Where-Object { $_ }); Issues = $issues
+        PostQuantum = Get-TlsInspectorQuantumAudit $Certificate $bits
         Pem = $pem; CertificateText = ConvertTo-TlsInspectorText ($DetailType::Describe($Certificate, $bits))
         PresentedPosition = $null; PathPosition = $null; Source = ''; Role = ''
     }
@@ -30765,6 +30766,7 @@ function Get-TlsInspectorFileReport {
         [pscustomobject]@{
             PSTypeName = 'NetworkTools.TlsCertificateReport'
             File = [pscustomobject]@{ Name = $FileName; Format = $format; Certificates = $rows }
+            PostQuantum = New-TlsInspectorReadiness $null (Get-TlsInspectorChainReadiness $rows)
         }
     } finally {
         foreach ($cert in $certificates) { $cert.Dispose() }
@@ -30952,9 +30954,315 @@ function Get-TlsInspectorExternalView {
     }
 }
 
+$script:TlsInspectorQuantumOids = & {
+    $names = @{}
+    $nist = '2.16.840.1.101.3.4'
+    $index = 17
+    foreach ($size in 44, 65, 87) { $names["$nist.3.$index"] = "ML-DSA-$size"; $index++ }
+    $index = 20
+    foreach ($hash in 'SHA2', 'SHAKE') {
+        foreach ($set in '128s', '128f', '192s', '192f', '256s', '256f') { $names["$nist.3.$index"] = "SLH-DSA-$hash-$set"; $index++ }
+    }
+    foreach ($size in 44, 65, 87) { $names["$nist.3.$index"] = "HashML-DSA-$size"; $index++ }
+    foreach ($hash in 'SHA2', 'SHAKE') {
+        foreach ($set in '128s', '128f', '192s', '192f', '256s', '256f') { $names["$nist.3.$index"] = "HashSLH-DSA-$hash-$set"; $index++ }
+    }
+    $index = 1
+    foreach ($size in 512, 768, 1024) { $names["$nist.4.$index"] = "ML-KEM-$size"; $index++ }
+    # RFC 10073 composite ML-DSA, then the composite ML-KEM draft, both under id-alg 1.3.6.1.5.5.7.6.
+    $index = 37
+    foreach ($name in 'MLDSA44-RSA2048-PSS-SHA256', 'MLDSA44-RSA2048-PKCS15-SHA256', 'MLDSA44-Ed25519-SHA512',
+        'MLDSA44-ECDSA-P256-SHA256', 'MLDSA65-RSA3072-PSS-SHA512', 'MLDSA65-RSA3072-PKCS15-SHA512', 'MLDSA65-RSA4096-PSS-SHA512',
+        'MLDSA65-RSA4096-PKCS15-SHA512', 'MLDSA65-ECDSA-P256-SHA512', 'MLDSA65-ECDSA-P384-SHA512', 'MLDSA65-ECDSA-brainpoolP256r1-SHA512',
+        'MLDSA65-Ed25519-SHA512', 'MLDSA87-ECDSA-P384-SHA512', 'MLDSA87-ECDSA-brainpoolP384r1-SHA512', 'MLDSA87-Ed448-SHAKE256',
+        'MLDSA87-RSA3072-PSS-SHA512', 'MLDSA87-RSA4096-PSS-SHA512', 'MLDSA87-ECDSA-P521-SHA512',
+        'MLKEM768-RSA2048-SHA3-256', 'MLKEM768-RSA3072-SHA3-256', 'MLKEM768-RSA4096-SHA3-256', 'MLKEM768-X25519-SHA3-256',
+        'MLKEM768-ECDH-P256-SHA3-256', 'MLKEM768-ECDH-P384-SHA3-256', 'MLKEM768-ECDH-brainpoolP256r1-SHA3-256',
+        'MLKEM1024-RSA3072-SHA3-256', 'MLKEM1024-ECDH-P384-SHA3-256', 'MLKEM1024-ECDH-brainpoolP384r1-SHA3-256',
+        'MLKEM1024-X448-SHA3-256', 'MLKEM1024-ECDH-P521-SHA3-256') {
+        $names["1.3.6.1.5.5.7.6.$index"] = "Composite $name"
+        $index++
+    }
+    $names
+}
+
+$script:TlsInspectorCurves = @{
+    '1.2.840.10045.3.1.1' = 'P-192', 192; '1.3.132.0.33' = 'P-224', 224; '1.2.840.10045.3.1.7' = 'P-256', 256
+    '1.3.132.0.34' = 'P-384', 384; '1.3.132.0.35' = 'P-521', 521; '1.3.132.0.10' = 'secp256k1', 256
+    '1.3.36.3.3.2.8.1.1.7' = 'brainpoolP256r1', 256; '1.3.36.3.3.2.8.1.1.11' = 'brainpoolP384r1', 384
+    '1.3.36.3.3.2.8.1.1.13' = 'brainpoolP512r1', 512
+}
+
+function ConvertFrom-TlsInspectorOid {
+    param ([byte[]]$Der)
+
+    if ($Der.Length -lt 3 -or $Der[0] -ne 6 -or $Der[1] -ne $Der.Length - 2 -or $Der[1] -gt 127) { return $null }
+    $arcs = [Collections.Generic.List[string]]::new()
+    $value = [long]0
+    for ($i = 2; $i -lt $Der.Length; $i++) {
+        $value = ($value -shl 7) -bor ($Der[$i] -band 0x7f)
+        if ($Der[$i] -band 0x80) { continue }
+        if (!$arcs.Count) { $arcs.Add([string][math]::Min(2, [math]::Floor($value / 40))); $value -= 40 * [long]$arcs[0] }
+        $arcs.Add([string]$value)
+        $value = 0
+    }
+    $arcs -join '.'
+}
+
+function Get-TlsInspectorQuantumAudit {
+    # Rates one certificate against NIST IR 8547 (October 2026) and SP 800-131A.
+    param ($Certificate, [int]$Bits)
+
+    $keyOid = $Certificate.PublicKey.Oid.Value
+    $signatureOid = $Certificate.SignatureAlgorithm.Value
+    $signatureName = $Certificate.SignatureAlgorithm.FriendlyName ?? $signatureOid
+    $reasons = [Collections.Generic.List[string]]::new()
+    $rank = @{ Unacceptable = 0; Unknown = 1; Classical = 2; PostQuantum = 3 }
+
+    $keyStatus = 'Classical'
+    $key = switch ($keyOid) {
+        { $script:TlsInspectorQuantumOids.ContainsKey($_) } { $keyStatus = 'PostQuantum'; $script:TlsInspectorQuantumOids[$_]; break }
+        { $_ -in '1.2.840.113549.1.1.1', '1.2.840.113549.1.1.10' } {
+            if ($Bits -and $Bits -lt 2048) { $keyStatus = 'Unacceptable'; $reasons.Add("RSA key under 2048 bits ($Bits)") }
+            "RSA $(if ($Bits) { "$Bits bits" } else { '(size unknown)' })"
+            break
+        }
+        '1.2.840.10045.2.1' {
+            # Explicit curve parameters have no OID, so fall back to the key size.
+            $curveOid = ConvertFrom-TlsInspectorOid $Certificate.PublicKey.EncodedParameters.RawData
+            $curve = if ($curveOid) { $script:TlsInspectorCurves[$curveOid] }
+            $size = if ($curve) { $curve[1] } else { $Bits }
+            $label = if ($curve) { $curve[0] } elseif ($Bits) { "$Bits bits" }
+            if ($size -and $size -lt 224) { $keyStatus = 'Unacceptable'; $reasons.Add("Elliptic curve under 224 bits ($label)") }
+            "ECDSA $label".TrimEnd()
+            break
+        }
+        '1.3.101.112' { 'Ed25519'; break }
+        '1.3.101.113' { 'Ed448'; break }
+        '1.2.840.10040.4.1' {
+            $keyStatus = 'Unacceptable'
+            $reasons.Add('DSA is no longer approved for signing (FIPS 186-5)')
+            "DSA $(if ($Bits) { "$Bits bits" })".TrimEnd()
+            break
+        }
+        default { $keyStatus = 'Unknown'; $Certificate.PublicKey.Oid.FriendlyName ?? $keyOid }
+    }
+
+    $selfSigned = [Convert]::ToBase64String($Certificate.SubjectName.RawData) -ceq [Convert]::ToBase64String($Certificate.IssuerName.RawData)
+    $authority = $Certificate.Extensions['2.5.29.35']
+    if ($selfSigned -and $authority) {
+        # A CA rollover certificate names itself as issuer but is signed by the previous key (RFC 5280, 4.2.1.1).
+        $data = $authority.RawData
+        $subjectKey = $Certificate.Extensions['2.5.29.14']
+        $start = if ($data.Length -ge 2 -and $data[1] -band 0x80) { 2 + ($data[1] -band 0x7f) } else { 2 }
+        if ($data.Length -ge $start + 2 -and $data[$start] -eq 0x80 -and $data[$start + 1] -lt 0x80 -and $data.Length -ge $start + 2 + $data[$start + 1]) {
+            $authorityKey = [BitConverter]::ToString($data, $start + 2, $data[$start + 1]) -replace '-'
+            $selfSigned = $subjectKey -and $authorityKey -eq $subjectKey.SubjectKeyIdentifier
+        }
+    }
+    $signatureStatus = 'Classical'
+    $signature = $signatureName
+    if ($script:TlsInspectorQuantumOids.ContainsKey($signatureOid)) {
+        $signatureStatus = 'PostQuantum'
+        $signature = $script:TlsInspectorQuantumOids[$signatureOid]
+    } elseif ($signatureName -match 'md[245]|sha-?1(?!\d)' -or $signatureOid -in '1.2.840.113549.1.1.2', '1.2.840.113549.1.1.3',
+        '1.2.840.113549.1.1.4', '1.2.840.113549.1.1.5', '1.2.840.10045.4.1', '1.2.840.10040.4.3', '1.3.14.3.2.29') {
+        $signatureStatus = 'Unacceptable'
+        $signatureLabel = if ($signatureName -match 'md[245]') { 'MD5 or older hash' } else { 'SHA-1' }
+        if (!$selfSigned) { $reasons.Add("$signatureLabel signature") }
+    } elseif ($signatureOid -like '1.2.840.10040.4.*' -or $signatureOid -like '2.16.840.1.101.3.4.3.[1-8]') {
+        $signatureStatus = 'Unacceptable'
+        if (!$selfSigned) { $reasons.Add('DSA signature') }
+    } elseif ($signatureOid -notlike '1.2.840.113549.1.1.*' -and $signatureOid -notlike '1.2.840.10045.4.*' -and
+        $signatureOid -notin '1.3.101.112', '1.3.101.113' -and $signatureOid -notmatch '^2\.16\.840\.1\.101\.3\.4\.3\.(9|1[0-6])$') {
+        $signatureStatus = 'Unknown'
+    }
+
+    # A self-signed root is trusted as stored, so only its key matters to the chain.
+    $parts = if ($selfSigned) { @($keyStatus) } else { @($keyStatus, $signatureStatus) }
+    $status = $parts | Sort-Object { $rank[$_] } | Select-Object -First 1
+    $timeline = switch ($status) {
+        'Unacceptable' { 'Unacceptable now' }
+        'Classical' { 'Acceptable now; deprecated after 2030; disallowed after 2035' }
+        'PostQuantum' { 'Quantum-resistant' }
+        default { 'Algorithm not recognized' }
+    }
+    [pscustomobject]@{
+        Key = $key; KeyStatus = $keyStatus; Signature = $signature
+        SignatureStatus = if ($selfSigned) { 'Not relied on (self-signed)' } else { $signatureStatus }
+        Status = $status; Timeline = $timeline; Reasons = $reasons.ToArray()
+    }
+}
+
+function Get-TlsInspectorChainReadiness {
+    param ([object[]]$Certificates)
+
+    $audits = @($Certificates | Where-Object { $_.PostQuantum })
+    if (!$audits.Count) { return $null }
+    $statuses = @($audits.PostQuantum.Status)
+    if ('Unacceptable' -in $statuses) {
+        $problems = @(foreach ($row in $audits | Where-Object { $_.PostQuantum.Status -eq 'Unacceptable' }) {
+            "$($row.PostQuantum.Reasons -join ', ') on $($row.Name)"
+        })
+        $status = 'Unacceptable'
+        $summary = "Certificate chain: already unacceptable ($($problems -join '; '))"
+    } elseif (@($statuses | Where-Object { $_ -ne 'PostQuantum' }).Count -eq 0) {
+        $status = 'PostQuantum'
+        $summary = 'Certificate chain: post-quantum'
+    } elseif ('Unknown' -in $statuses) {
+        $status = 'Unknown'
+        $summary = 'Certificate chain: includes algorithms the inspector does not recognize'
+    } elseif (@($audits.PostQuantum | Where-Object { 'PostQuantum' -in $_.KeyStatus, $_.SignatureStatus }).Count) {
+        $status = 'Mixed'
+        $summary = 'Certificate chain: partly post-quantum (classical parts deprecated after 2030, disallowed after 2035)'
+    } else {
+        $status = 'Classical'
+        $summary = 'Certificate chain: classical only (deprecated after 2030, disallowed after 2035)'
+    }
+    [pscustomobject]@{ Status = $status; Summary = $summary }
+}
+
+function Get-TlsInspectorKeyExchange {
+    param ([string]$ComputerName, [string]$ServerName, [int]$Port, [int]$TimeoutMs, [Threading.CancellationToken]$StopToken)
+
+    $probeType = "$(Initialize-TlsInspector).KeyExchangeProbe" -as [type]
+    try { $probes = $probeType::Run($ComputerName, $ServerName, $Port, $TimeoutMs, $StopToken) }
+    catch {
+        $StopToken.ThrowIfCancellationRequested()
+        $failure = $_.Exception
+        while ($failure.InnerException -and $failure -is [Management.Automation.MethodInvocationException]) { $failure = $failure.InnerException }
+        return [pscustomobject]@{
+            Status = 'NotChecked'; Summary = 'Hybrid PQ key exchange: not checked'; PreferredGroup = $null; SupportedGroups = @()
+            Advice = @("The key exchange probe could not run. $($failure.Message)"); Groups = @(); Probes = @()
+        }
+    }
+    ConvertTo-TlsInspectorKeyExchange $probes $probeType
+}
+
+function ConvertTo-TlsInspectorKeyExchange {
+    param ([object[]]$Probes, [type]$ProbeType)
+
+    $answered = 'HelloRetryRequest', 'ServerHello'
+    $silent = 'Reset', 'Timeout', 'Closed'
+    $baseline = $Probes | Where-Object Name -eq 'Classical'
+    $preference = $Probes | Where-Object Name -eq 'Preference'
+    $baselineAnswered = $baseline.Outcome -in $answered
+    $describe = {
+        param ($probe)
+        switch ($probe.Outcome) {
+            'Alert' { "$($probe.Detail) alert" }
+            'Closed' { 'Closed without an alert' }
+            'Reset' { 'Connection reset' }
+            'Timeout' { 'No reply' }
+            'OlderVersion' { "Chose $($probe.Detail)" }
+            default { $probe.Detail }
+        }
+    }
+    $groups = @(foreach ($probe in $Probes | Where-Object Name -notin 'Classical', 'Preference') {
+        $code = $probe.OfferedGroups[0]
+        $result = if ($probe.Outcome -in $answered -and $probe.SelectedGroup -eq $code) { 'Supported' }
+            elseif ($probe.Outcome -in 'Alert', 'OlderVersion' -or ($probe.Outcome -eq 'Closed' -and $baselineAnswered)) { 'Not supported' }
+            elseif ($probe.Outcome -eq 'Unreachable') { 'Unreachable' }
+            elseif ($probe.Outcome -in $silent) { 'No reply' }
+            else { 'Unexpected reply' }
+        [pscustomobject]@{
+            Group = $probe.Name; Code = '0x{0:X4}' -f $code; Result = $result; Obsolete = $code -eq 0x6399
+            Detail = if ($result -ne 'Supported') { & $describe $probe }
+        }
+    })
+    $supported = @($groups | Where-Object Result -eq 'Supported')
+    $undetermined = @($groups | Where-Object { !$_.Obsolete -and $_.Result -in 'No reply', 'Unexpected reply', 'Unreachable' }).Count
+    $standard = @($supported | Where-Object { !$_.Obsolete })
+    $selected = if ($preference.Outcome -in $answered -and $preference.SelectedGroup) { $preference.SelectedGroup }
+    $selectedName = if ($selected) { $ProbeType::GroupName($selected) }
+    $advice = [Collections.Generic.List[string]]::new()
+    $preferred = $null
+
+    if (@($Probes | Where-Object Outcome -ne 'Unreachable').Count -eq 0) {
+        $status = 'Unreachable'
+        $summary = 'Hybrid PQ key exchange: not checked (could not reconnect)'
+        $advice.Add("The probe connections failed. $($baseline.Detail)")
+    } elseif (!$baselineAnswered -and !$supported.Count -and !$selected) {
+        # TLS 1.2-only servers refuse a TLS 1.3-only ClientHello with handshake_failure or protocol_version.
+        if ($baseline.Outcome -eq 'OlderVersion' -or $baseline.Alert -in 40, 70) {
+            $status = 'NoTls13'
+            $summary = 'Hybrid PQ key exchange: unavailable (the server did not accept TLS 1.3)'
+            $advice.Add("A TLS 1.3 ClientHello with classical groups was refused ($(& $describe $baseline)). Hybrid key exchange requires TLS 1.3, so enable TLS 1.3 on the server or its TLS terminator first.")
+        } elseif ($baseline.Outcome -eq 'Alert') {
+            $status = 'Inconclusive'
+            $summary = "Hybrid PQ key exchange: inconclusive (TLS 1.3 probes got a $($baseline.Detail) alert)"
+            $advice.Add("A TLS 1.3 ClientHello with classical groups ended with a $($baseline.Detail) alert, which does not show whether the server supports TLS 1.3. Check the server's TLS configuration and logs, or test from another network to see whether a device on the path sent the alert.")
+        } else {
+            $status = 'Inconclusive'
+            $summary = 'Hybrid PQ key exchange: inconclusive (no reply to TLS 1.3 probes)'
+            $advice.Add("Every TLS 1.3 probe ended without a reply ($(& $describe $baseline)). A firewall or intrusion prevention system may be blocking the probes. Run the check from another network to see whether the server or the path is responsible.")
+        }
+    } elseif ($selected -and $ProbeType::IsPostQuantum($selected)) {
+        $status = 'Preferred'
+        $preferred = $selectedName
+        $summary = 'Hybrid PQ key exchange: supported, preferred'
+    } elseif ($preference.Outcome -in $silent -and $baselineAnswered) {
+        $status = 'LargeHelloBlocked'
+        $summary = if ($standard.Count) { 'Hybrid PQ key exchange: supported, but a browser-sized ClientHello got no reply' }
+            elseif ($undetermined) {
+                'Hybrid PQ key exchange: undetermined, and a browser-sized ClientHello got no reply'
+            } else { 'Hybrid PQ key exchange: not supported, and a browser-sized ClientHello got no reply' }
+        $advice.Add("A $($preference.HelloBytes)-byte ClientHello carrying an X25519MLKEM768 key share ended with: $(& $describe $preference). Smaller ClientHellos got replies. A firewall, load balancer, or intrusion prevention system on the path may be dropping ClientHellos that span more than one TCP segment, which also breaks current browsers. Update or reconfigure that device, or test from another network to locate it.")
+    } elseif (!$standard.Count -and $undetermined) {
+        $status = 'Inconclusive'
+        $summary = 'Hybrid PQ key exchange: inconclusive (hybrid-only probes got no reply)'
+        $advice.Add('Probes offering only hybrid groups were reset, got no reply, or could not connect, while a classical probe succeeded. A device on the path may be blocking the newer group code points. Test from another network to see whether the server or the path is responsible.')
+    } elseif ($selected) {
+        $preferred = $selectedName
+        if ($standard.Count) {
+            $status = 'NotPreferred'
+            $summary = "Hybrid PQ key exchange: supported, not preferred (server chose $selectedName)"
+            $advice.Add("When a client offers both, the server chooses $selectedName. List $($standard[0].Group) ahead of classical groups in the server's group preference so clients that offer it use it.")
+        } else {
+            $status = 'NotSupported'
+            $summary = 'Hybrid PQ key exchange: not supported'
+            $advice.Add('Enable X25519MLKEM768 on the server or its TLS terminator. OpenSSL 3.5 and later, BoringSSL, Go 1.24 and later, and current releases of the major CDNs and load balancers support it.')
+        }
+    } elseif ($standard.Count) {
+        $status = 'Supported'
+        $summary = 'Hybrid PQ key exchange: supported (preference unknown)'
+        $advice.Add("The probe offering hybrid and classical groups together ended with: $(& $describe $preference).")
+    } else {
+        $status = 'NotSupported'
+        $summary = 'Hybrid PQ key exchange: not supported'
+        $advice.Add('Enable X25519MLKEM768 on the server or its TLS terminator. OpenSSL 3.5 and later, BoringSSL, Go 1.24 and later, and current releases of the major CDNs and load balancers support it.')
+    }
+    if ($groups | Where-Object { $_.Obsolete -and $_.Result -eq 'Supported' }) {
+        $advice.Add('The server still accepts X25519Kyber768Draft00, an obsolete pre-standard group that RFC 10024 replaces. Current clients no longer offer it, so remove it once X25519MLKEM768 is enabled.')
+    }
+    [pscustomobject]@{
+        Status = $status; Summary = $summary; PreferredGroup = $preferred
+        SupportedGroups = @($supported | ForEach-Object { if ($_.Obsolete) { "$($_.Group) (obsolete)" } else { $_.Group } })
+        Advice = $advice.ToArray(); Groups = $groups
+        Probes = @($Probes | ForEach-Object {
+            [pscustomobject]@{
+                Name = $_.Name; HelloBytes = $_.HelloBytes; Outcome = $_.Outcome
+                SelectedGroup = if ($_.SelectedGroup) { $ProbeType::GroupName($_.SelectedGroup) }
+                Alert = if ($_.Alert -ge 0) { $_.Alert }; Detail = $_.Detail
+            }
+        })
+    }
+}
+
+function New-TlsInspectorReadiness {
+    param ($KeyExchange, $Chain)
+
+    if (!$KeyExchange -and !$Chain) { return $null }
+    [pscustomobject]@{
+        Summary = @($KeyExchange.Summary, $Chain.Summary | Where-Object { $_ })
+        KeyExchange = $KeyExchange; Chain = $Chain
+    }
+}
+
 function Get-TlsInspectorServerReport {
     param ([string]$ComputerName, [int]$Port, [string]$ServerName, [int]$TimeoutMs,
-        [int]$ExpiryWarningDays, [bool]$FetchIssuers, [bool]$External, [Threading.CancellationToken]$StopToken)
+        [int]$ExpiryWarningDays, [bool]$FetchIssuers, [bool]$External, [Threading.CancellationToken]$StopToken,
+        [bool]$ProbeKeyExchange = $true)
 
     $ErrorActionPreference = 'Stop'
     $endpoint = Resolve-TlsInspectorEndpoint $ComputerName $Port
@@ -30964,7 +31272,7 @@ function Get-TlsInspectorServerReport {
     else { $ComputerName -replace '%[0-9]+$' }
     $report = [pscustomobject]@{
         PSTypeName = 'NetworkTools.TlsCertificateReport'; ComputerName = $ComputerName; Port = $Port; ServerName = $ServerName
-        Local = $null; LocalError = $null; External = $null; ExternalError = $null; Comparison = $null
+        Local = $null; LocalError = $null; External = $null; ExternalError = $null; Comparison = $null; PostQuantum = $null
     }
     try { $report.Local = Get-TlsInspectorLocalView $ComputerName $ServerName $Port $TimeoutMs $ExpiryWarningDays $FetchIssuers $StopToken }
     catch {
@@ -30973,6 +31281,11 @@ function Get-TlsInspectorServerReport {
         if ($failure -is [System.Management.Automation.MethodInvocationException]) { $failure = $failure.InnerException ?? $failure }
         $report.LocalError = $failure.Message
     }
+    # A failed inspection already explains the connection problem, so the extra probes would only repeat it.
+    $keyExchange = if ($ProbeKeyExchange -and $report.Local) { Get-TlsInspectorKeyExchange $ComputerName $ServerName $Port $TimeoutMs $StopToken }
+    $chainRows = @($report.Local.Certificates | Where-Object { $null -ne $_.PathPosition })
+    if (!$chainRows.Count) { $chainRows = @($report.Local.Certificates | Where-Object Role -ne 'Extra certificate') }
+    $report.PostQuantum = New-TlsInspectorReadiness $keyExchange $(if ($chainRows.Count) { Get-TlsInspectorChainReadiness $chainRows })
     if ($External) {
         $StopToken.ThrowIfCancellationRequested()
         try { $report.External = Get-TlsInspectorExternalView $ServerName $Port $TimeoutMs $ExpiryWarningDays }
@@ -30991,7 +31304,9 @@ function Get-TlsCertificate {
     Inspects TLS certificates and PKCS#10 certificate signing requests.
     .DESCRIPTION
     For a server, checks the name, records the peer's certificate list, and builds a path against
-    this machine's trust store. Revocation is not checked. For a file, lists the certificates
+    this machine's trust store. Revocation is not checked. The report also checks post-quantum
+    readiness: whether the server negotiates hybrid ML-KEM key exchange, and how each certificate's
+    algorithms fare under the NIST transition timeline. For a file, lists the certificates
     and their validity. Use -As to return certificate objects, PEM, or readable X.509 text.
     .PARAMETER ComputerName
     DNS hostname, IP address, host:port, or direct TLS URL. Use brackets around IPv6 with a port.
@@ -31017,6 +31332,9 @@ function Get-TlsCertificate {
     .PARAMETER External
     Send the effective DNS name and port to Domainee for a separate public handshake.
     Requires the default Report output.
+    .PARAMETER SkipKeyExchangeProbe
+    Skip the extra TLS 1.3 connections that check for hybrid post-quantum key exchange.
+    The report still audits the certificate chain against the NIST transition timeline.
     .EXAMPLE
     Get-TlsCertificate example.org
     .EXAMPLE
@@ -31041,6 +31359,7 @@ function Get-TlsCertificate {
         [ValidateRange(0, 365)][int]$ExpiryWarningDays = 30,
         [Parameter(ParameterSetName = 'Server')][switch]$FetchIssuers,
         [Parameter(ParameterSetName = 'Server')][switch]$External,
+        [Parameter(ParameterSetName = 'Server')][switch]$SkipKeyExchangeProbe,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
@@ -31061,7 +31380,8 @@ function Get-TlsCertificate {
                 Get-TlsInspectorFileReport ([IO.File]::ReadAllBytes($item.FullName)) $item.Name $Password $ExpiryWarningDays $StopToken
             }
         } else {
-            Get-TlsInspectorServerReport $ComputerName $Port $ServerName $TimeoutMs $ExpiryWarningDays $FetchIssuers $External $StopToken
+            Get-TlsInspectorServerReport $ComputerName $Port $ServerName $TimeoutMs $ExpiryWarningDays $FetchIssuers $External $StopToken `
+                ($As -eq 'Report' -and !$SkipKeyExchangeProbe)
         }
 
         if ($As -eq 'Report') {

@@ -132,6 +132,11 @@
                 <ItemSelectionCondition><ScriptBlock>[bool]($_.File.Certificates | Where-Object Issues)</ScriptBlock></ItemSelectionCondition>
                 <ScriptBlock>($_.File.Certificates | ForEach-Object { $name = $_.Name; $_.Issues | ForEach-Object { "$name - $($_.Message)" } }) -join [Environment]::NewLine</ScriptBlock>
               </ListItem>
+              <ListItem>
+                <Label>Post-quantum</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]$_.PostQuantum.Summary</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>$_.PostQuantum.Summary -join [Environment]::NewLine</ScriptBlock>
+              </ListItem>
             </ListItems>
           </ListEntry>
           <ListEntry>
@@ -181,6 +186,11 @@
                 <Label>Findings</Label>
                 <ItemSelectionCondition><ScriptBlock>$_.Local.Findings -or ($_.Local.Certificates | Where-Object Issues)</ScriptBlock></ItemSelectionCondition>
                 <ScriptBlock>(@($_.Local.Findings | ForEach-Object { $_.Message }) + @($_.Local.Certificates | ForEach-Object { $name = $_.Name; $_.Issues | ForEach-Object { "$name - $($_.Message)" } })) -join [Environment]::NewLine</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Post-quantum</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]$_.PostQuantum.Summary</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>$_.PostQuantum.Summary -join [Environment]::NewLine</ScriptBlock>
               </ListItem>
               <ListItem>
                 <Label>External</Label>

@@ -1367,6 +1367,11 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             $handshake.tls.LocalError | Should -BeNullOrEmpty
             $local.PresentedCount | Should -Be 3
             $local.Certificates.Source | Should -Contain 'Missing from handshake'
+            # The fixture answers every ClientHello with a TLS 1.2 ServerHello.
+            $handshake.tls.PostQuantum.KeyExchange.Status | Should -Be 'NoTls13'
+            $handshake.tls.PostQuantum.KeyExchange.Groups.Count | Should -Be 4
+            $handshake.tls.PostQuantum.Chain.Status | Should -Be 'Classical'
+            @($local.Certificates.PostQuantum.Key) | Should -Contain 'RSA 2048 bits'
             $export = "$base/tools/tls/export/$($handshake.id)"
             $peerRows = @($local.Certificates | Where-Object Source -eq Presented)
             $pathRows = @($local.Certificates | Where-Object PathPosition -ne $null | Sort-Object PathPosition)
@@ -1382,6 +1387,7 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             $file = Complete-TlsReport @{ TlsSource = 'Local file'; FileName = 'chain.pem'
                 CertificateData = [Convert]::ToBase64String([IO.File]::ReadAllBytes($chain)) }
             $file.tls.File.Certificates.Count | Should -Be 2
+            $file.tls.PostQuantum.Summary | Should -Be 'Certificate chain: classical only (deprecated after 2030, disallowed after 2035)'
             $fileExport = "$base/tools/tls/export/$($file.id)"
             $client.GetStringAsync("$fileExport/all/pem").GetAwaiter().GetResult() | Should -BeExactly ($file.tls.File.Certificates.Pem -join '')
             [Convert]::ToBase64String($client.GetByteArrayAsync("$fileExport/0/der").GetAwaiter().GetResult()) |
@@ -1599,6 +1605,254 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             $view = Get-TlsInspectorExternalView 'public.example.org' 443 500 30
             $view.ValidityStatus | Should -Be 'Expired'
         }
+    }
+
+    It 'adds a post-quantum readiness summary to the server report' {
+        $report = Get-TlsCertificate 127.0.0.1 -Port $tls13Peer.Port -ServerName tls-fixture.test
+        # The fixture uses the platform TLS stack, so its hybrid support depends on the runtime and OS.
+        $report.PostQuantum.KeyExchange.Status | Should -BeIn 'Preferred', 'NotPreferred', 'NotSupported', 'Supported'
+        $report.PostQuantum.Summary[0] | Should -BeLike 'Hybrid PQ key exchange: *'
+        $report.PostQuantum.Chain.Status | Should -Be 'Classical'
+        $report.PostQuantum.Summary[-1] | Should -Be 'Certificate chain: classical only (deprecated after 2030, disallowed after 2035)'
+        $report.Local.Leaf.PostQuantum.Key | Should -Be 'RSA 2048 bits'
+        $report | Out-String -Width 400 | Should -Match '(?m)^Post-quantum\s+: Hybrid PQ key exchange: '
+
+        $skipped = Get-TlsCertificate 127.0.0.1 -Port $tls13Peer.Port -ServerName tls-fixture.test -SkipKeyExchangeProbe
+        $skipped.PostQuantum.KeyExchange | Should -BeNullOrEmpty
+        $skipped.PostQuantum.Summary | Should -Be 'Certificate chain: classical only (deprecated after 2030, disallowed after 2035)'
+    }
+}
+
+Describe 'TLS post-quantum key exchange' -Tag 'TlsCertificate', 'TlsPostQuantum' {
+    BeforeAll {
+        if (!('TlsHybridPeer' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/TlsHybridPeer.cs') }
+        function Invoke-KeyExchangeProbe([int]$Port, [int]$TimeoutMs = 3000) {
+            InModuleScope Network-Tools -Parameters @{ Port = $Port; TimeoutMs = $TimeoutMs } {
+                Get-TlsInspectorKeyExchange 127.0.0.1 pq-fixture.test $Port $TimeoutMs ([Threading.CancellationToken]::None)
+            }
+        }
+    }
+
+    It 'reports <Status> when the server <Behavior>' -TestCases @(
+        @{ Status = 'Preferred'; Behavior = 'prefers X25519MLKEM768'; Groups = 0x11EC, 29
+            Summary = 'Hybrid PQ key exchange: supported, preferred'; Preferred = 'X25519MLKEM768'; Supported = 'X25519MLKEM768' }
+        @{ Status = 'Preferred'; Behavior = 'retries for a SecP256r1MLKEM768 share'; Groups = 0x11EB, 29, 0x11EC
+            Summary = 'Hybrid PQ key exchange: supported, preferred'; Preferred = 'SecP256r1MLKEM768'
+            Supported = 'X25519MLKEM768,SecP256r1MLKEM768' }
+        @{ Status = 'NotPreferred'; Behavior = 'supports X25519MLKEM768 but prefers X25519'; Groups = 29, 0x11EC
+            Summary = 'Hybrid PQ key exchange: supported, not preferred (server chose X25519)'; Preferred = 'X25519'
+            Supported = 'X25519MLKEM768'; Advice = '*List X25519MLKEM768 ahead of classical groups*' }
+        @{ Status = 'NotSupported'; Behavior = 'offers only classical groups'; Groups = 29, 23
+            Summary = 'Hybrid PQ key exchange: not supported'; Supported = ''; Advice = '*Enable X25519MLKEM768*' }
+        @{ Status = 'NotSupported'; Behavior = 'accepts only the obsolete Kyber draft'; Groups = 0x6399, 29
+            Summary = 'Hybrid PQ key exchange: not supported'; Supported = 'X25519Kyber768Draft00 (obsolete)'
+            Advice = '*X25519Kyber768Draft00, an obsolete pre-standard group*' }
+        @{ Status = 'LargeHelloBlocked'; Behavior = 'sits behind a path that resets browser-sized ClientHellos'; Groups = 0x11EC, 29
+            ResetAbove = 1024; Summary = 'Hybrid PQ key exchange: supported, but a browser-sized ClientHello got no reply'
+            Supported = 'X25519MLKEM768'; Advice = '*Connection reset*firewall, load balancer, or intrusion prevention system*' }
+        @{ Status = 'NoTls13'; Behavior = 'refuses TLS 1.3'; Groups = 29; RejectTls13 = $true
+            Summary = 'Hybrid PQ key exchange: unavailable (the server did not accept TLS 1.3)'; Supported = ''
+            Advice = '*protocol_version alert*enable TLS 1.3*' }
+        @{ Status = 'Inconclusive'; Behavior = 'resets every connection'; Groups = 29; ResetAbove = 0
+            Summary = 'Hybrid PQ key exchange: inconclusive (no reply to TLS 1.3 probes)'; Supported = ''
+            Advice = '*Connection reset*another network*' }
+    ) {
+        $peer = [TlsHybridPeer]::new([int[]]$Groups)
+        try {
+            if ($null -ne $ResetAbove) { $peer.ResetAbove = $ResetAbove }
+            $peer.RejectTls13 = [bool]$RejectTls13
+            $result = Invoke-KeyExchangeProbe $peer.Port
+            $result.Status | Should -Be $Status
+            $result.Summary | Should -Be $Summary
+            $result.SupportedGroups -join ',' | Should -Be $Supported
+            if ($Preferred) { $result.PreferredGroup | Should -Be $Preferred }
+            if ($Advice) { $result.Advice -join ' ' | Should -BeLike $Advice }
+            else { $result.Advice | Should -BeNullOrEmpty }
+            $peer.Connections | Should -Be 6
+        } finally { $peer.Dispose() }
+    }
+
+    It 'lists each hybrid group with the reason it is unavailable' {
+        $peer = [TlsHybridPeer]::new([int[]](0x11EC, 0x6399, 29))
+        try { $result = Invoke-KeyExchangeProbe $peer.Port }
+        finally { $peer.Dispose() }
+        $result.Groups.Group | Should -Be 'X25519MLKEM768', 'SecP256r1MLKEM768', 'SecP384r1MLKEM1024', 'X25519Kyber768Draft00'
+        $result.Groups.Code | Should -Be '0x11EC', '0x11EB', '0x11ED', '0x6399'
+        $result.Groups.Result | Should -Be 'Supported', 'Not supported', 'Not supported', 'Supported'
+        $result.Groups[1].Detail | Should -Be 'handshake_failure alert'
+        $result.Groups[3].Obsolete | Should -BeTrue
+        ($result.Probes | Where-Object Name -eq 'Preference').Outcome | Should -Be 'ServerHello'
+        ($result.Probes | Where-Object Name -eq 'X25519MLKEM768').Outcome | Should -Be 'HelloRetryRequest'
+    }
+
+    It 'sends small single-group probes and one browser-sized ClientHello' {
+        $peer = [TlsHybridPeer]::new([int[]](0x11EC, 29))
+        try {
+            $result = Invoke-KeyExchangeProbe $peer.Port
+            $sizes = @($peer.LargestHellos | Sort-Object)
+        } finally { $peer.Dispose() }
+        $sizes.Count | Should -Be 6
+        @($sizes | Where-Object { $_ -gt 1400 }).Count | Should -Be 1
+        @($sizes | Where-Object { $_ -lt 600 }).Count | Should -Be 5
+        ($result.Probes | Where-Object Name -eq 'Preference').HelloBytes | Should -Be $sizes[-1]
+    }
+
+    It 'pads a ClientHello that would fall between 256 and 511 bytes' {
+        $lengths = InModuleScope Network-Tools {
+            $type = "$(Initialize-TlsInspector).KeyExchangeProbe" -as [type]
+            foreach ($size in 1..12) {
+                $name = (@('a' * 60) * $size -join '.').Substring(0, [math]::Min(250, 61 * $size - 1))
+                $type::ClientHello($name, [int[]]@(0x11EC), $false).Length - 5
+            }
+        }
+        $lengths | Where-Object { $_ -ge 256 -and $_ -lt 512 } | Should -BeNullOrEmpty
+        $lengths | Should -Contain 512
+    }
+
+    It 'derives X25519 key shares from a scalar as RFC 7748 does' {
+        # Servers that validate X25519 public keys reject random bytes, so the shares must be real keys.
+        $keys = InModuleScope Network-Tools {
+            $method = ("$(Initialize-TlsInspector).KeyExchangeProbe" -as [type]).GetMethod('X25519PublicKey', [Reflection.BindingFlags]'NonPublic, Static')
+            foreach ($scalar in '77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a',
+                '5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb') {
+                [byte[]]$bytes = $scalar -split '(..)' -ne '' | ForEach-Object { [Convert]::ToByte($_, 16) }
+                ([BitConverter]::ToString($method.Invoke($null, [object[]]@(, $bytes))) -replace '-').ToLowerInvariant()
+            }
+        }
+        $keys | Should -Be '8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a',
+            'de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f'
+    }
+
+    It 'reports a silent server as inconclusive' {
+        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        try { $result = Invoke-KeyExchangeProbe $listener.LocalEndpoint.Port 300 }
+        finally { $listener.Stop() }
+        $result.Status | Should -Be 'Inconclusive'
+        ($result.Probes.Outcome | Sort-Object -Unique) | Should -Be 'Timeout'
+    }
+
+    It 'reports an unreachable server without throwing' {
+        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $port = $listener.LocalEndpoint.Port
+        $listener.Stop()
+        $result = Invoke-KeyExchangeProbe $port
+        $result.Status | Should -Be 'Unreachable'
+        $result.Summary | Should -Be 'Hybrid PQ key exchange: not checked (could not reconnect)'
+        $result.Advice | Should -Not -BeNullOrEmpty
+    }
+}
+
+Describe 'TLS certificate post-quantum audit' -Tag 'TlsCertificate', 'TlsPostQuantum' {
+    BeforeAll {
+        if (!('RawCertificate' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/RawCertificate.cs') }
+        $now = [datetimeoffset]::UtcNow
+        $sha256 = [Security.Cryptography.HashAlgorithmName]::SHA256
+        $pkcs1 = [Security.Cryptography.RSASignaturePadding]::Pkcs1
+        $disposables = [Collections.Generic.List[IDisposable]]::new()
+        function New-IssuedCertificate($Key, [string]$Name, $Issuer, [Security.Cryptography.HashAlgorithmName]$Hash = $sha256) {
+            $request = if ($Key -is [Security.Cryptography.RSA]) {
+                [Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=$Name", $Key, $Hash, $pkcs1)
+            } else { [Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=$Name", $Key, $Hash) }
+            $request.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true, $false, 0, $true))
+            $cert = if ($Issuer) { $request.Create($Issuer, $now.AddDays(-1), $now.AddDays(10), [byte[]](1..8)) }
+                else { $request.CreateSelfSigned($now.AddDays(-1), $now.AddDays(10)) }
+            $disposables.Add($cert)
+            $cert.RawData
+        }
+        $rsaIssuerKey = [Security.Cryptography.RSA]::Create(2048)
+        $ecIssuerKey = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP384)
+        $disposables.AddRange([IDisposable[]]@($rsaIssuerKey, $ecIssuerKey))
+        $rsaIssuer = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=Audit RSA issuer', $rsaIssuerKey, $sha256, $pkcs1)
+        $rsaIssuer.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true, $false, 0, $true))
+        $rsaIssuer = $rsaIssuer.CreateSelfSigned($now.AddDays(-2), $now.AddDays(20))
+        $ecIssuer = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=Audit EC issuer', $ecIssuerKey, [Security.Cryptography.HashAlgorithmName]::SHA384)
+        $ecIssuer.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true, $false, 0, $true))
+        $ecIssuer = $ecIssuer.CreateSelfSigned($now.AddDays(-2), $now.AddDays(20))
+        $disposables.AddRange([IDisposable[]]@($rsaIssuer, $ecIssuer))
+        $keys = @{}
+        foreach ($size in 1024, 2048, 3072) { $keys["RSA $size"] = [Security.Cryptography.RSA]::Create($size) }
+        foreach ($curve in 'nistP256', 'nistP384', 'nistP521') {
+            $keys[$curve] = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::$curve)
+        }
+        $disposables.AddRange([IDisposable[]]@($keys.Values))
+        $sha1Rsa = '1.2.840.113549.1.1.5'
+        $mlDsa65 = '2.16.840.1.101.3.4.3.18'
+        $certificates = @{
+            'RSA 2048' = New-IssuedCertificate $keys['RSA 2048'] 'RSA 2048 leaf' $rsaIssuer
+            'RSA 3072' = New-IssuedCertificate $keys['RSA 3072'] 'RSA 3072 leaf' $rsaIssuer
+            'RSA 1024' = New-IssuedCertificate $keys['RSA 1024'] 'RSA 1024 leaf' $rsaIssuer
+            'P-256' = New-IssuedCertificate $keys['nistP256'] 'P-256 leaf' $ecIssuer ([Security.Cryptography.HashAlgorithmName]::SHA384)
+            'P-384' = New-IssuedCertificate $keys['nistP384'] 'P-384 leaf' $ecIssuer ([Security.Cryptography.HashAlgorithmName]::SHA384)
+            'P-521' = New-IssuedCertificate $keys['nistP521'] 'P-521 leaf' $ecIssuer ([Security.Cryptography.HashAlgorithmName]::SHA384)
+            'RSA issuer' = $rsaIssuer.RawData
+            'SHA-1 leaf' = [RawCertificate]::Build($keys['RSA 2048'].ExportSubjectPublicKeyInfo(), $sha1Rsa, 'SHA-1 leaf', 'Audit RSA issuer')
+            'SHA-1 root' = [RawCertificate]::Build($keys['RSA 2048'].ExportSubjectPublicKeyInfo(), $sha1Rsa, 'SHA-1 root', 'SHA-1 root')
+            'ML-DSA-65' = [RawCertificate]::Build($mlDsa65, 1952, $mlDsa65, 'ML-DSA leaf', 'SLH-DSA issuer')
+            'SLH-DSA' = [RawCertificate]::Build('2.16.840.1.101.3.4.3.20', 32, '2.16.840.1.101.3.4.3.20', 'SLH-DSA issuer', 'SLH-DSA root')
+            'Composite' = [RawCertificate]::Build('1.3.6.1.5.5.7.6.45', 2017, '1.3.6.1.5.5.7.6.45', 'Composite leaf', 'Composite issuer')
+            'ML-DSA under RSA' = [RawCertificate]::Build($mlDsa65, 1952, '1.2.840.113549.1.1.11', 'ML-DSA leaf', 'Audit RSA issuer')
+            'Unknown' = [RawCertificate]::Build('1.3.6.1.4.1.55555.1', 64, '1.3.6.1.4.1.55555.2', 'Unknown leaf', 'Unknown issuer')
+        }
+        function Get-AuditReport([string[]]$Names) {
+            $path = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).pem"
+            [IO.File]::WriteAllLines($path, @(foreach ($name in $Names) {
+                '-----BEGIN CERTIFICATE-----'
+                [Convert]::ToBase64String($certificates[$name], 'InsertLineBreaks')
+                '-----END CERTIFICATE-----'
+            }))
+            Get-TlsCertificate -LiteralPath $path
+        }
+    }
+
+    AfterAll { foreach ($item in $disposables) { $item.Dispose() } }
+
+    It 'rates <Name> as <Status>' -TestCases @(
+        @{ Name = 'RSA 2048'; Key = 'RSA 2048 bits'; Signature = 'sha256RSA'; Status = 'Classical' }
+        @{ Name = 'RSA 3072'; Key = 'RSA 3072 bits'; Signature = 'sha256RSA'; Status = 'Classical' }
+        @{ Name = 'P-256'; Key = 'ECDSA P-256'; Signature = 'sha384ECDSA'; Status = 'Classical' }
+        @{ Name = 'P-384'; Key = 'ECDSA P-384'; Signature = 'sha384ECDSA'; Status = 'Classical' }
+        @{ Name = 'P-521'; Key = 'ECDSA P-521'; Signature = 'sha384ECDSA'; Status = 'Classical' }
+        @{ Name = 'RSA 1024'; Key = 'RSA 1024 bits'; Signature = 'sha256RSA'; Status = 'Unacceptable'; Reason = 'RSA key under 2048 bits (1024)' }
+        @{ Name = 'SHA-1 leaf'; Key = 'RSA 2048 bits'; Signature = 'sha1RSA'; Status = 'Unacceptable'; Reason = 'SHA-1 signature' }
+        @{ Name = 'SHA-1 root'; Key = 'RSA 2048 bits'; Signature = 'sha1RSA'; Status = 'Classical'; SignatureStatus = 'Not relied on (self-signed)' }
+        @{ Name = 'ML-DSA-65'; Key = 'ML-DSA-65'; Signature = 'ML-DSA-65'; Status = 'PostQuantum' }
+        @{ Name = 'SLH-DSA'; Key = 'SLH-DSA-SHA2-128s'; Signature = 'SLH-DSA-SHA2-128s'; Status = 'PostQuantum' }
+        @{ Name = 'Composite'; Key = 'Composite MLDSA65-ECDSA-P256-SHA512'; Signature = 'Composite MLDSA65-ECDSA-P256-SHA512'; Status = 'PostQuantum' }
+        @{ Name = 'ML-DSA under RSA'; Key = 'ML-DSA-65'; Signature = 'sha256RSA'; Status = 'Classical' }
+        @{ Name = 'Unknown'; Key = '1.3.6.1.4.1.55555.1'; Signature = '1.3.6.1.4.1.55555.2'; Status = 'Unknown' }
+    ) {
+        $audit = (Get-AuditReport $Name).File.Certificates[0].PostQuantum
+        $audit.Key | Should -Be $Key
+        $audit.Signature | Should -Be $Signature
+        $audit.Status | Should -Be $Status
+        $timeline = @{ Classical = 'Acceptable now; deprecated after 2030; disallowed after 2035'; Unacceptable = 'Unacceptable now'
+            PostQuantum = 'Quantum-resistant'; Unknown = 'Algorithm not recognized' }
+        $audit.Timeline | Should -Be $timeline[$Status]
+        if ($Reason) { $audit.Reasons | Should -Be $Reason } else { $audit.Reasons | Should -BeNullOrEmpty }
+        if ($SignatureStatus) { $audit.SignatureStatus | Should -Be $SignatureStatus }
+    }
+
+    It 'summarizes a <Kind> chain' -TestCases @(
+        @{ Kind = 'classical'; Names = 'RSA 2048', 'RSA issuer'; Status = 'Classical'
+            Summary = 'Certificate chain: classical only (deprecated after 2030, disallowed after 2035)' }
+        @{ Kind = 'post-quantum'; Names = 'ML-DSA-65', 'SLH-DSA'; Status = 'PostQuantum'; Summary = 'Certificate chain: post-quantum' }
+        @{ Kind = 'mixed'; Names = 'ML-DSA-65', 'RSA 2048'; Status = 'Mixed'
+            Summary = 'Certificate chain: partly post-quantum (classical parts deprecated after 2030, disallowed after 2035)' }
+        @{ Kind = 'post-quantum leaf under a classical issuer'; Names = 'ML-DSA under RSA', 'RSA issuer'; Status = 'Mixed'
+            Summary = 'Certificate chain: partly post-quantum (classical parts deprecated after 2030, disallowed after 2035)' }
+        @{ Kind = 'weak'; Names = 'RSA 1024', 'SHA-1 leaf', 'RSA issuer'; Status = 'Unacceptable'
+            Summary = 'Certificate chain: already unacceptable (RSA key under 2048 bits (1024) on RSA 1024 leaf; SHA-1 signature on SHA-1 leaf)' }
+        @{ Kind = 'unrecognized'; Names = 'Unknown', 'RSA issuer'; Status = 'Unknown'
+            Summary = 'Certificate chain: includes algorithms the inspector does not recognize' }
+    ) {
+        $report = Get-AuditReport $Names
+        $report.PostQuantum.Chain.Status | Should -Be $Status
+        $report.PostQuantum.Chain.Summary | Should -Be $Summary
+        $report.PostQuantum.KeyExchange | Should -BeNullOrEmpty
+        $report.PostQuantum.Summary | Should -Be $Summary
+        $report | Out-String -Width 400 | Should -Match "(?m)^Post-quantum\s+: $([regex]::Escape($Summary))"
     }
 }
 
