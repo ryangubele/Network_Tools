@@ -346,6 +346,7 @@ function createCertificateTools(panel) {
         else csr.reset();
         form.hidden = generate;
         csrPanel.hidden = !generate;
+        if (generate) csr.open();
         tabs.forEach((tab,index) => tab.setAttribute('aria-pressed',String(index === Number(generate))));
     }
     tabs[0].onclick = () => selectMode(false);
@@ -356,6 +357,7 @@ function createCertificateTools(panel) {
         setActive(active) {
             panel.hidden = !active;
             if (!active) { reset(); csr.reset(); }
+            else if (!csrPanel.hidden) csr.open();
         },
         setOnline(connected) {
             online = connected;

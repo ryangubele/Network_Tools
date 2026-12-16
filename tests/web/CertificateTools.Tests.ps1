@@ -382,6 +382,32 @@ tls_www_server
         $san.Format($true) | Should -Match '192\.0\.2\.15'
     }
 
+    It 'uses the actual existing signing key for RSA-only TLS template usage' -Skip:($PSVersionTable.PSVersion -lt [version]'7.3') {
+        $body = [Text.Encoding]::UTF8.GetBytes('{}')
+        $reply = Invoke-CertificateFile csr-profile json $body -Headers @{'X-Csr-Template' = 'tls-server'; 'X-Csr-Key' = 'existing'}
+        $reply.Status | Should -Be 200 -Because $reply.Text
+        $settings = ([Text.Encoding]::UTF8.GetString($reply.Bytes) | ConvertFrom-Json -AsHashtable).settings
+        $settings.keyUsage | Should -Be 'digitalSignature'
+        $settings.subject = @(@{ name = 'CN'; value = 'profile.example.test' })
+
+        $ecdsa = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+        try {
+            foreach ($case in @(
+                @{ Key = $ecdsa.ExportPkcs8PrivateKey(); UseDefault = $true; Encipherment = $false }
+                @{ Key = $keyDer; UseDefault = $true; Encipherment = $true }
+                @{ Key = $keyDer; UseDefault = $false; Encipherment = $false }
+            )) {
+                $settings.useRsaKeyUsageDefault = $case.UseDefault
+                $reply = Invoke-TestCsrForm $settings -Operation csr -Format der -SigningKey $case.Key
+                $reply.Status | Should -Be 200 -Because $reply.Text
+                $extension = (Read-TestCsr $reply.Bytes).CertificateExtensions | Where-Object { $_.Oid.Value -eq '2.5.29.15' }
+                $usage = [Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new($extension, $extension.Critical).KeyUsages
+                $usage.HasFlag([Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature) | Should -BeTrue
+                $usage.HasFlag([Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyEncipherment) | Should -Be $case.Encipherment
+            }
+        } finally { $ecdsa.Dispose() }
+    }
+
     It 'generates a verifiable <KeyMode> CSR and a matching key from a <Syntax> template' -Skip:($PSVersionTable.PSVersion -lt [version]'7.3') -ForEach @(
         @{ KeyMode = 'rsa'; Syntax = 'openssl'; Format = 'pem'; RequestName = 'request.csr'; Protection = 'aes256'; ExpectedBits = 2048 }
         @{ KeyMode = 'ec256'; Syntax = 'certtool'; Format = 'der'; RequestName = 'request.der'; Protection = 'plain'; ExpectedBits = 256 }
@@ -581,8 +607,18 @@ tls_www_server
         }
     }
 
-    It 'keeps the form and editable configs synchronized in the web UI' {
-        $output = & node (Join-Path $PSScriptRoot 'csr-form-fixture.cjs') $base 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    It 'synchronizes editable configs and starts from a template, file, or TLS endpoint in the web UI' {
+        if (!('TlsInspectorPeer' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot '../fixtures/TlsInspectorPeer.cs') }
+        $certificate = if ($IsWindows) { [Security.Cryptography.X509Certificates.X509Certificate2]::new($identity.Export('Pfx')) } else { $identity }
+        $peer = [TlsInspectorPeer]::new($certificate, [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new(), 'Tls12')
+        try {
+            $file = Join-Path $TestDrive 'old.pem'
+            [IO.File]::WriteAllBytes($file, $leafPemBytes)
+            $output = & node (Join-Path $PSScriptRoot 'csr-form-fixture.cjs') $base $file "127.0.0.1:$($peer.Port)" 2>&1
+            if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+        } finally {
+            $peer.Dispose()
+            if ($IsWindows) { $certificate.Dispose() }
+        }
     }
 }

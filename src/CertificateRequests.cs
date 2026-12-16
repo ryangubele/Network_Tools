@@ -9,6 +9,8 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace NetworkTools
 {
@@ -17,7 +19,8 @@ namespace NetworkTools
         private const int CsrTemplateLimit = 64 * 1024;
         private static readonly JsonSerializerOptions CsrJson = new JsonSerializerOptions
         {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            PropertyNameCaseInsensitive = true
         };
         private static readonly Dictionary<string, string> SubjectOids = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -60,14 +63,19 @@ namespace NetworkTools
             char[] inputPassword, char[] outputPassword, PbeParameters protection)
         {
             var settings = ReadCsrSettings(form, "form");
+            if (settings.NewKeyRequired && keyMode == "existing")
+                throw new InputError("Choose a new RSA or ECDSA key for the replacement request.");
+            using var existingKey = keyMode == "existing" ? ImportPrivateKey(keyFile, inputPassword) : null;
+            if (existingKey != null) ResolveRsaKeyUsageDefault(settings, existingKey is RSA);
             var subject = ValidateCsr(settings, out var extensions, out var hash);
-            using var key = keyMode switch
+            using AsymmetricAlgorithm generatedKey = keyMode switch
             {
-                "existing" => ImportPrivateKey(keyFile, inputPassword),
+                "existing" => null,
                 "rsa" => RSA.Create(settings.RsaBits),
                 "ec256" => ECDsa.Create(ECCurve.NamedCurves.nistP256),
                 _ => ECDsa.Create(ECCurve.NamedCurves.nistP384)
             };
+            var key = existingKey ?? generatedKey;
             var request = key switch
             {
                 RSA rsa => new CertificateRequest(subject, rsa, hash, RSASignaturePadding.Pkcs1),
@@ -119,6 +127,11 @@ namespace NetworkTools
             public int? PathLength { get; set; }
             public bool BasicConstraintsCritical { get; set; }
             public bool? Ski { get; set; }
+            public List<RequestExtension> OtherExtensions { get; set; } = new List<RequestExtension>();
+            public string Profile { get; set; }
+            public bool NewKeyRequired { get; set; }
+            [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+            public bool UseRsaKeyUsageDefault { get; set; }
             public string Digest { get; set; } = "sha256";
             public int RsaBits { get; set; } = 2048;
         }
@@ -129,6 +142,10 @@ namespace NetworkTools
             public RequestValue(string name, string value) { Name = name; Value = value; }
             public string Name { get; set; }
             public string Value { get; set; }
+            [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+            public int? Rdn { get; set; }
+            [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+            public bool Encoded { get; set; }
         }
 
         private static RequestSettings ReadCsrSettings(byte[] data, string syntax)
@@ -141,9 +158,25 @@ namespace NetworkTools
             throw new InputError("Choose OpenSSL or GnuTLS certtool template syntax.");
         }
 
-        private static byte[] PrepareCsr(byte[] data, string syntax)
+        private static void ResolveRsaKeyUsageDefault(RequestSettings settings, bool rsa)
+        {
+            if (!settings.UseRsaKeyUsageDefault || settings.KeyUsage == null ||
+                string.IsNullOrEmpty(settings.Profile) || !FindProfile(settings.Profile).RsaEncipherment) return;
+            settings.KeyUsage.RemoveAll(usage => string.Equals(usage, "keyEncipherment", StringComparison.OrdinalIgnoreCase));
+            if (rsa) settings.KeyUsage.Add("keyEncipherment");
+            settings.UseRsaKeyUsageDefault = false;
+        }
+
+        private static byte[] PrepareCsr(byte[] data, string syntax, byte[] keyFile = null, char[] password = null)
         {
             var settings = ReadCsrSettings(data, syntax);
+            if (keyFile != null)
+            {
+                using var key = ImportPrivateKey(keyFile, password);
+                if (!(key is RSA || key is ECDsa))
+                    throw new InputError("Use an RSA or ECDSA private key to sign a certificate request.");
+                ResolveRsaKeyUsageDefault(settings, key is RSA);
+            }
             ValidateCsr(settings, out _, out _);
             return JsonSerializer.SerializeToUtf8Bytes(new
             {
@@ -157,6 +190,10 @@ namespace NetworkTools
         {
             try
             {
+                if (settings.OtherExtensions.Count > 0 || settings.San.Any(entry => entry.Name == "other") ||
+                    settings.Subject.Any(entry => entry.Encoded) || settings.Subject.Where(entry => entry.Rdn.HasValue)
+                        .GroupBy(entry => entry.Rdn.Value).Any(group => group.Count() > 1))
+                    throw new InputError("This config format cannot represent all imported fields. Generate the request from the form.");
                 string text = write(settings);
                 if (Utf8.GetByteCount(text) > CsrTemplateLimit)
                     throw new InputError("This template exceeds 64 KiB. Shorten the request fields to export it.");
@@ -168,7 +205,7 @@ namespace NetworkTools
         private static X500DistinguishedName ValidateCsr(RequestSettings settings, out List<X509Extension> extensions,
             out HashAlgorithmName hash)
         {
-            if (settings.Subject == null || settings.San == null || settings.KeyUsage == null || settings.ExtendedKeyUsage == null)
+            if (settings.Subject == null || settings.San == null || settings.KeyUsage == null || settings.ExtendedKeyUsage == null || settings.OtherExtensions == null)
                 throw new InputError("The CSR form fields are incomplete.");
             if (settings.RsaBits != 2048 && settings.RsaBits != 3072 && settings.RsaBits != 4096)
                 throw new InputError("Choose a 2048, 3072, or 4096 bit RSA key.");
@@ -183,20 +220,26 @@ namespace NetworkTools
                 string oid = ResolveOid(SubjectOids, entry.Name.Trim());
                 entry.Name = SubjectOids.FirstOrDefault(pair => pair.Value == oid).Key ?? oid;
             }
+            if (settings.Subject.Count == 0 && (settings.San.Count == 0 || !settings.SanCritical))
+                throw new InputError("Enter at least one subject value, or provide critical subject alternative names for an empty subject.");
             var subject = EncodeSubject(settings.Subject);
+            bool needsServerSan = ApplyProfileNames(settings);
             extensions = new List<X509Extension>();
             if (settings.San.Count > 0)
             {
-                var names = new SubjectAlternativeNameBuilder();
+                var names = new AsnWriter(AsnEncodingRules.DER);
+                using (names.PushSequence())
                 foreach (var entry in settings.San)
                 {
                     ValidateRequestValue(entry, "subject alternative name");
                     entry.Name = entry.Name.ToLowerInvariant();
-                    entry.Value = entry.Value.Trim();
+                    if (entry.Name != "uri") entry.Value = entry.Value.Trim();
                     AddSan(names, entry.Name, entry.Value);
                 }
-                extensions.Add(names.Build(settings.SanCritical));
+                extensions.Add(new X509Extension("2.5.29.17", names.Encode(), settings.SanCritical));
             }
+            if (needsServerSan && !settings.San.Any(entry => entry.Name is "dns" or "ip"))
+                throw new InputError("Add a DNS name or IP address under subject alternative names for this TLS server template.");
             if (settings.KeyUsage.Count > 0)
             {
                 X509KeyUsageFlags flags = 0;
@@ -225,6 +268,18 @@ namespace NetworkTools
             if (settings.Ca.HasValue)
                 extensions.Add(new X509BasicConstraintsExtension(settings.Ca.Value, settings.PathLength.HasValue,
                     settings.PathLength.GetValueOrDefault(), settings.BasicConstraintsCritical));
+            var extensionOids = new HashSet<string>(extensions.Select(extension => extension.Oid.Value));
+            foreach (var extension in settings.OtherExtensions)
+            {
+                if (string.IsNullOrWhiteSpace(extension?.Oid) || string.IsNullOrWhiteSpace(extension.Der))
+                    throw new InputError("Enter an OID and base64 DER for each additional extension.");
+                string oid = extension.Oid.Trim();
+                if (IssuedExtensionOids.Contains(oid) || oid == "2.5.29.17" || oid == "2.5.29.15" || oid == "2.5.29.37" || oid == "2.5.29.19")
+                    throw new InputError($"Extension {oid} has a dedicated field or is set by the issuer. Remove it from additional extensions.");
+                if (!extensionOids.Add(oid)) throw new InputError($"Keep one entry for extension {oid}.");
+                new AsnWriter(AsnEncodingRules.DER).WriteObjectIdentifier(oid);
+                extensions.Add(new X509Extension(oid, ReadSingleDerValue(extension.Der), extension.Critical));
+            }
             if (settings.San.Count == 0) settings.SanCritical = false;
             if (settings.KeyUsage.Count == 0) settings.KeyUsageCritical = false;
             if (settings.ExtendedKeyUsage.Count == 0) settings.ExtendedKeyUsageCritical = false;
@@ -240,11 +295,13 @@ namespace NetworkTools
 
         private static X500DistinguishedName EncodeSubject(List<RequestValue> entries)
         {
-            if (entries.Count == 0)
-                throw new InputError("Enter at least one subject value.");
+            if (entries.Count == 0) return new X500DistinguishedName(new byte[] { 0x30, 0 });
             var writer = new AsnWriter(AsnEncodingRules.DER);
             using (writer.PushSequence())
-            foreach (var entry in entries)
+            foreach (var rdn in entries.Select((entry, index) => (entry, index))
+                .GroupBy(item => (item.entry.Rdn.HasValue, item.entry.Rdn ?? item.index)))
+            using (writer.PushSetOf())
+            foreach (var (entry, _) in rdn)
             {
                 string oid = ResolveOid(SubjectOids, entry.Name);
                 string value = entry.Value;
@@ -256,11 +313,11 @@ namespace NetworkTools
                 };
                 if (value.Length == 0 || (oid == "2.5.4.6" && value.Length != 2))
                     throw new InputError("Subject values must be present. Use a two-letter country code.");
-                using (writer.PushSetOf())
                 using (writer.PushSequence())
                 {
                     writer.WriteObjectIdentifier(oid);
-                    writer.WriteCharacterString(type, value);
+                    if (entry.Encoded) writer.WriteEncodedValue(ReadSingleDerValue(value));
+                    else writer.WriteCharacterString(type, value);
                 }
             }
             return new X500DistinguishedName(writer.Encode());
@@ -285,22 +342,68 @@ namespace NetworkTools
             return length;
         }
 
-        private static void AddSan(SubjectAlternativeNameBuilder builder, string type, string value)
+        private static void AddSan(AsnWriter names, string type, string value)
         {
-            value = value.Trim();
-            if (value.Length == 0) throw new InputError("Every subject alternative name needs a value.");
             try
             {
-                switch (type.ToLowerInvariant())
+                switch (type)
                 {
-                    case "dns": builder.AddDnsName(StrictNetworkInput.Hostname(value, "DNS SAN")); break;
-                    case "email": builder.AddEmailAddress(value); break;
-                    case "ip": builder.AddIpAddress(StrictNetworkInput.Parse(value, "IP SAN", allowScope: false)); break;
-                    case "uri": builder.AddUri(StrictNetworkInput.ParseUri(value, "URI SAN")); break;
+                    case "dns":
+                        names.WriteCharacterString(UniversalTagNumber.IA5String, CsrDnsName(value), new Asn1Tag(TagClass.ContextSpecific, 2));
+                        break;
+                    case "email":
+                        names.WriteCharacterString(UniversalTagNumber.IA5String, value, new Asn1Tag(TagClass.ContextSpecific, 1));
+                        break;
+                    case "ip":
+                        var ip = StrictNetworkInput.Parse(value, "IP SAN", allowScope: false);
+                        names.WriteOctetString(ip.GetAddressBytes(), new Asn1Tag(TagClass.ContextSpecific, 7));
+                        break;
+                    case "uri":
+                        var uri = StrictNetworkInput.ParseUri(value, "URI SAN");
+                        string uriText = uri.IsWellFormedOriginalString() && value.All(c => c >= '!' && c <= '~')
+                            ? value : uri.AbsoluteUri;
+                        names.WriteCharacterString(UniversalTagNumber.IA5String, uriText, new Asn1Tag(TagClass.ContextSpecific, 6));
+                        break;
+                    case "other":
+                        names.WriteEncodedValue(ReadOtherSan(value));
+                        break;
                     default: throw new InputError("Use a valid DNS name, IP address, email address, or absolute URI for subject alternative names.");
                 }
             }
             catch (FormatException error) { throw new InputError(error.Message); }
+        }
+
+        public static string CsrDnsName(string value)
+        {
+            bool wildcard = value.StartsWith("*.", StringComparison.Ordinal);
+            string name = StrictNetworkInput.Hostname(wildcard ? value.Substring(2) : value, "DNS SAN");
+            if ((wildcard && char.IsWhiteSpace(value[2])) || name.Length + (wildcard ? 2 : 0) > 253 ||
+                name.Split('.').Any(label => !Regex.IsMatch(label, @"\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\z")))
+                throw new FormatException($"DNS SAN '{value}' is not a valid DNS name. Use labels with letters, digits, and interior hyphens, and put any wildcard in the leftmost label.");
+            return wildcard ? "*." + name : name;
+        }
+
+        private static byte[] ReadSingleDerValue(string value)
+        {
+            try
+            {
+                byte[] data = Convert.FromBase64String(value);
+                var reader = new AsnReader(data, AsnEncodingRules.DER);
+                reader.ReadEncodedValue();
+                reader.ThrowIfNotEmpty();
+                return data;
+            }
+            catch (Exception error) when (error is FormatException || error is AsnContentException)
+            { throw new InputError("Enter a single DER value encoded as base64."); }
+        }
+
+        public static byte[] ReadOtherSan(string value)
+        {
+            byte[] data = ReadSingleDerValue(value);
+            var tag = new AsnReader(data, AsnEncodingRules.DER).PeekTag();
+            if (tag.TagClass != TagClass.ContextSpecific || tag.TagValue is not (0 or 3 or 4 or 5 or 8))
+                throw new InputError("Use the DNS, IP, email, or URI field for a standard alternative name. Other names need a base64 DER GeneralName.");
+            return data;
         }
     }
 }

@@ -91,7 +91,7 @@ function networkInputBlocked(form) {
         !input.disabled && !input.closest('[hidden]') &&
         (input.dataset.networkValidation || input.required && !input.value.trim()));
 }
-function bindNetworkInputValidation(input,container,id,getKind,onChange) {
+function bindNetworkInputValidation(input,container,id,getKind,onChange,{nativeValidity = true} = {}) {
     input.dataset.networkInput = '';
     const note = el('p','','field-note input-validation-error');
     note.id = id;
@@ -101,7 +101,7 @@ function bindNetworkInputValidation(input,container,id,getKind,onChange) {
     container.append(note);
     let timer, request, previous, revision = 0;
     const show = message => {
-        input.setCustomValidity(message);
+        if (nativeValidity) input.setCustomValidity(message);
         note.textContent = message;
         note.hidden = !message;
         if (message) input.setAttribute('aria-invalid','true');
@@ -1232,26 +1232,37 @@ function buildForm(t,slot) {
         syncVersion();
     }
     if (t.id === 'tls') {
-        const {TlsSource,ComputerName,CertificateData,Password} = form.elements;
+        const {TlsSource,ComputerName,CertificateData,CertificateText,Password} = form.elements;
         const fileProblem = el('p',undefined,'field-note');
         fileProblem.id = 'tls-file-problem';
         fileProblem.setAttribute('role','status');
-        describe(CertificateData,fileProblem.id);
+        fileProblem.hidden = true;
+        for (const input of [CertificateData,CertificateText]) describe(input,fileProblem.id);
         CertificateData.after(fileProblem);
         const showSource = () => {
             const fromFile = TlsSource.value === 'Local file';
-            for (const input of [ComputerName,form.elements.External,CertificateData,Password]) {
-                const fileField = input === CertificateData || input === Password;
-                input.disabled = fromFile !== fileField;
+            const pasted = TlsSource.value === 'Pasted text';
+            const server = !fromFile && !pasted;
+            (pasted ? CertificateText : CertificateData).after(fileProblem);
+            for (const [input,visible] of [[ComputerName,server],[form.elements.External,server],
+                [CertificateData,fromFile],[Password,fromFile],[CertificateText,pasted]]) {
+                input.disabled = !visible;
                 input.closest('.field,.switch-option').hidden = input.disabled;
             }
-            advanced.hidden = fromFile;
+            fileProblem.hidden = server;
+            advanced.hidden = !server;
             CertificateData.required = fromFile;
-            ComputerName.required = !fromFile;
+            CertificateText.required = pasted;
+            ComputerName.required = server;
             if (!fromFile) Password.value = '';
+            if (!pasted) CertificateText.value = '';
         };
         CertificateData.onchange = () => {
             Password.value = '';
+            fileProblem.dataset.dismissedRun = runs.tls?.id ?? '';
+            setText(fileProblem,'');
+        };
+        CertificateText.oninput = () => {
             fileProblem.dataset.dismissedRun = runs.tls?.id ?? '';
             setText(fileProblem,'');
         };
@@ -1482,7 +1493,7 @@ function buildForm(t,slot) {
         const elevate = e.submitter?.name === 'LinuxElevate';
         const access = linuxElevation(t.id,form);
         if (elevate ? !access?.canElevate || e.submitter.disabled : access?.required) return;
-        if (t.id === 'tls' && form.elements.TlsSource.value === 'Local file') {
+        if (t.id === 'tls' && form.elements.TlsSource.value !== 'Server') {
             await submitTlsFile(t,slot,form);
             return;
         }
@@ -1550,20 +1561,24 @@ function readToolForm(t,form) {
 }
 async function submitTlsFile(t,slot,form) {
     if (pending || running(runs[slot])) return;
+    const source = form.elements.TlsSource.value;
     const file = form.elements.CertificateData.files[0];
-    if (!file || !file.size || file.size > 2 * 1024 * 1024) {
-        byId('problem').textContent = 'Choose a certificate file up to 2 MiB.';
+    const pasted = source === 'Pasted text';
+    const text = form.elements.CertificateText.value;
+    if (pasted ? !text.trim() || text.length > 2 * 1024 * 1024 : !file?.size || file.size > 2 * 1024 * 1024) {
+        byId('problem').textContent = 'Choose or paste a certificate or CSR up to 2 MiB.';
         return;
     }
     const password = form.elements.Password;
-    const args = {TlsSource:'Local file',FileName:file.name,Password:password.value};
+    const args = {TlsSource:source,FileName:pasted ? 'Pasted text' : file.name,Password:password.value};
     password.value = '';
     password.dispatchEvent(new Event('input',{bubbles:true}));
     pending = true;
     controls();
     try {
-        const bytes = new Uint8Array(await file.arrayBuffer());
+        const bytes = pasted ? new TextEncoder().encode(text) : new Uint8Array(await file.arrayBuffer());
         try {
+            if (bytes.length > 2 * 1024 * 1024) throw Error('Paste up to 2 MiB of certificate or CSR text.');
             let binary = '';
             for (let offset = 0; offset < bytes.length; offset += 16384) {
                 binary += String.fromCharCode(...bytes.subarray(offset,offset + 16384));
@@ -2861,7 +2876,29 @@ function renderTls(box,run) {
         ? new Map(Array.from(previous.querySelectorAll('details[data-detail]'),node => [node.dataset.detail,node.open])) : null;
     const panel = el('div',undefined,'tls-results');
     panel.dataset.run = run.id;
-    if (report.File) {
+    if (report.File?.Request) {
+        const {Name,Format,Request} = report.File;
+        const card = el('section',undefined,'tls-chain');
+        const signature = Request.SignatureValid;
+        card.append(el('h3',Name),el('p',Format,'tls-endpoint'),
+            tlsBadge(signature == null ? 'Signature check unavailable' : signature ? 'Self-signature verified' : 'Self-signature invalid',
+                signature == null ? 'Neutral' : signature ? 'Good' : 'Error'),
+            tlsFields([['Subject',Request.Subject || 'Empty subject'],
+                ['Public key',[Request.KeyAlgorithm,Request.KeySize && `${Request.KeySize} bits`,Request.Curve].filter(Boolean).join(' · ')],
+                ['Signature algorithm',Request.SignatureAlgorithm]]));
+        if (Request.Extensions?.length) {
+            card.append(el('h4','Requested extensions'),tlsFields(Request.Extensions.map(extension =>
+                [`${extension.Name} (${extension.Oid})${extension.Critical ? ' · Critical' : ''}`,extension.Value])));
+        }
+        const pem = el('details',undefined,'tls-raw');
+        pem.dataset.detail = 'csr-pem';
+        pem.append(el('summary','PEM request'),el('pre',Request.Pem));
+        const download = el('button','Download PEM');
+        download.type = 'button';
+        download.onclick = () => downloadCertificateFile(new Blob([Request.Pem]),'request.csr');
+        card.append(download,pem);
+        panel.append(card);
+    } else if (report.File) {
         const {Name,Format,Certificates} = report.File;
         const file = el('section',undefined,'tls-chain');
         file.append(el('h3',Name),el('p',Format + ' · ' + Certificates.length +
@@ -2984,7 +3021,7 @@ function render() {
     const progress = tool.id !== 'scan' || !running(run) ? '' : run.status === 'Stopping' ? 'Stopping…' : 'Scanning…';
     if (scanProgress.textContent !== progress) scanProgress.textContent = progress;
     const fileProblem = tool.id === 'tls' && byId('tls-file-problem');
-    const fileFailure = fileProblem && run?.settings?.TlsSource === 'Local file' && run.status === 'Failed';
+    const fileFailure = fileProblem && ['Local file','Pasted text'].includes(run?.settings?.TlsSource) && run.status === 'Failed';
     if (fileProblem) setText(fileProblem,fileFailure && fileProblem.dataset.dismissedRun !== run.id ? run.message : '');
     setText(byId('problem'),run?.monitor?.Error || run?.live?.Error || (fileFailure ? '' : run?.message));
     if (tool.id === 'snmp') {

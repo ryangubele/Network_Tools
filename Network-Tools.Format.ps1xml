@@ -63,6 +63,19 @@
             <EntrySelectedBy>
               <SelectionCondition>
                 <TypeName>NetworkTools.TlsCertificateReport</TypeName>
+                <ScriptBlock>$null -ne $_.File.Request</ScriptBlock>
+              </SelectionCondition>
+            </EntrySelectedBy>
+            <ListItems>
+              <ListItem><Label>File</Label><ScriptBlock>$_.File.Name</ScriptBlock></ListItem>
+              <ListItem><Label>Format</Label><ScriptBlock>$_.File.Format</ScriptBlock></ListItem>
+              <ListItem><Label>Request</Label><ScriptBlock>$_.File.Request.RequestText</ScriptBlock></ListItem>
+            </ListItems>
+          </ListEntry>
+          <ListEntry>
+            <EntrySelectedBy>
+              <SelectionCondition>
+                <TypeName>NetworkTools.TlsCertificateReport</TypeName>
                 <ScriptBlock>$null -ne $_.File</ScriptBlock>
               </SelectionCondition>
             </EntrySelectedBy>

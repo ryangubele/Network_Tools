@@ -38,6 +38,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [TCP ports](docs/tools/test-tcpport.md) | `Test-TcpPort` |
 | [TLS certificate inspector](docs/tools/get-tlscertificate.md) | `Get-TlsCertificate` |
 | [Certificate conversion](docs/tools/convert-certificate.md) | `Convert-Certificate` |
+| [Certificate signing requests](docs/tools/new-certificaterequest.md) | `New-CertificateRequest` |
 | [MAC lookup](docs/tools/resolve-macvendor.md) | `Resolve-MacVendor` |
 | [Subnet calculator](docs/tools/invoke-subnetcalculator.md) | `Invoke-SubnetCalculator` |
 | [UDP stimulus](docs/tools/send-stimulus.md) | `Send-Stimulus` (`Send-InterfaceStimulus`) |

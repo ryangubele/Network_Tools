@@ -513,6 +513,25 @@ async function exerciseUi(fixture, catalogSnapshot) {
         const tlsCase = fixture;
         if (tlsCase) {
             await navigate('tls');
+            if (tlsCase === 'csr') {
+                const inspector = find('#settings');
+                inspector.elements.TlsSource.value = 'Pasted text';
+                inspector.elements.TlsSource.dispatchEvent(new window.Event('change',{bubbles:true}));
+                assert.ok(inspector.elements.CertificateText.required && inspector.elements.CertificateData.disabled);
+                const request = {Subject:'CN=test.example',KeyAlgorithm:'ECDSA',KeySize:256,Curve:'P-256',
+                    SignatureAlgorithm:'ECDSA with SHA256',SignatureValid:true,Pem:'-----BEGIN CERTIFICATE REQUEST-----',
+                    Extensions:[{Name:'Subject Alternative Name',Oid:'2.5.29.17',Critical:true,Value:'dns: test.example'}]};
+                events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[{
+                    id:'a'.repeat(32),slot:'tls',tool:'tls',status:'Completed',tls:{File:{Name:'Pasted text',Format:'PEM (PKCS#10)',Request:request}}
+                }]})});
+                const report = find('.tls-results');
+                assert.match(report.textContent,/Self-signature verified/);
+                assert.match(report.textContent,/CN=test\.example/);
+                assert.match(report.textContent,/ECDSA.*256 bits.*P-256/);
+                assert.match(report.textContent,/Subject Alternative Name.*Critical.*dns: test\.example/);
+                assert.match(report.querySelector('pre').textContent,/BEGIN CERTIFICATE REQUEST/);
+                return;
+            }
             const leaf = {Name:'Loopback leaf',Fingerprint:'AA',Role:'Leaf',Source:'Trust path',PathPosition:1};
             const issuer = {Name:'Local issuer',Fingerprint:'BB',Source:'Trust path',PathPosition:2};
             const external = {Name:'External leaf',Endpoint:'tls-fixture.test:443',Certificates:[

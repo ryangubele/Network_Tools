@@ -123,6 +123,10 @@ Private keys can be written with AES-256, AES-128, or no passphrase. Encrypted i
 
 In **Certificate tools**, select **Generate CSR**. Enter at least one subject value, then add as many subject fields and alternative names as the request needs. Open **Request extensions and signing options** for key usage, extended key usage, basic constraints, the subject key identifier, the signing digest, and the size of a new RSA key.
 
+To replace a certificate's key, open **Start from existing certificate**. Choose a PEM or DER certificate or CSR file, or enter a TLS endpoint such as `example.org:443`, then select **Fill request form**. Review and edit the copied fields before downloading the CSR and its new key. The form shows any key or digest upgrades.
+
+Choose a **Request template** for TLS web server, TLS client authentication, TLS web server and client, code signing, or S/MIME email. You can edit the key usage, extended key usage, and basic constraints after applying a template. The TLS server templates require a DNS or IP SAN and include each DNS or IP common name in the SANs of the generated request. [Template defaults and PowerShell examples](tools/new-certificaterequest.md)
+
 Choose PEM or DER and either supply an existing RSA or ECDSA private key or generate a new key. The CSR always uses the form values. A generated key is downloaded in a ZIP with the CSR and the PKCS#8 PEM key.
 
 Open **OpenSSL config** or **GnuTLS certtool config** to work with template text. Choose **Load config file**, paste a template, or edit the generated text. A valid template replaces the request details, including clearing fields it omits. The signing key, its passphrases, and the download format are set separately. While the tool checks an edit, signing and config downloads pause. If the edit is invalid, correct the text or select **Restore from form** to return to the last valid settings.

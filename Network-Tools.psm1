@@ -30179,6 +30179,35 @@ function Get-TlsInspectorCertificate {
     $row
 }
 
+function Read-TlsInspectorCsr {
+    param ([byte[]]$Data, [string]$Name, [string]$Format, [switch]$Pem)
+
+    if ($PSVersionTable.PSVersion -lt [version]'7.1') {
+        if ($Pem) { throw 'CSR inspection requires PowerShell 7.1 or later. Upgrade PowerShell and try again.' }
+        return
+    }
+    $engine = Initialize-CertificateTools
+    try { $json = $engine::InspectCsr($Data, $Pem.IsPresent) }
+    catch { throw $_.Exception.GetBaseException().Message }
+    if (!$json) { return }
+    $request = ConvertFrom-Json $json
+    $signature = switch ($request.SignatureValid) { $true { 'Verified' } $false { 'Invalid' } default { 'Unavailable' } }
+    $request | Add-Member -NotePropertyName RequestText -NotePropertyValue (@(
+        "Subject: $($request.Subject)"
+        "Public key: $($request.KeyAlgorithm) $($request.KeySize) $($request.Curve)".TrimEnd()
+        "Signature algorithm: $($request.SignatureAlgorithm) ($($request.SignatureOid))"
+        "Self-signature: $signature"
+        foreach ($extension in $request.Extensions) {
+            $critical = if ($extension.Critical) { ' (critical)' }
+            "$($extension.Name) [$($extension.Oid)]${critical}: $($extension.Value)"
+        }
+    ) -join [Environment]::NewLine)
+    [pscustomobject]@{
+        PSTypeName = 'NetworkTools.TlsCertificateReport'
+        File = [pscustomobject]@{ Name = $Name; Format = $Format; Certificates = @(); Request = $request }
+    }
+}
+
 function Get-TlsInspectorFileReport {
     param ([byte[]]$CertificateData, [string]$FileName, [Security.SecureString]$Password,
         [int]$ExpiryWarningDays = 30,
@@ -30187,12 +30216,15 @@ function Get-TlsInspectorFileReport {
     $certificates = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
     $decoded = $null
     try {
-        if (!$CertificateData.Length -or $CertificateData.Length -gt 2MB) { throw 'Choose a certificate file up to 2 MiB.' }
+        if (!$CertificateData.Length -or $CertificateData.Length -gt 2MB) { throw 'Choose or paste a certificate or CSR up to 2 MiB.' }
         $StopToken.ThrowIfCancellationRequested()
         $encoding = ''
         $expectedType = $null
         if ($CertificateData[0] -ne 0x30) {
             $source = [Text.Encoding]::UTF8.GetString($CertificateData).TrimStart([char]0xFEFF).Trim()
+            if ($source -cmatch '^-----BEGIN (?:NEW )?CERTIFICATE REQUEST-----') {
+                return (Read-TlsInspectorCsr $CertificateData $FileName 'PEM (PKCS#10)' -Pem)
+            }
             $beginMarker = '-----BEGIN CERTIFICATE-----'
             $begins = [regex]::Matches($source, "(?=$beginMarker)")
             $blocks = [regex]::Matches($source, "$beginMarker\s*([A-Za-z0-9+/=\s]+?)-----END CERTIFICATE-----")
@@ -30222,13 +30254,17 @@ function Get-TlsInspectorFileReport {
                     $encoding = 'PEM '
                 } else { $encoding = 'Base64 ' }
                 try { $decoded = [Convert]::FromBase64String($source) }
-                catch { throw 'Use a PEM, DER, base64 DER, PKCS#7, or PKCS#12 certificate file.' }
+                catch { throw 'Use a PEM or DER CSR, or a PEM, DER, base64 DER, PKCS#7, or PKCS#12 certificate file.' }
             }
         }
         if (!$certificates.Count) {
             $bytes = $decoded ?? $CertificateData
             try { $contentType = [Security.Cryptography.X509Certificates.X509Certificate2]::GetCertContentType($bytes) }
-            catch { throw 'Use a PEM, DER, base64 DER, PKCS#7, or PKCS#12 certificate file.' }
+            catch { $contentType = 'Unknown' }
+            if (!$expectedType -and $contentType -eq 'Unknown') {
+                $requestReport = Read-TlsInspectorCsr $bytes $FileName "${encoding}DER (PKCS#10)"
+                if ($requestReport) { return $requestReport }
+            }
             if ($expectedType -and $contentType -ne $expectedType) { throw 'The PEM container does not match its format label.' }
             switch ($contentType) {
                 'Cert' { $format = "${encoding}DER"; $certificates.Import($bytes) }
@@ -30248,7 +30284,7 @@ function Get-TlsInspectorFileReport {
                     } catch { throw 'Could not open PKCS#12. Check the password and file format.' }
                     finally { $plainText = $null }
                 }
-                default { throw 'Use a PEM, DER, base64 DER, PKCS#7, or PKCS#12 certificate file.' }
+                default { throw 'Use a PEM or DER CSR, or a PEM, DER, base64 DER, PKCS#7, or PKCS#12 certificate file.' }
             }
         }
         if (!$certificates.Count) { throw 'The file contains no certificates.' }
@@ -30488,7 +30524,7 @@ function Get-TlsInspectorServerReport {
 function Get-TlsCertificate {
     <#
     .SYNOPSIS
-    Inspects certificates from a TLS server or a local file.
+    Inspects TLS certificates and PKCS#10 certificate signing requests.
     .DESCRIPTION
     For a server, checks the name, records the peer's certificate list, and builds a path against
     this machine's trust store. Revocation is not checked. For a file, lists the certificates
@@ -30499,8 +30535,10 @@ function Get-TlsCertificate {
     .PARAMETER Port
     TCP port for TLS from the first byte. Defaults to the URL scheme's port, or 443.
     .PARAMETER LiteralPath
-    Inspect certificates in a local PEM, DER, base64 DER, PKCS#7, or PKCS#12 file.
+    Inspect certificate files or a PKCS#10 CSR in PEM, DER, or base64 DER.
     Accepts file objects from Get-Item and Get-ChildItem through the pipeline.
+    .PARAMETER InputText
+    Paste a PEM certificate, PEM CSR, or base64 DER into the command.
     .PARAMETER Password
     Password for a local PKCS#12 file. Supply a SecureString.
     .PARAMETER ServerName
@@ -30533,6 +30571,7 @@ function Get-TlsCertificate {
         [Parameter(Mandatory, ValueFromPipelineByPropertyName, ParameterSetName = 'File')]
         [Alias('PSPath')][ValidateNotNullOrEmpty()][string]$LiteralPath,
         [Parameter(ParameterSetName = 'File')][Security.SecureString]$Password,
+        [Parameter(Mandatory, ParameterSetName = 'Text')][ValidateNotNullOrEmpty()][string]$InputText,
         [ValidateSet('Report', 'Leaf', 'Certificates', 'Pem', 'Text')][string]$As = 'Report',
         [ValidateRange(100, 60000)][int]$TimeoutMs = 10000,
         [ValidateRange(0, 365)][int]$ExpiryWarningDays = 30,
@@ -30546,12 +30585,17 @@ function Get-TlsCertificate {
     }
 
     process {
-        $fromFile = $PSCmdlet.ParameterSetName -eq 'File'
+        $fromFile = $PSCmdlet.ParameterSetName -ne 'Server'
         $report = if ($fromFile) {
             if ($As -eq 'Leaf') { throw '-As Leaf requires a TLS server. Use -As Certificates to inspect a file.' }
-            $item = Get-Item -LiteralPath $LiteralPath -ErrorAction Stop
-            if ($item -isnot [IO.FileInfo] -or $item.Length -gt 2MB) { throw 'Choose a certificate file up to 2 MiB.' }
-            Get-TlsInspectorFileReport ([IO.File]::ReadAllBytes($item.FullName)) $item.Name $Password $ExpiryWarningDays $StopToken
+            if ($PSCmdlet.ParameterSetName -eq 'Text') {
+                if ([Text.Encoding]::UTF8.GetByteCount($InputText) -gt 2MB) { throw 'Paste up to 2 MiB of certificate or CSR text.' }
+                Get-TlsInspectorFileReport ([Text.Encoding]::UTF8.GetBytes($InputText)) 'Pasted text' $null $ExpiryWarningDays $StopToken
+            } else {
+                $item = Get-Item -LiteralPath $LiteralPath -ErrorAction Stop
+                if ($item -isnot [IO.FileInfo] -or $item.Length -gt 2MB) { throw 'Choose a certificate or CSR file up to 2 MiB.' }
+                Get-TlsInspectorFileReport ([IO.File]::ReadAllBytes($item.FullName)) $item.Name $Password $ExpiryWarningDays $StopToken
+            }
         } else {
             Get-TlsInspectorServerReport $ComputerName $Port $ServerName $TimeoutMs $ExpiryWarningDays $FetchIssuers $External $StopToken
         }
@@ -30560,6 +30604,12 @@ function Get-TlsCertificate {
             $report
         } elseif ($report.LocalError) {
             Write-Error -Message $report.LocalError -ErrorId 'TlsCertificateUnavailable' -Category ConnectionError -TargetObject $ComputerName
+        } elseif ($report.File.Request) {
+            switch ($As) {
+                'Pem' { $report.File.Request.Pem }
+                'Text' { $report.File.Request.RequestText }
+                default { throw 'This input is a CSR. Use -As Report, Pem, or Text.' }
+            }
         } else {
             $certificates = if ($fromFile) { $report.File.Certificates } else { $report.Local.Leaf }
             switch ($As) {
@@ -30578,7 +30628,7 @@ function Initialize-CertificateTools {
     if ($script:CertificateToolsType) { return $script:CertificateToolsType }
     $legacy = $PSVersionTable.PSVersion -lt [version]'7.1'
     $names = if ($legacy) { 'CertificateTools', 'CertificateTools.Legacy' }
-        else { 'CertificateTools', 'CertificateRequests', 'CertificateRequestTemplates', 'StrictNetworkInput' }
+        else { 'CertificateTools', 'CertificateRequests', 'CertificateRequestTemplates', 'CertificateRequestInspection', 'CertificateRequestProfiles', 'StrictNetworkInput' }
     $sources = foreach ($name in $names) {
         [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$name.cs"))
     }
@@ -30592,8 +30642,10 @@ function Initialize-CertificateTools {
         if (!($typeName -as [type])) {
             $references = Join-Path $PSHOME 'ref'
             $compiler = @{}
-            # The 7.0 PKCS assembly references an earlier System.Runtime facade.
+            # The PKCS assemblies in PowerShell 7.0 and 7.1 reference earlier System.Runtime facades.
             if ($legacy) { $compiler.CompilerOptions = '/nowarn:1702' }
+            # PowerShell 7.1 defaults to C# 8 even though its compiler supports C# 9 patterns.
+            elseif ($PSVersionTable.PSVersion -lt [version]'7.2') { $compiler.CompilerOptions = '/langversion:9.0', '/nowarn:1701,1702' }
             if (![IO.File]::Exists((Join-Path $references 'System.Security.Cryptography.Pkcs.dll'))) {
                 $compiler.ReferencedAssemblies = [IO.Directory]::GetFiles($references, '*.dll') +
                     [Security.Cryptography.Pkcs.Pkcs12Builder].Assembly.Location
@@ -30604,6 +30656,7 @@ function Initialize-CertificateTools {
             $body = $body -creplace '^namespace NetworkTools$', "namespace $namespace"
             $sourceLines = $imports + $body
             if ($legacy) { $sourceLines = @('#define NETWORK_TOOLS_PS70') + $sourceLines }
+            if ([Environment]::Version.Major -ge 9) { $sourceLines = @('#define MODERN_CERTIFICATE_LOADER') + $sourceLines }
             Add-Type -TypeDefinition ($sourceLines -join "`n") @compiler -ErrorAction Stop
         }
         $script:CertificateToolsType = $typeName -as [type]
@@ -30618,6 +30671,107 @@ function Resolve-CertificateConversionPath {
     $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
     if ($provider.Name -ne 'FileSystem') { throw 'Choose a filesystem path.' }
     $fullPath
+}
+
+function New-CertificateRequest {
+    <#
+    .SYNOPSIS
+    Generates a certificate signing request and a new private key.
+    .DESCRIPTION
+    Starts with a certificate, CSR, live TLS leaf certificate, or a template. Use -AsSettings
+    to inspect the editable settings, then pass the settings back with -Settings. The output
+    ZIP contains the PKCS#10 request and an encrypted PKCS#8 key by default.
+    .EXAMPLE
+    New-CertificateRequest -FromPath ./old.pem -OutFile ./renewal.zip -Password (Read-Host -AsSecureString)
+    .EXAMPLE
+    New-CertificateRequest -FromEndpoint example.org:443 -AsSettings
+    .EXAMPLE
+    New-CertificateRequest -Template tls-server -Subject 'CN=www.example.org' -OutFile ./server.zip -Password (Read-Host -AsSecureString)
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'New', SupportsShouldProcess)]
+    param (
+        [Parameter(Mandatory, ParameterSetName = 'File')][string]$FromPath,
+        [Parameter(Mandatory, ParameterSetName = 'Endpoint')][string]$FromEndpoint,
+        [Parameter(ParameterSetName = 'Endpoint')][Alias('Sni')][string]$ServerName,
+        [Parameter(ParameterSetName = 'Endpoint')][ValidateRange(100, 60000)][int]$TimeoutMs = 10000,
+        [Parameter(Mandatory, ParameterSetName = 'Certificate')]
+        [Security.Cryptography.X509Certificates.X509Certificate2]$FromCertificate,
+        [Parameter(Mandatory, ParameterSetName = 'Templates')][switch]$ListTemplates,
+        [string]$Template,
+        [string]$Subject,
+        [string[]]$DnsName,
+        [ValidateSet('RSA', 'P-256', 'P-384')][string]$KeyAlgorithm,
+        [ValidateSet(2048, 3072, 4096)][int]$RsaBits,
+        [object]$Settings,
+        [switch]$AsSettings,
+        [string]$OutFile,
+        [ValidateSet('Pem', 'Der')][string]$Format = 'Pem',
+        [Security.SecureString]$Password,
+        [switch]$UnencryptedPrivateKey,
+        [switch]$Force
+    )
+
+    if ($PSVersionTable.PSVersion -lt [version]'7.1') { throw 'CSR generation requires PowerShell 7.1 or later.' }
+    if (!$ListTemplates -and !$AsSettings) {
+        if (!$OutFile) { throw 'Choose an output ZIP with -OutFile, or use -AsSettings to preview the request settings.' }
+        if ([bool]($Password -and $Password.Length) -eq [bool]$UnencryptedPrivateKey) {
+            throw 'Supply a nonempty -Password for the private key or explicitly choose -UnencryptedPrivateKey.'
+        }
+        $destination = Resolve-CertificateConversionPath $OutFile
+        if (!$PSCmdlet.ShouldProcess($destination, 'Generate certificate request and private key')) { return }
+    }
+    $engine = Initialize-CertificateTools
+    try {
+        if ($ListTemplates) { return (ConvertFrom-Json ($engine::GetCsrProfiles())) }
+        $source = switch ($PSCmdlet.ParameterSetName) {
+            'File' {
+                $item = Get-Item -LiteralPath $FromPath -ErrorAction Stop
+                if ($item -isnot [IO.FileInfo] -or !$item.Length -or $item.Length -gt 2MB) {
+                    throw 'Choose a nonempty PEM or DER certificate or CSR up to 2 MiB.'
+                }
+                ,([IO.File]::ReadAllBytes($item.FullName))
+            }
+            'Endpoint' {
+                $endpoint = Resolve-TlsInspectorEndpoint $FromEndpoint
+                $name = if ($ServerName) { Resolve-TlsInspectorHost $ServerName '-ServerName' -NoScope }
+                    else { $endpoint.ComputerName -replace '%[0-9]+$' }
+                $handshake = "$(Initialize-TlsInspector).Handshake" -as [type]
+                try { ,($handshake::ReadLeaf($endpoint.ComputerName, $name, $endpoint.Port, $TimeoutMs, [Threading.CancellationToken]::None)) }
+                catch { throw "Could not fetch the TLS certificate. Check the host and TLS port, or use -FromPath. $($_.Exception.GetBaseException().Message)" }
+            }
+            'Certificate' { ,$FromCertificate.RawData }
+        }
+        $draft = if ($source) {
+            ConvertFrom-Json -InputObject ($engine::CsrFromSource([byte[]]$source)) -AsHashtable -Depth 12
+        } else { ConvertFrom-Json -InputObject ($engine::StartCsr('', 'rsa')) -AsHashtable -Depth 12 }
+        if ($Settings) {
+            $overrides = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $Settings -Depth 12 -Compress) -AsHashtable -Depth 12
+            if ($overrides -isnot [Collections.IDictionary]) { throw 'Use a settings object or a hashtable with CSR form fields.' }
+            if ($overrides.Contains('settings')) {
+                if ($overrides.keyMode -in 'rsa', 'ec256', 'ec384') { $draft.keyMode = $overrides.keyMode }
+                $overrides = $overrides.settings
+                if ($overrides -isnot [Collections.IDictionary]) { throw 'The settings field must contain a CSR form object.' }
+            }
+        }
+        if ($KeyAlgorithm) {
+            $draft.keyMode = switch ($KeyAlgorithm) { 'RSA' { 'rsa' } 'P-256' { 'ec256' } 'P-384' { 'ec384' } }
+        }
+        if ($Template) {
+            $profile = ConvertFrom-Json -InputObject ($engine::StartCsr($Template.ToLowerInvariant(), $draft.keyMode)) -AsHashtable
+            foreach ($field in 'profile','keyUsage','keyUsageCritical','extendedKeyUsage','extendedKeyUsageCritical','ca','pathLength','basicConstraintsCritical') {
+                $draft.settings[$field] = $profile.settings[$field]
+            }
+        }
+        if ($overrides) { foreach ($field in $overrides.Keys) { $draft.settings[$field] = $overrides[$field] } }
+        if ($Subject) { $draft.settings.subject = ConvertFrom-Json -InputObject ($engine::CsrSubject([Security.Cryptography.X509Certificates.X500DistinguishedName]::new($Subject))) -AsHashtable -NoEnumerate }
+        if ($DnsName) { $draft.settings.san = @(foreach ($name in $DnsName) { @{ name = 'dns'; value = $name } }) }
+        if ($RsaBits) { $draft.settings.rsaBits = $RsaBits }
+        if ($AsSettings) { return $draft }
+        foreach ($message in $draft.messages) { Write-Warning $message }
+        $json = ConvertTo-Json -InputObject $draft.settings -Depth 12 -Compress
+        $engine::GenerateCsrFile($destination, $Format.ToLowerInvariant(), $draft.keyMode, $json, $Password, $Force.IsPresent)
+        Get-Item -LiteralPath $destination
+    } catch { throw $_.Exception.GetBaseException().Message }
 }
 
 function Convert-Certificate {
@@ -30765,10 +30919,11 @@ function Test-NetworkToolsWebInput {
             'san-ip' { $null = ConvertTo-NetworkInput $value 'IP SAN' -NoScope }
             'san-dns' {
                 # A DNS SAN uses hostname syntax even when the text resembles an IP address.
-                $address = ConvertTo-NetworkInput $value 'DNS SAN' -AllowHostname -NoScope
+                $address = ConvertTo-NetworkInput ($value -replace '^\*\.', '') 'DNS SAN' -AllowHostname -NoScope
                 if ($address) { throw "DNS SAN '$value' is an IP address. Select the IP address type." }
             }
             'san-uri' { $null = ConvertTo-NetworkInput $value 'URI SAN' -Uri }
+            'san-other' { $null = (Initialize-CertificateTools)::ReadOtherSan($value) }
             default { throw 'Unknown address validation kind.' }
         }
         @{ ok = $true }
@@ -33001,7 +33156,27 @@ function Start-NetworkToolsWebUI {
                         continue
                     }
                     $certificateTools = Initialize-CertificateTools
-                    $certificateTools::Begin($context, $address)
+                    $leafReader = $null
+                    $csrHost = $null; $csrName = $null; $csrPort = 0
+                    $csrEndpoint = $request.Headers['X-Csr-Endpoint']
+                    if ($request.Headers['X-Certificate-Operation'] -ceq 'csr-source' -and $csrEndpoint -and
+                        [Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address) -and $request.Headers['Origin'] -ceq $address -and
+                        $request.Headers['X-Network-Tools'] -ceq '1' -and !$request.Url.Query) {
+                        try {
+                            $endpoint = Resolve-TlsInspectorEndpoint ([uri]::UnescapeDataString($csrEndpoint))
+                            $csrHost = $endpoint.ComputerName; $csrPort = $endpoint.Port
+                            $csrName = $csrHost -replace '%[0-9]+$'
+                            $handshake = "$(Initialize-TlsInspector).Handshake" -as [type]
+                            $leafReader = $handshake.GetMethod('ReadLeaf').CreateDelegate([Func[string,string,int,int,Threading.CancellationToken,byte[]]])
+                        } catch {
+                            $response.StatusCode = 400
+                            $response.ContentType = 'text/plain; charset=utf-8'
+                            $bytes = [Text.Encoding]::UTF8.GetBytes($_.Exception.GetBaseException().Message)
+                            $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                            continue
+                        }
+                    }
+                    $certificateTools::Begin($context, $address, $leafReader, $csrHost, $csrName, $csrPort)
                     $isStream = $true
                     continue
                 }
@@ -33582,7 +33757,7 @@ function Start-NetworkToolsWebUI {
                         }
                         $tlsFile = $false
                         if ($id -eq 'tls') {
-                            $tlsFile = $argsMap.TlsSource -ceq 'Local file'
+                            $tlsFile = $argsMap.TlsSource -cin 'Local file', 'Pasted text'
                             if ($tlsFile) {
                                 if ($argsMap.Keys.Where({ $_ -notin 'TlsSource','CertificateData','FileName','Password' }).Count -or
                                     !$argsMap.CertificateData -or $argsMap.CertificateData.Length -gt 2796204 -or
@@ -33742,7 +33917,7 @@ function Start-NetworkToolsWebUI {
                             $settings.ListenAddress = $argsMap.ListenAddress
                             $settings.Port = $requestPort
                             $settings.Version = $argsMap.Version ?? $(if ($argsMap.UserName) { '3' } else { '1/2c' })
-                        } elseif ($tlsFile) { $settings.TlsSource = 'Local file' }
+                        } elseif ($tlsFile) { $settings.TlsSource = $requestSettings.TlsSource }
                         elseif ($null -ne $tabs -or $owner -or $id -in 'discovery','discovery-sender','tls') {
                             foreach ($key in $argsMap.Keys) {
                                 $definition = if ($tool.overrides -and $tool.overrides[$key]) { $tool.overrides[$key] } else { $catalog.fields[$key] }
@@ -33909,6 +34084,7 @@ function Start-NetworkToolsWebUI {
 
 Export-ModuleMember -Function @(
     'Get-TlsCertificate',
+    'New-CertificateRequest',
     'Convert-Certificate',
     'Get-NetworkHostInfo',
     'Send-Stimulus',

@@ -32,7 +32,8 @@ namespace NetworkTools
         private const int HeaderSize = FieldCount * sizeof(int);
         private static readonly SemaphoreSlim Slots = new SemaphoreSlim(2);
 
-        public static void Begin(HttpListenerContext context, string origin)
+        public static void Begin(HttpListenerContext context, string origin,
+            Func<string, string, int, int, CancellationToken, byte[]> readLeaf, string host, string serverName, int port)
         {
             var request = context.Request;
             var response = context.Response;
@@ -63,10 +64,11 @@ namespace NetworkTools
                 response.Close();
                 return;
             }
-            _ = Task.Run(() => Handle(context));
+            _ = Task.Run(() => Handle(context, readLeaf, host, serverName, port));
         }
 
-        private static async Task Handle(HttpListenerContext context)
+        private static async Task Handle(HttpListenerContext context,
+            Func<string, string, int, int, CancellationToken, byte[]> readLeaf, string host, string serverName, int port)
         {
             var request = context.Request;
             var response = context.Response;
@@ -84,7 +86,9 @@ namespace NetworkTools
                 var template = request.Headers["X-Csr-Template"];
                 var csrKey = request.Headers["X-Csr-Key"];
                 bool csr = operation == "csr";
-                bool csrSettings = operation == "csr-import" || operation == "csr-prepare";
+                bool csrSource = operation == "csr-source";
+                bool csrPrepareWithKey = operation == "csr-prepare" && csrKey == "existing";
+                bool csrSettings = csrSource || operation is "csr-import" or "csr-prepare" or "csr-profiles" or "csr-profile";
                 if (operation == "csr-import" && template != "openssl" && template != "certtool")
                     throw new InputError("Choose OpenSSL or GnuTLS certtool template syntax.");
                 if (protection == null && (format == "aes256" || format == "aes128" || format == "plain"))
@@ -106,10 +110,12 @@ namespace NetworkTools
                     total += sizes[i];
                 }
                 if (total != request.ContentLength64 || sizes[0] == 0 ||
-                    (!csr && operation != "assemble" && (sizes[1] != 0 || sizes[2] != 0)) ||
+                    (!csr && !csrPrepareWithKey && operation != "assemble" && (sizes[1] != 0 || sizes[2] != 0)) ||
+                    (csrPrepareWithKey && (sizes[1] == 0 || sizes[2] != 0)) ||
                     (csr && (sizes[0] > CsrTemplateLimit || sizes[2] != 0 ||
                         (csrKey == "existing" ? sizes[1] == 0 : sizes[1] != 0 || sizes[3] != 0))) ||
-                    (csrSettings && (sizes[0] > CsrTemplateLimit || sizes[3] != 0 || sizes[4] != 0 || protection != null)) ||
+                    (csrSettings && (sizes[0] > (csrSource ? 2 * 1024 * 1024 : CsrTemplateLimit) ||
+                        (!csrPrepareWithKey && sizes[3] != 0) || sizes[4] != 0 || protection != null)) ||
                     ((operation == "convert" || (operation == "assemble" && sizes[1] == 0)) && sizes[3] != 0) ||
                     ((protection == null || protection == "plain") && sizes[4] != 0))
                     throw new InputError("The submitted files or passphrases do not match the selected operation.");
@@ -121,8 +127,15 @@ namespace NetworkTools
                 }
                 inputPassword = Utf8.GetChars(fields[3]);
                 outputPassword = Utf8.GetChars(fields[4]);
-                output = csrSettings ? PrepareCsr(fields[0], operation == "csr-prepare" ? "form" : template) :
-                    Process(operation, format, protection, fields, inputPassword, outputPassword, csrKey);
+                output = operation switch
+                {
+                    "csr-source" => Utf8.GetBytes(CsrFromSource(readLeaf == null ? fields[0] : FetchCsrLeaf(readLeaf, host, serverName, port, deadline.Token))),
+                    "csr-profiles" => ListCsrProfiles(),
+                    "csr-profile" => Utf8.GetBytes(StartCsr(template, csrKey)),
+                    "csr-import" => PrepareCsr(fields[0], template),
+                    "csr-prepare" => PrepareCsr(fields[0], "form", csrPrepareWithKey ? fields[1] : null, inputPassword),
+                    _ => Process(operation, format, protection, fields, inputPassword, outputPassword, csrKey)
+                };
                 response.ContentType = csrSettings ? "application/json; charset=utf-8" : "application/octet-stream";
                 if (filename != null) response.Headers["Content-Disposition"] = "attachment; filename=\"" + filename + "\"";
                 response.ContentLength64 = output.Length;
@@ -148,6 +161,16 @@ namespace NetworkTools
                 try { response.Close(); }
                 catch (ObjectDisposedException) { }
                 finally { Slots.Release(); }
+            }
+        }
+
+        private static byte[] FetchCsrLeaf(Func<string, string, int, int, CancellationToken, byte[]> readLeaf,
+            string host, string serverName, int port, CancellationToken cancellation)
+        {
+            try { return readLeaf(host, serverName, port, 10000, cancellation); }
+            catch (Exception error) when (!cancellation.IsCancellationRequested)
+            {
+                throw new InputError("Could not fetch the TLS certificate. Check the host and TLS port, or choose a certificate file. " + error.Message);
             }
         }
 

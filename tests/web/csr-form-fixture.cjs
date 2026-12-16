@@ -1,12 +1,14 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { generateKeyPairSync } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { JSDOM } = require('jsdom');
 
 const base = process.argv[2];
+const [certificatePath, endpoint] = process.argv.slice(3);
 const read = name => readFileSync(join(__dirname,'../../web',name),'utf8');
 
 async function waitFor(condition, description) {
@@ -30,6 +32,7 @@ async function exerciseCsrForm() {
         let nextDownload;
         let eventStream;
         let holdImport;
+        let abortedProfileLoad = false;
         window.URL.createObjectURL = data => {
             nextDownload = data;
             return 'blob:' + base + '/test';
@@ -46,6 +49,12 @@ async function exerciseCsrForm() {
             headers.set('Origin',base);
             const operation = headers.get('X-Certificate-Operation');
             posts.push({operation, headers, body:options.body});
+            if (operation === 'csr-profiles' && !abortedProfileLoad) {
+                return new Promise((resolve,reject) => options.signal.addEventListener('abort',() => {
+                    abortedProfileLoad = true;
+                    reject(options.signal.reason);
+                },{once:true}));
+            }
             const hold = operation === 'csr-import' ? holdImport : null;
             if (hold) {
                 holdImport = null;
@@ -56,7 +65,7 @@ async function exerciseCsrForm() {
             }
             return fetch(base + path,{...options,headers});
         };
-        window.eval(['host-info.js','discovery.js','certificate-tools.js','certificate-requests.js','app.js'].map(read).join('\n'));
+        const requestCertificateFile = window.eval(['host-info.js','discovery.js','certificate-tools.js','certificate-requests.js','app.js'].map(read).join('\n') + '\n;requestCertificateFile');
         await waitFor(() => eventStream?.onopen,'the dashboard');
         eventStream.onopen();
 
@@ -80,7 +89,19 @@ async function exerciseCsrForm() {
             const {name,data} = downloads.at(-1);
             return [name,await data.text()];
         };
-        get('certificate-show-csr').click();
+        const showCsr = get('certificate-show-csr');
+        const showConvert = get('certificate-show-convert');
+        const profile = get('csr-profile');
+        showCsr.click();
+        await waitFor(() => posts.some(post => post.operation === 'csr-profiles'),'the first template request');
+        showConvert.click();
+        assert.ok(abortedProfileLoad);
+        showCsr.click();
+        await waitFor(() => profile.options.length === 6,'the retried template list');
+        showConvert.click();
+        showCsr.click();
+        assert.equal(profile.options.length,6);
+        assert.equal(posts.filter(post => post.operation === 'csr-profiles').length,2);
         assert.ok(!details('openssl').open && !details('certtool').open);
         assert.ok(generate.disabled);
 
@@ -194,6 +215,148 @@ subjectKeyIdentifier = hash`;
         assert.match(editor('certtool').value,/form-revision\.example\.test/);
         save('certtool').click();
         assert.match((await last())[1],/form-revision\.example\.test/);
+
+        profile.value = 'tls-server-client';
+        await profile.onchange();
+        await waitFor(() => !generate.disabled,'the applied TLS template');
+        assert.deepEqual(values('purpose'),['serverAuth','clientAuth']);
+        assert.equal(get('csr-ca').value,'false');
+        assert.ok(get('csr-key-usage').querySelector('[value="keyEncipherment"]').checked);
+        assert.match(editor('openssl').value,/DNS:form-revision\.example\.test|DNS\.1 = "?form-revision\.example\.test/);
+        const mode = get('csr-key-mode');
+        const signingKey = get('csr-key');
+        const usage = name => get('csr-key-usage').querySelector('[value="' + name + '"]');
+        usage('keyAgreement').click();
+        // An explicit CA:FALSE extension cannot be expressed in a certtool config.
+        change(get('csr-ca'),'');
+        mode.value = 'ec256';
+        mode.onchange();
+        assert.ok(!usage('keyEncipherment').checked && usage('keyAgreement').checked);
+        mode.value = 'rsa';
+        mode.onchange();
+        assert.ok(usage('keyEncipherment').checked);
+        mode.value = 'existing';
+        mode.onchange();
+
+        async function readUsages(operation, data, syntax) {
+            const headers = {'X-Certificate-Operation':operation,'X-Certificate-Output':'json'};
+            if (syntax) headers['X-Csr-Template'] = syntax;
+            const result = await requestCertificateFile([data,undefined,undefined],['',''],headers);
+            return JSON.parse(await result.data.text()).settings.keyUsage;
+        }
+        for (const type of ['ec','rsa']) {
+            const rsa = type === 'rsa';
+            const {privateKey} = generateKeyPairSync(type,rsa ? {modulusLength:2048} : {namedCurve:'prime256v1'});
+            const options = {type:'pkcs8',format:'der'};
+            if (rsa) Object.assign(options,{cipher:'aes-256-cbc',passphrase:'fixture-key-password'});
+            const file = new File([privateKey.export(options)],type + '.der');
+            Object.defineProperty(signingKey,'files',{value:[file],configurable:true});
+            signingKey.onchange();
+            if (rsa) change(get('csr-old'),options.passphrase);
+            await waitFor(() => !generate.disabled && !save('openssl').disabled && !save('certtool').disabled,
+                'the prepared configs for the existing ' + type + ' key');
+
+            const expected = rsa ? ['digitalSignature','keyEncipherment','keyAgreement'] : ['digitalSignature','keyAgreement'];
+            assert.equal(usage('keyEncipherment').checked,rsa);
+            assert.ok(usage('keyAgreement').checked);
+            for (const syntax of ['openssl','certtool']) {
+                save(syntax).click();
+                assert.deepEqual(await readUsages('csr-import',downloads.at(-1).data,syntax),expected);
+            }
+            const count = downloads.length;
+            await generate.form.onsubmit(new window.Event('submit',{cancelable:true}));
+            assert.equal(downloads.length,count + 1,generate.form.querySelector('.csr-status').textContent);
+            assert.deepEqual(await readUsages('csr-source',downloads.at(-1).data),expected);
+        }
+
+        // An explicit uncheck during the existing-key lookup sticks, and an ECDSA key never restores the flag.
+        const usageCritical = get('csr-usage-critical');
+        mode.value = 'rsa';
+        mode.onchange();
+        if (usage('keyAgreement').checked) usage('keyAgreement').click();
+        if (!usage('digitalSignature').checked) usage('digitalSignature').click();
+        if (!usageCritical.checked) usageCritical.click();
+        assert.ok(usage('keyEncipherment').checked && usage('digitalSignature').checked && usageCritical.checked);
+        const {privateKey:ecKey} = generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+        Object.defineProperty(signingKey,'files',{value:[new File([ecKey.export({type:'pkcs8',format:'der'})],'ec.der')],configurable:true});
+        mode.value = 'existing';
+        mode.onchange();
+        signingKey.onchange();
+        usageCritical.click();
+        assert.ok(!usageCritical.checked);
+        await waitFor(() => !generate.disabled && !save('openssl').disabled,'the prepared configs for an existing ECDSA key');
+        assert.ok(!usage('keyEncipherment').checked);
+        assert.ok(!usageCritical.checked,'the key lookup re-checked an explicitly cleared critical flag');
+        save('openssl').click();
+        assert.doesNotMatch(await downloads.at(-1).data.text(),/keyUsage\s*=\s*critical/);
+
+        // A critical key usage survives the existing-key lookup when key encipherment is the only usage.
+        mode.value = 'rsa';
+        mode.onchange();
+        for (const name of ['digitalSignature','keyAgreement']) if (usage(name).checked) usage(name).click();
+        if (!usageCritical.checked) usageCritical.click();
+        assert.ok(usage('keyEncipherment').checked && usageCritical.checked);
+        // Switch to an existing key before choosing a file, as a user would.
+        Object.defineProperty(signingKey,'files',{value:[],configurable:true});
+        mode.value = 'existing';
+        mode.onchange();
+        assert.ok(!usageCritical.checked && !usage('keyEncipherment').checked);
+        const {privateKey:plainRsa} = generateKeyPairSync('rsa',{modulusLength:2048});
+        Object.defineProperty(signingKey,'files',{value:[new File([plainRsa.export({type:'pkcs8',format:'der'})],'plain.der')],configurable:true});
+        signingKey.onchange();
+        await waitFor(() => !generate.disabled && !save('openssl').disabled,'the prepared configs for an existing RSA key');
+        assert.ok(usage('keyEncipherment').checked);
+        assert.ok(usageCritical.checked,'the critical flag was cleared during the key lookup');
+        save('openssl').click();
+        assert.match(await downloads.at(-1).data.text(),/keyUsage\s*=\s*critical,\s*keyEncipherment/);
+        for (const name of ['digitalSignature','keyAgreement']) usage(name).click();
+
+        usage('keyEncipherment').click();
+        mode.value = 'ec256';
+        mode.onchange();
+        mode.value = 'rsa';
+        mode.onchange();
+        assert.ok(!usage('keyEncipherment').checked && usage('keyAgreement').checked);
+
+        get('csr-source').open = true;
+        const sourceFile = get('csr-source-file');
+        Object.defineProperty(sourceFile,'files',{value:[new File([readFileSync(certificatePath)],'old.pem')], configurable:true});
+        sourceFile.onchange();
+        await get('csr-source-load').onclick();
+        await waitFor(() => !generate.disabled,'the certificate prefill');
+        assert.deepEqual(values('subject'),['Test Leaf']);
+        assert.equal(get('csr-key-mode').value,'rsa');
+        assert.ok(get('csr-key-mode').querySelector('[value="existing"]').disabled);
+
+        const kind = get('csr-source-kind');
+        kind.value = 'endpoint';
+        kind.onchange();
+        const address = get('csr-source-endpoint');
+        change(address,'127.0.0.1:99999');
+        await waitFor(() => /1 to 65535/.test(get('csr-endpoint-error').textContent),'the TLS endpoint parser');
+        assert.ok(get('csr-source-load').disabled);
+        change(address,endpoint);
+        await waitFor(() => !get('csr-source-load').disabled,'the valid loopback endpoint');
+        await get('csr-source-load').onclick();
+        await waitFor(() => /Form filled/.test(get('csr-source-status').textContent) && !generate.disabled,'the TLS endpoint prefill');
+        assert.deepEqual(values('subject'),['Test Leaf']);
+        assert.ok(posts.some(post => post.operation === 'csr-source' && decodeURIComponent(post.headers.get('X-Csr-Endpoint')) === endpoint));
+
+        change(get('csr-subject').querySelector('[data-csr-value]'),'edited-renewal.example.test');
+        get('csr-new').value = get('csr-confirm').value = 'fixture-only-password';
+        change(address,'127.0.0.1:99999');
+        await waitFor(() => /1 to 65535/.test(get('csr-endpoint-error').textContent) && !generate.disabled,
+            'the editable renewal with an invalid source endpoint');
+        assert.ok(get('csr-source-load').disabled);
+        assert.ok(generate.form.checkValidity());
+        const downloadCount = downloads.length;
+        generate.click();
+        await waitFor(() => downloads.length === downloadCount + 1,'the renewal request and fresh key');
+        const signedRenewal = posts.filter(post => post.operation === 'csr').at(-1);
+        assert.equal(signedRenewal.headers.get('X-Csr-Key'),'rsa');
+        const renewal = Buffer.from(await signedRenewal.body.arrayBuffer());
+        assert.equal(renewal.readInt32LE(4),0);
+        assert.equal(JSON.parse(renewal.subarray(20,20 + renewal.readInt32LE(0))).subject[0].value,'edited-renewal.example.test');
     } finally {
         window.close();
     }
