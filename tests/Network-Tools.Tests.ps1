@@ -12196,6 +12196,142 @@ Describe 'NTP' -Tag 'Ntp' {
         { Invoke-NtpQuery 127.0.0.1 -Fault 'nts nak' } | Should -Throw '*Invoke-NtpServer -Fault*'
     }
 
+    It 'queries in rounds and reuses NTS cookies instead of repeating key exchange' {
+        $server = Start-NtpTestServer @{ Nts = $true; NtsPort = 0 }
+        try {
+            $ntsPort = ([Net.IPEndPoint]::Parse($server.Listening.NtsEndpoint)).Port
+            $rounds = @(Invoke-NtpQuery $server.Endpoint -Count 3 -IntervalSeconds 1 -Nts -NtsPort $ntsPort -CertificateFingerprint $server.Listening.CertificateFingerprint -AsObject)
+            $rounds.Count | Should -Be 3
+            $rounds.Round | Should -Be @(1, 2, 3)
+            @($rounds | Where-Object Status -eq 'OK').Count | Should -Be 3
+            ($rounds[2].Time - $rounds[0].Time).TotalSeconds | Should -BeGreaterOrEqual 1.8
+            $logged = Read-NtpTestEvents $server 4
+            @($logged | Where-Object Event -eq 'NTS-KE').Count | Should -Be 1
+        } finally { Stop-NtpTestServer $server }
+    }
+
+    It 'delays faulted replies precisely even below the system timer interval' {
+        $server = Start-NtpTestServer @{ Fault = 'delay 40ms'; FaultClient = '127.0.0.1' }
+        try {
+            $delays = @(Invoke-NtpQuery $server.Endpoint -Count 3 -IntervalSeconds 1 -AsObject | Select-Object -Skip 1 | ForEach-Object DelayMs)
+            foreach ($delay in $delays) { $delay | Should -BeGreaterOrEqual 40 }
+            # A late system timer delays every reply, so the fastest one shows it without failing on one slow sample.
+            ($delays | Measure-Object -Minimum).Minimum | Should -BeLessThan 52
+        } finally { Stop-NtpTestServer $server }
+    }
+
+    It 'answers control queries with system and upstream peer variables' {
+        $upstream = Start-NtpTestServer @{ ClockOffsetSeconds = 1 }
+        $server = $null
+        try {
+            $server = Start-NtpTestServer @{ Upstream = $upstream.Endpoint; UpstreamPollSeconds = 16; ControlQueries = $true }
+            for ($i = 0; $i -lt 50 -and !((Read-NtpTestEvents $server 1) | Where-Object Event -eq 'Synchronized'); $i++) {}
+            $result = Invoke-NtpControlQuery $server.Endpoint -AsObject
+            $result.PSObject.TypeNames | Should -Contain 'NetworkTools.NtpControlResult'
+            $result.Status | Should -Be 'OK'
+            $result.System['stratum'] | Should -Be '2'
+            $result.System['version'] | Should -Be 'Network Tools NTP server'
+            $result.Peers.Count | Should -Be 1
+            $result.Peers[0].Selection | Should -Be 'system peer'
+            $result.Peers[0].Variables['srcadr'] | Should -Be '127.0.0.1'
+            [double]$result.Peers[0].Variables['offset'] | Should -BeGreaterThan 900
+            $filtered = Invoke-NtpControlQuery $server.Endpoint -Variable offset, stratum -AsObject
+            @($filtered.System.Keys) | Should -Be @('stratum', 'offset')
+            $unknown = Invoke-NtpControlQuery $server.Endpoint -Variable nosuch -AsObject
+            ($unknown.Warnings -join "`n") | Should -Match 'Unknown variable name \(5\)'
+            $disabled = Invoke-NtpControlQuery $upstream.Endpoint -TimeoutMs 400 -AsObject
+            $disabled.Status | Should -Be 'No reply'
+            ((Read-NtpTestEvents $upstream 2) | Where-Object Event -eq 'Ignored').Summary | Should -Match 'mode 6'
+        } finally {
+            if ($server) { Stop-NtpTestServer $server }
+            Stop-NtpTestServer $upstream
+        }
+    }
+
+    It 'reassembles control replies that arrive in fragments out of order' {
+        $responder = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+        $port = $responder.Client.LocalEndPoint.Port
+        $job = Start-ThreadJob -ArgumentList $responder {
+            param ($responder)
+            $text = [Text.Encoding]::ASCII.GetBytes('version="fragment test", stratum=3, offset=1.500, refid=192.0.2.1')
+            for ($request = 0; $request -lt 2; $request++) {
+                $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any, 0)
+                $data = $responder.Receive([ref]$remote)
+                $sequence = ([int]$data[2] -shl 8) -bor $data[3]
+                $parts = [Collections.Generic.List[byte[]]]::new()
+                if (($data[1] -band 0x1F) -eq 1) { $parts.Add([byte[]]::new(0)) }
+                else { $parts.Add([byte[]]$text[0..19]); $parts.Add([byte[]]$text[20..($text.Length - 1)]) }
+                $packets = [Collections.Generic.List[byte[]]]::new()
+                for ($i = 0; $i -lt $parts.Count; $i++) {
+                    $part = [byte[]]$parts[$i]
+                    $offset = if ($i -eq 0) { 0 } else { 20 }
+                    $more = $i -lt $parts.Count - 1
+                    $padded = [Math]::Ceiling($part.Length / 4) * 4
+                    $packet = [byte[]]::new(12 + $padded)
+                    $packet[0] = (2 -shl 3) -bor 6
+                    $packet[1] = 0x80 -bor $(if ($more) { 0x20 } else { 0 }) -bor ($data[1] -band 0x1F)
+                    $packet[2] = $sequence -shr 8; $packet[3] = $sequence -band 0xFF
+                    $packet[8] = 0; $packet[9] = $offset
+                    $packet[10] = $part.Length -shr 8; $packet[11] = $part.Length -band 0xFF
+                    [Array]::Copy($part, 0, $packet, 12, $part.Length)
+                    $packets.Add($packet)
+                }
+                $packets.Reverse()
+                foreach ($packet in $packets) { [void]$responder.Send($packet, $packet.Length, $remote) }
+            }
+        }
+        try {
+            $result = Invoke-NtpControlQuery "127.0.0.1:$port" -AsObject
+            $result.Status | Should -Be 'OK'
+            $result.System['version'] | Should -Be 'fragment test'
+            $result.System['refid'] | Should -Be '192.0.2.1'
+            ($result.Exchanges -join "`n") | Should -Match 'READVAR: \d+ bytes in 2 packets'
+        } finally {
+            # Closing the socket first ends a Receive that is still waiting, so the job can stop.
+            $responder.Dispose()
+            Remove-Job $job -Force
+        }
+    }
+
+    It 'broadcasts signed packets that a listener receives and checks' {
+        $probe = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+        $listenPort = $probe.Client.LocalEndPoint.Port
+        $probe.Dispose()
+        $key = '9 SHA1 HEX:00112233445566778899AABBCCDDEEFF00112233'
+        $stop = [Threading.CancellationTokenSource]::new()
+        $listener = Start-ThreadJob -ArgumentList $ntpManifest, $listenPort, $key, $stop.Token {
+            param ($manifest, $port, $key, $token)
+            Import-Module $manifest
+            Invoke-NtpListener -ListenAddress 127.0.0.1 -Port $port -Key $key -Count 2 -AsObject -StopToken $token
+        }
+        Start-Sleep -Milliseconds 800
+        $server = Start-NtpTestServer @{ Broadcast = "127.0.0.1:$listenPort"; BroadcastIntervalSeconds = 1; Key = $key; BroadcastKeyId = 9; BroadcastFault = 'stratum 16' }
+        try {
+            ($server.Listening.Warnings -join "`n") | Should -Match 'Every listener on 127\.0\.0\.1'
+            [void]$listener.Finished.WaitOne(8000)
+            $packets = @(Receive-Job $listener | Where-Object Source)
+            $packets.Count | Should -Be 2
+            $packets[0].PSObject.TypeNames | Should -Contain 'NetworkTools.NtpListenerEvent'
+            $packets[0].Summary | Should -Match '^v4 broadcast, stratum 16'
+            $packets[0].Authentication | Should -Be 'Key 9 (SHA1) verified'
+            ($packets[0].Warnings -join "`n") | Should -Match 'Stratum 16'
+            [Math]::Abs($packets[0].OffsetMs) | Should -BeLessThan 250
+        } finally {
+            $stop.Cancel()
+            Remove-Job $listener -Force
+            Stop-NtpTestServer $server
+        }
+    }
+
+    It 'explains broadcast and listener settings that can''t work' {
+        { Invoke-NtpServer -Port 0 -Broadcast 127.0.0.1:1 -BroadcastFault 'delay 5ms' } | Should -Throw '*doesn''t apply to broadcasts*'
+        { Invoke-NtpServer -Port 0 -Broadcast 127.0.0.1:1 -BroadcastKeyId 4 } | Should -Throw '*Add it with -Key or -KeyFile*'
+        { Invoke-NtpServer -Port 0 -BroadcastFault 'stratum 16' } | Should -Throw '*need -Broadcast*'
+        { Invoke-NtpServer -Port 0 -Broadcast ntp.example } | Should -Throw '*Host names aren''t accepted*'
+        { Invoke-NtpListener -Port 0 -MulticastGroup 192.0.2.1 } | Should -Throw '*isn''t a multicast address*'
+        { Invoke-NtpControlQuery 127.0.0.1 -Variable 'bad name' } | Should -Throw '*valid variable name*'
+    }
+
     It 'sends nonconforming requests and reports how the server treats them' {
         $server = Start-NtpTestServer @{}
         try {
@@ -15378,6 +15514,14 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
                 (Invoke-WebRequest "$base/tools/$id/start" @request).StatusCode | Should -Be 403
             }
         }
+    }
+
+    It 'lists the NTP control query and broadcast listener after the NTP client' -Tag 'Ntp' {
+        $ids = @($catalog.tools.id)
+        $ids.IndexOf('ntpcontrol') | Should -Be ($ids.IndexOf('ntp') + 1)
+        $ids.IndexOf('ntplistener') | Should -Be ($ids.IndexOf('ntp') + 2)
+        ($catalog.tools | Where-Object id -eq ntpcontrol).required | Should -Be @('Server')
+        ($catalog.tools | Where-Object id -eq ntplistener).overrides.ListenAddress.defaultValue | Should -Be '0.0.0.0'
     }
 
     It 'lists the DHCP server under Servers and requires browser ownership of server tabs' {

@@ -1125,6 +1125,8 @@ namespace NetworkTools.Ntp
         public NtpPacketView Request { get; set; }
         public NtpPacketView Reply { get; set; }
         public NtsKeResult Nts { get; set; }
+        public int Round { get; set; }
+        public DateTime Time { get; set; }
 
         internal NtpPacket ReplyPacket;
         // The reply came from the queried port and echoes the request, so it isn't a spoofed kiss-o'-death.
@@ -1144,6 +1146,9 @@ namespace NetworkTools.Ntp
         public int NtsPort = 4460;
         public string CertificateFingerprint;
         public bool SkipCertificateCheck;
+        public int Round;
+        // NTS sessions by server, so later rounds spend cookies instead of repeating key exchange.
+        public ConcurrentDictionary<string, NtsKeResult> NtsSessions = new ConcurrentDictionary<string, NtsKeResult>(StringComparer.OrdinalIgnoreCase);
     }
 
     public static class NtpClient
@@ -1161,7 +1166,8 @@ namespace NetworkTools.Ntp
         public static NtpQueryResult Query(string name, IPEndPoint endpoint, NtpQueryOptions options, CancellationToken token)
         {
             var fault = options.Fault;
-            var result = new NtpQueryResult { Server = name, Address = endpoint.Address.ToString(), Port = endpoint.Port, Faults = new string[0], Warnings = new string[0], Authentication = "None" };
+            var result = new NtpQueryResult { Server = name, Address = endpoint.Address.ToString(), Port = endpoint.Port, Faults = new string[0], Warnings = new string[0], Authentication = "None",
+                Round = options.Round, Time = DateTime.UtcNow };
             if (fault != null) result.Faults = fault.Rules.Select(rule => rule.Text).ToArray();
             var preface = new List<string>();
             NtsKeResult ke = null;
@@ -1171,12 +1177,18 @@ namespace NetworkTools.Ntp
                 int colon = host.LastIndexOf(':');
                 if (host.StartsWith("[", StringComparison.Ordinal)) host = host.Substring(1, host.IndexOf(']') - 1);
                 else if (colon > 0 && host.IndexOf(':') == colon) host = host.Substring(0, colon);
-                ke = NtsKe.Exchange(host, new IPEndPoint(endpoint.Address, options.NtsPort), Math.Max(options.TimeoutMs, 5000),
-                    options.CertificateFingerprint, options.SkipCertificateCheck, fault,
-                    options.LocalAddress != null && options.LocalAddress.AddressFamily == endpoint.AddressFamily ? options.LocalAddress : null, token);
+                NtsKeResult session;
+                if (options.NtsSessions.TryGetValue(name, out session) && session.Cookies.Count > 0) ke = session;
+                else
+                {
+                    ke = NtsKe.Exchange(host, new IPEndPoint(endpoint.Address, options.NtsPort), Math.Max(options.TimeoutMs, 5000),
+                        options.CertificateFingerprint, options.SkipCertificateCheck, fault,
+                        options.LocalAddress != null && options.LocalAddress.AddressFamily == endpoint.AddressFamily ? options.LocalAddress : null, token);
+                    if (ke.Succeeded) options.NtsSessions[name] = ke;
+                    preface.AddRange(ke.Warnings);
+                }
                 result.Nts = ke;
                 result.Authentication = "NTS";
-                preface.AddRange(ke.Warnings);
                 if (!ke.Succeeded)
                 {
                     result.Status = "NTS-KE failed";
@@ -1312,6 +1324,7 @@ namespace NetworkTools.Ntp
         {
             uniqueId = Bytes.Random(32);
             var cookie = (byte[])ke.Cookies[0].Clone();
+            ke.Cookies.RemoveAt(0);
             if (fault != null && fault.NtsCookieBad) cookie[cookie.Length - 1] ^= 0x01;
             var fields = new List<byte[]> { header };
             if (fault == null || fault.NtsUid != "none") fields.Add(NtpTrailer.Field(NtsNames.UniqueIdentifier, uniqueId));
@@ -1424,6 +1437,8 @@ namespace NetworkTools.Ntp
             }
             if (reply.Stratum == 0 && NtpDescribe.IsPrintable(reply.ReferenceId) && NtpDescribe.Ascii(reply.ReferenceId) == "NTSN")
             {
+                // The server can't use these cookies, so the next round repeats key exchange.
+                ke.Cookies.Clear();
                 result.Authentication = "NTS: NAK";
                 return false;
             }
@@ -1441,7 +1456,9 @@ namespace NetworkTools.Ntp
                 result.Authentication = "NTS: authentication failed";
                 return false;
             }
-            int cookies = NtsPacket.InnerFields(plaintext).Count(field => field.Type == NtsNames.Cookie);
+            var fresh = NtsPacket.InnerFields(plaintext).Where(field => field.Type == NtsNames.Cookie).Select(field => field.Value).ToList();
+            ke.Cookies.AddRange(fresh.Take(Math.Max(0, 8 - ke.Cookies.Count)));
+            int cookies = fresh.Count;
             if (cookies == 0) warnings.Add("The reply carries no new cookies. A client runs out after 8 requests and repeats key exchange.");
             result.Authentication = "NTS verified, " + cookies + " new cookie" + (cookies == 1 ? "" : "s");
             return true;
@@ -1470,6 +1487,36 @@ namespace NetworkTools.Ntp
         public int NtsPort = 4460;
         public X509Certificate2[] CertificateChain;
         public AsymmetricAlgorithm CertificateKey;
+        public bool ControlQueries;
+        public IPEndPoint[] Broadcasts = new IPEndPoint[0];
+        public int BroadcastIntervalSeconds = 64;
+        public int BroadcastTtl = 1;
+        public uint? BroadcastKeyId;
+        public FaultPlan BroadcastFault;
+    }
+
+    // What the server knows about one upstream server, for control queries.
+    internal sealed class UpstreamPeer
+    {
+        public int AssociationId;
+        public string Name;
+        public IPEndPoint Endpoint;
+        public int Reach;
+        public int Events;
+        public bool Selected;
+        public NtpQueryResult Last;
+        public readonly List<double> Offsets = new List<double>();
+
+        public double Jitter
+        {
+            get
+            {
+                if (Offsets.Count < 2) return 0;
+                double sum = 0;
+                for (int i = 1; i < Offsets.Count; i++) sum += Math.Pow(Offsets[i] - Offsets[i - 1], 2);
+                return Math.Sqrt(sum / (Offsets.Count - 1));
+            }
+        }
     }
 
     public sealed class NtpServerEvent
@@ -1514,6 +1561,9 @@ namespace NetworkTools.Ntp
         private Task upstreamLoop;
         private NtsKeServer keServer;
         private readonly NtsCookieJar cookies = new NtsCookieJar();
+        private readonly List<UpstreamPeer> peers = new List<UpstreamPeer>();
+        private Task broadcastLoop;
+        private int broadcastCount;
 
         // Upstream state.
         private bool synchronized;
@@ -1581,7 +1631,19 @@ namespace NetworkTools.Ntp
                     keServer = new NtsKeServer(address, settings.NtsPort, settings.CertificateChain, settings.CertificateKey, cookies, boundPort,
                         client => FaultApplies(client) ? settings.Fault : null, Emit);
                 }
+                for (int i = 0; i < settings.Upstreams.Length; i++)
+                    peers.Add(new UpstreamPeer { AssociationId = 1001 + i, Name = settings.UpstreamNames[i], Endpoint = settings.Upstreams[i] });
                 if (settings.TimeSource == "Upstream") upstreamLoop = Task.Run(() => PollUpstream());
+                if (settings.Broadcasts.Length > 0)
+                {
+                    foreach (var socket in sockets)
+                    {
+                        socket.EnableBroadcast = true;
+                        if (socket.AddressFamily == AddressFamily.InterNetwork) socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, settings.BroadcastTtl);
+                        else socket.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastTimeToLive, settings.BroadcastTtl);
+                    }
+                    broadcastLoop = Task.Run(() => Broadcast());
+                }
             }
             catch { Dispose(); throw; }
         }
@@ -1589,6 +1651,17 @@ namespace NetworkTools.Ntp
         private static bool IsWildcard(IPAddress address)
         {
             return address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any);
+        }
+
+        private static bool OnSubnet(IPAddress local, IPAddress destination)
+        {
+            if (local.AddressFamily != AddressFamily.InterNetwork || destination.AddressFamily != AddressFamily.InterNetwork) return false;
+            var unicast = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+                .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
+                .FirstOrDefault(ip => ip.Address.Equals(local) && ip.IPv4Mask != null);
+            if (unicast == null) return false;
+            byte[] mask = unicast.IPv4Mask.GetAddressBytes(), a = local.GetAddressBytes(), b = destination.GetAddressBytes();
+            return Enumerable.Range(0, 4).All(i => (a[i] & mask[i]) == (b[i] & mask[i]));
         }
 
         private static IEnumerable<IPAddress> InterfaceAddresses(AddressFamily family)
@@ -1735,6 +1808,11 @@ namespace NetworkTools.Ntp
         {
             DateTime receivedServed = Served(receivedReal);
             var item = new NtpServerEvent { Time = receivedReal, Client = client.ToString(), Faults = new string[0], Warnings = new string[0], Notes = new string[0] };
+            if (data.Length >= 2 && (data[0] & 7) == 6 && (data[1] & 0x80) == 0)
+            {
+                HandleControl(socket, data, client, item);
+                return;
+            }
             var request = NtpPacket.Parse(data, data.Length);
             if (request == null)
             {
@@ -1806,7 +1884,7 @@ namespace NetworkTools.Ntp
             {
                 try
                 {
-                    if (fault != null && fault.HoldMs > 0) await Task.Delay(TimeSpan.FromMilliseconds(fault.HoldMs), stop.Token).ConfigureAwait(false);
+                    if (fault != null && fault.HoldMs > 0) await PreciseDelay(fault.HoldMs, stop.Token).ConfigureAwait(false);
                     DateTime sendReal = DateTime.UtcNow;
                     DateTime sendServed = Served(sendReal);
                     reply.TransmitTime = NtpTime.Encode(sendServed);
@@ -1823,7 +1901,7 @@ namespace NetworkTools.Ntp
                     double delayMs = fault != null ? fault.DelayMs : 0;
                     if (fault != null && fault.JitterMs > 0)
                         lock (random) delayMs += (random.NextDouble() * 2 - 1) * fault.JitterMs;
-                    if (delayMs > 0) await Task.Delay(TimeSpan.FromMilliseconds(delayMs), stop.Token).ConfigureAwait(false);
+                    if (delayMs > 0) await PreciseDelay(delayMs, stop.Token).ConfigureAwait(false);
                     int copies = 1 + (fault != null ? fault.Duplicates : 0);
                     Socket sender = socket;
                     Socket temporary = null;
@@ -1942,6 +2020,301 @@ namespace NetworkTools.Ntp
             return true;
         }
 
+        private void HandleControl(Socket socket, byte[] data, IPEndPoint client, NtpServerEvent item)
+        {
+            string problem;
+            var request = NtpControlMessage.Parse(data, data.Length, out problem);
+            item.Event = "Control query";
+            item.Request = new NtpPacketView { Length = data.Length, Hex = NtpTime.Hex(data), Mode = 6, Summary = request != null ? NtpControl.Opcode(request.Opcode) : "control message" };
+            if (!settings.ControlQueries)
+            {
+                item.Event = "Ignored";
+                item.Summary = "Ignored a mode 6 control query. Start the server with control queries enabled to answer them.";
+                Emit(item);
+                return;
+            }
+            if (request == null)
+            {
+                item.Summary = "Ignored a malformed control query. " + problem;
+                Emit(item);
+                return;
+            }
+            item.Request.Version = request.Version;
+            int error = -1;
+            byte[] payload = new byte[0];
+            int status = 0;
+            NtpKey key = null;
+            if (request.Mac != null)
+            {
+                uint id = NtpPacket.ReadUInt32(request.Mac, 0);
+                int macStart = data.Length - request.Mac.Length;
+                if (!settings.Keys.TryGetValue(id, out key) || request.Mac.Length - 4 != key.DigestLength ||
+                    !CryptographicOperations.FixedTimeEquals(key.Digest(data, macStart), Bytes.Slice(request.Mac, 4, request.Mac.Length - 4)))
+                {
+                    error = 1;
+                    key = null;
+                    item.Authentication = "Key " + id + ": MAC failed";
+                }
+                else item.Authentication = "Key " + id + " (" + key.Type + ") verified";
+            }
+            else if (settings.RequireAuthentication) error = 1;
+            string label = NtpControl.Opcode(request.Opcode) + (request.AssociationId != 0 ? " association " + request.AssociationId : "");
+            if (error < 0)
+            {
+                lock (peers)
+                {
+                    if (request.Opcode == NtpControl.ReadStatus)
+                    {
+                        status = SystemWord();
+                        payload = request.AssociationId == 0
+                            ? Bytes.Join(peers.Select(peer => Bytes.Join(Bytes.U16(peer.AssociationId, PeerWord(peer)))).ToArray())
+                            : null;
+                        if (payload == null) { var peer = peers.FirstOrDefault(p => p.AssociationId == request.AssociationId); if (peer == null) error = 4; else { status = PeerWord(peer); payload = new byte[0]; } }
+                    }
+                    else if (request.Opcode == NtpControl.ReadVariables)
+                    {
+                        List<KeyValuePair<string, string>> variables;
+                        if (request.AssociationId == 0) { variables = SystemVariables(); status = SystemWord(); }
+                        else
+                        {
+                            var peer = peers.FirstOrDefault(p => p.AssociationId == request.AssociationId);
+                            if (peer == null) { error = 4; variables = null; }
+                            else { variables = PeerVariables(peer); status = PeerWord(peer); }
+                        }
+                        if (variables != null)
+                        {
+                            var wanted = Encoding.ASCII.GetString(request.Data).Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries).Select(name => name.Trim().Split('=')[0]).Where(name => name.Length > 0).ToList();
+                            if (wanted.Count > 0)
+                            {
+                                var unknown = wanted.FirstOrDefault(name => !variables.Any(pair => pair.Key == name));
+                                if (unknown != null) error = 5;
+                                else variables = variables.Where(pair => wanted.Contains(pair.Key)).ToList();
+                            }
+                            if (error < 0) payload = Encoding.ASCII.GetBytes(NtpControl.FormatVariables(variables));
+                        }
+                    }
+                    else error = request.Opcode == 3 || request.Opcode == 5 || request.Opcode == 8 || request.Opcode == 9 ? 7 : 3;
+                }
+            }
+            var replies = new List<byte[]>();
+            if (error >= 0)
+            {
+                var reply = new NtpControlMessage { Version = request.Version, Response = true, Error = true, Opcode = request.Opcode, Sequence = request.Sequence,
+                    AssociationId = request.AssociationId, Status = error << 8 };
+                replies.Add(Sign(reply, key));
+                item.Summary = label + ": answered with error " + error + " (" + NtpControl.ErrorText(error) + ").";
+            }
+            else
+            {
+                const int fragment = 468;
+                for (int offset = 0; offset < payload.Length || offset == 0; offset += fragment)
+                {
+                    int count = Math.Min(fragment, payload.Length - offset);
+                    var reply = new NtpControlMessage { Version = request.Version, Response = true, More = offset + count < payload.Length, Opcode = request.Opcode,
+                        Sequence = request.Sequence, AssociationId = request.AssociationId, Status = status, Offset = offset, Data = Bytes.Slice(payload, offset, count) };
+                    replies.Add(Sign(reply, key));
+                    if (payload.Length == 0) break;
+                }
+                item.Summary = label + ": sent " + payload.Length + " bytes in " + replies.Count + " packet" + (replies.Count == 1 ? "" : "s") + ".";
+                if (request.Opcode == NtpControl.ReadVariables && payload.Length > 0) item.Notes = new[] { Encoding.ASCII.GetString(payload) };
+            }
+            try { foreach (var reply in replies) socket.SendTo(reply, client); }
+            catch (SocketException failure) { item.Summary = "Could not answer the control query. " + failure.Message; }
+            Emit(item);
+        }
+
+        private static byte[] Sign(NtpControlMessage message, NtpKey key)
+        {
+            if (key == null) return message.Encode();
+            var wire = message.Encode(8);
+            return Bytes.Join(wire, key.Mac(wire, key.Id));
+        }
+
+        private int SystemWord()
+        {
+            bool synced;
+            lock (clockLock) synced = settings.TimeSource != "Upstream" || synchronized;
+            int leap = synced ? 0 : 3;
+            int source = settings.TimeSource == "Upstream" ? 6 : 5;
+            return (leap << 14) | (source << 8);
+        }
+
+        private static int PeerWord(UpstreamPeer peer)
+        {
+            int select = peer.Selected ? 6 : peer.Last != null && peer.Last.Usable ? 4 : 0;
+            return NtpControl.PeerWord(true, peer.Reach != 0, select, peer.Events, 0);
+        }
+
+        private List<KeyValuePair<string, string>> SystemVariables()
+        {
+            var now = DateTime.UtcNow;
+            var reply = BuildReply(new NtpPacket { Version = 4, Mode = 3 }, now, Served(now));
+            var list = new List<KeyValuePair<string, string>>();
+            Action<string, string> add = (name, value) => list.Add(new KeyValuePair<string, string>(name, value));
+            add("version", NtpControl.Quote("Network Tools NTP server"));
+            add("processor", NtpControl.Quote(RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()));
+            add("system", NtpControl.Quote(RuntimeInformation.OSDescription.Trim()));
+            add("leap", reply.Leap.ToString(CultureInfo.InvariantCulture));
+            add("stratum", reply.Stratum.ToString(CultureInfo.InvariantCulture));
+            add("precision", settings.Precision.ToString(CultureInfo.InvariantCulture));
+            add("rootdelay", NtpControl.Milliseconds(NtpTime.ShortToSeconds(reply.RootDelay)));
+            add("rootdisp", NtpControl.Milliseconds(NtpTime.ShortToSeconds(reply.RootDispersion)));
+            add("refid", NtpDescribe.ReferenceId(reply.ReferenceId, reply.Stratum));
+            add("reftime", NtpControl.Timestamp(reply.ReferenceTime));
+            add("clock", NtpControl.Timestamp(NtpTime.Encode(Served(now))));
+            UpstreamPeer selected;
+            lock (peers) selected = peers.FirstOrDefault(peer => peer.Selected);
+            add("peer", selected != null ? selected.AssociationId.ToString(CultureInfo.InvariantCulture) : "0");
+            add("tc", Math.Max(4, (int)Math.Round(Math.Log(settings.UpstreamPollSeconds, 2))).ToString(CultureInfo.InvariantCulture));
+            double offset;
+            lock (clockLock) offset = settings.TimeSource == "Upstream" ? upstreamOffset : (Served(now) - now).TotalSeconds;
+            add("offset", NtpControl.Milliseconds(offset));
+            add("frequency", (settings.TimeSource == "Custom" ? settings.ClockRatePpm : 0).ToString("0.000", CultureInfo.InvariantCulture));
+            add("sys_jitter", NtpControl.Milliseconds(selected != null ? selected.Jitter : 0));
+            add("clk_jitter", "0.000");
+            add("clk_wander", "0.000");
+            add("timesource", NtpControl.Quote(settings.TimeSource));
+            return list;
+        }
+
+        private List<KeyValuePair<string, string>> PeerVariables(UpstreamPeer peer)
+        {
+            var list = new List<KeyValuePair<string, string>>();
+            Action<string, string> add = (name, value) => list.Add(new KeyValuePair<string, string>(name, value));
+            var last = peer.Last;
+            add("srcadr", peer.Endpoint.Address.ToString());
+            add("srcport", peer.Endpoint.Port.ToString(CultureInfo.InvariantCulture));
+            add("srchost", NtpControl.Quote(peer.Name));
+            add("leap", (last != null && last.Leap.HasValue ? last.Leap.Value : 3).ToString(CultureInfo.InvariantCulture));
+            add("stratum", (last != null && last.Stratum.HasValue ? last.Stratum.Value : 16).ToString(CultureInfo.InvariantCulture));
+            add("refid", last != null && last.ReferenceId != null ? last.ReferenceId : "INIT");
+            add("reach", Convert.ToString(peer.Reach, 8));
+            int poll = (int)Math.Round(Math.Log(settings.UpstreamPollSeconds, 2));
+            add("hpoll", poll.ToString(CultureInfo.InvariantCulture));
+            add("ppoll", poll.ToString(CultureInfo.InvariantCulture));
+            if (last != null && last.ReplyPacket != null)
+            {
+                add("rootdelay", NtpControl.Milliseconds(NtpTime.ShortToSeconds(last.ReplyPacket.RootDelay)));
+                add("rootdisp", NtpControl.Milliseconds(NtpTime.ShortToSeconds(last.ReplyPacket.RootDispersion)));
+                add("reftime", NtpControl.Timestamp(last.ReplyPacket.ReferenceTime));
+                add("rec", NtpControl.Timestamp(NtpTime.Encode(last.Received ?? DateTime.UtcNow)));
+                add("xmt", NtpControl.Timestamp(last.ReplyPacket.TransmitTime));
+            }
+            add("offset", NtpControl.Milliseconds(last != null ? last.OffsetSeconds : 0));
+            add("delay", NtpControl.Milliseconds(last != null ? last.DelaySeconds : 0));
+            add("jitter", NtpControl.Milliseconds(peer.Jitter));
+            return list;
+        }
+
+        private async Task Broadcast()
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                foreach (var destination in settings.Broadcasts) SendBroadcast(destination);
+                try { await Task.Delay(TimeSpan.FromSeconds(settings.BroadcastIntervalSeconds), stop.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+            }
+        }
+
+        private void SendBroadcast(IPEndPoint destination)
+        {
+            var fault = settings.BroadcastFault;
+            var item = new NtpServerEvent { Time = DateTime.UtcNow, Event = "Broadcast", Client = destination.ToString(), Faults = new string[0], Warnings = new string[0], Notes = new string[0], Faulted = fault != null };
+            if (fault != null) item.Faults = fault.Rules.Select(rule => rule.Text).ToArray();
+            int sent = Interlocked.Increment(ref broadcastCount);
+            if (fault != null && fault.DropPercent > 0)
+            {
+                double roll;
+                lock (random) roll = random.NextDouble() * 100;
+                if (roll < fault.DropPercent)
+                {
+                    item.Event = "Dropped";
+                    item.Summary = "Dropped broadcast " + sent + " (drop " + fault.DropPercent.ToString("0.##", CultureInfo.InvariantCulture) + "%).";
+                    Emit(item);
+                    return;
+                }
+            }
+            DateTime real = DateTime.UtcNow;
+            DateTime served = Served(real);
+            var packet = BuildReply(new NtpPacket { Version = 4, Mode = 3 }, real, served);
+            packet.Mode = 5;
+            packet.Poll = Math.Max(0, (int)Math.Round(Math.Log(settings.BroadcastIntervalSeconds, 2)));
+            packet.ReceiveTime = 0;
+            packet.OriginTime = 0;
+            packet.TransmitTime = NtpTime.Encode(served);
+            var header = fault != null ? fault.Header(packet, 0, served) : packet;
+            byte[] wire = header.Encode();
+            NtpKey key = null;
+            if (settings.BroadcastKeyId.HasValue && settings.Keys.TryGetValue(settings.BroadcastKeyId.Value, out key))
+            {
+                wire = fault != null && (fault.MacMode != null || fault.KeyId.HasValue) ? NtpClient.AddMac(wire, key, fault) : Bytes.Join(wire, key.Mac(wire, key.Id));
+                item.Authentication = "Key " + key.Id + " (" + key.Type + ")";
+            }
+            else item.Authentication = "None";
+            if (fault != null) wire = fault.Finish(wire);
+            var sentPacket = NtpPacket.Parse(wire, wire.Length);
+            item.Reply = sentPacket != null ? NtpDescribe.View(sentPacket, wire, served) : NtpDescribe.ShortView(wire);
+            int copies = 1 + (fault != null ? fault.Duplicates : 0);
+            var senders = sockets.Where(socket => socket.AddressFamily == destination.AddressFamily).ToList();
+            bool everyInterface = destination.Address.Equals(IPAddress.Broadcast) || IsMulticast(destination.Address);
+            var nonLoopback = senders.Where(socket => !IPAddress.IsLoopback(((IPEndPoint)socket.LocalEndPoint).Address)).ToList();
+            if (everyInterface && nonLoopback.Count > 0) senders = nonLoopback;
+            // A directed broadcast goes from the address on the destination's subnet.
+            else if (!everyInterface) senders = senders.OrderByDescending(socket => OnSubnet(((IPEndPoint)socket.LocalEndPoint).Address, destination.Address))
+                .ThenBy(socket => IPAddress.IsLoopback(((IPEndPoint)socket.LocalEndPoint).Address)).Take(1).ToList();
+            var failures = new List<string>();
+            foreach (var socket in senders)
+            {
+                try
+                {
+                    if (IsMulticast(destination.Address))
+                    {
+                        var local = ((IPEndPoint)socket.LocalEndPoint).Address;
+                        if (destination.AddressFamily == AddressFamily.InterNetwork)
+                            socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface, local.GetAddressBytes());
+                        else if (local.ScopeId != 0)
+                            socket.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastInterface, (int)local.ScopeId);
+                    }
+                    for (int copy = 0; copy < copies; copy++) socket.SendTo(wire, destination);
+                }
+                catch (SocketException failure) { failures.Add(socket.LocalEndPoint + ": " + failure.Message); }
+            }
+            if (failures.Count == senders.Count)
+            {
+                item.Event = "Error";
+                item.Summary = "Could not send broadcast to " + destination + ". " + string.Join(" ", failures) +
+                    (destination.AddressFamily == AddressFamily.InterNetwork && !everyInterface ? "" : " Broadcast and multicast need a listen address on the target network.");
+            }
+            else
+            {
+                item.Summary = (sentPacket != null ? NtpDescribe.Summarize(sentPacket) : wire.Length + "-byte packet") + " to " + destination +
+                    (senders.Count > 1 ? " from " + senders.Count + " addresses" : "") + (copies > 1 ? " ×" + copies : "") + ".";
+                if (failures.Count > 0) item.Warnings = failures.ToArray();
+            }
+            // Report the first broadcasts and then every tenth, so a fast interval doesn't flood the log.
+            if (sent <= 3 || sent % 10 == 0 || item.Event != "Broadcast") Emit(item);
+        }
+
+        // Timers and Thread.Sleep(1) can run up to 16 ms late (the Windows timer interval), so wait coarsely,
+        // then spin without sleeping for the last stretch.
+        private static async Task PreciseDelay(double milliseconds, CancellationToken token)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            if (milliseconds > 32) await Task.Delay(TimeSpan.FromMilliseconds(milliseconds - 32), token).ConfigureAwait(false);
+            var spin = new SpinWait();
+            while (clock.Elapsed.TotalMilliseconds < milliseconds)
+            {
+                token.ThrowIfCancellationRequested();
+                spin.SpinOnce(-1);
+            }
+        }
+
+        private static bool IsMulticast(IPAddress address)
+        {
+            if (address.AddressFamily == AddressFamily.InterNetworkV6) return address.IsIPv6Multicast;
+            return (address.GetAddressBytes()[0] & 0xF0) == 0xE0;
+        }
+
         private async Task PollUpstream()
         {
             var active = settings.Upstreams.Select((endpoint, index) => new { Endpoint = endpoint, Name = settings.UpstreamNames[index] }).ToList();
@@ -1958,6 +2331,22 @@ namespace NetworkTools.Ntp
                 DateTime now = DateTime.UtcNow;
                 var best = results.Where(result => result.Usable)
                     .OrderBy(result => result.RootDistanceMs.Value + result.DelayMs.Value / 2).FirstOrDefault();
+                lock (peers)
+                {
+                    foreach (var peer in peers)
+                    {
+                        var result = results.FirstOrDefault(r => r.Server == peer.Name);
+                        if (result == null) continue;
+                        peer.Reach = ((peer.Reach << 1) | (result.Responded ? 1 : 0)) & 0xFF;
+                        peer.Selected = result == best;
+                        if (result.Responded) { peer.Last = result; peer.Events = Math.Min(15, peer.Events + 1); }
+                        if (result.Usable)
+                        {
+                            peer.Offsets.Add(result.OffsetSeconds);
+                            if (peer.Offsets.Count > 8) peer.Offsets.RemoveAt(0);
+                        }
+                    }
+                }
                 var item = new NtpServerEvent { Time = now, Upstream = results, Faults = new string[0], Notes = new string[0] };
                 item.Warnings = results.Where(result => !result.Usable).Select(result => result.Server + ": " +
                     (result.Error ?? result.Warnings.FirstOrDefault() ?? result.Status)).ToArray();
@@ -2027,6 +2416,7 @@ namespace NetworkTools.Ntp
             foreach (var socket in sockets) socket.Dispose();
             if (keServer != null) keServer.Dispose();
             try { upstreamLoop?.Wait(1000); } catch (AggregateException) { }
+            try { broadcastLoop?.Wait(1000); } catch (AggregateException) { }
             stop.Dispose();
         }
     }

@@ -912,9 +912,9 @@
       "description": "Compare NTP servers' offset, delay, and stratum, and check each reply as a client would, without changing this computer's clock.",
       "group": "Discover",
       "action": "Query servers",
-      "fields": ["Server", "Nts", "Port", "Version", "TimeoutMs", "LocalAddress", "NtsPort", "CertificateFingerprint", "SkipCertificateCheck", "Key", "KeyId", "Fault"],
+      "fields": ["Server", "Nts", "Count", "IntervalSeconds", "Port", "Version", "TimeoutMs", "LocalAddress", "NtsPort", "CertificateFingerprint", "SkipCertificateCheck", "Key", "KeyId", "Fault"],
       "required": [],
-      "advanced": 2,
+      "advanced": 4,
       "overrides": {
         "Server": {"label": "NTP servers", "type": "list", "placeholder": "local, time.cloudflare.com, 192.0.2.123:123"},
         "Port": {"label": "Default UDP port", "type": "number", "min": 1, "max": 65535, "placeholder": "123"},
@@ -922,6 +922,8 @@
         "TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 100, "max": 60000, "placeholder": "2000"},
         "LocalAddress": {"label": "Send from local address", "type": "text", "placeholder": "Automatic"},
         "Nts": {"label": "Use NTS (Network Time Security)", "type": "switch"},
+        "Count": {"label": "Rounds (0 keeps querying)", "type": "number", "min": 0, "defaultValue": 1},
+        "IntervalSeconds": {"label": "Seconds between rounds", "type": "number", "min": 1, "max": 86400, "placeholder": "16"},
         "NtsPort": {"label": "NTS key exchange port (TCP)", "type": "number", "min": 1, "max": 65535, "placeholder": "4460"},
         "CertificateFingerprint": {"label": "Trusted certificate fingerprint (SHA-256)", "type": "text", "placeholder": "Check the chain and name instead"},
         "SkipCertificateCheck": {"label": "Accept any NTS certificate (lab servers only)", "type": "switch"},
@@ -937,6 +939,47 @@
       }
     },
     {
+      "id": "ntpcontrol",
+      "title": "NTP control query",
+      "navTitle": "NTP control",
+      "command": "Invoke-NtpControlQuery",
+      "description": "Read a device's NTP state with mode 6 control queries, as ntpq does: what it synchronizes to, and the offset, delay, and reachability of each peer.",
+      "group": "Discover",
+      "action": "Read variables",
+      "fields": ["Server", "Port", "AssociationId", "Variable", "Version", "TimeoutMs", "Key", "KeyId"],
+      "required": ["Server"],
+      "advanced": 2,
+      "overrides": {
+        "Server": {"label": "NTP server", "type": "text", "placeholder": "192.0.2.123", "help": "Many servers only answer control queries from their own host or a configured address."},
+        "Port": {"label": "UDP port", "type": "number", "min": 1, "max": 65535, "placeholder": "123"},
+        "AssociationId": {"label": "Association IDs", "type": "list", "placeholder": "Every association"},
+        "Variable": {"label": "Variables", "type": "list", "placeholder": "Every variable, or offset, stratum, refid"},
+        "Version": {"label": "NTP version", "type": "select", "options": ["2", "3", "4", "1"], "defaultValue": "2"},
+        "TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 100, "max": 60000, "placeholder": "2000"},
+        "Key": {"label": "Symmetric key", "type": "password", "placeholder": "1 SHA1 HEX:0123…"},
+        "KeyId": {"label": "Key ID", "type": "number", "min": 1, "placeholder": "The only key"}
+      }
+    },
+    {
+      "id": "ntplistener",
+      "title": "NTP broadcast listener",
+      "navTitle": "NTP broadcasts",
+      "command": "Invoke-NtpListener",
+      "description": "Receive broadcast and multicast NTP packets on the local network and check each one, without changing this computer's clock.",
+      "group": "Discover",
+      "action": "Start listening",
+      "fields": ["ListenAddress", "Port", "MulticastGroup", "InterfaceAddress", "Key"],
+      "required": [],
+      "advanced": 3,
+      "overrides": {
+        "ListenAddress": {"label": "Listen address", "type": "text", "defaultValue": "0.0.0.0", "suggestions": []},
+        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "defaultValue": 123, "placeholder": "123"},
+        "MulticastGroup": {"label": "Multicast groups", "type": "list", "placeholder": "224.0.1.1, ff02::101"},
+        "InterfaceAddress": {"label": "Interface for IPv4 multicast", "type": "text", "placeholder": "System default"},
+        "Key": {"label": "Keys for signed broadcasts", "type": "password", "placeholder": "1 SHA1 HEX:0123…"}
+      }
+    },
+    {
       "id": "ntpserver",
       "title": "NTP server",
       "command": "Invoke-NtpServer",
@@ -946,7 +989,8 @@
       "fields": [
         "ListenAddress", "Port", "TimeSource", "Upstream", "Stratum", "ReferenceId",
         "StartTime", "ClockOffsetSeconds", "Frozen", "ClockRatePpm", "UpstreamPollSeconds",
-        "Nts", "NtsPort", "Certificate", "CertificateKey", "CertificatePassword", "Key", "RequireAuthentication", "FaultClient", "Fault"
+        "Nts", "NtsPort", "Certificate", "CertificateKey", "CertificatePassword", "Key", "RequireAuthentication", "ControlQueries",
+        "Broadcast", "BroadcastIntervalSeconds", "BroadcastTtl", "BroadcastKeyId", "BroadcastFault", "FaultClient", "Fault"
       ],
       "required": [],
       "advanced": 4,
@@ -969,6 +1013,12 @@
         "Key": {"label": "Symmetric keys", "type": "password", "placeholder": "1 SHA1 HEX:0123…; 2 AES128CMAC HEX:…",
           "help": "ID TYPE SECRET, separated by ;. Types: MD5, SHA1, SHA256, AES128CMAC, AES256CMAC. Signed requests get signed replies."},
         "RequireAuthentication": {"label": "Ignore unauthenticated requests", "type": "switch"},
+        "ControlQueries": {"label": "Answer control queries (mode 6)", "type": "switch"},
+        "Broadcast": {"label": "Broadcast to", "type": "list", "placeholder": "192.0.2.255, 224.0.1.1, ff02::101"},
+        "BroadcastIntervalSeconds": {"label": "Seconds between broadcasts", "type": "number", "min": 1, "max": 3600, "placeholder": "64"},
+        "BroadcastTtl": {"label": "Multicast hop limit", "type": "number", "min": 1, "max": 255, "placeholder": "1"},
+        "BroadcastKeyId": {"label": "Sign broadcasts with key ID", "type": "number", "min": 1, "placeholder": "Unsigned"},
+        "BroadcastFault": {"label": "Faults for broadcasts (every listener receives them)", "type": "textarea", "placeholder": "stratum 16\ntransmit now+3600"},
         "FaultClient": {"label": "Clients that get faults", "type": "list", "placeholder": "192.0.2.50, 192.0.2.64/28"},
         "Fault": {
           "label": "Faults for those clients",

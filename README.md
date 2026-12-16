@@ -31,7 +31,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [DNS client](docs/tools/invoke-dnsquery.md) | `Invoke-DnsQuery` |
 | [SNMP server (Beta)](docs/tools/invoke-snmpserver.md) | `Invoke-SnmpServer` |
 | [DNS server](docs/tools/invoke-dnsserver.md) | `Invoke-DnsServer` |
-| [NTP](docs/tools/ntp.md) | `Invoke-NtpQuery` and `Invoke-NtpServer` |
+| [NTP](docs/tools/ntp.md) | `Invoke-NtpQuery`, `Invoke-NtpServer`, `Invoke-NtpControlQuery`, and `Invoke-NtpListener` |
 | [DHCP client](docs/tools/invoke-dhcpclient.md) | `Invoke-DhcpClient` |
 | [TFTP](docs/tools/tftp.md) | `Start-TftpServer` and `Invoke-TftpClient` |
 | [DHCP server](docs/tools/invoke-dhcpserver.md) | `Invoke-DhcpServer` |

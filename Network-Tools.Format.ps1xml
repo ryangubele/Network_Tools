@@ -55,6 +55,47 @@
       </TableControl>
     </View>
     <View>
+      <Name>NetworkToolsNtpControlResult</Name>
+      <ViewSelectedBy><TypeName>NetworkTools.NtpControlResult</TypeName></ViewSelectedBy>
+      <ListControl>
+        <ListEntries>
+          <ListEntry>
+            <ListItems>
+              <ListItem><Label>Server</Label><ScriptBlock>"$($_.Server) ($($_.Address):$($_.Port))"</ScriptBlock></ListItem>
+              <ListItem><PropertyName>Status</PropertyName></ListItem>
+              <ListItem><PropertyName>SystemStatus</PropertyName></ListItem>
+              <ListItem><Label>System</Label><ScriptBlock>if ($_.System) { ($_.System.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ' }</ScriptBlock></ListItem>
+              <ListItem><Label>Peers</Label><ScriptBlock>($_.Peers | ForEach-Object { $v = $_.Variables; "$($_.AssociationId) $($_.Selection): " + $(if ($_.Error) { $_.Error } elseif ($v) { "$($v['srcadr']) stratum $($v['stratum']) reach $($v['reach']) offset $($v['offset']) ms delay $($v['delay']) ms jitter $($v['jitter']) ms" }) }) -join [Environment]::NewLine</ScriptBlock></ListItem>
+              <ListItem><PropertyName>Error</PropertyName></ListItem>
+            </ListItems>
+          </ListEntry>
+        </ListEntries>
+      </ListControl>
+    </View>
+    <View>
+      <Name>NetworkToolsNtpListenerEvent</Name>
+      <ViewSelectedBy><TypeName>NetworkTools.NtpListenerEvent</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Time</Label><Width>12</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Source</Label><Width>22</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Offset (ms)</Label><Width>12</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Summary</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <Wrap />
+            <TableColumnItems>
+              <TableColumnItem><ScriptBlock>$_.Time.ToLocalTime().ToString('HH:mm:ss.fff')</ScriptBlock></TableColumnItem>
+              <TableColumnItem><PropertyName>Source</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($null -ne $_.OffsetMs) { $_.OffsetMs.ToString('0.000') }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><ScriptBlock>$text = $_.Summary; if ($_.Authentication -and $_.Authentication -ne 'None') { $text += " ($($_.Authentication))" }; if ($_.Source -and $_.Warnings) { $text += [Environment]::NewLine + (($_.Warnings | ForEach-Object { "! $_" }) -join [Environment]::NewLine) }; $text</ScriptBlock></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+    <View>
       <Name>NetworkToolsTlsCertificateReport</Name>
       <ViewSelectedBy><TypeName>NetworkTools.TlsCertificateReport</TypeName></ViewSelectedBy>
       <ListControl>

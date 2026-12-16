@@ -1,5 +1,5 @@
 'use strict';
-// NTP client and server results, and the NTP server form's time-source fields.
+// NTP client, server, control query, and broadcast listener results, and the NTP form field toggles.
 
 const ntpTime = new Intl.DateTimeFormat(undefined,{timeStyle:'medium'});
 const ntpSourceFields = {
@@ -35,6 +35,7 @@ function setupNtpServerForm(form) {
             if (wrapper) wrapper.hidden = !shown.has(key);
         }
         ntpToggle(form,['NtsPort','Certificate','CertificateKey','CertificatePassword'],form.elements.Nts.checked);
+        ntpToggle(form,['BroadcastIntervalSeconds','BroadcastTtl','BroadcastKeyId','BroadcastFault'],Boolean(form.elements.Broadcast.value.trim()));
         const custom = source.value === 'Custom';
         const start = form.elements.StartTime, offset = form.elements.ClockOffsetSeconds;
         if (custom) {
@@ -49,6 +50,7 @@ function setupNtpServerForm(form) {
 
 function ntpDuration(ms) {
     if (ms == null) return '—';
+    if (ms === 0) return '0';
     const magnitude = Math.abs(ms);
     if (magnitude < 1) return (ms * 1000).toLocaleString(undefined,{maximumFractionDigits:1}) + ' µs';
     if (magnitude < 1000) return ms.toLocaleString(undefined,{maximumFractionDigits:3}) + ' ms';
@@ -123,11 +125,157 @@ function ntpExpanded(box) {
     return new Map(Array.from(box.querySelectorAll('details[data-ntp]'), item => [item.dataset.ntp,item.open]));
 }
 
+// Dark-surface categorical palette, validated against the web UI surface #19212a. Colors follow the server, in first-seen order.
+const ntpSeriesColors = ['#3987e5','#d95926','#199e70','#c98500','#d55181','#0ca30c','#9085e9','#e66767'];
+const ntpLabels = {
+    Replies:'Replies', LossPct:'Loss (%)', OffsetMin:'Min offset', OffsetAvg:'Mean offset', OffsetMax:'Max offset',
+    DelayAvg:'Mean delay', Jitter:'Jitter', LastStatus:'Last status', Requests:'Requests', Faulted:'Faulted', LastSeen:'Last seen',
+    LastEvent:'Last event', ClientClock:'Client clock', Packets:'Packets', LastOffset:'Last offset', Authentication:'Authentication',
+    AssociationId:'Association', Selection:'Selection', srcadr:'Address', stratum:'Stratum', refid:'Reference', reach:'Reach',
+    offset:'Offset (ms)', delay:'Delay (ms)', jitter:'Jitter (ms)', Value:'Value'
+};
+let ntpLabelsAdded = false;
+function ntpAddLabels() {
+    if (!ntpLabelsAdded && typeof labels === 'object') { Object.assign(labels,ntpLabels); ntpLabelsAdded = true; }
+}
+
+function ntpSvg(tag,attributes) {
+    const node = document.createElementNS('http://www.w3.org/2000/svg',tag);
+    for (const [name,value] of Object.entries(attributes || {})) node.setAttribute(name,value);
+    return node;
+}
+
+function ntpNiceStep(span) {
+    const raw = span / 4, power = Math.pow(10,Math.floor(Math.log10(raw)));
+    const scaled = raw / power;
+    return (scaled <= 1 ? 1 : scaled <= 2 ? 2 : scaled <= 5 ? 5 : 10) * power;
+}
+
+// A line chart of one measure over time, one line per server, with a crosshair tooltip.
+function ntpChart(title,series) {
+    const points = series.flatMap(line => line.points);
+    if (points.length < 2) return null;
+    const width = 640, height = 190, left = 72, right = 16, top = 10, bottom = 26;
+    let tMin = Math.min(...points.map(point => point.time)), tMax = Math.max(...points.map(point => point.time));
+    if (tMax === tMin) tMax = tMin + 1000;
+    let vMin = Math.min(...points.map(point => point.value)), vMax = Math.max(...points.map(point => point.value));
+    if (vMax === vMin) { const pad = Math.max(Math.abs(vMax) * 0.1,0.1); vMin -= pad; vMax += pad; }
+    const step = ntpNiceStep(vMax - vMin);
+    vMin = Math.floor(vMin / step) * step;
+    vMax = Math.ceil(vMax / step) * step;
+    const x = time => left + (time - tMin) / (tMax - tMin) * (width - left - right);
+    const y = value => top + (vMax - value) / (vMax - vMin) * (height - top - bottom);
+    const figure = el('figure',undefined,'ntp-chart');
+    figure.append(el('figcaption',title));
+    if (series.length > 1) {
+        const legend = el('div',undefined,'ntp-legend');
+        for (const line of series) {
+            const item = el('span');
+            const swatch = el('i');
+            swatch.style.background = line.color;
+            item.append(swatch,line.name);
+            legend.append(item);
+        }
+        figure.append(legend);
+    }
+    const svg = ntpSvg('svg',{viewBox:'0 0 ' + width + ' ' + height,role:'img','aria-label':title + ' over time for ' + series.map(line => line.name).join(', ')});
+    for (let value = vMin; value <= vMax + step / 2; value += step) {
+        svg.append(ntpSvg('line',{x1:left,x2:width - right,y1:y(value),y2:y(value),class:'ntp-grid'}));
+        const label = ntpSvg('text',{x:left - 8,y:y(value) + 4,'text-anchor':'end',class:'ntp-axis'});
+        label.textContent = ntpDuration(value);
+        svg.append(label);
+    }
+    for (const [index,time] of [tMin,(tMin + tMax) / 2,tMax].entries()) {
+        const label = ntpSvg('text',{x:x(time),y:height - 6,'text-anchor':['start','middle','end'][index],class:'ntp-axis'});
+        label.textContent = ntpTime.format(new Date(time));
+        svg.append(label);
+    }
+    for (const line of series) {
+        if (!line.points.length) continue;
+        svg.append(ntpSvg('polyline',{points:line.points.map(point => x(point.time) + ',' + y(point.value)).join(' '),fill:'none',stroke:line.color,
+            'stroke-width':2,'stroke-linejoin':'round','stroke-linecap':'round'}));
+        if (line.points.length <= 40) {
+            for (const point of line.points) svg.append(ntpSvg('circle',{cx:x(point.time),cy:y(point.value),r:4,fill:line.color,class:'ntp-marker'}));
+        }
+    }
+    const cursor = ntpSvg('line',{y1:top,y2:height - bottom,class:'ntp-cursor',visibility:'hidden'});
+    const overlay = ntpSvg('rect',{x:left,y:top,width:width - left - right,height:height - top - bottom,fill:'transparent'});
+    svg.append(cursor,overlay);
+    const tip = el('div',undefined,'ntp-tip');
+    tip.hidden = true;
+    const times = [...new Set(points.map(point => point.time))].sort((a,b) => a - b);
+    overlay.addEventListener('pointermove',event => {
+        const box = svg.getBoundingClientRect();
+        const time = tMin + ((event.clientX - box.left) / box.width * width - left) / (width - left - right) * (tMax - tMin);
+        const nearest = times.reduce((best,candidate) => Math.abs(candidate - time) < Math.abs(best - time) ? candidate : best,times[0]);
+        cursor.setAttribute('x1',x(nearest));
+        cursor.setAttribute('x2',x(nearest));
+        cursor.setAttribute('visibility','visible');
+        tip.replaceChildren(el('strong',ntpTime.format(new Date(nearest))));
+        for (const line of series) {
+            const point = line.points.find(candidate => candidate.time === nearest);
+            const row = el('span');
+            const swatch = el('i');
+            swatch.style.background = line.color;
+            row.append(swatch,line.name + ' ' + (point ? ntpDuration(point.value) : '—'));
+            tip.append(row);
+        }
+        tip.hidden = false;
+        const share = (x(nearest) / width);
+        tip.style.left = share > 0.6 ? '' : 'calc(' + (share * 100) + '% + 12px)';
+        tip.style.right = share > 0.6 ? 'calc(' + ((1 - share) * 100) + '% + 12px)' : '';
+    });
+    overlay.addEventListener('pointerleave',() => { cursor.setAttribute('visibility','hidden'); tip.hidden = true; });
+    const plot = el('div',undefined,'ntp-plot');
+    plot.append(svg,tip);
+    figure.append(plot);
+    return figure;
+}
+
+function ntpMonitorSummary(run) {
+    ntpAddLabels();
+    const servers = [...new Set(run.rows.map(row => row.Server))];
+    const stats = servers.map(server => {
+        const rows = run.rows.filter(row => row.Server === server);
+        const usable = rows.filter(row => row.Usable && row.OffsetMs != null);
+        const offsets = usable.map(row => row.OffsetMs);
+        let jitter = null;
+        if (offsets.length > 1) {
+            let sum = 0;
+            for (let i = 1; i < offsets.length; i++) sum += (offsets[i] - offsets[i - 1]) ** 2;
+            jitter = Math.sqrt(sum / (offsets.length - 1));
+        }
+        const replies = rows.filter(row => row.Responded).length;
+        const average = values => values.length ? values.reduce((a,b) => a + b,0) / values.length : null;
+        return {
+            Server:server, Replies:replies + ' of ' + rows.length, LossPct:Math.round((1 - replies / rows.length) * 1000) / 10,
+            OffsetMin:offsets.length ? ntpDuration(Math.min(...offsets)) : '—', OffsetAvg:ntpDuration(average(offsets)),
+            OffsetMax:offsets.length ? ntpDuration(Math.max(...offsets)) : '—', DelayAvg:ntpDuration(average(usable.map(row => row.DelayMs))),
+            Jitter:ntpDuration(jitter), LastStatus:rows[rows.length - 1].Status
+        };
+    });
+    const nodes = [table(['Server','Replies','LossPct','OffsetMin','OffsetAvg','OffsetMax','DelayAvg','Jitter','LastStatus'],stats,'ntp-monitor')];
+    const charted = servers.slice(0,ntpSeriesColors.length);
+    const line = (server,index,key) => ({name:server,color:ntpSeriesColors[index],
+        points:run.rows.filter(row => row.Server === server && row.Usable && row[key] != null).map(row => ({time:new Date(row.Time).getTime(),value:row[key]}))});
+    for (const [title,key] of [['Offset','OffsetMs'],['Round-trip delay','DelayMs']]) {
+        const chart = ntpChart(title,charted.map((server,index) => line(server,index,key)));
+        if (chart) nodes.push(chart);
+    }
+    if (servers.length > charted.length) nodes.push(el('p','The charts show the first ' + charted.length + ' of ' + servers.length + ' servers. The table lists all of them.','details'));
+    return nodes;
+}
+
 function ntpClientReadings(run,box) {
     const section = el('section',undefined,'dhcp-packets ntp-results');
     const expanded = ntpExpanded(box);
+    const lastRound = Math.max(...run.rows.map(row => row.Round || 1));
+    if (lastRound > 1) {
+        section.append(...ntpMonitorSummary(run),el('h3','Round ' + lastRound,'subheading'));
+        run = {...run, rows:run.rows.filter(row => (row.Round || 1) === lastRound)};
+    }
     const usable = run.rows.filter(row => row.Usable);
-    if (run.rows.length > 1 && usable.length) {
+    if (lastRound === 1 && run.rows.length > 1 && usable.length) {
         const offsets = usable.map(row => row.OffsetMs);
         section.append(tiles([
             ['Usable servers',usable.length + ' of ' + run.rows.length],
@@ -184,7 +332,7 @@ function ntpServerReadings(run,box) {
     }
     const clients = new Map();
     for (const row of run.rows) {
-        if (!row.Client || row.Event === 'Listening') continue;
+        if (!row.Client || ['Listening','Broadcast','Dropped'].includes(row.Event) && !row.Request) continue;
         const address = ntpClientAddress(row.Client);
         const entry = clients.get(address) || {Client:address,Requests:0,Faulted:0};
         entry.Requests++;
@@ -226,6 +374,94 @@ function ntpServerReadings(run,box) {
     return fragment;
 }
 
+function ntpControlReadings(run) {
+    ntpAddLabels();
+    const result = run.rows[run.rows.length - 1];
+    const nodes = [];
+    const status = el('section',undefined,'ntp-status');
+    const line = el('p');
+    const state = el('span',result.Status,'result-state');
+    state.dataset.tone = result.Error ? 'error' : 'positive';
+    line.append(state,' ',createCopyValue(result.Address + ':' + result.Port,'server address'));
+    if (result.Authentication && result.Authentication !== 'None') line.append(' · ' + result.Authentication);
+    status.append(line);
+    if (result.SystemStatus) status.append(el('p','System status: ' + result.SystemStatus,'dhcp-meta'));
+    if (result.Error) status.append(el('p',result.Error,'ntp-error'));
+    if (result.Warnings?.length) status.append(ntpList(result.Warnings,'ntp-warnings','Warnings'));
+    nodes.push(status);
+    if (result.Peers?.length) {
+        nodes.push(el('h3','Associations (' + result.Peers.length + ')','subheading'));
+        const rows = result.Peers.map(peer => ({AssociationId:peer.AssociationId, Selection:peer.Error ? 'Error: ' + peer.Error : peer.Selection,
+            ...Object.fromEntries(['srcadr','stratum','refid','reach','offset','delay','jitter'].map(key => [key,peer.Variables?.[key] ?? null]))}));
+        nodes.push(table(['AssociationId','Selection','srcadr','stratum','refid','reach','offset','delay','jitter'],rows,'ntp-associations'));
+    }
+    if (result.System) {
+        nodes.push(el('h3','System variables','subheading'));
+        nodes.push(table(['Name','Value'],Object.entries(result.System).map(([name,value]) => ({Name:name,Value:value})),'ntp-system-variables'));
+    }
+    for (const peer of result.Peers || []) {
+        if (!peer.Variables) continue;
+        const entry = el('details',undefined,'dhcp-packet');
+        const summary = el('summary');
+        summary.append(el('strong','Association ' + peer.AssociationId),el('span',peer.Status));
+        entry.append(summary,table(['Name','Value'],Object.entries(peer.Variables).map(([name,value]) => ({Name:name,Value:value})),null));
+        nodes.push(entry);
+    }
+    if (result.Exchanges?.length) nodes.push(el('h3','Exchanges','subheading'),ntpList(result.Exchanges,'ntp-notes'));
+    const fragment = document.createDocumentFragment();
+    fragment.append(...nodes);
+    return fragment;
+}
+
+function ntpListenerReadings(run,box) {
+    ntpAddLabels();
+    const nodes = [];
+    const listening = run.rows.find(row => !row.Source);
+    if (listening) {
+        const status = el('section',undefined,'ntp-status');
+        status.append(el('p',listening.Summary + (listening.Authentication && listening.Authentication !== 'None' ? ' ' + listening.Authentication + '.' : '')));
+        nodes.push(status);
+    }
+    const packets = run.rows.filter(row => row.Source);
+    const sources = new Map();
+    for (const row of packets) {
+        const entry = sources.get(row.Source) || {Source:row.Source,Packets:0};
+        entry.Packets++;
+        entry.LastSeen = ntpTime.format(new Date(row.Time));
+        entry.Summary = row.Summary;
+        entry.LastOffset = ntpDuration(row.OffsetMs);
+        entry.Authentication = row.Authentication;
+        sources.set(row.Source,entry);
+    }
+    if (sources.size) {
+        nodes.push(el('h3','Senders (' + sources.size + ')','subheading'));
+        nodes.push(table(['Source','Packets','LastSeen','Summary','LastOffset','Authentication'],[...sources.values()],'ntp-senders'));
+        nodes.push(el('p','Offsets are the sender\'s time minus this computer\'s receive time, without a correction for network delay.','details'));
+        const section = el('section',undefined,'dhcp-packets');
+        const expanded = ntpExpanded(box);
+        for (const [index,row] of packets.entries()) {
+            const entry = el('details',undefined,'dhcp-packet');
+            entry.dataset.ntp = run.id + ':' + (run.omitted + index);
+            entry.open = expanded.get(entry.dataset.ntp) ?? false;
+            const summary = el('summary');
+            summary.append(el('span',ntpTime.format(new Date(row.Time))),createCopyValue(row.Source,'sender address'),
+                el('span',row.Summary + ' · offset ' + ntpDuration(row.OffsetMs) + (row.Warnings?.length ? ' · ' + countLabel(row.Warnings.length,'warning') : '')));
+            entry.append(summary);
+            if (row.Authentication && row.Authentication !== 'None') entry.append(el('p','Authentication: ' + row.Authentication,'dhcp-meta'));
+            if (row.Warnings?.length) entry.append(ntpList(row.Warnings,'ntp-warnings','What a client would notice'));
+            if (row.Packet) entry.append(ntpPacketTable('Packet',row.Packet));
+            section.prepend(entry);
+        }
+        nodes.push(el('h3','Packets','subheading'),section);
+    }
+    const fragment = document.createDocumentFragment();
+    fragment.append(...nodes);
+    return fragment;
+}
+
 function ntpReadings(id,run,box) {
-    return id === 'ntp' ? ntpClientReadings(run,box) : ntpServerReadings(run,box);
+    if (id === 'ntp') return ntpClientReadings(run,box);
+    if (id === 'ntpcontrol') return ntpControlReadings(run);
+    if (id === 'ntplistener') return ntpListenerReadings(run,box);
+    return ntpServerReadings(run,box);
 }

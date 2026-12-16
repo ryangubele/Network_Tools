@@ -63,6 +63,17 @@
 .ntp-status{padding:12px 16px;border-bottom:1px solid var(--line)}
 .ntp-status p{margin:0 0 8px;overflow-wrap:anywhere}
 .ntp-status .ntp-warnings,.ntp-status .ntp-faults{margin-inline:0}
+.ntp-chart{margin:16px 0 0;padding:0 16px}
+.ntp-chart figcaption{font-size:13px;color:var(--sub);margin-bottom:4px}
+.ntp-legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--sub);margin-bottom:4px}
+.ntp-legend i,.ntp-tip i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-inline-end:6px;vertical-align:-1px}
+.ntp-plot{position:relative}
+.ntp-plot svg{display:block;width:100%;height:auto}
+.ntp-grid{stroke:var(--line);stroke-width:1;opacity:.6}
+.ntp-axis{fill:var(--sub);font:11px var(--mono)}
+.ntp-marker{stroke:var(--surface);stroke-width:2}
+.ntp-cursor{stroke:var(--sub);stroke-width:1;stroke-dasharray:3 3}
+.ntp-tip{position:absolute;top:8px;display:grid;gap:2px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font:12px var(--mono);color:var(--ink);pointer-events:none;white-space:nowrap}
 .table-result{display:flow-root;min-width:0}
 .table-result>button{display:block;margin:10px 14px 10px auto}
 .discovery-results,.discovery-devices,.discovery-event,.discovery-device{min-width:0}

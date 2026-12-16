@@ -64,7 +64,9 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
         'Install-NetworkToolsXdp',
         'Invoke-SubnetCalculator',
         'Invoke-NtpQuery',
-        'Invoke-NtpServer'
+        'Invoke-NtpServer',
+        'Invoke-NtpControlQuery',
+        'Invoke-NtpListener'
     )
 
     AliasesToExport = @(
