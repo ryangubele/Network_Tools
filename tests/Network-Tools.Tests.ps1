@@ -11166,6 +11166,159 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
     }
 }
 
+Describe 'DNS record parsing and display' -Tag 'Dns' {
+    BeforeDiscovery {
+        $wireCases = @((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixtures/dns-wire-cases.json') -Raw -Encoding utf8 | ConvertFrom-Json).cases |
+            ForEach-Object { @{ Name = $_.name; Case = $_ } })
+        $nameServerCases = @($wireCases | Where-Object { $_.Case.expect.PSObject.Properties['nameServers'] })
+    }
+
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'DnsWireCases.ps1')
+        $dnsModule = Get-Module Network-Tools
+        $client = & $dnsModule { Initialize-DnsClient }
+        $typeCodes = @{ A = 1; NS = 2; CNAME = 5; SOA = 6; PTR = 12; MX = 15; TXT = 16; AAAA = 28; SRV = 33; CAA = 257; ANY = 255 }
+
+        # Every expected record's fields must match the record the module produced, in the same order.
+        function Assert-DnsRecordsMatch($Actual, $Expected, [string]$Section) {
+            $Expected = @($Expected | Where-Object { $_ })
+            $Actual = @($Actual | Where-Object { $_ })
+            $Actual.Count | Should -Be $Expected.Count -Because "the $Section section has the expected number of records"
+            for ($i = 0; $i -lt $Expected.Count; $i++) {
+                $want = $Expected[$i]
+                $got = $Actual[$i]
+                foreach ($field in 'Name', 'Type', 'Class', 'Ttl', 'Data', 'Preference', 'Exchange') {
+                    if ($want.PSObject.Properties[$field]) { $got.$field | Should -BeExactly $want.$field -Because "$Section record $($i + 1) $field" }
+                }
+                if ($want.PSObject.Properties['Soa']) {
+                    foreach ($property in $want.Soa.PSObject.Properties) {
+                        $got.Soa.($property.Name) | Should -BeExactly $property.Value -Because "$Section record $($i + 1) SOA $($property.Name)"
+                    }
+                } else {
+                    $got.Soa | Should -BeNullOrEmpty -Because "$Section record $($i + 1) is not an SOA, so it must not carry SOA fields"
+                }
+            }
+        }
+    }
+
+    Context 'crafted wire replies with compression pointers' {
+        It '<Name>: reads every record in wire order with its own fields' -ForEach $wireCases {
+            $packet = ConvertTo-DnsWirePacket $Case
+            $reply = $client::Decode($packet, $Case.question.name, [uint16]$typeCodes[$Case.question.type], [uint16]0x1234, 0)
+            Assert-DnsRecordsMatch $reply.Answer $Case.expect.answer 'answer'
+            Assert-DnsRecordsMatch $reply.Authority $Case.expect.authority 'authority'
+            Assert-DnsRecordsMatch $reply.Additional $Case.expect.additional 'additional'
+        }
+
+        # Replies shaped like real hosted-DNS answers: two NS records in another zone, and an SOA whose primary name server is one
+        # of them and whose contact is a mailbox, not a name server.
+        It '<Name>: lists exactly the expected NS records and never an SOA name as an NS' -ForEach $nameServerCases {
+            $packet = ConvertTo-DnsWirePacket $Case
+            $reply = $client::Decode($packet, $Case.question.name, [uint16]$typeCodes[$Case.question.type], [uint16]0x1234, 0)
+            $records = @($reply.Answer) + @($reply.Authority) + @($reply.Additional)
+            $nameServers = @($records | Where-Object Type -eq 'NS').Data
+            $nameServers | Should -Be @($Case.expect.nameServers)
+            $soaRecords = @($records | Where-Object Type -eq 'SOA')
+            foreach ($soa in $soaRecords) {
+                $want = @($Case.expect.answer) + @($Case.expect.authority) | Where-Object { $_.Type -eq 'SOA' } | Select-Object -First 1
+                $soa.Soa.Mailbox | Should -BeExactly $want.Soa.Mailbox
+                $soa.Soa.Contact | Should -BeExactly $want.Soa.Contact
+                $nameServers | Should -Not -Contain $soa.Soa.Mailbox -Because 'the SOA contact is a mailbox, never a name server'
+            }
+        }
+
+        It 'builds packets that really use compression pointers, including pointers to names inside record data' {
+            $case = (Get-DnsWireCase | Where-Object name -like 'three-ns-in-answer*')
+            $packet = ConvertTo-DnsWirePacket $case
+            $uncompressed = 12 + 'example.test'.Length + 2 + 4 + 4 * 0
+            $packet.Length | Should -BeLessThan 260
+            @(0..($packet.Length - 2) | Where-Object { ($packet[$_] -band 0xc0) -eq 0xc0 -and $packet[$_ + 1] -lt $_ }).Count | Should -BeGreaterThan 5
+            # The SOA's primary name points into the second NS record's data, which itself ends in a pointer.
+            $reply = $client::Decode($packet, 'example.test.', [uint16]2, [uint16]0x1234, 0)
+            $reply.Authority[0].Soa.PrimaryNameServer | Should -Be 'ns2.example.test.'
+        }
+
+        It 'keeps the SOA names apart from the NS names when both share compressed names' {
+            $case = (Get-DnsWireCase | Where-Object name -like 'three-ns-in-answer*')
+            $reply = $client::Decode((ConvertTo-DnsWirePacket $case), 'example.test.', [uint16]2, [uint16]0x1234, 0)
+            $reply.Answer.Data | Should -Be @('ns1.example.test.', 'ns2.example.test.', 'ns3.example.test.')
+            $soa = $reply.Authority[0].Soa
+            $soa.PrimaryNameServer | Should -Be 'ns2.example.test.' -Because 'MNAME comes from the SOA, not from the first NS record'
+            $soa.Mailbox | Should -Be 'hostmaster.example.test.' -Because 'RNAME comes from the SOA, not from the second NS record'
+            $soa.Contact | Should -Be 'hostmaster@example.test'
+            $reply.Authority[0].Data | Should -Be 'ns2.example.test. hostmaster.example.test. 2026121501 7200 900 1209600 300'
+        }
+
+        It 'lists SOA and all three NS records when they are mixed across the answer and authority sections' {
+            $case = (Get-DnsWireCase | Where-Object name -like 'soa-and-three-ns-mixed*')
+            $reply = $client::Decode((ConvertTo-DnsWirePacket $case), 'example.test.', [uint16]255, [uint16]0x1234, 0)
+            foreach ($section in $reply.Answer, $reply.Authority) {
+                @($section | Where-Object Type -eq 'NS').Data | Should -Be @('ns1.example.test.', 'ns2.example.test.', 'ns3.example.test.')
+                $soa = @($section | Where-Object Type -eq 'SOA')
+                $soa.Count | Should -Be 1
+                $soa[0].Soa.PrimaryNameServer | Should -Be 'ns1.example.test.'
+                $soa[0].Soa.Contact | Should -Be 'hostmaster@example.test'
+                $soa[0].Soa.Serial | Should -Be 2026121501
+            }
+        }
+    }
+
+    Context 'the Invoke-DnsQuery command against a server that sends the crafted replies' {
+        BeforeAll {
+            $responder = Start-DnsWireResponder (Get-DnsWireCase)
+            function Invoke-WireQuery($Case, [switch]$AsObject) {
+                $parameters = @{ Name = $Case.question.name.TrimEnd('.'); Type = $Case.question.type; Server = "127.0.0.1:$($responder.Port)"; NoUpdate = $true; TimeoutMs = 4000 }
+                Invoke-DnsQuery @parameters -AsObject:$AsObject
+            }
+            function Get-ReportRecords([string]$Report) {
+                $sections = @{ Answer = @(); Authority = @(); Additional = @() }
+                $current = $null
+                foreach ($line in $Report -split '\r?\n') {
+                    if ($line -match '^   (Answer|Authority|Additional)$') { $current = $Matches[1]; continue }
+                    if ($current -and $line -match '^ .  ?\S.*\t') { $sections[$current] += $line.Substring(3); continue }
+                    if ($line -notmatch '^ ') { $current = $null }
+                }
+                $sections
+            }
+        }
+        AfterAll { & $responder.Stop }
+
+        It '<Name>: returns the same records and status as the parser' -ForEach $wireCases {
+            $reply = (Invoke-WireQuery $Case -AsObject).Queries[0].Responses[0]
+            $reply.Error | Should -BeNullOrEmpty
+            $reply.Status | Should -BeExactly $Case.status
+            $reply.Flags | Should -Be ((@('qr') + @($Case.flags | Sort-Object { @('aa', 'rd', 'ra').IndexOf($_) })) -join ' ')
+            Assert-DnsRecordsMatch $reply.Answer $Case.expect.answer 'answer'
+            Assert-DnsRecordsMatch $reply.Authority $Case.expect.authority 'authority'
+            Assert-DnsRecordsMatch $reply.Additional $Case.expect.additional 'additional'
+        }
+
+        It '<Name>: reports exactly the expected NS records from the server, never an SOA name' -ForEach $nameServerCases {
+            $reply = (Invoke-WireQuery $Case -AsObject).Queries[0].Responses[0]
+            $records = @($reply.Answer) + @($reply.Authority) + @($reply.Additional)
+            $nameServers = @($records | Where-Object Type -eq 'NS').Data
+            $nameServers | Should -Be @($Case.expect.nameServers)
+            foreach ($soa in @($records | Where-Object Type -eq 'SOA')) { $nameServers | Should -Not -Contain $soa.Soa.Mailbox }
+            $printed = Get-ReportRecords (Invoke-WireQuery $Case)
+            $nsLines = @($printed.Values | ForEach-Object { $_ } | Where-Object { ($_ -split "\t")[3] -eq 'NS' } | ForEach-Object { ($_ -split "\t")[4] })
+            $nsLines | Should -Be @($Case.expect.nameServers) -Because 'the printed report lists each NS record once and nothing else as an NS'
+        }
+
+        It '<Name>: prints every record on its own line, in order, under its section' -ForEach $wireCases {
+            $report = Invoke-WireQuery $Case
+            $report | Should -BeOfType [string]
+            $report | Should -Match ";; $([regex]::Escape($Case.question.name)) IN $($Case.question.type)"
+            $report | Should -Match "\s·\s$($Case.status)\s·"
+            $printed = Get-ReportRecords $report
+            foreach ($section in 'answer', 'authority', 'additional') {
+                $want = @($Case.expect.$section | Where-Object { $_ } | ForEach-Object { "$($_.Name)$([char]9)$($_.Ttl)$([char]9)$($_.Class)$([char]9)$($_.Type)$([char]9)$($_.Data)" })
+                $got = @($printed[(Get-Culture).TextInfo.ToTitleCase($section)])
+                $got | Should -Be $want -Because "the $section section is printed record by record"
+            }
+        }
+    }
+}
+
 Describe 'DNS server' -Tag 'Dns','DnsServer' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'DnsTestServer.ps1')
@@ -11407,6 +11560,116 @@ ns.child IN A 192.0.2.30
         $readerType.GetField('Position', $flags).SetValue($reader, 17)
         $read = $client.GetMethod('ReadWireData', [Reflection.BindingFlags]'Static, NonPublic')
         $read.Invoke($null, @($reader, [uint16]35)) | Should -Be @(0,1,0,1,0,0,0,3,108,97,98,0)
+    }
+
+    Context 'SOA records with compressed names and a mailbox label that contains a dot' {
+        BeforeAll {
+            $script:soaData = 'ns1.example.test. john\.doe.example.test. 4294967295 2147483648 3000000000 4294967294 2147483649'
+            # A reply for example.test SOA. The question name is at offset 12. MNAME is ns1 plus a pointer to it
+            # (offset 42), and RNAME is the one label "john.doe" plus a pointer to the pointer inside MNAME.
+            function New-SoaPacket([int]$Rcode, [switch]$InAuthority) {
+                $u32 = { param([uint32]$Value) [byte[]]@((($Value -shr 24) -band 255), (($Value -shr 16) -band 255), (($Value -shr 8) -band 255), ($Value -band 255)) }
+                $rdata = [byte[]]@(3) + [Text.Encoding]::ASCII.GetBytes('ns1') + [byte[]]@(0xc0, 12) +
+                    [byte[]]@(8) + [Text.Encoding]::ASCII.GetBytes('john.doe') + [byte[]]@(0xc0, 46) +
+                    (& $u32 4294967295) + (& $u32 2147483648) + (& $u32 3000000000) + (& $u32 4294967294) + (& $u32 2147483649)
+                $record = [byte[]]@(0xc0, 12, 0, 6, 0, 1) + (& $u32 3600) + [byte[]]@(0, $rdata.Length) + $rdata
+                $answers, $authority = $(if ($InAuthority) { 0, 1 } else { 1, 0 })
+                [byte[]]@(0x12, 0x34, 0x84, $Rcode, 0, 1, 0, $answers, 0, $authority, 0, 0) +
+                    [byte[]]@(7) + [Text.Encoding]::ASCII.GetBytes('example') + [byte[]]@(4) + [Text.Encoding]::ASCII.GetBytes('test') + [byte[]]@(0, 0, 6, 0, 1) +
+                    $record
+            }
+        }
+
+        It 'reads all five 32-bit fields above 2^31 and follows pointers, including a pointer to a pointer' {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $reply = $client::Decode([byte[]](New-SoaPacket 0), 'example.test.', [uint16]6, [uint16]0x1234, 0)
+            $reply.Answer.Count | Should -Be 1
+            $reply.Answer[0].Name | Should -Be 'example.test.'
+            $reply.Answer[0].Data | Should -Be $soaData
+            $soa = $reply.Answer[0].Soa
+            $soa.PrimaryNameServer | Should -Be 'ns1.example.test.'
+            $soa.Mailbox | Should -Be 'john\.doe.example.test.'
+            $soa.Contact | Should -Be 'john.doe@example.test'
+            $soa.Serial | Should -Be ([uint32]4294967295)
+            $soa.Refresh | Should -Be ([uint32]2147483648)
+            $soa.Retry | Should -Be ([uint32]3000000000)
+            $soa.Expire | Should -Be ([uint32]4294967294)
+            $soa.Minimum | Should -Be ([uint32]2147483649)
+            [Convert]::ToHexString([Convert]::FromBase64String($reply.WireBase64)) | Should -Be ([Convert]::ToHexString([byte[]](New-SoaPacket 0)))
+        }
+
+        It 'keeps the SOA fields in the JSON the web page receives, in the same nesting the web server sends' {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $reply = $client::Decode([byte[]](New-SoaPacket 3 -InAuthority), 'example.test.', [uint16]6, [uint16]0x1234, 0)
+            $view = [ordered]@{ tool = 'dns'; dns = @{ Queries = @(@{ Responses = @($reply) }) } }
+            $json = ConvertTo-Json -InputObject @{ runs = @($view) } -Depth 10 -Compress
+            $soa = (ConvertFrom-Json $json).runs[0].dns.Queries[0].Responses[0].Authority[0].Soa
+            $soa.Serial | Should -Be 4294967295
+            $soa.Contact | Should -Be 'john.doe@example.test'
+            $soa.Minimum | Should -Be 2147483649
+        }
+
+        It 'turns an SOA mailbox name into an address' -ForEach @(
+            @{ Name = 'hostmaster.example.com.'; Expected = 'hostmaster@example.com' }
+            @{ Name = 'first\.last.example.com.'; Expected = 'first.last@example.com' }
+            @{ Name = 'a\@b.example.com.'; Expected = 'a@b@example.com' }
+            @{ Name = 'hostmaster.'; Expected = 'hostmaster' }
+            @{ Name = '.'; Expected = $null }
+        ) {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $method = $client.GetMethod('MailboxAddress', [Reflection.BindingFlags]'Static, NonPublic')
+            $method.Invoke($null, @($Name)) | Should -Be $Expected
+        }
+
+        It 'shows the SOA in the authority section of an NXDOMAIN reply and uses the unsigned minimum' {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $reply = $client::Decode([byte[]](New-SoaPacket 3 -InAuthority), 'example.test.', [uint16]6, [uint16]0x1234, 0)
+            $reply.Answer.Count | Should -Be 0
+            $reply.Authority[0].Data | Should -Be $soaData
+            $reply.Ttl | Should -Be 3600
+        }
+
+        It 'expands both SOA names when rebuilding the record for a forwarded reply' {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $readerType = $client.GetNestedType('Reader', [Reflection.BindingFlags]::NonPublic)
+            $flags = [Reflection.BindingFlags]'Instance, NonPublic'
+            $reader = $readerType.GetConstructors($flags)[0].Invoke(@(,[byte[]](New-SoaPacket 0)))
+            $readerType.GetField('Position', $flags).SetValue($reader, 42)
+            $read = $client.GetMethod('ReadWireData', [Reflection.BindingFlags]'Static, NonPublic')
+            $wire = [byte[]]$read.Invoke($null, @($reader, [uint16]6))
+            $names = [byte[]]@(3) + [Text.Encoding]::ASCII.GetBytes('ns1') + [byte[]]@(7) + [Text.Encoding]::ASCII.GetBytes('example') + [byte[]]@(4) + [Text.Encoding]::ASCII.GetBytes('test') + [byte[]]@(0) +
+                [byte[]]@(8) + [Text.Encoding]::ASCII.GetBytes('john.doe') + [byte[]]@(7) + [Text.Encoding]::ASCII.GetBytes('example') + [byte[]]@(4) + [Text.Encoding]::ASCII.GetBytes('test') + [byte[]]@(0)
+            $wire.Length | Should -Be ($names.Length + 20)
+            [Convert]::ToHexString($wire[0..($names.Length - 1)]) | Should -Be ([Convert]::ToHexString($names))
+            [Convert]::ToHexString($wire[$names.Length..($wire.Length - 1)]) | Should -Be 'FFFFFFFF80000000B2D05E00FFFFFFFE80000001'
+        }
+
+        It 'serves a zone SOA whose mailbox has an escaped dot in its local part' {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
+            $zone = "`$ORIGIN lab.test.`n@ IN SOA ns john\.doe ( 4294967295 7200 3600 1209600 45 )`n  IN NS ns`nns IN A 192.0.2.53"
+            $settings = $settingsType::new('Authoritative', @($zone), @(), @())
+            $listener = & $dnsModule { param($settings) Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings } $settings
+            try {
+                $endpoint = $listener.Endpoint.ToString()
+                $expected = 'ns.lab.test. john\.doe.lab.test. 4294967295 7200 3600 1209600 45'
+                (Read-DnsServerAnswer $endpoint lab.test SOA).Answer.Data | Should -Be $expected
+                $missing = Read-DnsServerAnswer $endpoint missing.lab.test A
+                $missing.Status | Should -Be 'NXDOMAIN'
+                $missing.Authority[0].Data | Should -Be $expected
+                (Read-DnsServerAnswer $endpoint lab.test SOA -Tcp).Answer.Data | Should -Be $expected
+            } finally { $listener.Dispose() }
+        }
+
+        It 'rejects an SOA mailbox label that is empty or longer than 63 bytes' {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
+            $long = 'a' * 64
+            foreach ($mailbox in "$long\.b", '.a\.b') {
+                $zone = "lab.test. SOA ns.lab.test. $mailbox.lab.test. (1 300 300 300 30)"
+                { $settingsType::new('Authoritative', @($zone), @(), @()) } | Should -Throw '*Invalid DNS label*'
+            }
+        }
     }
 
     It 'recurses through referrals and rebuilds a CNAME chain without recursion desired upstream' {

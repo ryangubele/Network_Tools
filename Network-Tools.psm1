@@ -18203,11 +18203,25 @@ namespace NetworkTools.DnsClient
         public string TxtKind { get; set; }
         public string TxtLabel { get; set; }
         public bool Different { get; set; }
+        public SoaData Soa { get; set; }
         internal ushort Code;
         internal uint? Minimum;
         internal string Target;
         internal byte[] WireData;
         internal string Key { get { return Name + "\t" + Class + "\t" + Type + "\t" + Data; } }
+    }
+
+    // The fields of an SOA record, read from the record itself for display.
+    public sealed class SoaData
+    {
+        public string PrimaryNameServer { get; set; }
+        public string Mailbox { get; set; }
+        public string Contact { get; set; }
+        public uint Serial { get; set; }
+        public uint Refresh { get; set; }
+        public uint Retry { get; set; }
+        public uint Expire { get; set; }
+        public uint Minimum { get; set; }
     }
 
     public sealed class Response
@@ -18230,6 +18244,7 @@ namespace NetworkTools.DnsClient
         public SpfReference[] SpfReferences { get; set; } = new SpfReference[0];
         public bool SpfReferencesTruncated { get; set; }
         public string[] Checks { get; set; } = new string[0];
+        public string WireBase64 { get; set; }
         internal int Rcode;
         internal bool Authoritative;
         internal DateTime? CacheExpiresAt;
@@ -18407,6 +18422,28 @@ namespace NetworkTools.DnsClient
             Write16(stream, (int)(value & 65535));
         }
 
+        // The end of the label that begins at start: the next dot that is not escaped with a backslash.
+        internal static int LabelEnd(string name, int start)
+        {
+            for (int i = start; i < name.Length; i++)
+            {
+                if (name[i] == '\\') i++;
+                else if (name[i] == '.') return i;
+            }
+            return name.Length;
+        }
+
+        // The address an SOA mailbox name stands for: the first label is the local part and the rest is the domain,
+        // so first\.last.example.com. is first.last@example.com. A root name means no mailbox.
+        internal static string MailboxAddress(string name)
+        {
+            if (name == ".") return null;
+            int end = LabelEnd(name, 0);
+            string local = Encoding.UTF8.GetString(DnsZone.ReadText(name.Substring(0, end)));
+            string domain = end + 1 < name.Length ? name.Substring(end + 1).TrimEnd('.') : "";
+            return domain.Length == 0 ? local : local + "@" + domain;
+        }
+
         internal static void WriteName(Stream stream, string name, Dictionary<string, int> offsets = null)
         {
             for (int start = 0; start < name.Length - 1;)
@@ -18421,7 +18458,7 @@ namespace NetworkTools.DnsClient
                     }
                     if (stream.Position <= 0x3fff) offsets.Add(suffix, (int)stream.Position);
                 }
-                int end = name.IndexOf('.', start);
+                int end = LabelEnd(name, start);
                 byte[] bytes = DnsZone.ReadText(name.Substring(start, end - start));
                 stream.WriteByte((byte)bytes.Length);
                 stream.Write(bytes, 0, bytes.Length);
@@ -18524,11 +18561,13 @@ namespace NetworkTools.DnsClient
             {
                 char ch = (char)code;
                 if (label && ch >= 'A' && ch <= 'Z') ch = char.ToLowerInvariant(ch);
-                if (ch < 32 || ch >= 127 || label && " .;()@".Contains(ch))
+                if (ch < 32 || ch >= 127 || label && ch == ' ')
                     result.Append('\\').Append(code.ToString("D3", CultureInfo.InvariantCulture));
                 else
                 {
-                    if (ch == '\\' || ch == '"') result.Append('\\');
+                    // A dot inside a label stays \. so it cannot be read as a label separator, as in an SOA mailbox
+                    // such as first\.last.example.com.
+                    if (ch == '\\' || ch == '"' || label && ".;()@".Contains(ch)) result.Append('\\');
                     result.Append(ch);
                 }
             }
@@ -18552,6 +18591,8 @@ namespace NetworkTools.DnsClient
                     uint serial = reader.U32(), refresh = reader.U32(), retry = reader.U32(), expire = reader.U32();
                     uint minimum = reader.U32();
                     record.Minimum = minimum;
+                    record.Soa = new SoaData { PrimaryNameServer = primary, Mailbox = mailbox, Contact = MailboxAddress(mailbox),
+                        Serial = serial, Refresh = refresh, Retry = retry, Expire = expire, Minimum = minimum };
                     return $"{primary} {mailbox} {serial} {refresh} {retry} {expire} {minimum}";
                 case 15:
                     record.Preference = reader.U16();
@@ -18855,6 +18896,7 @@ namespace NetworkTools.DnsClient
             result.Additional = ReadRecords(reader, additional, result.ReceivedAt, age, true, ref extended, wire);
             if (reader.Position != bytes.Length) throw new InvalidDataException("Trailing bytes in DNS response.");
             result.Rcode = (flags & 15) | (Math.Max(0, extended) << 4);
+            if (!wire) result.WireBase64 = Convert.ToBase64String(bytes);
             SetLifetime(result, type, age);
             return result;
         }
@@ -19569,6 +19611,24 @@ namespace NetworkTools.DnsClient
             return Client.Normalize(value + "." + (origin == "." ? "" : origin));
         }
 
+        // An SOA mailbox name. Its first label is the local part of the address and may hold escaped characters,
+        // such as a literal dot written as first\.last, which the hostname rules in Domain would reject.
+        private static string Mailbox(string value, string origin)
+        {
+            if (!value.Contains('\\')) return Domain(value, origin);
+            int slashes = 0;
+            for (int i = value.Length - 2; i >= 0 && value[i] == '\\'; i--) slashes++;
+            bool rooted = value.EndsWith(".", StringComparison.Ordinal) && slashes % 2 == 0;
+            string full = rooted ? value : value + "." + (origin == "." ? "" : origin);
+            int end = Client.LabelEnd(full, 0);
+            string first = full.Substring(0, end), rest = end < full.Length ? full.Substring(end + 1) : "";
+            int length = DnsZone.ReadText(first).Length;
+            if (length < 1 || length > 63) throw new FormatException("Invalid DNS label: " + first);
+            if (rest.Length > 0) rest = Client.Normalize(rest);
+            if (length + 1 + (rest.Length > 0 ? rest.Length : 0) + 1 > 255) throw new FormatException("DNS names are limited to 255 wire bytes.");
+            return first + "." + rest;
+        }
+
         private static uint Number(string value, uint max)
         {
             if (uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out uint number) && number <= max) return number;
@@ -19674,7 +19734,7 @@ namespace NetworkTools.DnsClient
                         break;
                     case 6:
                         Client.WriteName(output, Domain(data[0], origin));
-                        Client.WriteName(output, Domain(data[1], origin));
+                        Client.WriteName(output, Mailbox(data[1], origin));
                         Client.Write32(output, Number(data[2], uint.MaxValue));
                         for (int part = 3; part < 7; part++) Client.Write32(output, Duration(data[part]));
                         record.Minimum = Duration(data[6]);

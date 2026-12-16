@@ -2284,6 +2284,37 @@ function compareDnsData(a,b) {
         dnsDataOrder.compare(left,right) || (left < right ? -1 : Number(left > right)) ||
         dnsDataOrder.compare(a.Name,b.Name) || dnsDataOrder.compare(a.Type,b.Type);
 }
+function dnsSeconds(value) {
+    return Number(value).toLocaleString() + ' s · ' + formatDhcpLease(value + ' s');
+}
+// An SOA record's fields come from the module as structured data, so the page never re-splits the text.
+function dnsSoaFields(r) {
+    const soa = r.Soa;
+    const list = el('dl',undefined,'dns-soa');
+    const row = (label,help,...content) => {
+        const term = el('dt',label);
+        term.append(createHelpBubble(label,help));
+        const value = el('dd');
+        value.append(...content);
+        list.append(term,value);
+    };
+    row('Primary name server (MNAME)','The server that holds the master copy of the zone. Secondary servers copy the zone from it.',
+        createCopyValue(soa.PrimaryNameServer,'primary name server'));
+    if (soa.Contact) {
+        row('Contact (RNAME)','The zone administrator’s mailbox. Its first label is the part before the @, and a dot inside that label is written \\. in the raw record.',
+            createCopyValue(soa.Contact,'contact address'),el('span','Raw ' + soa.Mailbox,'dns-record-note'));
+    } else row('Contact (RNAME)','The zone administrator’s mailbox. A root name means the zone lists no contact.',el('span','None'));
+    row('Serial','The zone version. Secondary servers copy the zone when this number grows.',createCopyValue(String(soa.Serial),'serial'));
+    row('Refresh','How long a secondary server waits before asking the primary whether the zone changed.',dnsSeconds(soa.Refresh));
+    row('Retry','How long a secondary server waits before trying again after a failed refresh.',dnsSeconds(soa.Retry));
+    row('Expire','How long a secondary server keeps answering after it can no longer reach the primary.',dnsSeconds(soa.Expire));
+    row('Minimum (negative TTL)','How long resolvers may cache an answer that says a name or record type does not exist.',dnsSeconds(soa.Minimum));
+    const raw = el('div',undefined,'dns-record-note');
+    raw.append('Raw ',createCopyValue(r.Data,'SOA record data',r.Data,undefined,'code'));
+    const box = el('div',undefined,'dns-soa-box');
+    box.append(list,raw);
+    return box;
+}
 function dnsRecords(records,receivedAt) {
     const mx = records.every(r => r.Type === 'MX' && r.Preference != null);
     const table = el('table',undefined,mx ? 'dns-records dns-mx-records' : 'dns-records'), head = table.createTHead().insertRow();
@@ -2296,7 +2327,8 @@ function dnsRecords(records,receivedAt) {
         row.insertCell().append(dnsTtl(r.Ttl,r.ExpiresAt ? Date.parse(r.ExpiresAt) : receivedAt + r.Ttl * 1000));
         row.insertCell().textContent = mx ? r.Preference : r.Type;
         const data = row.insertCell();
-        data.append(createCopyValue(r.Exchange || r.Data,mx ? 'mail server' : 'record data'));
+        if (r.Soa) data.append(dnsSoaFields(r));
+        else data.append(createCopyValue(r.Exchange || r.Data,mx ? 'mail server' : 'record data'));
         if (!mx && r.Preference != null) data.append(el('span','Priority ' + r.Preference,'dns-record-note'));
         if (r.Different) {
             row.className = 'dns-different';
@@ -2313,6 +2345,61 @@ const dnsFlagHints = {
     ad:'The resolver reports DNSSEC validation.',
     cd:'The query asked to skip DNSSEC checks.'
 };
+function dnsRawText(r) {
+    const status = ({NODATA:'NOERROR (no data)',REFERRAL:'NOERROR (referral)'})[r.Status] || r.Status;
+    const lines = [';; ' + [r.Resolver,r.Transport,r.Server && r.Server !== r.Resolver ? r.Server : null].filter(Boolean).join(' · '),
+        ';; ->>HEADER<<- status: ' + status + ', flags: ' + (r.Flags || 'none') + '; ANSWER: ' + r.Answer.length +
+        ', AUTHORITY: ' + r.Authority.length + ', ADDITIONAL: ' + r.Additional.length];
+    if (r.Error) lines.push(';; ERROR: ' + r.Error);
+    for (const [name,records] of [['ANSWER',r.Answer],['AUTHORITY',r.Authority],['ADDITIONAL',r.Additional]]) {
+        if (!records.length) continue;
+        lines.push('',';; ' + name + ' SECTION:');
+        for (const record of records) lines.push([record.Name,record.Ttl,record.Class,record.Type,record.Data].join('\t'));
+    }
+    return lines.join('\n');
+}
+function dnsHexDump(base64) {
+    const bytes = Uint8Array.from(atob(base64),c => c.charCodeAt(0));
+    const lines = [];
+    for (let offset = 0; offset < bytes.length; offset += 16) {
+        const row = Array.from(bytes.subarray(offset,offset + 16));
+        const hex = row.map(b => b.toString(16).padStart(2,'0')).join(' ').padEnd(47);
+        const text = row.map(b => b >= 32 && b < 127 ? String.fromCharCode(b) : '.').join('');
+        lines.push(offset.toString(16).padStart(4,'0') + '  ' + hex + '  ' + text);
+    }
+    return lines.join('\n');
+}
+// The raw view is built only when it is opened, so a refresh never pays for it while it is closed.
+function dnsRawView(r,previous,key) {
+    const details = el('details',undefined,'dns-raw');
+    details.dataset.dnsKey = key + '|raw';
+    details.append(el('summary','Raw reply'));
+    const fill = () => {
+        if (details.dataset.filled) return;
+        details.dataset.filled = 'true';
+        const text = dnsRawText(r);
+        const head = el('div',undefined,'dns-raw-head');
+        head.append(el('span','Presentation format, as dig prints it','dns-record-note'),createCopyValue(text,'raw reply','Copy'));
+        details.append(head,el('pre',text));
+        if (!r.WireBase64) return;
+        const wire = el('details',undefined,'dns-raw-wire');
+        wire.dataset.dnsKey = key + '|hex';
+        wire.append(el('summary','Wire bytes (hex)'));
+        const show = () => {
+            if (wire.dataset.filled) return;
+            wire.dataset.filled = 'true';
+            wire.append(el('pre',dnsHexDump(r.WireBase64)));
+        };
+        wire.open = previous.get(wire.dataset.dnsKey) ?? false;
+        if (wire.open) show();
+        wire.addEventListener('toggle',() => { if (wire.open) show(); });
+        details.append(wire);
+    };
+    details.open = previous.get(details.dataset.dnsKey) ?? false;
+    if (details.open) fill();
+    details.addEventListener('toggle',() => { if (details.open) fill(); });
+    return details;
+}
 function dnsReply(r,snap,previous,key,groupedTxt = false) {
     const source = el('article',undefined,'dns-source');
     const heading = el('div',undefined,'dns-source-head');
@@ -2362,6 +2449,7 @@ function dnsReply(r,snap,previous,key,groupedTxt = false) {
         extra.append(el('summary',name + ' (' + r[name].length + ')'),dnsRecords(r[name],receivedAt));
         source.append(extra);
     }
+    source.append(dnsRawView(r,previous,key));
     return source;
 }
 function dnsVerdict(comparison,missing) {
