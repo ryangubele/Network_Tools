@@ -145,7 +145,7 @@ function discoveryMacIdentity(row, source, chassisBySource) {
     const key = (type,value) => scope + '\0' + type + ':' + value;
     const onLinkMac = source && row.IdentityAddresses == null && row.Details?.VlanScopeAmbiguous !== 'true' &&
         (row.SourceMacOrigin === 'NeighborCache' || (row.SourceMacOrigin === 'Frame' &&
-            (row.SourceMacOnLink === true || row.Protocol === 'NDP' || /^fe[89ab][0-9a-f]:/.test(source))));
+            (row.SourceMacOnLink === true || row.Protocol === 'ARP' || row.Protocol === 'NDP' || /^fe[89ab][0-9a-f]:/.test(source))));
     const sourceIdentity = identityMac || discoveryMac(row.Source) || (onLinkMac || row.IsLocal || row.SourceMacOrigin === 'Advertisement' ||
         (!row.SourceMacOrigin && (discoveryLinkProtocols.includes(row.Protocol) || discoveryVendorProtocols.includes(row.Protocol))) ? mac : '');
     const chassis = discoveryChassisMac(row);
@@ -280,9 +280,14 @@ function discoveryIdentity(row, chassisBySource, now, fallback, confirmedEndpoin
     if (serialKey) deviceIds.add(serialKey);
     const management = new Set(discoveryLinkProtocols.includes(row.Protocol)
         ? String(details.ManagementAddresses ?? details.Addresses ?? '').split(',').map(discoveryIp).filter(Boolean) : []);
-    const ipKeys = live && !claim && !entity ? Array.from(addresses,value => networkKey('ip',value)) : [];
+    const allIpKeys = !claim && !entity && details.VlanScopeAmbiguous !== 'true'
+        ? Array.from(addresses,value => networkKey('ip',value)) : [];
+    const ipKeys = live ? allIpKeys : [];
+    const claimIpKeys = claim && !entity && details.VlanScopeAmbiguous !== 'true'
+        ? Array.from(addresses,value => networkKey('ip',value)) : [];
     const hostname = live && !claim && !entity && discoveryHostProtocols.includes(row.Protocol) && /^[\w.-]+$/.test(name)
         ? [networkKey('hostname',name.toLowerCase().replace(/\.$/,''))] : [];
+    const hasHardIdentity = Boolean(macKey || uuid || deviceIds.size || clientKeys.length);
     const keys = entity ? [entity] : claim ? [key('claim',claim),...clientKeys] :
         [macKey, uuid && key('uuid',uuid), ...deviceIds,...clientKeys,...endpoints,...ipKeys,...hostname].filter(Boolean);
     const subjectAddress = row.Protocol === 'BACNET' && claim
@@ -290,7 +295,7 @@ function discoveryIdentity(row, chassisBySource, now, fallback, confirmedEndpoin
     const observedHostKey = live && entity && subjectAddress && (!claim || row.Protocol === 'BACNET' || !addresses.has(subjectAddress))
         ? networkKey('ip',subjectAddress) : '';
     return {...identity,row,keys,deviceIds,addresses,name,query,dns,source,frameEndpoints,claim,
-        entity,clientKeys,serialKey,ipKeys,management,networkKey,observedHostKey};
+        entity,clientKeys,serialKey,ipKeys,allIpKeys,claimIpKeys,hasHardIdentity,management,networkKey,observedHostKey};
 }
 
 function discoveryLinkChassis(rows) {
@@ -451,9 +456,10 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60, no
     const fallback = Math.max(180, 3 * probeInterval);
     const byRow = discoveryObservations(new Set([...evidence,...rows]),now,fallback);
     const observations = evidence.map(row => byRow.get(row));
+    const allObservations = [...byRow.values()];
     const anchors = new Map();
     const groups = [];
-    const unknownSources = new Map();
+    const nodes = [];
 
     function root(group) {
         while (group.parent !== group) {
@@ -463,14 +469,49 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60, no
         return group;
     }
 
+    function mergeGroups(joined, deviceIds) {
+        const first = joined[0];
+        first.mac ||= joined.find(entry => entry.mac)?.mac ?? '';
+        first.macsOwned = new Set(joined.flatMap(entry => [...entry.macsOwned]));
+        first.clientMacs = new Set(joined.flatMap(entry => [...entry.clientMacs]));
+        first.deviceIds = deviceIds;
+        first.ipKeysOwned = new Set(joined.flatMap(entry => [...entry.ipKeysOwned]));
+        first.entity = first.entity || joined.some(entry => entry.entity);
+        first.claimOnly = first.claimOnly && joined.every(entry => entry.claimOnly);
+        first.hasHardIdentity = first.hasHardIdentity || joined.some(entry => entry.hasHardIdentity);
+        first.observations = joined.flatMap(entry => entry.observations);
+        first.fallbackId ||= joined.find(entry => entry.fallbackId)?.fallbackId;
+        for (const group of joined.slice(1)) group.parent = first;
+        return first;
+    }
+
+    // Stage 1: Put every observation (including queries and quiet sightings) into one union-find.
     // Link stable identifiers before addresses, and keep conflicting identities apart.
-    for (const observation of observations) {
-        if (observation.query || !observation.keys.length) continue;
+    for (const observation of allObservations) {
+        const isEntity = Boolean(observation.entity);
+        const isClaimOnly = Boolean(observation.claim && !observation.entity);
         const clientMac = observation.clientKeys.length && observation.row.Protocol === 'DHCPV4' ? observation.mac : '';
-        const group = {mac:observation.entity ? '' : observation.hardMac,
-            clientMacs:new Set(clientMac ? [clientMac] : []), deviceIds:new Set(observation.deviceIds)};
+        const macsOwned = new Set();
+        if (!isEntity && !isClaimOnly) {
+            if (observation.hardMac) macsOwned.add(observation.key('mac',observation.hardMac));
+            if (observation.sourceIdentity) macsOwned.add(observation.key('mac',observation.sourceIdentity));
+        }
+        const fallbackId = observation.macKey || observation.networkKey('source',observation.source || observation.mac || 'unknown');
+        const group = {
+            mac:isEntity ? '' : observation.hardMac,
+            macsOwned,
+            clientMacs:new Set(clientMac ? [clientMac] : []),
+            deviceIds:new Set(observation.deviceIds),
+            ipKeysOwned:new Set(observation.allIpKeys),
+            entity:isEntity,
+            claimOnly:isClaimOnly,
+            hasHardIdentity:observation.hasHardIdentity,
+            observations:[observation],
+            fallbackId
+        };
         group.parent = group;
         observation.group = group;
+        nodes.push(group);
         for (const key of observation.keys) {
             if (!anchors.has(key)) anchors.set(key,[]);
             anchors.get(key).push(group);
@@ -489,26 +530,93 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60, no
                 anchors.delete(key);
                 continue;
             }
-            const first = joined[0];
-            first.mac ||= joined.find(entry => entry.mac)?.mac ?? '';
-            first.clientMacs = new Set(joined.flatMap(entry => [...entry.clientMacs]));
-            first.deviceIds = deviceIds;
-            for (const group of joined.slice(1)) group.parent = first;
+            mergeGroups(joined,deviceIds);
+        }
+    }
+
+    // Stage 2: Reconcile quiet IP-only host observations that share an unambiguous IP owner
+    // (or share the same IP with other MAC-less quiet observations), plus unkeyed fallback sources.
+    const byOwnedIp = new Map();
+    const byFallback = new Map();
+    for (const group of new Set(nodes.map(root))) {
+        if (group.entity || group.claimOnly) continue;
+        if (group.ipKeysOwned.size) {
+            for (const ipKey of group.ipKeysOwned) {
+                if (!byOwnedIp.has(ipKey)) byOwnedIp.set(ipKey,new Set());
+                byOwnedIp.get(ipKey).add(group);
+            }
+        } else if (!group.hasHardIdentity && group.fallbackId) {
+            if (!byFallback.has(group.fallbackId)) byFallback.set(group.fallbackId,new Set());
+            byFallback.get(group.fallbackId).add(group);
+        }
+    }
+    for (const entries of byOwnedIp.values()) {
+        const joined = [...new Set([...entries].map(root))];
+        if (joined.length < 2) continue;
+        const identified = joined.filter(entry => entry.hasHardIdentity);
+        const unidentified = joined.filter(entry => !entry.hasHardIdentity);
+        if (!unidentified.length) continue;
+        if (identified.length === 1) {
+            const target = identified[0];
+            for (const candidate of unidentified) {
+                const pair = [root(target),root(candidate)];
+                if (pair[0] === pair[1]) continue;
+                const deviceIds = new Set([...pair[0].deviceIds,...pair[1].deviceIds]);
+                if (!discoveryIdConflict(deviceIds,true)) mergeGroups(pair,deviceIds);
+            }
+        } else if (identified.length === 0 && unidentified.length >= 2) {
+            const unique = [...new Set(unidentified.map(root))];
+            if (unique.length >= 2) {
+                const deviceIds = new Set(unique.flatMap(entry => [...entry.deviceIds]));
+                if (!discoveryIdConflict(deviceIds,true)) mergeGroups(unique,deviceIds);
+            }
+        }
+    }
+    for (const entries of byFallback.values()) {
+        const unique = [...new Set([...entries].map(root))];
+        if (unique.length < 2) continue;
+        const deviceIds = new Set(unique.flatMap(entry => [...entry.deviceIds]));
+        if (!discoveryIdConflict(deviceIds,true)) mergeGroups(unique,deviceIds);
+    }
+
+    // Stage 3: Reconcile non-entity claims (such as ARP replies, ARP probes/NDP DAD, or
+    // DHCPv4 ACKs without Option 61) into the unique host that already owns the claimed
+    // MAC and IP(s). Proxy claims for unowned IPs stay separate.
+    const hostsByMacKey = new Map();
+    for (const group of new Set(nodes.map(root))) {
+        if (group.entity || group.claimOnly) continue;
+        for (const macKey of group.macsOwned) {
+            if (!hostsByMacKey.has(macKey)) hostsByMacKey.set(macKey,new Set());
+            hostsByMacKey.get(macKey).add(group);
+        }
+    }
+    for (const claimGroup of new Set(nodes.map(root))) {
+        if (!claimGroup.claimOnly || claimGroup.entity) continue;
+        const current = root(claimGroup);
+        if (!current.claimOnly) continue;
+        const claimMacKeys = new Set(current.observations
+            .map(observation => observation.mac ? observation.key('mac',observation.mac) : '')
+            .filter(Boolean));
+        if (claimMacKeys.size !== 1) continue;
+        const claimMacKey = claimMacKeys.values().next().value;
+        const claimIpKeys = new Set(current.observations.flatMap(observation => observation.claimIpKeys));
+        const hasGatewayProtocol = current.observations.some(observation => discoveryGatewayProtocols.includes(observation.row.Protocol));
+        const isOwnProbe = claimIpKeys.size === 0 && current.observations.every(observation =>
+            (observation.row.Protocol === 'ARP' || observation.row.Protocol === 'NDP') &&
+            observation.mac && observation.mac === discoveryMac(observation.row.SourceMac));
+        if (hasGatewayProtocol || (claimIpKeys.size === 0 && !isOwnProbe)) continue;
+        const candidates = [...new Set([...(hostsByMacKey.get(claimMacKey) ?? [])].map(root))].filter(host => {
+            if (host.entity || host.claimOnly) return false;
+            if (claimIpKeys.size > 0 && ![...claimIpKeys].every(ipKey => host.ipKeysOwned.has(ipKey))) return false;
+            return !discoveryIdConflict(new Set([...host.deviceIds,...current.deviceIds]),true);
+        });
+        if (candidates.length === 1) {
+            mergeGroups([candidates[0],current],new Set([...candidates[0].deviceIds,...current.deviceIds]));
         }
     }
 
     function attach(observation) {
-        if (observation.group) return root(observation.group);
-        const identityMatches = observation.keys.filter(key => !/\0(?:ip|hostname):/.test(key))
-            .flatMap(key => (anchors.get(key) ?? []).map(root));
-        const found = new Set(identityMatches.length ? identityMatches :
-            observation.keys.flatMap(key => (anchors.get(key) ?? []).map(root)));
-        const matched = found.size === 1 ? found.values().next().value : null;
-        if (matched && (!observation.hardMac || !matched.mac || observation.hardMac === matched.mac ||
-            anchors.get(observation.macKey)?.some(group => root(group) === matched))) return matched;
-        const key = observation.macKey || observation.networkKey('source',observation.source || observation.mac || 'unknown');
-        if (!unknownSources.has(key)) unknownSources.set(key,{mac:observation.hardMac,fallbackId:key});
-        return unknownSources.get(key);
+        return root(observation.group);
     }
 
     function add(group,observation) {
@@ -531,7 +639,7 @@ function discoveryInventory(evidence, rows, catalog = {}, probeInterval = 60, no
             const current = group.macs.get(observation.mac);
             const rank = ({Frame:4,LocalAdapter:3,Advertisement:2,NeighborCache:1})[origin] ?? 0;
             if (!current || rank > current.rank || (rank === current.rank && row.Time >= current.time)) {
-                group.macs.set(observation.mac,{origin,rank,time:row.Time,vendor:(isPacketMac && !observation.claim ? row.MacVendor : null) ?? current?.vendor});
+                group.macs.set(observation.mac,{origin,rank,time:row.Time,vendor:(isPacketMac ? row.MacVendor : null) ?? current?.vendor});
             }
         }
         for (const key of keys) group.keys.add(key);

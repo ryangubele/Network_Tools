@@ -321,3 +321,157 @@ test('updates local host links and exports the grouped inventory from the discov
         window.close();
     }
 });
+
+test('reconciles ARP replies, ARP probes, and DHCPv4 ACKs without Option 61 into their confirmed host while keeping proxy claims separate', () => {
+    const hostMac = '00:00:5e:00:53:01';
+    const hostIp = '192.0.2.10';
+    const arpRequest = {
+        InterfaceName: 'Ethernet', Protocol: 'ARP', Source: hostIp,
+        SourceMac: hostMac.toUpperCase(), SourceMacOrigin: 'Frame', SourceMacOnLink: true,
+        IdentityMac: hostMac.toUpperCase(), MacVendor: 'Example Registry',
+        Summary: 'Request', Time: timeAt(-10), HistorySource: 'arp-req',
+        Details: { SenderHardwareAddress: hostMac.toUpperCase(), SenderProtocolAddress: hostIp, TargetProtocolAddress: '192.0.2.1' }
+    };
+    const arpReply = {
+        InterfaceName: 'Ethernet', Protocol: 'ARP', Source: hostIp,
+        SourceMac: hostMac.replaceAll(':', '-'), SourceMacOrigin: 'Frame', SourceMacOnLink: true,
+        ClaimId: 'arp-reply-1', IdentityMac: hostMac.replaceAll(':', '-'), IdentityAddresses: hostIp,
+        Summary: 'Reply', Time: timeAt(-56), HistorySource: 'arp-rep',
+        Details: { SenderHardwareAddress: hostMac.toUpperCase(), SenderProtocolAddress: hostIp, TargetProtocolAddress: '192.0.2.1' }
+    };
+    const arpProbe = {
+        InterfaceName: 'Ethernet', Protocol: 'ARP', Source: '0.0.0.0',
+        SourceMac: hostMac, SourceMacOrigin: 'Frame', SourceMacOnLink: true,
+        ClaimId: 'arp-probe-1', IdentityMac: hostMac, IdentityAddresses: null,
+        Summary: 'Address probe', Time: timeAt(-70), HistorySource: 'arp-probe',
+        Details: { SenderHardwareAddress: hostMac.toUpperCase(), SenderProtocolAddress: '0.0.0.0', TargetProtocolAddress: '192.0.2.77' }
+    };
+    const dhcpAckNoOpt61 = {
+        InterfaceName: 'Ethernet', Protocol: 'DHCPV4', Source: '192.0.2.1',
+        SourceMac: '02:00:00:00:00:01', SourceMacOrigin: 'Frame',
+        ClaimId: 'dhcp-ack-1', IdentityMac: hostMac, IdentityAddresses: hostIp,
+        Summary: 'DHCPACK', Time: timeAt(-30), HistorySource: 'dhcp-ack', Details: {}
+    };
+    const proxyArpReply = {
+        InterfaceName: 'Ethernet', Protocol: 'ARP', Source: '192.0.2.99',
+        SourceMac: hostMac, SourceMacOrigin: 'Frame', SourceMacOnLink: true,
+        ClaimId: 'arp-proxy-1', IdentityMac: hostMac, IdentityAddresses: '192.0.2.99',
+        MacVendor: 'Example Registry', Summary: 'Reply', Time: timeAt(-5), HistorySource: 'arp-proxy',
+        Details: { SenderHardwareAddress: hostMac.toUpperCase(), SenderProtocolAddress: '192.0.2.99', TargetProtocolAddress: '192.0.2.1' }
+    };
+    const otherVlanReply = {
+        ...arpReply, ClaimId: 'arp-reply-vlan20', HistorySource: 'arp-rep-v20',
+        Details: { ...arpReply.Details, VlanTags: '20' }
+    };
+
+    for (const rows of [[arpRequest, arpReply], [arpReply, arpRequest]]) {
+        const { groups } = model.discoveryInventory(rows, rows, {}, 60, now);
+        assert.equal(groups.length, 1);
+        assert.equal(groups[0].mac, hostMac);
+        assert.equal(groups[0].macVendor, 'Example Registry');
+        assert.equal(groups[0].claim, false);
+        assert.deepEqual([...groups[0].addresses], [hostIp]);
+        assert.deepEqual([...groups[0].historySources].sort(), ['arp-rep', 'arp-req']);
+        assert.equal(groups[0].first, timeAt(-56));
+        assert.equal(groups[0].last, timeAt(-10));
+    }
+
+    // ARP reply + mDNS (without any ARP request) still merges into one host.
+    const mdns = {
+        InterfaceName: 'Ethernet', Protocol: 'MDNS', Source: hostIp,
+        SourceMac: hostMac, SourceMacOrigin: 'NeighborCache',
+        Summary: 'Response', Time: timeAt(-8), HistorySource: 'mdns-1'
+    };
+    const mdnsWithReply = model.discoveryInventory([arpReply, mdns], [arpReply, mdns], {}, 60, now).groups;
+    assert.equal(mdnsWithReply.length, 1);
+    assert.deepEqual([...mdnsWithReply[0].protocols].sort(), ['ARP', 'MDNS']);
+
+    // ARP probe merges into its physical MAC owner without adding the tentative target IP,
+    // DHCPv4 ACK without Option 61 merges into the host owning (MAC, IP),
+    // while proxy ARP for an unowned IP and a different-VLAN reply stay separate.
+    const combined = [arpRequest, arpReply, arpProbe, dhcpAckNoOpt61, proxyArpReply, otherVlanReply];
+    const { groups } = model.discoveryInventory(combined, combined, {}, 60, now);
+    assert.equal(groups.length, 3);
+    const owner = groups.find(group => !group.claim);
+    assert.deepEqual([...owner.addresses], [hostIp]);
+    assert.deepEqual([...owner.protocols].sort(), ['ARP', 'DHCPV4']);
+    assert.deepEqual([...owner.historySources].sort(), ['arp-probe', 'arp-rep', 'arp-req', 'dhcp-ack']);
+    const proxy = groups.find(group => group.claim && group.addresses.includes('192.0.2.99'));
+    assert.ok(proxy);
+    assert.equal(proxy.macVendor, 'Example Registry');
+});
+
+test('unifies query-only, quiet IP-only, and transitively bridged sightings regardless of arrival order', () => {
+    const mac = '00:00:5e:00:53:02';
+    const ip = '198.51.100.20';
+
+    // Query-only host: one sighting with MAC, one IP-only.
+    const queryWithMac = {
+        InterfaceName: 'Ethernet', Protocol: 'MDNS', Source: ip,
+        SourceMac: mac, SourceMacOrigin: 'NeighborCache',
+        Summary: 'Query: PTR', Time: timeAt(-5), HistorySource: 'q-mac'
+    };
+    const queryIpOnly = {
+        InterfaceName: 'Ethernet', Protocol: 'SSDP', Source: ip,
+        Summary: 'M-SEARCH', Time: timeAt(-2), HistorySource: 'q-ip'
+    };
+    for (const rows of [[queryWithMac, queryIpOnly], [queryIpOnly, queryWithMac]]) {
+        const { groups } = model.discoveryInventory(rows, rows, {}, 60, now);
+        assert.equal(groups.length, 1);
+        assert.equal(groups[0].mac, mac);
+        assert.deepEqual([...groups[0].addresses], [ip]);
+        assert.deepEqual([...groups[0].historySources].sort(), ['q-ip', 'q-mac']);
+    }
+
+    // Quiet/expired IP-only sighting joins live host with the same IP, and two quiet IP-only sightings join each other.
+    const quietIp1 = {
+        InterfaceName: 'Ethernet', Protocol: 'SSDP', Source: '203.0.113.30',
+        Summary: 'NOTIFY', Time: timeAt(-400), HistorySource: 'quiet-1'
+    };
+    const quietIp2 = {
+        InterfaceName: 'Ethernet', Protocol: 'MDNS', Source: '203.0.113.30',
+        Summary: 'Response', Time: timeAt(-350), HistorySource: 'quiet-2'
+    };
+    const liveOwner = {
+        InterfaceName: 'Ethernet', Protocol: 'ARP', Source: '203.0.113.30',
+        SourceMac: '00:00:5e:00:53:03', SourceMacOrigin: 'Frame', IdentityMac: '00:00:5e:00:53:03',
+        Summary: 'Request', Time: timeAt(-4), HistorySource: 'live-1'
+    };
+    assert.equal(model.discoveryInventory([quietIp1, quietIp2], [], {}, 60, now).groups.length, 1);
+    const mergedQuiet = model.discoveryInventory([quietIp1, liveOwner], [quietIp1, liveOwner], {}, 60, now).groups;
+    assert.equal(mergedQuiet.length, 1);
+    assert.equal(mergedQuiet[0].mac, '00:00:5e:00:53:03');
+    assert.deepEqual([...mergedQuiet[0].historySources].sort(), ['live-1', 'quiet-1']);
+
+    // Ambiguous quiet IP-only sighting with two distinct MAC owners does not merge into either.
+    const otherOwner = { ...liveOwner, SourceMac: '00:00:5e:00:53:04', IdentityMac: '00:00:5e:00:53:04', HistorySource: 'live-2' };
+    assert.equal(model.discoveryInventory([quietIp1, liveOwner, otherOwner], [], {}, 60, now).groups.length, 3);
+
+    // Transitive bridging: IP-only + MAC-only + MAC+IP in all 6 arrival orders.
+    const ipOnly = {
+        InterfaceName: 'Ethernet', Protocol: 'SSDP', Source: '198.51.100.40',
+        Summary: 'NOTIFY', Time: timeAt(-9), HistorySource: 't-ip'
+    };
+    const macOnly = {
+        InterfaceName: 'Ethernet', Protocol: 'DHCPV4', Source: '0.0.0.0',
+        SourceMac: '00:00:5e:00:53:05', SourceMacOrigin: 'Frame', IdentityMac: '00:00:5e:00:53:05',
+        Summary: 'DHCPDISCOVER', Time: timeAt(-6), HistorySource: 't-mac'
+    };
+    const bridge = {
+        InterfaceName: 'Ethernet', Protocol: 'ARP', Source: '198.51.100.40',
+        SourceMac: '00:00:5e:00:53:05', SourceMacOrigin: 'Frame', IdentityMac: '00:00:5e:00:53:05',
+        Summary: 'Request', Time: timeAt(-3), HistorySource: 't-bridge'
+    };
+    const permutations = [
+        [ipOnly, macOnly, bridge], [ipOnly, bridge, macOnly],
+        [macOnly, ipOnly, bridge], [macOnly, bridge, ipOnly],
+        [bridge, ipOnly, macOnly], [bridge, macOnly, ipOnly]
+    ];
+    for (const rows of permutations) {
+        const { groups } = model.discoveryInventory(rows, rows, {}, 60, now);
+        assert.equal(groups.length, 1);
+        assert.equal(groups[0].mac, '00:00:5e:00:53:05');
+        assert.deepEqual([...groups[0].addresses], ['198.51.100.40']);
+        assert.deepEqual([...groups[0].protocols].sort(), ['ARP', 'DHCPV4', 'SSDP']);
+    }
+});

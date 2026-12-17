@@ -13727,6 +13727,93 @@ Describe 'Expanded discovery receiver' -Tag 'Discovery' {
         }
     }
 
+    It 'correlates ARP request and reply frames from the same host without merging proxy ARP claims' {
+        $arpRequestHex = 'FFFFFFFFFFFF' + '00005E005301' + '0806' +
+            '0001080006040001' + '00005E005301' + 'C000020A' + '000000000000' + 'C0000201'
+        $arpReplyHex = '00005E005302' + '00005E005301' + '0806' +
+            '0001080006040002' + '00005E005301' + 'C000020A' + '00005E005302' + 'C0000201'
+        $proxyReplyHex = '00005E005302' + '00005E005301' + '0806' +
+            '0001080006040002' + '00005E005301' + 'C0000263' + '00005E005302' + 'C0000201'
+
+        [byte[]]$reqBytes = Read-DiscoveryFixtureBytes $arpRequestHex
+        [byte[]]$repBytes = Read-DiscoveryFixtureBytes $arpReplyHex
+        [byte[]]$proxyBytes = Read-DiscoveryFixtureBytes $proxyReplyHex
+
+        $payload = & $discoveryModule {
+            param ([byte[]]$Req, [byte[]]$Rep, [byte[]]$Proxy)
+            $wireType = "$(Initialize-DhcpClient).DiscoveryWire" -as [type]
+            $vendorMemo = @{ '00:00:5E:00:53:01' = 'Example Registry' }
+            $baseTime = [datetime]::UtcNow
+            $reqObs = ConvertTo-DiscoveryObservation ($wireType::ReadEthernet($Req)) 'Ethernet' -VendorMemo $vendorMemo
+            $repObs = ConvertTo-DiscoveryObservation ($wireType::ReadEthernet($Rep)) 'Ethernet' -VendorMemo $vendorMemo
+            $proxyObs = ConvertTo-DiscoveryObservation ($wireType::ReadEthernet($Proxy)) 'Ethernet' -VendorMemo $vendorMemo
+            $reqObs.Time = $baseTime.AddSeconds(-10)
+            $repObs.Time = $baseTime.AddSeconds(-56)
+            $proxyObs.Time = $baseTime.AddSeconds(-5)
+            $reqObs | Add-Member -NotePropertyName HistorySource -NotePropertyValue 'arp-req' -Force
+            $repObs | Add-Member -NotePropertyName HistorySource -NotePropertyValue 'arp-rep' -Force
+            $proxyObs | Add-Member -NotePropertyName HistorySource -NotePropertyValue 'arp-proxy' -Force
+
+            $reqObs.ClaimId | Should -BeNullOrEmpty
+            $repObs.ClaimId | Should -Not -BeNullOrEmpty
+            $proxyObs.ClaimId | Should -Not -BeNullOrEmpty
+
+            $evidence = [Collections.Specialized.OrderedDictionary]::new()
+            Add-DiscoveryEvidence $evidence $reqObs
+            Add-DiscoveryEvidence $evidence $repObs
+            $evidence.Count | Should -Be 2
+
+            @{
+                pair  = @($evidence.Values)
+                all   = @($reqObs, $repObs, $proxyObs)
+            } | ConvertTo-Json -Depth 8 -Compress
+        } $reqBytes $repBytes $proxyBytes
+
+        $discoveryJsPath = Join-Path $PSScriptRoot '../web/discovery.js'
+        $script = @'
+const { readFileSync } = require('node:fs');
+const { runInNewContext } = require('node:vm');
+const model = { URL };
+runInNewContext(readFileSync(process.argv[1], 'utf8'), model);
+const input = JSON.parse(readFileSync(0, 'utf8'));
+const now = Date.now();
+const fwd = model.discoveryInventory(input.pair, input.pair, {}, 60, now).groups;
+const rev = model.discoveryInventory([...input.pair].reverse(), [...input.pair].reverse(), {}, 60, now).groups;
+const withProxy = model.discoveryInventory(input.all, input.all, {}, 60, now).groups;
+const summarize = groups => groups.map(g => ({
+    mac: g.mac,
+    macVendor: g.macVendor ?? null,
+    claim: g.claim,
+    addresses: [...g.addresses],
+    protocols: [...g.protocols].sort(),
+    historySources: [...g.historySources].sort(),
+    first: g.first,
+    last: g.last
+}));
+console.log(JSON.stringify({ fwd: summarize(fwd), rev: summarize(rev), withProxy: summarize(withProxy) }));
+'@
+        $resultJson = $payload | & node -e $script $discoveryJsPath
+        $LASTEXITCODE | Should -Be 0
+        $result = $resultJson | ConvertFrom-Json
+
+        foreach ($groups in @($result.fwd, $result.rev)) {
+            $groups.Count | Should -Be 1
+            $groups[0].mac | Should -Be '00:00:5e:00:53:01'
+            $groups[0].macVendor | Should -Be 'Example Registry'
+            $groups[0].claim | Should -BeFalse
+            $groups[0].addresses | Should -Be @('192.0.2.10')
+            $groups[0].protocols | Should -Be @('ARP')
+            $groups[0].historySources | Should -Be @('arp-rep', 'arp-req')
+        }
+
+        $result.withProxy.Count | Should -Be 2
+        $hostGroup = $result.withProxy | Where-Object { -not $_.claim }
+        $proxyGroup = $result.withProxy | Where-Object { $_.claim }
+        $hostGroup.addresses | Should -Be @('192.0.2.10')
+        $proxyGroup.addresses | Should -Be @('192.0.2.99')
+        $proxyGroup.macVendor | Should -Be 'Example Registry'
+    }
+
     It 'reads LLDP-MED inventory TLVs through the existing LLDP parser' {
         [byte[]]$bytes = Read-DiscoveryFixtureBytes ('0180C200000E02010203040588CC020704020102030405040307703106020078' +
             'FE070012BB09414243FE070012BB0A6D6F640000')
