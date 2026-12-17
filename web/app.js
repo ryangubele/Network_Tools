@@ -2460,29 +2460,45 @@ function dnsSeconds(value) {
     return Number(value).toLocaleString() + ' s · ' + formatDhcpLease(value + ' s');
 }
 // An SOA record's fields come from the module as structured data, so the page never re-splits the text.
+// Names and the mailbox break only after a dot, so a narrow column never splits a label in the middle.
+function dnsBreakableText(text) {
+    const span = el('span');
+    String(text).split(/(?<=[.])/).forEach(part => { span.append(part); span.append(document.createElement('wbr')); });
+    return span;
+}
+const dnsBreakableCopyValue = (value,label) => dnsSoaCopyValue(value,label);
+function dnsSoaCopyValue(value,label) {
+    const item = createCopyValue(value,label);
+    const content = item.firstElementChild;
+    content.replaceChildren(dnsBreakableText(content.textContent));
+    content.classList.add('dns-soa-value');
+    return item;
+}
 function dnsSoaFields(r) {
     const soa = r.Soa;
     const list = el('dl',undefined,'dns-soa');
     const row = (label,help,...content) => {
-        const term = el('dt',label);
-        term.append(createHelpBubble(label,help));
+        const term = el('dt');
+        term.append(el('span',label,'dns-soa-label'),createHelpBubble(label,help));
         const value = el('dd');
         value.append(...content);
         list.append(term,value);
     };
-    row('Primary name server (MNAME)','The server that holds the master copy of the zone. Secondary servers copy the zone from it.',
-        createCopyValue(soa.PrimaryNameServer,'primary name server'));
+    const primaryNote = el('span','Primary only. The zone’s name servers are in its NS records.','dns-soa-note');
+    row('Primary name server (MNAME)','The server that holds the master copy of the zone. Secondary servers copy the zone from it. It is not a list of the zone’s name servers.',
+        dnsSoaCopyValue(soa.PrimaryNameServer,'primary name server'),primaryNote);
     if (soa.Contact) {
         row('Contact (RNAME)','The zone administrator’s mailbox. Its first label is the part before the @, and a dot inside that label is written \\. in the raw record.',
-            createCopyValue(soa.Contact,'contact address'),el('span','Raw ' + soa.Mailbox,'dns-record-note'));
+            dnsSoaCopyValue(soa.Contact,'contact address'));
     } else row('Contact (RNAME)','The zone administrator’s mailbox. A root name means the zone lists no contact.',el('span','None'));
     row('Serial','The zone version. Secondary servers copy the zone when this number grows.',createCopyValue(String(soa.Serial),'serial'));
     row('Refresh','How long a secondary server waits before asking the primary whether the zone changed.',dnsSeconds(soa.Refresh));
     row('Retry','How long a secondary server waits before trying again after a failed refresh.',dnsSeconds(soa.Retry));
     row('Expire','How long a secondary server keeps answering after it can no longer reach the primary.',dnsSeconds(soa.Expire));
     row('Minimum (negative TTL)','How long resolvers may cache an answer that says a name or record type does not exist.',dnsSeconds(soa.Minimum));
-    const raw = el('div',undefined,'dns-record-note');
-    raw.append('Raw ',createCopyValue(r.Data,'SOA record data',r.Data,undefined,'code'));
+    // The full raw record stays available for copying, but folded away so it does not repeat the fields above.
+    const raw = el('details',undefined,'dns-soa-raw');
+    raw.append(el('summary','Raw SOA record'),createCopyValue(r.Data,'SOA record data',r.Data,undefined,'code'));
     const box = el('div',undefined,'dns-soa-box');
     box.append(list,raw);
     return box;
@@ -2495,11 +2511,26 @@ function dnsRecords(records,receivedAt) {
     const body = table.createTBody();
     for (const r of [...records].sort(compareDnsData)) {
         const row = body.insertRow();
-        row.insertCell().append(createCopyValue(r.Name,'record name'));
+        row.insertCell().append(dnsBreakableCopyValue(r.Name,'record name'));
         row.insertCell().append(dnsTtl(r.Ttl,r.ExpiresAt ? Date.parse(r.ExpiresAt) : receivedAt + r.Ttl * 1000));
         row.insertCell().textContent = mx ? r.Preference : r.Type;
         const data = row.insertCell();
-        if (r.Soa) data.append(dnsSoaFields(r));
+        if (r.Soa) {
+            // The SOA fields get a row of their own across the whole table, so the label/value grid has room.
+            row.classList.add('dns-soa-row');
+            data.textContent = '';
+            const detail = body.insertRow();
+            detail.className = 'dns-soa-detail';
+            const cell = detail.insertCell();
+            cell.colSpan = 4;
+            cell.append(dnsSoaFields(r));
+            if (r.Different) {
+                row.className += ' dns-different';
+                detail.className += ' dns-different';
+                data.append(el('span','Missing from another reply','dns-tag'));
+            }
+            continue;
+        }
         else data.append(createCopyValue(r.Exchange || r.Data,mx ? 'mail server' : 'record data'));
         if (!mx && r.Preference != null) data.append(el('span','Priority ' + r.Preference,'dns-record-note'));
         if (r.Different) {

@@ -59,14 +59,32 @@ function testDns({find, update, window}) {
     assert.deepEqual(Object.keys(fields),['Primary name server (MNAME)','Contact (RNAME)','Serial','Refresh','Retry','Expire','Minimum (negative TTL)']);
     assert.match(fields['Primary name server (MNAME)'],/^ns1\.example\.test\./);
     assert.match(fields['Contact (RNAME)'],/^john\.doe@example\.test/,'The contact is shown as an email address');
-    assert.ok(fields['Contact (RNAME)'].includes('Raw john\\.doe.example.test.'),'The escaped mailbox stays visible');
+    assert.ok(!fields['Contact (RNAME)'].includes('Raw'),'The contact has no per-field raw sub-line');
+    assert.equal(find('.dns-soa-box').querySelectorAll('.dns-record-note').length,0,'No raw text is repeated under the fields');
+    const rawRecord = find('details.dns-soa-raw');
+    assert.equal(rawRecord.open,false,'The raw SOA record starts folded');
+    assert.equal(rawRecord.querySelector('summary').textContent,'Raw SOA record');
+    assert.equal(find('.dns-soa').tagName,'DL','The fields are a label/value list');
+    assert.equal(find('.dns-soa').querySelectorAll('dt').length,7);
+    assert.equal(find('.dns-soa').querySelectorAll('dd').length,7);
+    for (const term of find('.dns-soa').querySelectorAll('dt')) {
+        assert.equal(term.children.length,2,'Each label is followed by its help bubble');
+        assert.ok(term.children[0].classList.contains('dns-soa-label') && term.children[1].classList.contains('help-bubble'));
+    }
+    const primary = find('.dns-soa dd');
+    assert.match(primary.querySelector('.dns-soa-note').textContent,/^Primary only/,'The primary name server is marked as only the primary');
+    assert.ok(primary.querySelector('.dns-soa-value wbr'),'A long name can break after a dot');
+    assert.equal(primary.querySelector('.dns-soa-value').textContent,'ns1.example.test.','Break hints do not change the shown name');
+    assert.equal(find('.dns-soa-box').closest('tr').className,'dns-soa-detail','The fields sit in their own row under the record');
+    assert.equal(find('.dns-soa-box').closest('td').colSpan,4,'The fields span the whole table');
+    assert.equal(find('.dns-soa-box').closest('tr').previousElementSibling.className,'dns-soa-row','The record row comes right before its fields');
     assert.match(fields.Serial,/^4294967295/,'A serial above 2^31 is shown whole');
     assert.match(fields.Refresh,/^7,200 s · 2 hours/);
     assert.match(fields.Retry,/^900 s · 15 minutes/);
     assert.match(fields.Expire,/^1,209,600 s · 14 days/);
     assert.match(fields['Minimum (negative TTL)'],/^300 s · 5 minutes/);
-    assert.equal(find('.dns-soa-box .dns-record-note code').textContent,soa,'The raw SOA text is kept for copying');
-    assert.equal(find('.dns-soa-box').closest('td').cellIndex,3,'The fields are in the Data column');
+    assert.equal(find('.dns-soa-raw code').textContent,soa,'The raw SOA text is kept for copying');
+    assert.equal(find('.dns-soa-box').closest('tr').previousElementSibling.cells[2].textContent,'SOA','The record row still names the SOA type');
     assert.equal(find('.dns-soa dt .help-trigger').textContent,'?','Each field has a help bubble');
 
     // The raw view is built only when opened and lists the header and every section as dig prints it.
@@ -93,7 +111,7 @@ function testDns({find, update, window}) {
         Responses:[{Resolver:'System', Status:'NOERROR', ReceivedAt:nextReading, Trace:[], Checks:[], Authority:[], Additional:[],
             Answer:[ns('ns1.example.test.'),ns('ns2.example.test.'),ns('ns3.example.test.'),soaRecord]}]
     }]});
-    const rows = Array.from(find('.dns-records tbody').rows,row => [row.cells[2].textContent,row.cells[3].textContent]);
+    const rows = Array.from(find('.dns-records tbody').rows).filter(row => !row.classList.contains('dns-soa-detail')).map(row => [row.cells[2].textContent,row.cells[3].textContent]);
     assert.deepEqual(rows.filter(([type]) => type === 'NS').map(([,data]) => data.replace(/\s*$/,'')),
         ['ns1.example.test.','ns2.example.test.','ns3.example.test.'],'All three NS records are listed');
     assert.equal(rows.filter(([type]) => type === 'SOA').length,1);
@@ -135,10 +153,12 @@ function testDnsRecordCases({find, update, window}) {
             }
             assert.ok(table,label + 'The ' + name + ' records are drawn');
             const mailOnly = shown.every(r => r.Type === 'MX');
-            const rows = Array.from(table.tBodies[0].rows);
+            const allRows = Array.from(table.tBodies[0].rows);
+            const rows = allRows.filter(row => !row.classList.contains('dns-soa-detail'));
+            assert.equal(allRows.length - rows.length,shown.filter(r => r.Soa).length,label + 'Each SOA record is followed by a row with its fields');
             assert.equal(rows.length,shown.length,label + 'Every ' + name + ' record has its own row');
             const key = row => mailOnly ? [row.cells[0].textContent,'MX',row.cells[2].textContent,row.cells[3].textContent] :
-                [row.cells[0].textContent,row.cells[2].textContent,row.cells[3].querySelector('.dns-soa') ? 'SOA fields' : row.cells[3].textContent];
+                [row.cells[0].textContent,row.cells[2].textContent,row.classList.contains('dns-soa-row') ? 'SOA fields' : row.cells[3].textContent];
             const want = shown.map(r => mailOnly ? [r.Name,'MX',String(r.Preference),r.Exchange] :
                 [r.Name,r.Type,r.Soa ? 'SOA fields' : (r.Exchange || r.Data) + (r.Preference != null ? 'Priority ' + r.Preference : '')]);
             assert.deepEqual(rows.map(key).sort(),want.sort(),label + 'The ' + name + ' rows show each record\'s own type and data');
@@ -150,7 +170,7 @@ function testDnsRecordCases({find, update, window}) {
         if (testCase.expect.nameServers) {
             const nsRows = sections.flatMap(([name,sectionLabel]) => {
                 const table = tableFor(name,sectionLabel);
-                return table ? Array.from(table.tBodies[0].rows).filter(row => row.cells[2].textContent === 'NS').map(row => row.cells[3].textContent) : [];
+                return table ? Array.from(table.tBodies[0].rows).filter(row => row.cells[2] && row.cells[2].textContent === 'NS').map(row => row.cells[3].textContent) : [];
             });
             assert.deepEqual(nsRows.slice().sort(),testCase.expect.nameServers.slice().sort(),label + 'The NS rows are exactly the NS records of the reply');
             const mailboxes = sections.flatMap(([name]) => expected[name].filter(r => r.Type === 'SOA').map(r => r.Soa.Mailbox));
@@ -166,12 +186,13 @@ function testDnsRecordCases({find, update, window}) {
             const soa = record.Soa;
             assert.ok(fields['Primary name server (MNAME)'].startsWith(soa.PrimaryNameServer),label + 'MNAME is the SOA primary name server');
             assert.ok(fields['Contact (RNAME)'].startsWith(soa.Contact),label + 'The contact is the SOA mailbox as an address');
-            assert.ok(fields['Contact (RNAME)'].includes('Raw ' + soa.Mailbox),label + 'The raw mailbox is shown');
+            assert.ok(!fields['Contact (RNAME)'].includes('Raw'),label + 'The contact has no per-field raw sub-line');
+            assert.equal(soaBoxes[index].querySelector('details.dns-soa-raw').open,false,label + 'The raw SOA record starts folded');
             assert.ok(fields.Serial.startsWith(String(soa.Serial)),label + 'The serial is shown whole');
             for (const [field,value] of [['Refresh',soa.Refresh],['Retry',soa.Retry],['Expire',soa.Expire],['Minimum (negative TTL)',soa.Minimum]]) {
                 assert.ok(fields[field].startsWith(value.toLocaleString() + ' s · '),label + field + ' is shown in seconds and as a duration');
             }
-            assert.equal(soaBoxes[index].querySelector('.dns-record-note code').textContent,record.Data,label + 'The raw SOA text is kept');
+            assert.equal(soaBoxes[index].querySelector('.dns-soa-raw code').textContent,record.Data,label + 'The raw SOA text is kept');
         });
 
         // TXT answers are grouped, so each record's presentation text shows in the TXT panel instead of the table.
