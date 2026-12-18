@@ -13814,6 +13814,190 @@ console.log(JSON.stringify({ fwd: summarize(fwd), rev: summarize(rev), withProxy
         $proxyGroup.macVendor | Should -Be 'Example Registry'
     }
 
+    It 'keeps quiet IP-only sightings and claims within the interface and VLAN that owns them' {
+        function New-DiscoveryTestArpFrame([string]$SenderMac, [string]$SenderIp, [int]$Operation, [string]$Vlan = '') {
+            $sender = ($SenderMac -replace ':', '')
+            $ip = (@(([ipaddress]$SenderIp).GetAddressBytes()) | ForEach-Object { $_.ToString('X2') }) -join ''
+            $destination = if ($Operation -eq 1) { 'FFFFFFFFFFFF' } else { '00005E005302' }
+            $targetMac = if ($Operation -eq 1) { '000000000000' } else { '00005E005302' }
+            $tag = if ($Vlan) { '8100' + ([int]$Vlan).ToString('X4') } else { '' }
+            $destination + $sender + $tag + '0806' + '000108000604' + $Operation.ToString('X4') +
+                $sender + $ip + $targetMac + 'C0000201'
+        }
+        $frames = [ordered]@{
+            Owner        = New-DiscoveryTestArpFrame '00:00:5E:00:53:03' '203.0.113.30' 1
+            OtherOwner   = New-DiscoveryTestArpFrame '00:00:5E:00:53:04' '203.0.113.30' 1
+            OwnerVlan20  = New-DiscoveryTestArpFrame '00:00:5E:00:53:03' '203.0.113.30' 1 '20'
+            Host         = New-DiscoveryTestArpFrame '00:00:5E:00:53:01' '192.0.2.10' 1
+            Reply        = New-DiscoveryTestArpFrame '00:00:5E:00:53:01' '192.0.2.10' 2
+            ReplyVlan20  = New-DiscoveryTestArpFrame '00:00:5E:00:53:01' '192.0.2.10' 2 '20'
+            ProxyReply   = New-DiscoveryTestArpFrame '00:00:5E:00:53:01' '192.0.2.99' 2
+            NdpOwner     = '3333FF000001' + '00005E005301' + '86DD' + '60000000' + '0020' + '3AFF' +
+                '20010DB8000000000000000000000010' + 'FF0200000000000000000001FF000001' +
+                '8700' + '0000' + '00000000' + '20010DB8000000000000000000000001' + '0101' + '00005E005301'
+            NdpClaim     = '3333FF000001' + '00005E005301' + '86DD' + '60000000' + '0018' + '3AFF' +
+                '20010DB8000000000000000000000010' + 'FF0200000000000000000001FF000001' +
+                '8800' + '0000' + '60000000' + '20010DB8000000000000000000000010'
+            Vrrp         = '01005E000012' + '00005E005301' + '0800' + '45000020' + '0000' + '0000' + 'FF' + '70' + '0000' +
+                'C000020A' + 'E0000012' + '31' + '2A' + '64' + '01' + '0064' + '0000' + 'C000020A'
+            Carp         = '01005E000012' + '00005E005301' + '0800' + '45000038' + '0000' + '0000' + 'FF' + '70' + '0000' +
+                'C000020A' + 'E0000012' + '212A0A070001000000000000000000000000000000000000000000000000000000000000'
+        }
+        $udp = [ordered]@{
+            Hsrp = '00' + '00' + '10' + '03' + '0A' + '64' + '2A' + '00' + '00000000' + '00000000' + 'C000020A'
+            Glbp = '01' + '00' + '00' + '2A' + '0000' + '00005E005301' + '01' + '1C' + '00' + '10' + '00' + '64' +
+                '0000' + '0000' + '0BB8' + '0000' + '2710' + '00000000' + '0000' + '01' + '04' + 'C000020A'
+        }
+        $frameBytes = @{}
+        foreach ($name in $frames.Keys) { $frameBytes[$name] = [byte[]](Read-DiscoveryFixtureBytes $frames[$name]) }
+        foreach ($name in $udp.Keys) { $frameBytes[$name] = [byte[]](Read-DiscoveryFixtureBytes $udp[$name]) }
+
+        $payload = & $discoveryModule {
+            param ([hashtable]$Bytes)
+            $wireType = "$(Initialize-DhcpClient).DiscoveryWire" -as [type]
+            $baseTime = [datetime]::UtcNow
+            $observations = [ordered]@{}
+            function Add-TestObservation([string]$Name, $Message, [string]$InterfaceName, $Datagram, [string]$FrameMac, [int]$Age) {
+                $observation = ConvertTo-DiscoveryObservation $Message $InterfaceName $Datagram $null $FrameMac
+                $observation.Time = $baseTime.AddSeconds($Age)
+                $observation | Add-Member -NotePropertyName HistorySource -NotePropertyValue $Name -Force
+                $observations[$Name] = $observation
+            }
+            foreach ($name in 'Owner', 'OtherOwner', 'OwnerVlan20', 'Host', 'Reply', 'ReplyVlan20', 'ProxyReply', 'NdpOwner', 'NdpClaim', 'Vrrp', 'Carp') {
+                Add-TestObservation $name ($wireType::ReadEthernet($Bytes[$name])) 'Ethernet' $null $null -5
+            }
+            Add-TestObservation 'ReplyOtherInterface' ($wireType::ReadEthernet($Bytes['Reply'])) 'USB Ethernet' $null $null -5
+            Add-TestObservation 'NdpClaimVlan20' ($wireType::ReadEthernet($Bytes['NdpClaim'])) 'Ethernet' $null $null -5
+            $observations['NdpClaimVlan20'].Details = [Collections.Generic.Dictionary[string,string]]::new($observations['NdpClaimVlan20'].Details)
+            $observations['NdpClaimVlan20'].Details['VlanTags'] = '20'
+            foreach ($name in 'Hsrp', 'Glbp') {
+                $port = if ($name -eq 'Hsrp') { 1985 } else { 3222 }
+                Add-TestObservation $name ($wireType::ReadService($name.ToUpperInvariant(), $Bytes[$name], $port)) 'Ethernet' $null '00:00:5E:00:53:01' -5
+            }
+            $ssdpBytes = [Text.Encoding]::ASCII.GetBytes("NOTIFY * HTTP/1.1`r`nHOST: 239.255.255.250:1900`r`n" +
+                "NT: upnp:rootdevice`r`nNTS: ssdp:alive`r`n`r`n")
+            $datagram = [pscustomobject]@{
+                Bytes = $ssdpBytes
+                Source = [Net.IPEndPoint]::new([ipaddress]'203.0.113.30', 1900)
+                Destination = [ipaddress]'239.255.255.250'
+            }
+            $ssdp = Read-DiscoveryDatagram 'SSDP' $datagram $wireType $null
+            Add-TestObservation 'Quiet' $ssdp 'Ethernet' $datagram $null -400
+            Add-TestObservation 'QuietOtherInterface' $ssdp 'USB Ethernet' $datagram $null -400
+            Add-TestObservation 'QuietVlan20' $ssdp 'Ethernet' $datagram $null -400
+            $observations['QuietVlan20'].Details = [Collections.Generic.Dictionary[string,string]]::new($observations['QuietVlan20'].Details)
+            $observations['QuietVlan20'].Details['VlanTags'] = '20'
+
+            $observations['Quiet'].SourceMac | Should -BeNullOrEmpty
+            $observations['Reply'].ClaimId | Should -Not -BeNullOrEmpty
+            $observations['NdpOwner'].ClaimId | Should -BeNullOrEmpty
+            $observations['NdpClaim'].ClaimId | Should -Not -BeNullOrEmpty
+            $observations['NdpClaim'].IdentityAddresses | Should -Be '2001:db8::10'
+            foreach ($name in 'Vrrp', 'Hsrp', 'Glbp', 'Carp') {
+                $observations[$name].ClaimId | Should -Not -BeNullOrEmpty
+            }
+            $observations['ReplyVlan20'].Details['VlanTags'] | Should -Be '20'
+
+            $scenarios = [ordered]@{
+                quietJoinsOwner          = @('Quiet', 'Owner')
+                quietTwoOwners           = @('Quiet', 'Owner', 'OtherOwner')
+                quietOtherInterface      = @('QuietOtherInterface', 'Owner')
+                quietOtherVlan           = @('QuietVlan20', 'Owner')
+                ownerOtherVlan           = @('Quiet', 'OwnerVlan20')
+                arpReplyJoins            = @('Host', 'Reply')
+                ndpClaimJoins            = @('NdpOwner', 'NdpClaim')
+                arpReplyOtherInterface   = @('Host', 'ReplyOtherInterface')
+                arpReplyOtherVlan        = @('Host', 'ReplyVlan20')
+                ndpClaimOtherVlan        = @('NdpOwner', 'NdpClaimVlan20')
+                proxyArp                 = @('Host', 'ProxyReply')
+                vrrp                     = @('Host', 'Reply', 'Vrrp')
+                hsrp                     = @('Host', 'Reply', 'Hsrp')
+                glbp                     = @('Host', 'Reply', 'Glbp')
+                carp                     = @('Host', 'Reply', 'Carp')
+            }
+            $result = [ordered]@{}
+            foreach ($name in $scenarios.Keys) {
+                $result[$name] = @($scenarios[$name] | ForEach-Object { $observations[$_] })
+            }
+            $result | ConvertTo-Json -Depth 8 -Compress
+        } $frameBytes
+
+        $discoveryJsPath = Join-Path $PSScriptRoot '../web/discovery.js'
+        $script = @'
+const { readFileSync } = require('node:fs');
+const { runInNewContext } = require('node:vm');
+const model = { URL };
+runInNewContext(readFileSync(process.argv[1], 'utf8'), model);
+const input = JSON.parse(readFileSync(0, 'utf8'));
+const now = Date.now();
+const result = {};
+for (const [name, rows] of Object.entries(input)) {
+    const list = Array.isArray(rows) ? rows : [rows];
+    for (const row of list) if (Array.isArray(row.Details)) row.Details = {};
+    result[name] = model.discoveryInventory(list, list, {}, 60, now).groups.map(g => ({
+        mac: g.mac,
+        claim: g.claim,
+        addresses: [...g.addresses],
+        historySources: [...g.historySources].sort()
+    }));
+}
+console.log(JSON.stringify(result));
+'@
+        $resultJson = $payload | & node -e $script $discoveryJsPath
+        $LASTEXITCODE | Should -Be 0
+        $result = $resultJson | ConvertFrom-Json
+
+        $result.quietJoinsOwner.Count | Should -Be 1
+        $result.quietJoinsOwner[0].historySources | Should -Be @('Owner', 'Quiet')
+
+        $result.quietTwoOwners.Count | Should -Be 3
+        ($result.quietTwoOwners | Where-Object { $_.historySources -contains 'Quiet' }).historySources | Should -Be @('Quiet')
+        ($result.quietTwoOwners | Where-Object { $_.historySources -contains 'Owner' }).historySources | Should -Be @('Owner')
+        ($result.quietTwoOwners | Where-Object { $_.historySources -contains 'OtherOwner' }).historySources | Should -Be @('OtherOwner')
+
+        foreach ($case in @(
+            @{ Name = 'quietOtherInterface'; Quiet = 'QuietOtherInterface'; Owner = 'Owner' }
+            @{ Name = 'quietOtherVlan'; Quiet = 'QuietVlan20'; Owner = 'Owner' }
+            @{ Name = 'ownerOtherVlan'; Quiet = 'Quiet'; Owner = 'OwnerVlan20' }
+        )) {
+            $groups = @($result.($case.Name))
+            $groups.Count | Should -Be 2 -Because $case.Name
+            ($groups | Where-Object { $_.historySources -contains $case.Quiet }).historySources | Should -Be @($case.Quiet) -Because $case.Name
+            ($groups | Where-Object { $_.historySources -contains $case.Owner }).historySources | Should -Be @($case.Owner) -Because $case.Name
+        }
+
+        $result.arpReplyJoins.Count | Should -Be 1
+        $result.arpReplyJoins[0].historySources | Should -Be @('Host', 'Reply')
+        $result.ndpClaimJoins.Count | Should -Be 1
+        $result.ndpClaimJoins[0].claim | Should -BeFalse
+        $result.ndpClaimJoins[0].historySources | Should -Be @('NdpClaim', 'NdpOwner')
+
+        foreach ($case in @(
+            @{ Name = 'arpReplyOtherInterface'; Owner = 'Host'; Claim = 'ReplyOtherInterface' }
+            @{ Name = 'arpReplyOtherVlan'; Owner = 'Host'; Claim = 'ReplyVlan20' }
+            @{ Name = 'ndpClaimOtherVlan'; Owner = 'NdpOwner'; Claim = 'NdpClaimVlan20' }
+            @{ Name = 'proxyArp'; Owner = 'Host'; Claim = 'ProxyReply' }
+        )) {
+            $groups = @($result.($case.Name))
+            $groups.Count | Should -Be 2 -Because $case.Name
+            ($groups | Where-Object { -not $_.claim }).historySources | Should -Be @($case.Owner) -Because $case.Name
+            $claimGroup = $groups | Where-Object { $_.claim }
+            $claimGroup.historySources | Should -Be @($case.Claim) -Because $case.Name
+        }
+
+        foreach ($case in @(
+            @{ Name = 'vrrp'; Gateway = 'Vrrp' }
+            @{ Name = 'hsrp'; Gateway = 'Hsrp' }
+            @{ Name = 'glbp'; Gateway = 'Glbp' }
+            @{ Name = 'carp'; Gateway = 'Carp' }
+        )) {
+            $groups = @($result.($case.Name))
+            $groups.Count | Should -Be 2 -Because $case.Name
+            ($groups | Where-Object { $_.historySources -contains $case.Gateway }).historySources | Should -Be @($case.Gateway) -Because $case.Name
+            ($groups | Where-Object { $_.historySources -contains 'Host' }).historySources | Should -Be @('Host', 'Reply') -Because $case.Name
+        }
+    }
+
     It 'reads LLDP-MED inventory TLVs through the existing LLDP parser' {
         [byte[]]$bytes = Read-DiscoveryFixtureBytes ('0180C200000E02010203040588CC020704020102030405040307703106020078' +
             'FE070012BB09414243FE070012BB0A6D6F640000')
