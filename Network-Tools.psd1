@@ -17,6 +17,8 @@ Explore SNMP objects on demand with Invoke-SnmpBrowser (Beta) and refresh local 
 
 Compare DNS and DNS-over-HTTPS answers with Invoke-DnsQuery, trace delegations from the roots, and check mail policy records. Domain-verification TXT records are labeled from a schema-versioned vendor list that refreshes itself (opt out with NETWORK_TOOLS_NO_AUTO_UPDATE=1; refresh on demand with Update-DnsTxtProviderList). Start-NetworkToolsWebUI runs independent DNS watches alongside the other tools.
 
+Receive UDP syslog messages with Invoke-SyslogServer. Append timestamped messages to a file or download the in-memory log from the web UI.
+
 Serve host counters or custom OIDs over SNMP v1, v2c and v3 with Invoke-SnmpServer (Beta). Custom mode can accept SET requests and serve deliberately invalid values with AllowFaults.
 
 Let an AI agent help from the web UI through MCP with Start-NetworkToolsMcpBridge (alpha). Agents can read results, fill in forms for you to review, and stop runs. Only you start runs. Wait-NetworkToolsRun and Watch-NetworkToolsEvent let agents follow runs in the background, and Invoke-NetworkToolsMcpClient calls the same tools from the command line.
@@ -52,6 +54,7 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
         'Invoke-NetworkToolsMcpClient',
         'Invoke-DnsQuery',
         'Invoke-SnmpServer',
+        'Invoke-SyslogServer',
         'Invoke-DnsServer',
         'Update-DnsTxtProviderList',
         'Invoke-DhcpClient',

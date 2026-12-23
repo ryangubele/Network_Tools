@@ -21905,6 +21905,129 @@ function Invoke-SnmpServer {
 }
 #endregion SNMP server
 
+#region Syslog server
+function Initialize-Syslog {
+    if ($script:SyslogNamespace) { return $script:SyslogNamespace }
+    $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/Syslog.cs'))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($source)) }
+    finally { $sha.Dispose() }
+    $namespace = 'NetworkTools.Syslog.N' + [BitConverter]::ToString($hash, 0, 8).Replace('-', '')
+    $gate = [string]::Intern($namespace)
+    [Threading.Monitor]::Enter($gate)
+    try {
+        if (!("$namespace.SyslogLog" -as [type])) {
+            Add-Type -TypeDefinition $source.Replace('namespace NetworkTools.Syslog', "namespace $namespace") -ErrorAction Stop
+        }
+    } finally { [Threading.Monitor]::Exit($gate) }
+    $script:SyslogNamespace = $namespace
+    $namespace
+}
+
+function Invoke-SyslogServer {
+    <#
+    .SYNOPSIS
+    Receives UDP syslog messages and prints each with its UTC arrival time.
+    .DESCRIPTION
+    Listens until Ctrl+C or the requested count. Recognizes RFC 3164, RFC 5424,
+    ISO timestamps and Cisco messages. Unrecognized payloads are shown as text.
+    .PARAMETER ListenAddress
+    Local IPv4 or IPv6 address. Defaults to loopback. Use a local interface address for remote devices.
+    .PARAMETER Port
+    UDP port. Defaults to 5514. Use 514 for conventional syslog or 0 for a free port.
+    .PARAMETER MessagesPerSecond
+    Average rate across all senders. Each rolling minute accepts up to 60 times this many messages.
+    .PARAMETER Path
+    Append UTC timestamps and original payload bytes to this file. Creates the file if needed.
+    .PARAMETER Count
+    Stop after this many accepted messages. Zero listens until stopped.
+    .PARAMETER AsObject
+    Return parsed messages with the original decoded text in Raw.
+    .EXAMPLE
+    Invoke-SyslogServer
+    .EXAMPLE
+    Invoke-SyslogServer -ListenAddress 192.0.2.10 -Port 514 -Path ./router.log
+    .EXAMPLE
+    Invoke-SyslogServer -MessagesPerSecond 250 -Count 20 -AsObject | Select-Object Source, Severity, Message
+    #>
+    [CmdletBinding()]
+    param (
+        [string]$ListenAddress = '127.0.0.1',
+        [ValidateRange(0,65535)][int]$Port = 5514,
+        [ValidateRange(1,100000)][int]$MessagesPerSecond = 100,
+        [ValidateNotNullOrEmpty()][string]$Path,
+        [ValidateRange(0,[int]::MaxValue)][int]$Count = 0,
+        [switch]$AsObject,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
+        [Parameter(DontShow)]$WebLog
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $ip = ConvertTo-NetworkInput $ListenAddress '-ListenAddress'
+    $namespace = Initialize-Syslog
+    $messageType = "$namespace.SyslogMessage" -as [type]
+    $logType = "$namespace.SyslogLog" -as [type]
+    $limit = 60 * $MessagesPerSecond
+    $window = ("$namespace.SlidingWindow" -as [type])::new($limit)
+    $endpoint = [Net.IPEndPoint]::new($ip, $Port)
+    $udp = [Net.Sockets.UdpClient]::new($ip.AddressFamily)
+    $file = $null
+    try {
+        $udp.ExclusiveAddressUse = $true
+        $udp.Client.ReceiveBufferSize = 4MB
+        try { $udp.Client.Bind($endpoint) }
+        catch { throw "Cannot listen on UDP $endpoint. $($_.Exception.GetBaseException().Message) Try another local address or a higher -Port." }
+        if ($Path) {
+            $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+            $file = [IO.File]::Open($target, 'Append', 'Write', 'Read')
+        }
+        $bound = $udp.Client.LocalEndPoint
+        if ($WebLog) {
+            [pscustomobject]@{ Event = 'Listening'; Endpoint = $bound.ToString(); Port = $bound.Port; Limit = $limit }
+        } else { Write-Verbose "Listening on UDP $bound" }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $received = $dropped = $reported = $nextUpdate = 0L
+        $state = ''
+        $dropping = $false
+        $peer = $null
+        while (!$StopToken.IsCancellationRequested -and (!$Count -or $received -lt $Count)) {
+            $now = $clock.ElapsedMilliseconds
+            if ($now -ge $nextUpdate) {
+                $used = $window.Count($now)
+                if ($used -lt $limit) { $dropping = $false }
+                $nextState = if ($dropping) { 'dropping' } elseif ($used -ge $limit * 0.85) { 'approaching' } else { '' }
+                if ($WebLog -and ($state -ne $nextState -or $reported -ne $dropped)) {
+                    [pscustomobject]@{ Event = 'Rate'; State = $nextState; Dropped = $dropped }
+                } elseif (!$WebLog -and $reported -ne $dropped) {
+                    Write-Warning "Syslog rate limit ($limit per rolling minute) dropped $dropped messages so far."
+                }
+                $reported = $dropped
+                $state = $nextState
+                $nextUpdate = $now + 500
+            }
+            if (!$udp.Client.Poll(100000, [Net.Sockets.SelectMode]::SelectRead)) { continue }
+            $packet = $udp.Receive([ref]$peer)
+            $arrived = [datetime]::UtcNow
+            if (!$window.Accept($clock.ElapsedMilliseconds)) { $dropping = $true; $dropped++; continue }
+            $stamp = $arrived.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+            $generation = 0
+            if ($WebLog -or $file) {
+                $record = $logType::Record($stamp, $packet)
+                if ($WebLog) { $generation = $WebLog.Append($record) }
+                if ($file) { $file.Write($record, 0, $record.Length); $file.Flush() }
+            }
+            $message = $messageType::new($stamp, $peer.ToString(), $packet, $generation)
+            if ($AsObject -or $WebLog) { $message } else { $message.ToString() }
+            $received++
+        }
+        if ($WebLog -and $reported -ne $dropped) { [pscustomobject]@{ Event = 'Rate'; State = ''; Dropped = $dropped } }
+    } finally {
+        $udp.Dispose()
+        if ($file) { $file.Dispose() }
+    }
+}
+#endregion Syslog server
+
 #region DNS server
 
 function New-DnsServerSettings {
@@ -33126,6 +33249,7 @@ function Start-NetworkToolsWebUI {
     }
     $clients = [Collections.Generic.List[object]]::new()
     $runs = @{}
+    $syslogLog = $null
     $tabLists = @{ monitor = [Collections.Generic.List[string]]::new(); snmp = [Collections.Generic.List[string]]::new()
         dns = [Collections.Generic.List[string]]::new()
         dnsserver = [Collections.Generic.List[string]]::new(); ntpserver = [Collections.Generic.List[string]]::new() }
@@ -33610,8 +33734,12 @@ function Start-NetworkToolsWebUI {
                         $run.View.dns = $record
                     } elseif ($run.View.tool -eq 'tls') {
                         $run.View.tls = $record
-                    } elseif ($run.View.tool -eq 'ntpserver' -and $record.Event -eq 'Listening') {
+                    } elseif ($run.View.tool -in 'ntpserver','syslog' -and $record.Event -eq 'Listening') {
                         $run.View.listening = $record
+                    } elseif ($run.View.tool -eq 'syslog' -and $record.Event -eq 'Rate') {
+                        $run.View.rate = $record
+                    } elseif ($run.View.tool -eq 'syslog' -and $record.Generation -ne $syslogLog.Generation) {
+                        continue
                     } elseif ($record.PSObject.TypeNames -contains 'NetworkTools.DhcpServerSnapshot') {
                         $run.View.leases = $record.Leases
                     } elseif ($run.View.tool -eq 'discovery-sender') {
@@ -33658,6 +33786,7 @@ function Start-NetworkToolsWebUI {
                     }
                     $version++
                 }
+                if ($records.Count -and $run.View.tool -eq 'syslog') { $run.View.logBytes = $syslogLog.Length }
                 if ($records.Count -and $null -ne $run.DiscoveryEvidence) {
                     $run.View.discovery = @($run.DiscoveryEvidence.Values)
                 }
@@ -34244,6 +34373,16 @@ function Start-NetworkToolsWebUI {
                     if ($downloads.Count -ge 32) { $response.StatusCode = 503; continue }
                     $filePath = $null
                     $recording = $null
+                    if ($path -ceq '/syslog.log' -and $syslogLog) {
+                        $response.ContentType = 'application/octet-stream'
+                        $response.Headers['Content-Disposition'] = 'attachment; filename="syslog.log"'
+                        $response.Headers['X-Content-Type-Options'] = 'nosniff'
+                        $response.Headers['Cache-Control'] = 'no-store'
+                        $response.SendChunked = $true
+                        $downloads.Add(@{ Response = $response; Copy = $syslogLog.Download($response.OutputStream) })
+                        $isStream = $true
+                        continue
+                    }
                     if ($static.ContainsKey($path)) {
                         $name = $static[$path]
                         $file = [IO.FileInfo]::new((Join-Path $assets $name))
@@ -34544,6 +34683,15 @@ function Start-NetworkToolsWebUI {
                         continue
                     }
                     if ($action -eq 'reset') {
+                        if ($id -eq 'syslog' -and $run) {
+                            $syslogLog.Clear()
+                            $run.View.rows.Clear()
+                            $run.View.omitted = 0
+                            $run.View.logBytes = 0
+                            $run.Version = ++$version
+                            $response.StatusCode = 204
+                            continue
+                        }
                         if ($id -ne 'discovery' -or !$run) { $response.StatusCode = 404; continue }
                         $run.DiscoveryResetAfter = [datetime]::UtcNow
                         $run.DiscoveryEvidence.Clear()
@@ -34830,7 +34978,7 @@ function Start-NetworkToolsWebUI {
                             $settings.Port = $requestPort
                             $settings.Version = $argsMap.Version ?? $(if ($argsMap.UserName) { '3' } else { '1/2c' })
                         } elseif ($tlsFile) { $settings.TlsSource = $requestSettings.TlsSource }
-                        elseif ($null -ne $tabs -or $owner -or $id -in 'discovery','discovery-sender','tls') {
+                        elseif ($null -ne $tabs -or $owner -or $id -in 'discovery','discovery-sender','tls','syslog') {
                             foreach ($key in $argsMap.Keys) {
                                 $definition = if ($tool.overrides -and $tool.overrides[$key]) { $tool.overrides[$key] } else { $catalog.fields[$key] }
                                 if ($definition.type -ne 'password') { $settings[$key] = $argsMap[$key] }
@@ -34859,7 +35007,7 @@ function Start-NetworkToolsWebUI {
                             if ($id -eq 'dhcp' -and $xdpPendingRestart) { $argsMap.XdpPendingRestart = $true }
                         }
                         if ($id -eq 'snmp') { $argsMap.BrowserActions = [Collections.Concurrent.ConcurrentQueue[object]]::new() }
-                        if ($owner -or $id -in 'scan','discovery','discovery-sender','tls','snmp','ntp','ntpserver','ntpcontrol','ntplistener') {
+                        if ($owner -or $id -in 'scan','discovery','discovery-sender','tls','snmp','ntp','ntpserver','ntpcontrol','ntplistener','syslog') {
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
@@ -34871,7 +35019,12 @@ function Start-NetworkToolsWebUI {
                             $argsMap.SendEarly = $sendEarly
                         }
                         $reuseBoard = $id -eq 'discovery' -and $null -ne $run.DiscoveryEvidence
-                        $resultRows = if ($reuseBoard) { ,$run.View.rows } else { ,[Collections.Generic.Queue[object]]::new() }
+                        if ($id -eq 'syslog') {
+                            if (!$syslogLog) { $syslogLog = ("$(Initialize-Syslog).SyslogLog" -as [type])::new() }
+                            $argsMap.WebLog = $syslogLog
+                        }
+                        $reuseRows = $reuseBoard -or ($id -eq 'syslog' -and $null -ne $run)
+                        $resultRows = if ($reuseRows) { ,$run.View.rows } else { ,[Collections.Generic.Queue[object]]::new() }
                         $workerArgs = @($manifest, $tool.command, $argsMap)
                         if ($launcher) { $workerArgs += $launcher }
                         $plotWatcher = if ($dir) {
@@ -34901,10 +35054,10 @@ function Start-NetworkToolsWebUI {
                                 elseif ($id -eq 'discovery') { ,[Collections.Generic.Queue[object]]::new() }
                             DiscoveryResetAfter = if ($reuseBoard) { $run.DiscoveryResetAfter } else { [datetime]::MinValue }
                             Owner = $owner; OwnerUntil = [datetime]::UtcNow.AddSeconds(20)
-                            RowLimit = if ($owner) { 200 } else { 2000 }
+                            RowLimit = if ($owner -or $id -eq 'syslog') { 200 } else { 2000 }
                             ScanRows = if ($id -eq 'scan') { @{} }
                             View = @{ id=$runId; tool=$id; slot=$slot; settings=$settings; status='Running'; started=[datetime]::UtcNow.ToString('o')
-                                rows=$resultRows; omitted=if ($reuseBoard) { $run.View.omitted } else { 0 }; message=''; monitor=$null; plot=$null; files=@()
+                                rows=$resultRows; omitted=if ($reuseRows) { $run.View.omitted } else { 0 }; message=''; monitor=$null; plot=$null; files=@()
                                 sender = if ($id -eq 'discovery-sender') { [ordered]@{} }
                                 boardId = if ($reuseBoard) { $run.View.boardId } elseif ($id -eq 'discovery') { [guid]::NewGuid().ToString('N') }
                                 discovery = if ($reuseBoard) { ,@($run.DiscoveryEvidence.Values) } elseif ($id -eq 'discovery') { ,@() }
@@ -34912,6 +35065,7 @@ function Start-NetworkToolsWebUI {
                                 packetNumber = if ($reuseBoard) { $run.View.packetNumber } elseif ($id -eq 'discovery') { 0 }
                             }
                         }
+                        if ($id -eq 'syslog') { $runs[$runKey].View.logBytes = $syslogLog.Length }
                         if ($launcher) { $runs[$runKey].View.elevatedBind = $true }
                         Register-NetworkToolsAgentRunStart $agent $runs[$runKey] $agentTicket
                         $version++
@@ -34971,7 +35125,7 @@ function Start-NetworkToolsWebUI {
         }
         foreach ($wait in $agentWaits) { try { $wait.Response.Abort() } catch {} }
         foreach ($stream in $agentStreams) { try { $stream.Response.Abort() } catch {} }
-        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender','tls','snmpserver','snmp','ntpserver','ntplistener') }))
+        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender','tls','snmpserver','snmp','ntpserver','ntplistener','syslog') }))
         foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }
@@ -35016,6 +35170,7 @@ Export-ModuleMember -Function @(
     'Start-NetworkToolsWebUI',
     'Invoke-DnsQuery',
     'Invoke-SnmpServer',
+    'Invoke-SyslogServer',
     'Invoke-SnmpBrowser',
     'Update-SnmpMib',
     'Invoke-DnsServer',

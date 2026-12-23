@@ -307,7 +307,32 @@ async function testDhcp({find, update, startDhcp}) {
     assert.equal(entry('DHCPOFFER').open,false,'The collapsed offer stays closed when an acknowledgement arrives');
 }
 
-const rendererTests = {dns:testDns, monitor:testMonitor, bandwidth:testBandwidth, dhcp:testDhcp};
+function testSyslog({find, update, window}) {
+    const form = find('#settings');
+    const rate = form.elements.MessagesPerSecond;
+    assert.equal(rate.value,'100');
+    rate.value = '2';
+    rate.dispatchEvent(new window.Event('input'));
+    assert.match(form.textContent,/120 messages per rolling minute/);
+    const text = '<img src=x onerror=alert(1)>';
+    const run = {rows:[{Message:text,Hostname:text,Format:'Raw'}],logBytes:67108864,rate:{State:'approaching'}};
+    update(run);
+    assert.equal(find('.syslog-rate').textContent,'Approaching rate limit');
+    assert.equal(find('.syslog-log').querySelector('img'),null);
+    assert.equal(find('.syslog-log td:nth-child(7)').textContent,text);
+    assert.equal(form.elements.clearLog.disabled,false);
+    assert.match(find('#results').textContent,/Large log in memory/);
+    run.rate = {State:'dropping',Dropped:3};
+    update(run);
+    assert.equal(find('.syslog-rate.dropping').textContent,'Dropping messages');
+    update({...run,status:'Stopped'});
+    assert.equal(find('#results').querySelector('.syslog-rate'),null);
+    assert.match(find('#results').textContent,/3 dropped this run/);
+    assert.equal(find('.syslog-download').hidden,false);
+    assert.equal(find('.syslog-download').getAttribute('href'),'/syslog.log');
+}
+
+const rendererTests = {dns:testDns, monitor:testMonitor, bandwidth:testBandwidth, dhcp:testDhcp, syslog:testSyslog};
 
 function testPostQuantum({find, deliver, variant}) {
     const audit = (key, signature, status, extra = {}) => ({Key:key, Signature:signature, Status:status,
@@ -656,7 +681,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
             const update = (reading, slot = renderer) => events.onmessage({data:JSON.stringify({
                 monitors:renderer === 'monitor' ? [slot] : [],
                 dnsTabs:renderer === 'dns' ? [slot] : [],
-                runs:[{tool:renderer, slot, status:'Running', omitted:0, [payload]:reading}]
+                runs:[{tool:renderer, slot, status:'Running', omitted:0, ...(payload ? {[payload]:reading} : reading)}]
             })});
             const startDhcp = async () => {
                 find('#settings button[type="submit"]').click();

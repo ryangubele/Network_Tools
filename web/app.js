@@ -156,6 +156,7 @@ function countLabel(count,noun) {
     return count.toLocaleString() + ' ' + noun + (count === 1 ? '' : 's');
 }
 const labels = {
+    ReceivedUtc:'Received (UTC)',AppName:'Application',ProcId:'Process ID',MsgId:'Message ID',StructuredData:'Structured data',
     IPAddress:'IP address', Hostname:'Host', MACAddress:'MAC address', MACVendor:'Vendor', LatencyMs:'Latency (ms)',
     ResolvedAddress:'Address', InputMac:'Input', NormalizedMac:'MAC address', OuiPrefix:'OUI', PrefixLength:'Prefix',
     SubnetMask:'Subnet mask', OperStatus:'Link', TotalInErrors:'In errors', TotalOutErrors:'Out errors',
@@ -182,6 +183,7 @@ const emptyMessages = {
     subnetcalc:'Enter an IPv4 address and prefix or subnet mask to see its subnet details.',
     vendor:'Enter MAC addresses to look up their vendors.',
     stimulus:'Send packets to see the broadcast summary.',
+    syslog:'Start the server to receive UDP syslog messages.',
     snmpserver:'Start the server to see its listening address and incoming queries.',
     tftpserver:'Start the server to see its listening address and transfers.',
     tftpclient:'Enter a server and remote file path.',
@@ -1336,7 +1338,18 @@ function buildForm(t,slot) {
                 });
             }
         } else section.append(wrapper);
-        if (t.id === 'snmpserver' && key === 'ListenAddress') {
+        if (t.id === 'syslog' && key === 'MessagesPerSecond') {
+            const allowance = el('span',undefined,'field-note');
+            const update = () => {
+                allowance.textContent = input.value && input.validity.valid
+                    ? (input.value * 60).toLocaleString() + ' messages per rolling minute' : '';
+            };
+            field.append(allowance);
+            input.addEventListener('input',update);
+            form.addEventListener('change',update);
+            update();
+        }
+        if (['snmpserver','syslog'].includes(t.id) && key === 'ListenAddress') {
             const address = el('div',undefined,'snmp-address');
             const choices = el('select');
             choices.setAttribute('aria-label','Choose a listen address');
@@ -1624,6 +1637,14 @@ function buildForm(t,slot) {
     }
     if (t.id === 'ntp' && typeof setupNtpClientForm === 'function') {
         setupNtpClientForm(form);
+    } else if (t.id === 'syslog') {
+        const clear = el('button','Clear log');
+        clear.type = 'button';
+        clear.name = 'clearLog';
+        clear.onclick = () => send(t,slot,'reset',{});
+        const download = link('Download log','/syslog.log','syslog.log');
+        download.className = 'syslog-download';
+        buttons.append(download,clear);
     } else if (t.id === 'discovery') {
         const reset = el('button','Reset inventory','discovery-reset');
         reset.type = 'button';
@@ -1902,6 +1923,11 @@ function controls() {
         stop.disabled = !online || pending || run?.status === 'Stopping';
         if (tool.id === 'discovery') form.querySelector('.discovery-reset').disabled = !online || pending || !(run?.packetCount || run?.discovery?.length || run?.rows?.length);
         state = tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status;
+        if (tool.id === 'syslog') {
+            form.elements.clearLog.disabled = !online || pending || !run?.logBytes;
+            form.querySelector('.syslog-download').hidden = !run;
+            if (run?.status === 'Running' && run.listening) state = 'Listening';
+        }
         if (tool.id === 'snmpserver') {
             form.syncSnmpRun(run);
             start.disabled ||= form.snmpRecordsBlocked();
@@ -3449,6 +3475,28 @@ function render() {
                 row.AwaitingProbe ? 'On probe' : row.NextSend ? printable('Time',row.NextSend) : null
         }));
         nodes.push(table(tool.columns,rows,null));
+    } else if (tool.id === 'syslog' && run) {
+        byId('updated').textContent = countLabel(run.rows.length + run.omitted,'message');
+        const info = el('div',undefined,'downloads');
+        if (run.listening) info.append(el('span','UDP ' + run.listening.Endpoint));
+        const rate = run.rate;
+        if (running(run) && rate?.State) {
+            const dropping = rate.State === 'dropping';
+            const indicator = el('span',dropping ? 'Dropping messages' : 'Approaching rate limit','syslog-rate ' + rate.State);
+            indicator.setAttribute('role','status');
+            info.append(indicator);
+        }
+        if (rate?.Dropped) info.append(el('span',rate.Dropped.toLocaleString() + ' dropped this run'));
+        const size = run.logBytes || 0;
+        info.append(el('span',size < 1048576 ? size.toLocaleString() + ' bytes' : (size / 1048576).toFixed(1) + ' MiB'));
+        nodes.push(info);
+        if (size >= 64 * 1048576) nodes.push(el('p','Large log in memory. Download and clear it to free space.','details field-warning'));
+        if (run.omitted) nodes.push(el('p','Showing the latest ' + run.rows.length + ' messages. Download includes the entire log.','details'));
+        if (run.rows.length) {
+            const grid = table(tool.columns,[...run.rows].reverse(),null);
+            grid.classList.add('syslog-log');
+            nodes.push(grid);
+        } else if (running(run)) nodes.push(el('div','Waiting for messages…','empty'));
     } else if (['ntp','ntpserver','ntpcontrol','ntplistener'].includes(tool.id) && (run?.rows?.length || run?.listening) && typeof ntpReadings === 'function') {
         byId('updated').textContent = countLabel(run.rows.length + run.omitted,{ntp:'reply',ntpcontrol:'server'}[tool.id] || 'event');
         nodes.push(ntpReadings(tool.id,run,box));

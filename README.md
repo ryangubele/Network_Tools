@@ -30,6 +30,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [Discovery](docs/tools/discovery.md) | `Invoke-DiscoveryListener`, `Send-DiscoveryAdvertisement` |
 | [DNS client](docs/tools/invoke-dnsquery.md) | `Invoke-DnsQuery` |
 | [SNMP server (Beta)](docs/tools/invoke-snmpserver.md) | `Invoke-SnmpServer` |
+| [Syslog server](docs/tools/invoke-syslogserver.md) | `Invoke-SyslogServer` |
 | [DNS server](docs/tools/invoke-dnsserver.md) | `Invoke-DnsServer` |
 | [NTP](docs/tools/ntp.md) | `Invoke-NtpQuery`, `Invoke-NtpServer`, `Invoke-NtpControlQuery`, and `Invoke-NtpListener` |
 | [DHCP client](docs/tools/invoke-dhcpclient.md) | `Invoke-DhcpClient` |

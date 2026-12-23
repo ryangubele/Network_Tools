@@ -132,6 +132,14 @@
       "Choose the local IPv4 address and source port, then choose the number of broadcasts and the delay between them."
     ]
   },
+  "syslog": {
+    "section": "syslog-server",
+    "options": [
+      "Choose a local address and UDP port. Set the average messages per second across all devices. Bursts can use the full rolling minute.",
+      "Download the log while listening or after stopping. Clear log removes the in-memory history for all viewers. Restarting the listener keeps it."
+    ],
+    "requirements": ["Allow UDP traffic from trusted senders. If port 514 is restricted, choose a higher port."]
+  },
   "snmpserver": {
     "section": "snmp-server-beta",
     "options": [

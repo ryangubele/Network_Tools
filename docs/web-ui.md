@@ -155,6 +155,14 @@ Use **Stop** to cancel a running transfer. Transfers can continue after you clos
 
 See [TFTP](tools/tftp.md) for CLI examples and share settings.
 
+### Syslog server
+
+Choose **Servers → Syslog server**. Leave the address at `127.0.0.1` for local testing or choose the interface that receives logs from your devices. Match the UDP port on both ends. The default is 5514.
+
+The table shows the newest 200 messages first. **Download log** saves the entire in-memory log with UTC arrival times and original payloads, including messages from earlier runs. Stop and restart preserve it. **Clear log** clears it for every viewer without interrupting the listener. Closing the web server releases the log. At 64 MiB the UI reminds you to download and clear it.
+
+**Messages per second** sets a rolling 60-second allowance. Yellow means at least 85% is in use. Red means the listener has started dropping messages. The dropped count covers this run. See [Syslog server](tools/invoke-syslogserver.md) for burst handling and the file format.
+
 ### SNMP server (Beta)
 
 Open **Servers → SNMP server (Beta)** to serve host counters or a custom list of OIDs. Choose a local interface address from the dropdown or type an address. The default is `127.0.0.1` on UDP port `161`. If Linux requires permission, use **Start as administrator** when available or enter a higher port. Choose community access or a v3 user.

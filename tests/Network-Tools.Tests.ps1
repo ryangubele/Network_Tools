@@ -12227,6 +12227,113 @@ service.test. A 127.0.0.2
     }
 }
 
+Describe 'Invoke-SyslogServer' -Tag Syslog {
+    BeforeAll {
+        $namespace = & (Get-Module Network-Tools) { Initialize-Syslog }
+        $messageType = "$namespace.SyslogMessage" -as [type]
+        $logType = "$namespace.SyslogLog" -as [type]
+        function Read-SyslogSample([string]$Text) {
+            $messageType::new('2026-01-01T00:00:00Z','127.0.0.1:1234',[Text.Encoding]::UTF8.GetBytes($Text),0)
+        }
+    }
+
+    It 'keeps sender time, origin and structured data separate from receipt metadata' {
+        $packet = '<165>1 2026-06-01T19:01:59.001+02:00 router app 19 ID42 [a x="one\]two"][b y="hi"] café'
+        $row = Read-SyslogSample $packet
+        $row.Raw | Should -BeExactly $packet
+        $row.Timestamp | Should -BeExactly '2026-06-01T19:01:59.001+02:00'
+        $row.Hostname | Should -Be 'router'
+        $row.AppName | Should -Be 'app'
+        $row.ProcId | Should -Be '19'
+        $row.MsgId | Should -Be 'ID42'
+        $row.StructuredData | Should -BeExactly '[a x="one\]two"][b y="hi"]'
+        $row.Facility | Should -Be 'local4'
+        $row.Severity | Should -Be 'Notice'
+        $row.Message | Should -BeExactly 'café'
+        (Read-SyslogSample '<0>1 - - - - - -').Hostname | Should -BeNullOrEmpty
+    }
+
+    It 'understands legacy, ISO, tag-only and Cisco headers' {
+        $row = Read-SyslogSample '<34>Oct  5 13:14:15 box sshd[42]: hello'
+        $row.Hostname | Should -Be 'box'
+        $row.AppName | Should -Be 'sshd'
+        $row.ProcId | Should -Be '42'
+        $row.Message | Should -Be 'hello'
+        (Read-SyslogSample '<191>2026-03-01T10:11:12Z box app: hello').Format | Should -Be 'ISO 8601'
+        (Read-SyslogSample '<11>dhcp: renew').AppName | Should -Be 'dhcp'
+        $ios = Read-SyslogSample '<189>42: *Mar  1 00:01:02.003: %LINK-3-UPDOWN: Port up'
+        $ios.MsgId | Should -Be '%LINK-3-UPDOWN'
+        $ios.Message | Should -Be 'Port up'
+    }
+
+    It 'falls back to raw text and escapes controls only for the terminal' {
+        foreach ($text in '<192>bad', '<14>1 - - - - - [broken', '<script>alert(1)</script>', "one`n`e[31mtwo") {
+            $row = Read-SyslogSample $text
+            $row.Message | Should -BeExactly $text
+            $row.ToString() | Should -Not -Match '[\r\n\e]'
+        }
+    }
+
+    It 'expires each accepted message separately across arbitrary minute boundaries' {
+        $window = ("$namespace.SlidingWindow" -as [type])::new(3)
+        $window.Accept(27000) | Should -BeTrue
+        $window.Accept(59000) | Should -BeTrue
+        $window.Accept(59000) | Should -BeTrue
+        $window.Accept(60000) | Should -BeFalse
+        $window.Accept(86999) | Should -BeFalse
+        $window.Accept(87000) | Should -BeTrue
+        $window.Accept(87001) | Should -BeFalse
+        $window.Count(119000) | Should -Be 1
+    }
+
+    It 'downloads original bytes spanning blocks and starts a fresh log on clear' {
+        $log = $logType::new()
+        $data = [byte[]]::new(70000)
+        $data[65535] = 255
+        $null = $log.Append($data)
+        $out = [IO.MemoryStream]::new()
+        try {
+            [void]$log.Download($out).GetAwaiter().GetResult()
+            $out.Length | Should -Be $data.Length
+            $out.ToArray()[65535] | Should -Be 255
+            $log.Clear()
+            $log.Length | Should -Be 0
+        } finally { $out.Dispose() }
+    }
+
+    It 'prints each datagram, appends original bytes to an existing file and releases the UDP port' {
+        $path = Join-Path $TestDrive 'server.log'
+        [IO.File]::WriteAllText($path, "previous`n")
+        $port = Get-TestDualProtocolPort
+        $stop = [Threading.CancellationTokenSource]::new(12000)
+        $sender = [Net.Sockets.UdpClient]::new()
+        $job = Start-ThreadJob -ArgumentList $modulePath,$path,$port,$stop.Token {
+            param($module,$path,$port,$token)
+            Import-Module $module -Force
+            Invoke-SyslogServer -Port $port -Count 1 -Path $path -StopToken $token -Verbose
+        }
+        try {
+            while (!$job.Verbose.Count -and !$stop.IsCancellationRequested -and !$job.Finished.WaitOne(20)) {}
+            $packet = [byte[]](65,27,255,66)
+            [void]$sender.Send($packet,$packet.Length,'127.0.0.1',$port)
+            $job.Finished.WaitOne(5000) | Should -BeTrue
+            $lines = @(Receive-Job $job -ErrorAction Stop)
+            $lines.Count | Should -Be 1
+            $lines[0] | Should -Match '^\S+Z 127.0.0.1:\d+ A\\u001B'
+            $bytes = [IO.File]::ReadAllBytes($path)
+            [Text.Encoding]::ASCII.GetString($bytes,0,$bytes.Length-5) | Should -BeExactly "previous`n$($lines[0].Split(' ')[0]) "
+            $bytes[-5..-1] | Should -Be @(65,27,255,66,10)
+            $second = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback,$port))
+            $second.Dispose()
+        } finally {
+            $stop.Cancel()
+            $sender.Dispose()
+            Remove-Job $job -Force
+            $stop.Dispose()
+        }
+    }
+}
+
 Describe 'NTP' -Tag 'Ntp' {
     BeforeAll {
         $ntpManifest = (Resolve-Path $modulePath).Path
@@ -16310,6 +16417,47 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             foreach ($id in 'discovery','discovery-sender') {
                 (Invoke-WebRequest "$base/tools/$id/start" @request).StatusCode | Should -Be 403
             }
+        }
+    }
+
+    It 'keeps the raw syslog available through stop and restart, and clears independently of rate limiting' -Tag Syslog {
+        $sender = [Net.Sockets.UdpClient]::new()
+        $settings = @{ ListenAddress='127.0.0.1'; Port=0; MessagesPerSecond=1 }
+        $raw = '<img src=x onerror=alert(1)>'
+        $data = [Text.Encoding]::UTF8.GetBytes($raw)
+        try {
+            Send-WebToolRequest 'syslog/start' $settings
+            $first = Wait-WebTool syslog { param($r) $r.listening -or $r.status -eq 'Failed' }
+            $first.status | Should -Be 'Running' -Because $first.message
+            $first.listening.Limit | Should -Be 60
+            foreach ($i in 1..51) { [void]$sender.Send($data,$data.Length,'127.0.0.1',$first.listening.Port) }
+            $near = Wait-WebTool syslog { param($r) $r.rate.State -eq 'approaching' }
+            $near.rows[0].Message | Should -BeExactly $raw
+            foreach ($i in 1..10) { [void]$sender.Send($data,$data.Length,'127.0.0.1',$first.listening.Port) }
+            $full = Wait-WebTool syslog { param($r) $r.rate.State -eq 'dropping' }
+            $full.rate.Dropped | Should -Be 1
+            $full.rows.Count | Should -Be 60
+            $snapshot = $http.GetStringAsync("$base/syslog.log").GetAwaiter().GetResult()
+            ($snapshot.TrimEnd() -split "`n").Count | Should -Be 60
+            $snapshot | Should -Match ('^\S+Z ' + [regex]::Escape($raw))
+            Send-WebToolRequest 'syslog/stop' @{}
+            $null = Wait-WebTool syslog { param($r) $r.status -eq 'Stopped' }
+            $http.GetStringAsync("$base/syslog.log").GetAwaiter().GetResult() | Should -BeExactly $snapshot
+            Send-WebToolRequest 'syslog/start' $settings
+            $next = Wait-WebTool syslog { param($r) $r.id -ne $first.id -and $r.listening }
+            $next.rows.Count | Should -Be 60
+            [void]$sender.Send($data,$data.Length,'127.0.0.1',$next.listening.Port)
+            $null = Wait-WebTool syslog { param($r) $r.rows.Count -eq 61 }
+            $http.GetStringAsync("$base/syslog.log").GetAwaiter().GetResult().StartsWith($snapshot) | Should -BeTrue
+            Send-WebToolRequest 'syslog/reset' @{}
+            $null = Wait-WebTool syslog { param($r) !$r.rows.Count -and !$r.logBytes }
+            $http.GetStringAsync("$base/syslog.log").GetAwaiter().GetResult() | Should -BeNullOrEmpty
+            [void]$sender.Send($data,$data.Length,'127.0.0.1',$next.listening.Port)
+            $null = Wait-WebTool syslog { param($r) $r.rows.Count -eq 1 }
+        } finally {
+            $sender.Dispose()
+            Send-WebToolRequest 'syslog/stop' @{}
+            $null = Wait-WebTool syslog { param($r) $r.status -in 'Stopped','Failed' }
         }
     }
 
