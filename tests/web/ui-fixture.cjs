@@ -319,11 +319,13 @@ function testSyslog({find, update, window}) {
     update(run);
     assert.equal(find('.syslog-rate').textContent,'Approaching rate limit');
     assert.equal(find('.syslog-log').querySelector('img'),null);
-    assert.equal(find('.syslog-log td:nth-child(7)').textContent,text);
+    assert.equal(find('.syslog-log td:nth-child(4)').textContent,text);
     assert.equal(form.elements.clearLog.disabled,false);
     assert.match(find('#results').textContent,/Large log in memory/);
+    find('.syslog-log .scroll').scrollLeft = 230;
     run.rate = {State:'dropping',Dropped:3};
     update(run);
+    assert.equal(find('.syslog-log .scroll').scrollLeft,230);
     assert.equal(find('.syslog-rate.dropping').textContent,'Dropping messages');
     update({...run,status:'Stopped'});
     assert.equal(find('#results').querySelector('.syslog-rate'),null);

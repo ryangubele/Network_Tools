@@ -128,7 +128,7 @@ namespace NetworkTools.Syslog
         private static readonly Regex Legacy = new Regex(@"^(?<time>" + Date + @") +(?:(?<host>[^ \[\]]{1,255})(?<!:) +)?(?<msg>.*)\z", RegexOptions.Singleline);
         private static readonly Regex Tag = new Regex(@"^(?<app>[\w./-]{1,128})(?:\[(?<pid>[^\]]{1,128})\])?: ?");
         private static readonly Regex Cisco = new Regex(
-            @"^(?:\d+: *)?(?:[*.]?(?<time>" + Date + @"(?: [A-Z]{2,5})?): *)?(?<id>%[\w-]+-[0-7]-[\w-]+): *");
+            @"^(?:\d+: *)?(?:[*.]?(?<time>" + Date + @"(?: [A-Z]{2,5})?): *)?(?<id>%[\w-]{1,64}-[0-7]-[\w-]{1,128}): *");
 
         private static string Field(Match m, string key)
         {

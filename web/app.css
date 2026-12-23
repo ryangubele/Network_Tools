@@ -568,4 +568,5 @@ button:disabled{opacity:.48;cursor:default}
 .syslog-download{color:var(--accent);font-size:13px}
 .syslog-rate::before{content:"";display:inline-block;width:9px;height:9px;margin-right:7px;border-radius:50%;background:#ffd45a}
 .syslog-rate.dropping::before{background:#ff6363}
-.syslog-log td:nth-child(7),.syslog-log td:last-child{min-width:32ch;max-width:65ch;white-space:pre-wrap;overflow-wrap:anywhere}
+.syslog-log td:first-child{white-space:normal;overflow-wrap:anywhere;min-width:15ch;max-width:18ch}
+.syslog-log td:nth-child(4),.syslog-log td:last-child{min-width:32ch;max-width:65ch;white-space:pre-wrap;overflow-wrap:anywhere}

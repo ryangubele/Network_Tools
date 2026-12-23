@@ -16443,12 +16443,16 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             Send-WebToolRequest 'syslog/stop' @{}
             $null = Wait-WebTool syslog { param($r) $r.status -eq 'Stopped' }
             $http.GetStringAsync("$base/syslog.log").GetAwaiter().GetResult() | Should -BeExactly $snapshot
+            $settings.MessagesPerSecond = 5
             Send-WebToolRequest 'syslog/start' $settings
             $next = Wait-WebTool syslog { param($r) $r.id -ne $first.id -and $r.listening }
             $next.rows.Count | Should -Be 60
-            [void]$sender.Send($data,$data.Length,'127.0.0.1',$next.listening.Port)
-            $null = Wait-WebTool syslog { param($r) $r.rows.Count -eq 61 }
-            $http.GetStringAsync("$base/syslog.log").GetAwaiter().GetResult().StartsWith($snapshot) | Should -BeTrue
+            foreach ($i in 1..150) { [void]$sender.Send($data,$data.Length,'127.0.0.1',$next.listening.Port) }
+            $wrapped = Wait-WebTool syslog { param($r) $r.omitted -eq 10 }
+            $wrapped.rows.Count | Should -Be 200
+            $all = $http.GetStringAsync("$base/syslog.log").GetAwaiter().GetResult()
+            $all.StartsWith($snapshot) | Should -BeTrue
+            ($all.TrimEnd() -split "`n").Count | Should -Be 210
             Send-WebToolRequest 'syslog/reset' @{}
             $null = Wait-WebTool syslog { param($r) !$r.rows.Count -and !$r.logBytes }
             $http.GetStringAsync("$base/syslog.log").GetAwaiter().GetResult() | Should -BeNullOrEmpty

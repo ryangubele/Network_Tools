@@ -218,6 +218,7 @@ function printable(key, value) {
     if (value == null || value === '') return '—';
     if (rates.has(key)) return rate(value);
     if (key === 'Time' && typeof value === 'string') return new Date(value).toLocaleTimeString();
+    if (key === 'ReceivedUtc' && typeof value === 'string') return value.replace('T',' ');
     if (key === 'Reachable') return value ? 'Open' : 'Unreachable';
     if (key === 'Details') return Object.entries(value).map(([name,detail]) =>
         name + ': ' + (Array.isArray(detail) ? detail.join(' · ') : detail)).join(' · ');
@@ -2026,7 +2027,7 @@ function openTool() {
     (dnsServer ? byId('settings') : byId('results')).before(byId('problem'));
     showForm();
     renderTabs();
-    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',snmpserver:'SNMP activity',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices',ntp:'Server replies',ntpserver:'Server activity',ntpcontrol:'Control variables',ntplistener:'Broadcast packets'})[tool.id] || 'Results';
+    byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',snmpserver:'SNMP activity',syslog:'Syslog messages',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices',ntp:'Server replies',ntpserver:'Server activity',ntpcontrol:'Control variables',ntplistener:'Broadcast packets'})[tool.id] || 'Results';
     renderNav(); render(); controls();
     if (changed) pane.scrollTop = toolScroll.get(tool.id) || 0;
 }
@@ -3436,7 +3437,9 @@ function render() {
     }
     scanView = null;
     const oldImg = box.querySelector('img');
-    const previousScroll = box.querySelector('.scroll')?.scrollTop || 0;
+    const previousScroll = box.querySelector('.scroll');
+    const previousTop = previousScroll?.scrollTop;
+    const previousLeft = previousScroll?.scrollLeft;
     const nodes = [];
     if (tool.id === 'tftpclient') {
         const transfer = activeTftpTransfer();
@@ -3478,7 +3481,8 @@ function render() {
     } else if (tool.id === 'syslog' && run) {
         byId('updated').textContent = countLabel(run.rows.length + run.omitted,'message');
         const info = el('div',undefined,'downloads');
-        if (run.listening) info.append(el('span','UDP ' + run.listening.Endpoint));
+        if (run.listening) info.append(el('span','UDP ' + run.listening.Endpoint),
+            el('span',run.listening.Limit.toLocaleString() + ' per rolling minute'));
         const rate = run.rate;
         if (running(run) && rate?.State) {
             const dropping = rate.State === 'dropping';
@@ -3563,7 +3567,10 @@ function render() {
     box.replaceChildren(...nodes);
     if (run?.dns) updateDnsClock();
     const scroll = box.querySelector('.scroll');
-    if (scroll) scroll.scrollTop = previousScroll;
+    if (scroll && previousScroll) {
+        scroll.scrollTop = previousTop;
+        scroll.scrollLeft = previousLeft;
+    }
 }
 function refreshDhcpAccess(id) {
     const access = catalog.dhcpAccess;

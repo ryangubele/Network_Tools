@@ -33715,6 +33715,12 @@ function Start-NetworkToolsWebUI {
                 $warnings = @()
                 $errorsSeen = @()
                 $complete = $job.State -in 'Failed','Stopped','Completed'
+                # One web update serializes the entire visible table. Drain syslog in
+                # batches during bursts, and always drain the final batch on stop.
+                if ($run.View.tool -eq 'syslog' -and !$complete) {
+                    if ($run.NextRefresh -gt [datetime]::UtcNow) { continue }
+                    $run.NextRefresh = [datetime]::UtcNow.AddMilliseconds(200)
+                }
                 $records = @(Receive-Job $job -ErrorAction SilentlyContinue -ErrorVariable errorsSeen -WarningAction SilentlyContinue -WarningVariable warnings)
                 foreach ($msg in @($errorsSeen) + @($warnings)) {
                     if ($msg) { $run.View.message = [string]$msg; $version++ }
@@ -33935,6 +33941,7 @@ function Start-NetworkToolsWebUI {
                     foreach ($run in $runs.Values) { if ($run.DnsListener) { $run.DnsListener.Failure } }
                 )
                 $deadline = [datetime]::UtcNow.AddSeconds(5) # Owner leases, prefill expiry, and keepalives.
+                if ($runs.syslog.Job -and $runs.syslog.NextRefresh -lt $deadline) { $deadline = $runs.syslog.NextRefresh }
                 foreach ($wait in $agentWaits) {
                     if ($wait.Deadline -lt $deadline) { $deadline = $wait.Deadline }
                 }
@@ -35041,7 +35048,7 @@ function Start-NetworkToolsWebUI {
                             }
                             throw
                         }
-                        $wakeup.WatchJob($job, $true)
+                        $wakeup.WatchJob($job, ($id -ne 'syslog'))
                         $runs[$runKey] = @{
                             Key = $runKey; Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($dir) { Join-Path $dir 'plot.svg' }
                             PlotWatcher = $plotWatcher
