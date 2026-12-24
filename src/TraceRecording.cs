@@ -12,8 +12,9 @@ namespace NetworkTools.Traces
     {
         readonly string header;
         readonly bool includeSourceKeys;
-        readonly string localSourceKey;
-        readonly Capture capture;
+        readonly bool command;
+        string localSourceKey;
+        Capture capture;
         (Peer Peer, Exchange Trace)[] sources;
         readonly string path;
         readonly FileStream file;
@@ -21,6 +22,14 @@ namespace NetworkTools.Traces
         internal bool Active { get; private set; }
         internal string Error { get; private set; }
         internal object Status => new { active = Active, path, error = Error };
+
+        internal void BindCommandCapture(Capture trace, string sourceKey)
+        {
+            if (!Active || capture != null) return;
+            capture = trace;
+            if (includeSourceKeys) localSourceKey = sourceKey;
+            trace.Recording = this;
+        }
 
         internal void Include(Peer peer, Exchange trace)
         {
@@ -44,18 +53,19 @@ namespace NetworkTools.Traces
 
         void CheckSpace()
         {
-            long count = capture.Samples.Retained + sources.Sum(pair => (long)pair.Trace.Remote.Retained);
+            long count = (capture?.Samples.Retained ?? 0) + sources.Sum(pair => (long)pair.Trace.Remote.Retained);
             TraceHub.CheckRecordingSpace(AvailableBytes(path),count);
         }
 
         internal TraceRecording(string path, bool append, Capture capture, (Peer Peer, Exchange Trace)[] sources,
-            bool includeSourceKeys, string localSourceKey)
+            bool includeSourceKeys, string localSourceKey, bool command = false)
         {
             this.capture = capture;
             this.sources = sources;
             this.path = path;
             this.includeSourceKeys = includeSourceKeys;
             this.localSourceKey = localSourceKey;
+            this.command = command;
             header = "\"Source\",\"SourceAddress\"," + (includeSourceKeys ? "\"SourceKey\"," : "") +
                 "\"Destination\",\"Protocol\",\"Round\",\"Hop\",\"Sequence\",\"Responder\",\"RTTms\",\"TimeUTC\",\"Reached\",\"Status\"";
             if (!Path.IsPathFullyQualified(path) || !String.Equals(Path.GetExtension(path), ".csv", StringComparison.OrdinalIgnoreCase))
@@ -110,42 +120,87 @@ namespace NetworkTools.Traces
         internal bool Flush(bool force, bool shutdown, List<Peer> peers)
         {
             bool solo = sources.Length == 0;
-            bool localRunning = capture.State == "Running" && (solo || capture.LocalTab);
-            bool peerRunning = sources.Any(pair => peers.Contains(pair.Peer) && pair.Peer.Exchanges.Contains(pair.Trace) &&
-                pair.Trace.Local == capture && (pair.Trace.State == "Running" || pair.Trace.State == "Pending" ||
-                pair.Trace.State == "Serving" || capture.State == "Running" && !capture.Token.IsCancellationRequested));
-            bool complete = shutdown || (!localRunning && !peerRunning);
+            bool complete = shutdown;
+            // The command owns its recording until shutdown, including the time
+            // between a finite local capture ending and a late peer joining it.
+            if (!command && !shutdown)
+            {
+                bool localRunning = capture.State == "Running" && (solo || capture.LocalTab);
+                bool peerRunning = sources.Any(pair => peers.Contains(pair.Peer) && pair.Peer.Exchanges.Contains(pair.Trace) &&
+                    pair.Trace.Local == capture && (pair.Trace.State == "Running" || pair.Trace.State == "Pending" ||
+                    pair.Trace.State == "Serving" || capture.State == "Running" && !capture.Token.IsCancellationRequested));
+                complete = !localRunning && !peerRunning;
+            }
             if (!force && !complete && DateTime.UtcNow < next) return false;
             next = DateTime.UtcNow.AddSeconds(5);
-            var start = file.Position;
+            long start = -1;
             try
             {
+                start = file.Position;
                 CheckSpace();
                 var first = sources.FirstOrDefault();
                 bool link = !solo && first.Trace.Id == "link";
                 using (var writer = new StreamWriter(file, new UTF8Encoding(true), 65536, true) { NewLine = "\r\n" })
                 {
                     if (start == 0) writer.WriteLine(header);
-                    Write(writer,capture.Samples,"Local",first.Peer?.LocalAddress,localSourceKey,
-                        solo ? capture.Target : link ? first.Peer.Address : first.Trace.Target);
+                    if (capture != null)
+                        Write(writer,capture.Samples,"Local",first.Peer?.LocalAddress,localSourceKey,
+                            solo ? capture.Target : link ? first.Peer.Address : first.Trace.Target);
                     foreach (var pair in sources)
                         Write(writer,pair.Trace.Remote,pair.Peer.Name ?? pair.Peer.Address,pair.Peer.Address,pair.Peer.Key,
                             link ? pair.Peer.LocalAddress : pair.Trace.Target);
                 }
                 file.Flush(true);
                 if (complete) { file.Dispose(); Active = false; }
-                capture.Samples.Saved();
+                capture?.Samples.Saved();
                 foreach (var pair in sources) pair.Trace.Remote.Saved();
             }
             catch (Exception e)
             {
                 // Roll back this batch only. A retry can write the retained probes again.
                 Error = "CSV recording stopped. " + e.Message;
-                try { file.SetLength(start); } catch { Error += " Check the last rows before retrying."; }
-                file.Dispose();
                 Active = false;
+                try { if (start >= 0) file.SetLength(start); } catch { Error += " Check the last rows before retrying."; }
+                try { file.Dispose(); } catch (IOException) { Error += " Could not close the CSV cleanly."; }
             }
             return true;
+        }
+    }
+
+    public sealed partial class TraceHub
+    {
+        TraceRecording commandRecording;
+
+        public void RecordCommand(string path, bool append, bool omitSourceKey)
+        {
+            lock (gate)
+            {
+                if (disposed) throw new ObjectDisposedException(nameof(TraceHub));
+                if (commandRecording != null || commandCapture != null || captures.Any(c => c.LocalTab))
+                    throw new InvalidOperationException("Start CSV recording before starting the trace command.");
+                commandRecording = new TraceRecording(path, append, null, Array.Empty<(Peer, Exchange)>(),
+                    CommandSession && !omitSourceKey, null, command: true);
+                recordings.Add(commandRecording);
+            }
+        }
+
+        void BindCommandRecording(Capture capture)
+        {
+            if (commandRecording?.Active != true) return;
+            commandRecording.BindCommandCapture(capture, identity == null ? null : Identity.Fingerprint(identity));
+        }
+
+        // Dispose performs the final flush. Keep its result available to the caller.
+        public string CommandRecordingError { get { lock (gate) return commandRecording?.Error; } }
+
+        public void FlushCommand(bool force)
+        {
+            lock (gate)
+            {
+                if (commandRecording == null) return;
+                FlushRecordings(force);
+                if (commandRecording.Error != null) throw new IOException(commandRecording.Error);
+            }
         }
     }
 }

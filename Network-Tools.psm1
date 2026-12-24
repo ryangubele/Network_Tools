@@ -33189,7 +33189,7 @@ function Get-NetworkTraceProfilePath {
 }
 
 function Initialize-NetworkTraceHub {
-    $sources = foreach ($file in 'TraceTransport.cs', 'TraceHub.cs', 'TraceRecording.cs', 'TraceAgent.cs', 'TraceTrust.cs', 'TraceDns.cs') {
+    $sources = foreach ($file in 'TraceTransport.cs', 'TraceHub.cs', 'TraceRecording.cs', 'TraceAgent.cs', 'TraceTrust.cs', 'TraceDns.cs', 'TraceGraph.cs') {
         [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$file"))
     }
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -35450,17 +35450,47 @@ function Test-NetworkTraceRejection {
         'DestinationProtocolUnreachable','DestinationPortUnreachable','DestinationProhibited','DestinationScopeMismatch'
 }
 
+# Keep structured collections for the pipeline. Export-Csv calls ToString on each field.
+function Initialize-NetworkTraceLists {
+    # ConvertTo-Csv can call ToString long after the producing runspace exits.
+    $lock = [string]::Intern('NetworkTools.Traces.ResponderList')
+    [Threading.Monitor]::Enter($lock)
+    try {
+        if (!('NetworkTools.Traces.ResponderList' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System.Collections.Generic;
+using System.Linq;
+using System.Management.Automation;
+namespace NetworkTools.Traces
+{
+    public sealed class ResponderList : List<PSObject>
+    {
+        public override string ToString() => string.Join(", ", this.Select(r =>
+            r.Properties["Address"].Value + " (" + r.Properties["Received"].Value + ")"));
+    }
+    public sealed class ProbeList : List<object>
+    {
+        public override string ToString() => Count.ToString();
+    }
+}
+"@ -ErrorAction Stop
+        }
+    } finally { [Threading.Monitor]::Exit($lock) }
+    $script:TraceListsReady = $true
+}
+
 function Add-NetworkTraceReading {
     param ($Hops, $Number, $Protocol, $Started, $Address, $Elapsed, $Reached, $CaptureMethod, $IncludeProbes, $Status, [switch]$PeerReading)
     $key = "$Protocol/$Number"
     if (!$Hops.ContainsKey($key)) {
+        if (!$script:TraceListsReady) { Initialize-NetworkTraceLists }
         $Hops[$key] = @{
             FirstProbeUTC = if ($null -ne $Started) { $Started.UtcDateTime.ToString('o') }
             Number = $Number; Protocol = $Protocol; Sent = 0L; Received = 0L; DestinationReplies = 0L
             CaptureMethod = $CaptureMethod
             Responders = @{}; LastMs = $null; MinMs = $null; MaxMs = $null
             MeanMs = 0.0; M2 = 0.0
-            Probes = if ($IncludeProbes) { ,([Collections.Generic.List[object]]::new()) }
+            Probes = if ($IncludeProbes) { ,([NetworkTools.Traces.ProbeList]::new()) }
         }
     }
     $hop = $Hops[$key]
@@ -35476,7 +35506,14 @@ function Add-NetworkTraceReading {
         if ($PeerReading -and !$hop.Responders.ContainsKey($Address) -and $hop.Responders.Count -ge 16) {
             $Address = 'Other responders'
         }
-        $hop.Responders[$Address]++
+        $responder = $hop.Responders[$Address]
+        if (!$responder) {
+            $responder = $hop.Responders[$Address] = @{ Received=0L; MinMs=$Elapsed; MaxMs=$Elapsed; MeanMs=0.0 }
+        }
+        $responder.Received++
+        $responder.MinMs = [Math]::Min([double]$responder.MinMs,$Elapsed)
+        $responder.MaxMs = [Math]::Max([double]$responder.MaxMs,$Elapsed)
+        $responder.MeanMs += ($Elapsed - $responder.MeanMs) / $responder.Received
         $hop.Received++
         if ($null -eq $hop.MinMs -or $Elapsed -lt $hop.MinMs) { $hop.MinMs = $Elapsed }
         if ($null -eq $hop.MaxMs -or $Elapsed -gt $hop.MaxMs) { $hop.MaxMs = $Elapsed }
@@ -35492,6 +35529,15 @@ function Get-NetworkTraceHopResult {
     param ($Hop, [string]$Destination, [int]$MaxHops, [switch]$IncludeProbes)
 
     $received = $Hop.Received
+    if (!$script:TraceListsReady) { Initialize-NetworkTraceLists }
+    $responders = [NetworkTools.Traces.ResponderList]::new()
+    foreach ($item in ($Hop.Responders.GetEnumerator() | Sort-Object -Property Key)) {
+        $responders.Add([pscustomobject]@{
+            Address = $item.Key; Received = $item.Value.Received
+            MinMs = $item.Value.MinMs; AvgMs = [Math]::Round($item.Value.MeanMs,3); MaxMs = $item.Value.MaxMs
+            HostName = if ($Hop.Resolver) { $Hop.Resolver.Name($item.Key,[bool]$Hop.FromPeer) }
+        })
+    }
     $result = [pscustomobject][ordered]@{
         PSTypeName = 'NetworkTools.TraceHopResult'
         Hop = $Hop.Number
@@ -35505,12 +35551,7 @@ function Get-NetworkTraceHopResult {
         DestinationReplies = $Hop.DestinationReplies
         RejectionStatus = $Hop.RejectionStatus
         RejectionAddress = $Hop.RejectionAddress
-        Responders = @($Hop.Responders.GetEnumerator() | Sort-Object -Property Key | ForEach-Object {
-            [pscustomobject]@{
-                Address = $_.Key; Received = $_.Value
-                HostName = if ($Hop.Resolver) { $Hop.Resolver.Name($_.Key,[bool]$Hop.FromPeer) }
-            }
-        })
+        Responders = $responders
         Sent = $Hop.Sent
         Received = $received
         LossPercent = [Math]::Round(100.0 * ($Hop.Sent - $received) / $Hop.Sent, 1)
@@ -35520,8 +35561,12 @@ function Get-NetworkTraceHopResult {
         MaxMs = $Hop.MaxMs
         StdDevMs = if ($received) { [Math]::Round([Math]::Sqrt([Math]::Max(0.0, $Hop.M2 / $received)), 3) }
     }
+    $names = foreach ($responder in $result.Responders) {
+        if ($responder.HostName) { "$($responder.Address) $($responder.HostName)" }
+    }
+    $result | Add-Member -NotePropertyName HostNames -NotePropertyValue ($names -join ', ')
     if ($IncludeProbes) {
-        $result | Add-Member -NotePropertyName Probes -NotePropertyValue $Hop.Probes.ToArray()
+        $result | Add-Member -NotePropertyName Probes -NotePropertyValue $Hop.Probes
     }
     $result
 }
@@ -35675,6 +35720,7 @@ function Close-NetworkTraceTerminal {
         finally {
             [Console]::TreatControlCAsInput = $State.TreatControlC
             [Console]::OutputEncoding = $State.Encoding
+            $State.Active = $false
         }
     }
 }
@@ -35722,7 +35768,9 @@ function Format-NetworkTraceFrame {
             $columns = @(@{n='Hop';e={$_.Hop};width=3}, @{n='Protocol';e={$_.Protocol};width=8}, @{ n='Responders'; e={
                 if ($_.Responders.Count) { ($_.Responders | ForEach-Object { if ($_.HostName) { "$($_.Address) $($_.HostName)" } else { $_.Address } }) -join ', ' } else { '*' }
             } }, @{ n='Loss%'; e={$_.LossPercent}; width=6 }, @{n='AvgMs';e={$_.AvgMs};width=9})
-            if ($Rows[0].IsLocal -or $Rows[0].Source) { $columns = @(@{n='Source';e={$_.Source};width=10}) + $columns }
+            if ($Rows[0].IsLocal -or $Rows[0].Source) {
+                $columns = @(@{n='Source';e={if ($_.TraceKind -eq 'PeerLink') { "Link $($_.Source)" } else { $_.Source }};width=10}) + $columns
+            }
             $Rows | Format-Table -Property $columns -Wrap
         } else { $Rows | Format-Table }
         $rendered = @($table | Out-String -Stream -Width $usable | Where-Object { $_.Trim() })
@@ -35765,21 +35813,140 @@ function Update-NetworkTraceTerminal {
     }
     if ($State.Dirty) {
         $frame = & $GetFrame
+        if ($State.CsvError) { $frame.Title = "CSV recording stopped · $($frame.Title)" }
         $lines = Format-NetworkTraceFrame $State $width $height @frame
         Write-NetworkToolsTerminalFrame $lines $height
         $State.Dirty = $false
     }
 }
 
+function Resolve-NetworkTraceOutput {
+    param ([string]$Path,[string[]]$Extensions,[switch]$Append)
+    $provider = $drive = $null
+    $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path,[ref]$provider,[ref]$drive)
+    if ($provider.Name -ne 'FileSystem' -or [IO.Path]::GetExtension($file) -notin $Extensions) {
+        throw "Choose a local file ending in $($Extensions -join ' or ')."
+    }
+    if ($IsWindows -and ($file.StartsWith('\\') -or [IO.DriveInfo]::new([IO.Path]::GetPathRoot($file)).DriveType -eq 'Network')) {
+        throw 'Choose a folder on a local drive.'
+    }
+    if (![IO.Directory]::Exists([IO.Path]::GetDirectoryName($file))) { throw "Output folder does not exist for $file." }
+    if (!$Append -and (Test-Path -LiteralPath $file)) { throw "File already exists. Choose a new name for $file." }
+    $file
+}
+
+function Find-NetworkTraceBrowser {
+    if ($IsWindows) {
+        $elevated = Test-DhcpPacketPrivileges
+        $folders = @(
+            [Environment]::GetFolderPath('ProgramFilesX86')
+            [Environment]::GetFolderPath('ProgramFiles')
+            if (!$elevated) { $env:LOCALAPPDATA }
+        )
+        foreach ($folder in $folders) {
+            if (!$folder) { continue }
+            foreach ($suffix in 'Microsoft/Edge/Application/msedge.exe','Google/Chrome/Application/chrome.exe','Chromium/Application/chrome.exe') {
+                $file = Join-Path $folder $suffix
+                if ([IO.File]::Exists($file)) { return $file }
+            }
+        }
+        if ($elevated) { return }
+    }
+    foreach ($name in 'msedge','microsoft-edge','google-chrome','google-chrome-stable','chromium','chromium-browser') {
+        $browser = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (!$browser) { continue }
+        if ($IsLinux -and (Test-NetworkTraceSnap $browser.Source)) { continue }
+        return $browser.Source
+    }
+}
+
+function Test-NetworkTraceSnap {
+    param ([string]$Path)
+    # Ubuntu also installs a shell wrapper for the snap in /usr/bin.
+    if ($Path -match '/snap/' -or (Get-Item -LiteralPath $Path).Target -match '/snap/|/bin/snap$') { return $true }
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $buffer = [byte[]]::new(8192)
+        $count = $stream.Read($buffer,0,$buffer.Length)
+        $header = [Text.Encoding]::ASCII.GetString($buffer,0,$count)
+        return $header.StartsWith('#!') -and $header -match '/snap/bin/|snap run chromium'
+    } finally { $stream.Dispose() }
+}
+
+function New-NetworkTraceGraph {
+    param ($Path,$RawCounts)
+    $file = Resolve-NetworkTraceOutput $Path @('.svg','.png')
+    $browser = $null
+    if ([IO.Path]::GetExtension($file) -eq '.png') {
+        if ($IsLinux -and [IO.File]::ReadAllText('/proc/self/status') -match '(?m)^Uid:\s+\d+\s+0\b') {
+            throw 'PNG export cannot run a sandboxed browser as root. Choose a .svg file instead.'
+        }
+        $browser = Find-NetworkTraceBrowser
+        if (!$browser) { throw 'PNG export requires Edge, Chrome or Chromium installed outside Snap. Choose a .svg file instead.' }
+    }
+    # Test write access now. The eventual write also refuses to replace any intervening file.
+    [IO.FileStream]::new($file,'CreateNew','Write','None',4096,[IO.FileOptions]::DeleteOnClose).Dispose()
+    @{ File=$file; Browser=$browser; RawCounts=[bool]$RawCounts; Renderer=("$(Initialize-NetworkTraceHub).TraceGraph" -as [type]) }
+}
+
+function Write-NetworkTraceGraph {
+    param ($Graph,$Rows)
+    if (!$Rows.Count) { return }
+    $file = $Graph.File
+    $reason = $null
+    try {
+        $json = ConvertTo-Json -InputObject @($Rows) -Depth 8 -Compress
+        $svg = $Graph.Renderer::Render($json,$Graph.RawCounts)
+        $bytes = [Text.Encoding]::UTF8.GetBytes($svg)
+        if ($Graph.Browser) {
+            try { $bytes = $Graph.Renderer::Png($Graph.Browser,$bytes) }
+            catch {
+                $reason = Get-NetworkTraceError $_.Exception
+                $file = [IO.Path]::ChangeExtension($Graph.File,'.svg')
+                if ([IO.File]::Exists($file) -or [IO.Directory]::Exists($file)) {
+                    $file = [IO.Path]::ChangeExtension($Graph.File,"$([guid]::NewGuid().ToString('N')).svg")
+                }
+            }
+        }
+        $Graph.Renderer::Save($file,$bytes)
+        if ($reason) { Write-Warning "PNG rendering failed. $reason Saved SVG to $file" }
+    } catch {
+        Write-Warning "Could not save graph to $file. $reason $(Get-NetworkTraceError $_.Exception)"
+    }
+}
+
+function Sync-NetworkTraceRecording {
+    param ($Hub,$Terminal,[switch]$Final)
+    if ($Final) { $Terminal.CsvError = $Hub.CommandRecordingError }
+    elseif (!$Terminal.CsvError) {
+        try { $Hub.FlushCommand($false) }
+        catch {
+            $Terminal.CsvError = Get-NetworkTraceError $_.Exception
+            $Terminal.Dirty = $true
+        }
+    }
+    if ($Terminal.CsvError -and !$Terminal.Warned -and ($Final -or !$Terminal.Active)) {
+        Write-Warning $Terminal.CsvError
+        $Terminal.Warned = $true
+    }
+}
+
 function Get-NetworkTraceComparisonRows {
-    param ($Sides, $Target, $MaxHops, $IncludeProbes, [switch]$OmitSourceKey)
+    param ($Sides, $Target, $MaxHops, $IncludeProbes, [switch]$OmitSourceKey, [switch]$ForGraph)
+    $index = 0
     foreach ($side in $Sides) {
+        $index++
         foreach ($hop in $side.Hops.Values) {
             $row = Get-NetworkTraceHopResult $hop $Target $MaxHops -IncludeProbes:$IncludeProbes
             $row.PSTypeNames.Insert(0, 'NetworkTools.TraceComparisonHopResult')
             $row | Add-Member -NotePropertyMembers @{
                 Source = $side.Name; SourceAddress = $side.Address; IsLocal = $side.IsLocal
                 HistoryGap = $side.Gap
+                TraceKind = if ($side.LinkPeer) { 'PeerLink' } else { 'Destination' }
+                LinkPeer = $side.LinkPeer
+            }
+            if ($ForGraph) {
+                $row | Add-Member -NotePropertyMembers @{ SourceId=$index; SourceDirect=$side.Direct; SourceState=$side.State }
             }
             if (!$OmitSourceKey) { $row | Add-Member -NotePropertyName SourceKey -NotePropertyValue $side.SourceKey }
             $row
@@ -36201,6 +36368,39 @@ function Update-NetworkTracePairing {
     return $false
 }
 
+function Update-NetworkTraceLinks {
+    param ($Links,$View,$AsObject,$Resolver)
+    $waiting = $false
+    foreach ($peer in $View.peers) {
+        $link = $peer.traces.Where({ $_.id -eq 'link' })[0]
+        if (!$link) { continue }
+        $name = if ($peer.name) { $peer.name } else { $peer.address }
+        if (!$Links.Contains($peer.id)) {
+            $Links[$peer.id] = @(
+                @{ IsLocal=$true; Name='Local'; Address=$peer.local; SourceKey=$View.key; Target=$peer.address; Hops=@{}; Last=0L; Gap=$false }
+                @{ IsLocal=$false; Address=$peer.address; SourceKey=$peer.key; Target=$peer.local; Hops=@{}; Last=0L; Gap=$false }
+            )
+        }
+        $outbound,$inbound = $Links[$peer.id]
+        $outbound.LinkPeer = $inbound.LinkPeer = $name
+        $inbound.Name = $name
+        Add-NetworkTraceComparisonSamples $outbound $link.local $AsObject $Resolver
+        Add-NetworkTraceComparisonSamples $inbound $link.remote $AsObject $Resolver
+        if ($link.localState -eq 'Running' -or ($peer.ready -and $link.state -eq 'Running')) { $waiting = $true }
+    }
+    $waiting
+}
+
+function Get-NetworkTraceLinkRows {
+    param ($Links,$AsObject,$OmitSourceKey)
+    foreach ($pair in $Links.Values) {
+        foreach ($direction in $pair) {
+            Get-NetworkTraceComparisonRows @($direction) $direction.Target 30 $AsObject -OmitSourceKey:$OmitSourceKey |
+                Sort-Object Hop
+        }
+    }
+}
+
 function Set-NetworkTracePeerFailure {
     param ($Contact, $Contacts, $Reason)
     $Contact.Failure = "Peer $($Contact.Endpoint.Spec): $Reason"
@@ -36210,7 +36410,7 @@ function Set-NetworkTracePeerFailure {
 }
 
 function Invoke-NetworkTraceComparison {
-    param ([string[]]$Peer, [string[]]$PeerFingerprint, $LocalAddress, $Target, $Probe, $Count, $MaxHops, $TimeoutMs, $UdpCapture, $AsObject, $Live, $StopToken, [switch]$OmitSourceKey, $Resolver, [string]$DisplayName)
+    param ([string[]]$Peer, [string[]]$PeerFingerprint, $LocalAddress, $Target, $Probe, $Count, $MaxHops, $TimeoutMs, $UdpCapture, $AsObject, $Live, $StopToken, [switch]$OmitSourceKey, $Resolver, [string]$DisplayName, $Graph, $CsvPath, [switch]$Append, [switch]$IncludePeerLink)
     if ($Count -gt 30 -or $TimeoutMs -gt 3000) { throw 'Peer comparisons support up to 30 rounds and a timeout up to 3000 ms.' }
     if ($PeerFingerprint -and $PeerFingerprint.Count -ne $Peer.Count) {
         throw 'Supply one -PeerFingerprint per peer in the same order as -Peer, or omit -PeerFingerprint.'
@@ -36238,6 +36438,8 @@ function Invoke-NetworkTraceComparison {
     $traceWarnings = New-NetworkTraceWarnings $Live
     $local = @{ IsLocal = $true; Name = 'Local'; Hops = @{}; Last = 0L; Gap = $false }
     $sides = @($local) + $contacts.Side
+    $links = [ordered]@{}
+    $linkFeed = $null
     $budget = Get-NetworkTraceComparisonBudget $Count $MaxHops $TimeoutMs
     $feed = $null
     $lastFrame = ''
@@ -36255,8 +36457,11 @@ function Invoke-NetworkTraceComparison {
             )
             @{
                 Title = "$Target · Local $($local.State) · $($states -join ' · ')"
-                Rows = @(Get-NetworkTraceComparisonRows $sides $Target $MaxHops $false -OmitSourceKey |
-                    Sort-Object Hop,Protocol,@{e='IsLocal';Descending=$true} -Stable)
+                Rows = @(
+                    Get-NetworkTraceComparisonRows $sides $Target $MaxHops $false -OmitSourceKey |
+                        Sort-Object Hop,Protocol,@{e='IsLocal';Descending=$true} -Stable
+                    if ($IncludePeerLink) { Get-NetworkTraceLinkRows $links $false $true }
+                )
             }
         } else {
             @{ Title = "Pairing with $($pairing.Name) for $Target"; PeerLabel=$pairing.Name
@@ -36267,6 +36472,7 @@ function Invoke-NetworkTraceComparison {
     try {
         if ($DisplayName) { $hub.SetDisplayName($DisplayName) }
         $hub.CommandSession = $true
+        if ($CsvPath) { $hub.RecordCommand($CsvPath,$Append,$OmitSourceKey) }
         $hub.InteractiveCommand = [bool]$Live
         if ($UdpCapture -eq 'Npcap') { $hub.CommandUdpCapture = 'Npcap' }
         foreach ($contact in $contacts) {
@@ -36292,6 +36498,10 @@ function Invoke-NetworkTraceComparison {
                         $null = $hub.CompareMany([string[]]$outgoing.Id,$Target,$Count,$MaxHops,$TimeoutMs,$Probe,$hub.CommandUdpCapture)
                     }
                     $feed = $hub.Subscribe('','')
+                    if ($IncludePeerLink) {
+                        $linkFeed = $hub.Subscribe('link','')
+                        $linkTimer = [Diagnostics.Stopwatch]::StartNew()
+                    }
                     $local.SourceKey = $view.key
                     $local.State = 'Pending'
                     $addresses = @($contacts.Remote.local | Select-Object -Unique)
@@ -36299,8 +36509,12 @@ function Invoke-NetworkTraceComparison {
                 }
             }
             Update-NetworkTraceJobs $hub $jobs $manifest 8 $UdpCapture -Reported $traceWarnings
+            if ($CsvPath) { Sync-NetworkTraceRecording $hub $terminal }
             if ($feed) {
                 $view = $hub.ReadFeed($feed)
+                if ($linkFeed) {
+                    $waitingOnLink = Update-NetworkTraceLinks $links ($hub.ReadFeed($linkFeed)) $AsObject $Resolver
+                }
                 if ($view.commandLocal) {
                     $local.State = $view.commandLocal.state
                     if ($local.State -eq 'Failed') {
@@ -36348,6 +36562,8 @@ function Invoke-NetworkTraceComparison {
                     $contact.Trace = $trace
                     $side = $contact.Side
                     $side.Address = $remote.address
+                    $side.Direct = $remote.direct
+                    $side.State = $trace.state
                     $side.SourceKey = $remote.key
                     $side.Name = if ($remote.name) { $remote.name } else { $remote.address }
                     Add-NetworkTraceComparisonSamples $side $trace.remote $AsObject $Resolver
@@ -36376,6 +36592,7 @@ function Invoke-NetworkTraceComparison {
                 }
                 if ($Live) {
                     $frame = "$($local.Last)/$($local.State)/$($contacts.Side.Last)/$($contacts.Trace.state)/$($contacts.Side.Name)/$($contacts.Failure)"
+                    if ($linkFeed) { $frame += "/$($view.revision)" }
                     if ($frame -ne $lastFrame) {
                         if (!$lastFrame) { $terminal.Scroll = 0 }
                         $terminal.Dirty = $true
@@ -36384,7 +36601,7 @@ function Invoke-NetworkTraceComparison {
                 }
                 if ($done) {
                     if (!$contacts.Where({ !$_.Failure }).Count) { throw "No peer comparison succeeded. $($contacts.Failure -join ' ')" }
-                    break
+                    if (!$linkFeed -or !$waitingOnLink -or $linkTimer.Elapsed -gt (Get-NetworkTraceComparisonBudget 1 30 500)) { break }
                 }
             }
             if ($Live) {
@@ -36407,6 +36624,7 @@ function Invoke-NetworkTraceComparison {
             try {
                 try {
                     $hub.CloseCommand()
+                    if ($linkFeed) { $null = Update-NetworkTraceLinks $links ($hub.ReadFeed($linkFeed)) $AsObject $Resolver }
                     if ($feed) {
                         $last = $hub.ReadFeed($feed)
                         Add-NetworkTraceComparisonSamples $local $last.commandLocal.samples $AsObject $Resolver
@@ -36420,15 +36638,21 @@ function Invoke-NetworkTraceComparison {
                 if ($Live) {
                     foreach ($message in $traceWarnings.Seen) { Write-Warning "Traceroute: $message" }
                 }
+                if ($CsvPath) { Sync-NetworkTraceRecording $hub $terminal -Final }
+                if ($Resolver -and !$Live) { $Resolver.Complete() }
+                if ($Graph) {
+                    $rows = @(Get-NetworkTraceComparisonRows $sides $Target $MaxHops $false -OmitSourceKey -ForGraph)
+                    Write-NetworkTraceGraph $Graph $rows
+                }
                 if ($Live -and $contacts.Count -gt 1) {
                     foreach ($contact in $contacts) { if ($contact.Failure) { Write-Warning $contact.Failure } }
                 }
             }
         }
     }
-    if ($Resolver -and !$Live) { $Resolver.Complete() }
     Get-NetworkTraceComparisonRows $sides $Target $MaxHops $AsObject -OmitSourceKey:$OmitSourceKey |
         Sort-Object Hop,Protocol,@{e='IsLocal';Descending=$true} -Stable
+    if ($IncludePeerLink) { Get-NetworkTraceLinkRows $links $AsObject $OmitSourceKey }
 }
 
 function Invoke-NetworkTraceroute {
@@ -36484,16 +36708,34 @@ function Invoke-NetworkTraceroute {
     Time to wait for each probe reply in milliseconds.
     .PARAMETER AsObject
     Skip the live terminal display, default to three rounds and include each hop's individual
-    samples in Probes. This mode never prompts for pairing.
+    samples in Probes. With Listen, emit activity changes. This mode never prompts for pairing.
+    .PARAMETER CsvPath
+    Record individual destination probes to a new local CSV, flushing every five
+    seconds and at shutdown. Comparisons include source keys unless OmitSourceKey is set.
+    A recording failure warns and leaves the trace running.
+    .PARAMETER Append
+    Append to an existing CsvPath with matching columns.
+    .PARAMETER IncludePeerLink
+    Include separately marked ICMP link results in both directions for each peer.
+    .PARAMETER GraphPath
+    Write a new SVG or PNG graph when the trace ends. PNG requires Edge, Chrome or Chromium.
+    If PNG rendering fails, the command tries to save an SVG beside it and warns.
+    .PARAMETER RawCounts
+    Show counts in the graph instead of percentages. Requires GraphPath.
     .PARAMETER OmitSourceKey
-    Exclude the SourceKey property from peer comparison objects to avoid linking sources across exports.
+    Exclude SourceKey from peer comparison objects and CSV recordings.
     .PARAMETER ResolveDns
     Look up responder hostnames in the background. Responders retain their IP address.
     Private addresses reported by peers are skipped. Missing names do not affect probe results.
     .OUTPUTS
     NetworkTools.TraceHopResult. Peer comparisons emit NetworkTools.TraceComparisonHopResult objects
     with Source, SourceAddress, SourceKey, IsLocal and HistoryGap. SourceKey is the full public
-    SHA-256 fingerprint of the source certificate.
+    SHA-256 fingerprint of the source certificate. TraceKind identifies Destination
+    and PeerLink rows. With Listen and AsObject, results contain Listening, Activity and Time.
+    .EXAMPLE
+    Invoke-NetworkTraceroute example.org -Count 5 -AsObject | Export-Csv ./hops.csv
+    .EXAMPLE
+    Invoke-NetworkTraceroute example.org -Peer branch -IncludePeerLink -CsvPath ./probes.csv -GraphPath ./route.svg
     .EXAMPLE
     Invoke-NetworkTraceroute router.example.net
     .EXAMPLE
@@ -36518,6 +36760,11 @@ function Invoke-NetworkTraceroute {
         [Parameter(ParameterSetName='Listen')][Parameter(ParameterSetName='Peer')][ValidateNotNullOrEmpty()][ValidateCount(1,16)][string[]]$PeerFingerprint,
         [Parameter(ParameterSetName='Listen')][Parameter(ParameterSetName='Peer')][ValidateNotNullOrEmpty()][string]$LocalAddress,
         [Parameter(ParameterSetName='Peer')][switch]$OmitSourceKey,
+        [Parameter(ParameterSetName='Peer')][switch]$IncludePeerLink,
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][ValidateNotNullOrEmpty()][string]$CsvPath,
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][switch]$Append,
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][ValidateNotNullOrEmpty()][string]$GraphPath,
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][switch]$RawCounts,
         [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][switch]$ResolveDns,
         [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][ValidateRange(1, 1000)][int]$Count,
         [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][ValidateRange(1, 64)][int]$MaxHops = 30,
@@ -36541,6 +36788,10 @@ function Invoke-NetworkTraceroute {
         catch [Management.Automation.MethodInvocationException] { throw (Get-NetworkTraceCause $_.Exception) }
         return
     }
+    if ($Append -and !$CsvPath) { throw 'Append requires -CsvPath.' }
+    if ($CsvPath) { $CsvPath = Resolve-NetworkTraceOutput $CsvPath @('.csv') -Append:$Append }
+    if ($RawCounts -and !$GraphPath) { throw 'RawCounts requires -GraphPath.' }
+    $graph = if ($GraphPath) { New-NetworkTraceGraph $GraphPath $RawCounts }
     $Destination = $Destination.Trim()
     $target = ConvertTo-NetworkInput $Destination -Field 'Destination' -AllowHostname -NormalizeHostname
     if ($target -is [string]) {
@@ -36559,7 +36810,7 @@ function Invoke-NetworkTraceroute {
     if (!$IsWindows -and $PSBoundParameters.ContainsKey('UdpCapture')) { throw 'UdpCapture selects a Windows capture provider. On Linux, use -Probe UDP.' }
     $resolver = if ($ResolveDns) { New-NetworkTraceDns }
     if ($PSCmdlet.ParameterSetName -eq 'Peer') {
-        try { Invoke-NetworkTraceComparison $Peer $PeerFingerprint $LocalAddress $targetText $Probe $Count $MaxHops $TimeoutMs $UdpCapture $AsObject $live $StopToken -OmitSourceKey:$OmitSourceKey -Resolver $resolver -DisplayName $DisplayName }
+        try { Invoke-NetworkTraceComparison $Peer $PeerFingerprint $LocalAddress $targetText $Probe $Count $MaxHops $TimeoutMs $UdpCapture $AsObject $live $StopToken -OmitSourceKey:$OmitSourceKey -Resolver $resolver -DisplayName $DisplayName -Graph $graph -CsvPath $CsvPath -Append:$Append -IncludePeerLink:$IncludePeerLink }
         catch [Management.Automation.MethodInvocationException] { throw (Get-NetworkTraceCause $_.Exception) }
         finally { if ($resolver) { $resolver.Cancel() } }
         return
@@ -36601,9 +36852,16 @@ function Invoke-NetworkTraceroute {
         $pending.Add($item)
     }
     $background = $null -ne $Capture
+    $recordingHub = $null
     $traceState = 'Failed'
     $traceError = $null
     try {
+        if ($CsvPath) {
+            $recordingHub = $TraceHub = New-NetworkTraceHub -Temporary
+            $recordingHub.RecordCommand($CsvPath,$Append,$true)
+            $null = $recordingHub.StartLocal($targetText,$Count,$MaxHops,$TimeoutMs,$Probe,$UdpCapture)
+            $Capture = $recordingHub.Next()
+        }
         if ($live) { Open-NetworkTraceTerminal $terminal }
         # Hop zero starts a round. A delay belongs only to its own protocol, so a
         # silent route never holds up the next round of the other protocol.
@@ -36611,6 +36869,7 @@ function Invoke-NetworkTraceroute {
             $pending.Add(@{ Protocol = $kind; Hop = 0; Round = 1L; Task = [Threading.Tasks.Task]::CompletedTask })
         }
         while ($pending.Count) {
+            if ($recordingHub) { Sync-NetworkTraceRecording $recordingHub $terminal }
             if ($StopToken.IsCancellationRequested) { $quit = $true; break }
             if ($live) {
                 if ((Read-NetworkTraceKey $terminal) -eq 'Quit') { $quit = $true; break }
@@ -36738,9 +36997,17 @@ function Invoke-NetworkTraceroute {
             $transport.Ping.Dispose()
         } finally {
             Close-NetworkTraceTerminal $terminal
+            if ($recordingHub) {
+                $recordingHub.Dispose()
+                Sync-NetworkTraceRecording $recordingHub $terminal -Final
+            }
             if ($resolver) {
                 if (!$live -and !$quit -and $traceState -eq 'Completed') { $resolver.Complete() }
                 $resolver.Cancel()
+            }
+            if ($graph) {
+                $rows = @(foreach ($hop in $hops.Values) { Get-NetworkTraceHopResult $hop $targetText $MaxHops })
+                Write-NetworkTraceGraph $graph $rows
             }
         }
     }

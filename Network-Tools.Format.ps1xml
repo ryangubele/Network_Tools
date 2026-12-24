@@ -23,7 +23,7 @@
           <TableRowEntry>
             <Wrap/>
             <TableColumnItems>
-              <TableColumnItem><PropertyName>Source</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($_.TraceKind -eq 'PeerLink') { if ($_.IsLocal) { "Link to $($_.LinkPeer)" } else { "Link from $($_.LinkPeer)" } } else { $_.Source }</ScriptBlock></TableColumnItem>
               <TableColumnItem><PropertyName>Hop</PropertyName></TableColumnItem>
               <TableColumnItem><PropertyName>Protocol</PropertyName></TableColumnItem>
               <TableColumnItem><ScriptBlock>if ($_.Responders.Count) { ($_.Responders | ForEach-Object { if ($_.HostName) { "$($_.Address) $($_.HostName)" } else { $_.Address } }) -join ', ' } else { '*' }</ScriptBlock></TableColumnItem>

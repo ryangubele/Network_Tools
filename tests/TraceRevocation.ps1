@@ -533,7 +533,9 @@ Describe 'Invoke-NetworkTraceroute peer permission withdrawal' {
                 $null = Add-NetworkTraceReading $local 1 'UDP' $null "192.0.2.$n" 2 $false $null $false 'TtlExpired'
             }
             $remote['UDP/1'].Responders.Count | Should -Be 17
-            $remote['UDP/1'].Responders['Other responders'] | Should -Be 8
+            $other = $remote['UDP/1'].Responders['Other responders']
+            $other.Received | Should -Be 8
+            $other.MeanMs | Should -Be 2
             $remote['UDP/1'].Received | Should -Be 24
             $local['UDP/1'].Responders.Count | Should -Be 24
         }

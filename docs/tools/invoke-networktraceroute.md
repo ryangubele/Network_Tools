@@ -23,6 +23,16 @@ Use `-Probe` to choose how to measure the path.
 
 An explicit network, host, protocol, port, scope or administrative rejection ends the current round. The next round probes again. A UDP port-unreachable response from the destination still counts as arrival. A timeout alone does not establish a rejection. Linux UDP probes can use different source ports, so paths selected by load balancing can appear in the same trace.
 
+Pipe `-AsObject` results to `Export-Csv` for a table with one row per hop and protocol. The `Responders` column lists addresses with reply counts, `HostNames` lists resolved names, and `Probes` exports as a count. In the pipeline, `Responders` and `Probes` still contain individual objects.
+
+```powershell
+Invoke-NetworkTraceroute example.org -Count 10 -ResolveDns -AsObject | Export-Csv ./hops.csv
+Invoke-NetworkTraceroute example.org -CsvPath ./probes.csv
+Invoke-NetworkTraceroute example.org -CsvPath ./probes.csv -Append
+```
+
+Use `-CsvPath` for a timestamped row per probe on both solo and peer traces. Supply a new filename or use `-Append` with an existing file whose columns match. The recorder flushes every five seconds and stops if a write would leave less than 1 GiB free. It flushes again on stop. Peer recordings include source keys by default. Use `-OmitSourceKey` to omit them.
+
 The table groups probes by protocol and the hop limit (TTL) sent. If the path changes, earlier replies stay at their original hop. Each responder's count includes all rounds. `DestinationReplies` counts just the probes that reached the destination at that hop.
 
 Each protocol remembers the hop where the destination last replied. If hop 6 reached the destination and the next probe at hop 6 times out, the trace records the loss and ends that round. **Auto** keeps the same protocol. If hop 6 times out again on the next round, discovery continues to hop 7. A router reply at hop 6 lets discovery continue immediately. A destination reply at an earlier hop shortens the trace immediately.
@@ -78,6 +88,25 @@ Invoke-NetworkTraceroute 4.2.2.2 -Peer workstation-b -Count 5 -AsObject |
 ```
 
 The pipeline receives one object per source, protocol and hop. Use `IsLocal` to filter by side, `Source` for the display name, and `SourceAddress` for the connection address. The local row leaves `SourceAddress` empty when the connections use different local addresses. With `-AsObject`, `Probes` includes each sample's round, time, responder address, latency and destination status. `HistoryGap` flags a missing sequence in the retained samples. A forwarded connection can show a loopback source address. Use `SourceKey` to identify the certificate across sessions, or add `-OmitSourceKey` to leave it out.
+
+Add `-IncludePeerLink` to see the automatic one-round ICMP probes between each pair of machines. `TraceKind` distinguishes `PeerLink` rows from `Destination` rows, even when their targets match. `LinkPeer` identifies the peer. `IsLocal` indicates the direction. A link can be incomplete if a peer disconnects or cannot send ICMP. The destination graph and raw probe CSV omit link probes.
+
+```powershell
+Invoke-NetworkTraceroute example.org -Peer branch -IncludePeerLink -AsObject |
+    Where-Object TraceKind -eq PeerLink |
+    Select-Object LinkPeer, IsLocal, Destination, Hop, Responders
+```
+
+### Save a graph
+
+```powershell
+Invoke-NetworkTraceroute example.org -Count 10 -GraphPath ./route.svg
+Invoke-NetworkTraceroute 192.0.2.10 -Peer branch -Probe Both -GraphPath ./comparison.png -RawCounts
+```
+
+Choose a new filename in an existing folder. The graph is written when the trace ends or you press **Q**. SVG works without a browser. PNG uses an installed Edge, Chrome or Chromium with a temporary profile. Large graphs are scaled to fit the image. Labels show percentages by default. Add `-RawCounts` to show counts. The command still returns hop objects.
+
+On Windows an elevated session only uses browsers installed in Program Files. On Linux choose SVG when running as root or using a Snap browser. If PNG rendering fails, the command tries to save the SVG in the same folder under an unused name. Once probing starts, a graph or CSV write failure produces a warning. The trace continues if CSV recording stops, and you still get the hop results.
 
 ### Listen in a terminal
 

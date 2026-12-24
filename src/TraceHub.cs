@@ -930,7 +930,11 @@ namespace NetworkTools.Traces
                     throw new InvalidOperationException("Trace capacity reached.");
                 c = new Capture { Target = target, Rounds = rounds, Hops = hops, Timeout = timeout, Probe = probe,
                     UdpCapture = provider, PeerStarted = peerStarted };
-                if (command) commandCapture = c;
+                if (command)
+                {
+                    commandCapture = c;
+                    BindCommandRecording(c);
+                }
                 captures.Add(c);
             }
             return c;
@@ -1134,6 +1138,7 @@ namespace NetworkTools.Traces
                     throw new ArgumentException("Use continuous or 1–1000 rounds, 1–64 hops and a timeout of 100–10000 ms.");
                 var c = GetCapture(Literal(target),rounds,hops,timeout,ProbeMode(probe),Provider(provider));
                 c.LocalTab = true;
+                if (!CommandSession) BindCommandRecording(c);
                 Changed();
                 return c.Id;
             }
@@ -1649,7 +1654,7 @@ namespace NetworkTools.Traces
                 }
                 var chosen = peers.Where(p => String.IsNullOrEmpty(selectedPeer) || p.Id == selectedPeer)
                     .SelectMany(p => p.Exchanges).FirstOrDefault(x => x.Id == selected && x.Open);
-                bool commandFeed = CommandSession && feed != null;
+                bool commandFeed = CommandSession && feed != null && selected != "link";
                 bool Links(Exchange x) => feed != null && selected == "link" && x.Id == "link";
                 // Only combine observations tied to this local capture. Another run to the same
                 // address may have different timing, probe settings or participants.

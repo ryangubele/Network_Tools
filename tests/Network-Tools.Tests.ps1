@@ -1753,8 +1753,8 @@ public sealed class TraceTestLookup {
 
     It 'finishes an approved command while waiting for another request and replays the same capture to the late peer' {
         $port = Get-TracePairTestPort
-        InModuleScope Network-Tools -Parameters @{ Port = $port } {
-            param ($Port)
+        InModuleScope Network-Tools -Parameters @{ Port = $port; File = (Join-Path $TestDrive "peer.svg") } {
+            param ($Port,$File)
             $client = New-NetworkTraceHub -Temporary
             $early = New-NetworkTraceHub -Temporary
             $late = New-NetworkTraceHub -Temporary
@@ -1807,11 +1807,15 @@ public sealed class TraceTestLookup {
                 $late.StopListening()
                 $addresses = @($early.View('').listening,"127.0.0.1:$Port")
                 $pins = @($early.View('').key,$late.View('').key)
-                $rows = @(Invoke-NetworkTraceComparison -Peer $addresses -PeerFingerprint $pins -LocalAddress '127.0.0.2' `
+                $graph = New-NetworkTraceGraph $File $false
+                $rows = @(Invoke-NetworkTraceComparison -Graph $graph -Peer $addresses -PeerFingerprint $pins -LocalAddress '127.0.0.2' `
                     -Target '127.0.0.1' -Probe ICMP -Count 1 -MaxHops 30 -TimeoutMs 500 -AsObject $true -Live $true -StopToken $stop.Token)
                 $stop.IsCancellationRequested | Should -BeFalse
                 $session.Comparisons | Should -Be 1
                 $rows.Count | Should -Be 3
+                $svg = [xml][IO.File]::ReadAllText($File)
+                $svg.DocumentElement.InnerText | Should -Match 'Local'
+                $svg.DocumentElement.InnerText | Should -Match '127.0.0.1'
                 $rows.Sent | Should -Be @(1,1,1)
                 $late.View($session.Request).peers[0].traces[-1].remote[0].Ms | Should -Be 7
             } finally {
