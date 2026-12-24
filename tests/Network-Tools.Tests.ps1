@@ -12437,7 +12437,7 @@ Describe 'Invoke-SyslogServer' -Tag Syslog {
         @{ capped = $true }, @{ capped = $false }
     ) {
         $path = Join-Path $TestDrive 'server.log'
-        [IO.File]::WriteAllText($path, "previous`n")
+        [IO.File]::WriteAllText($path, $(if ($capped) { 'previous' } else { "previous`n" }))
         $port = Get-TestDualProtocolPort
         $stop = [Threading.CancellationTokenSource]::new(12000)
         $sender = [Net.Sockets.UdpClient]::new()

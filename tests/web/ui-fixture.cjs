@@ -425,8 +425,13 @@ async function testSyslog({find, update, window}) {
     let submitted;
     window.fetch = async (url,options) => {
         if (url.startsWith('/tftp/paths?')) return {ok:true,json:async () => ({
-            path:'/tmp',entries:[{name:'old.log',directory:false},{name:'data.txt',directory:false}]
+            path:'/tmp',entries:[{name:'old.log',directory:false},{name:'data.txt',directory:false}],nextOffset:2
         })};
+        if (url.startsWith('/tftp/destination?')) {
+            const query = new URL(url,'http://localhost').searchParams;
+            assert.equal(query.get('path'),'/tmp');
+            return {ok:true,json:async () => ({exists:['old.log','later.log'].includes(query.get('file'))})};
+        }
         assert.equal(url,'/tools/syslog/save');
         submitted = JSON.parse(options.body);
         return {ok:true};
@@ -439,13 +444,19 @@ async function testSyslog({find, update, window}) {
     assert.equal(find('#path-select').textContent,'Save log');
     assert.equal(find('#path-items li:last-child button').disabled,true);
     find('#path-items button').click();
+    await flush();
+    assert.equal(find('#path-select').textContent,'Append log');
+    const filename = find('#path-filename');
+    filename.value = 'later.log';
+    filename.dispatchEvent(new window.Event('input'));
+    await flush();
     assert.equal(find('#path-select').textContent,'Append log');
     find('#path-select').click();
     await flush();
-    assert.deepEqual(submitted,{id:'current',directory:'/tmp',file:'old.log',append:true});
-    update({...run,recording:{active:true,path:'/tmp/old.log',saved:1},logBytes:0});
+    assert.deepEqual(submitted,{id:'current',directory:'/tmp',file:'later.log',append:true});
+    update({...run,recording:{active:true,path:'/tmp/later.log',saved:1},logBytes:0});
     assert.equal(save.disabled,true);
-    assert.match(form.textContent,/Recording to \/tmp\/old.log/);
+    assert.match(form.textContent,/Recording to \/tmp\/later.log/);
     assert.equal(download.disabled,true);
 }
 

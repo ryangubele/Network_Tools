@@ -326,6 +326,12 @@ function renderNav() {
     }
 }
 function fieldDef(t,key) { return t.overrides?.[key] || catalog.fields[key]; }
+async function checkLocalDestination(path,file,signal) {
+    const query = new URLSearchParams({path,file});
+    const response = await fetch('/tftp/destination?' + query,{headers:{'X-Network-Tools':'1'},signal});
+    if (!response.ok) throw new Error('Could not check this filename. Try another name or folder.');
+    return response.json();
+}
 function browseLocalPath(input,mode,save) {
     const dialog = byId('path-chooser');
     const items = byId('path-items');
@@ -339,13 +345,27 @@ function browseLocalPath(input,mode,save) {
     const filename = byId('path-filename');
     filename.hidden = !save;
     filename.value = save?.name || '';
-    const files = new Set();
-    let directory;
-    const updateSave = () => {
+    let directory, append, lookup;
+    const updateSave = async () => {
         if (!save) return;
+        lookup?.abort();
         const name = filename.value.trim();
-        select.disabled = !directory || !/^.+\.log$/i.test(name) || /[\\/:]/.test(name);
-        select.textContent = files.has(name) ? 'Append log' : 'Save log';
+        select.disabled = true;
+        select.textContent = 'Save log';
+        if (!directory || !/^.+\.log$/i.test(name) || /[\\/:]/.test(name)) return;
+        // Typed names can refer to files outside the current directory page.
+        const request = new AbortController();
+        lookup = request;
+        try {
+            const result = await checkLocalDestination(directory,name,request.signal);
+            if (request.signal.aborted) return;
+            append = result.exists;
+            select.textContent = append ? 'Append log' : 'Save log';
+            select.disabled = false;
+            status.textContent = '';
+        } catch (error) {
+            if (!request.signal.aborted) status.textContent = error.message;
+        }
     };
     filename.oninput = updateSave;
     select.textContent = save ? 'Save log' : 'Choose folder';
@@ -366,7 +386,7 @@ function browseLocalPath(input,mode,save) {
             byId('path-list').scrollTop = 0;
             current.textContent = '';
             directory = null;
-            files.clear();
+            lookup?.abort();
             up.disabled = select.disabled = true;
         }
         more.hidden = true;
@@ -387,7 +407,7 @@ function browseLocalPath(input,mode,save) {
                 if (!save) return choose(listing.path);
                 const file = filename.value.trim();
                 dialog.close();
-                save.submit({directory,file,append:files.has(file)});
+                save.submit({directory,file,append});
             };
             const entries = listing.entries.map(entry => {
                 const item = el('li');
@@ -395,7 +415,6 @@ function browseLocalPath(input,mode,save) {
                 button.type = 'button';
                 button.append(el('span',entry.name),el('small',entry.directory ? 'Folder' : 'File'));
                 if (save && !entry.directory) {
-                    files.add(entry.name);
                     button.disabled = !/\.log$/i.test(entry.name);
                     button.onclick = () => { filename.value = entry.name; updateSave(); filename.focus(); };
                 } else button.onclick = () => entry.directory ? list(entry.path,false,0,true) : choose(entry.path);
@@ -421,7 +440,7 @@ function browseLocalPath(input,mode,save) {
     select.hidden = mode === 'file';
     locationsButton.onclick = () => list('',true,0,true);
     byId('path-cancel').onclick = () => dialog.close();
-    dialog.onclose = () => controller.abort();
+    dialog.onclose = () => { controller.abort(); lookup?.abort(); };
     list(input?.value);
     dialog.showModal();
 }
@@ -444,14 +463,11 @@ function configureTftpOverwrite(form) {
         checkbox.checked = false;
         checkbox.value = '';
         if (!destination.value.trim() || !remoteFile.value.trim()) return;
-        const query = new URLSearchParams({path:destination.value,file:remoteFile.value});
         const request = new AbortController();
         pending = request;
         timer = setTimeout(async () => {
             try {
-                const response = await fetch('/tftp/destination?' + query,{headers:{'X-Network-Tools':'1'},signal:request.signal});
-                if (!response.ok) return;
-                const result = await response.json();
+                const result = await checkLocalDestination(destination.value,remoteFile.value,request.signal);
                 if (request.signal.aborted || !result.exists) return;
                 checkbox.value = result.path;
                 label.hidden = false;

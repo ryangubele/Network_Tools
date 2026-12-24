@@ -22003,7 +22003,12 @@ function Invoke-SyslogServer {
         $udp.Client.ReceiveBufferSize = 4MB
         if ($Path) {
             $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
-            $file = [IO.File]::Open($target, 'Append', 'Write', 'Read')
+            $file = [IO.File]::Open($target, 'OpenOrCreate', 'ReadWrite', 'Read')
+            $separator = ''
+            if ($file.Length) {
+                [void]$file.Seek(-1, 'End')
+                if ($file.ReadByte() -ne 10) { $separator = "`n" }
+            }
         }
         $bound = $udp.Client.LocalEndPoint
         if ($web) {
@@ -22042,7 +22047,8 @@ function Invoke-SyslogServer {
                 $stamp = $arrived.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
                 $message = $messageType::new($stamp, $peer.ToString(), $packet, $false)
                 if ($file) {
-                    $record = $logType::Record($stamp, $packet)
+                    $record = $logType::Record($separator + $stamp, $packet)
+                    $separator = ''
                     try {
                         if ($MaxFileBytes -and $file.Position -gt $MaxFileBytes - $record.Length) {
                             throw "The next record would exceed -MaxFileBytes ($MaxFileBytes)."
