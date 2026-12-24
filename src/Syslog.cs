@@ -14,7 +14,6 @@ namespace NetworkTools.Syslog
     {
         private readonly Queue<long> accepted = new Queue<long>();
         private readonly int limit;
-        private long lastDrop = -1;
         public SlidingWindow(int limit) { this.limit = limit; }
 
         public int Count(long elapsedMs)
@@ -25,17 +24,9 @@ namespace NetworkTools.Syslog
 
         public bool Accept(long elapsedMs)
         {
-            if (Count(elapsedMs) >= limit) { lastDrop = elapsedMs; return false; }
+            if (Count(elapsedMs) >= limit) return false;
             accepted.Enqueue(elapsedMs);
             return true;
-        }
-
-        public string State(long elapsedMs)
-        {
-            int used = Count(elapsedMs);
-            if (lastDrop >= 0 && (used >= limit || elapsedMs - lastDrop < 2000)) return "dropping";
-            lastDrop = -1;
-            return used >= limit * 0.85 ? "approaching" : "";
         }
     }
 
@@ -98,6 +89,12 @@ namespace NetworkTools.Syslog
                 blocks.Dequeue();
                 headOffset -= BlockSize;
             }
+        }
+
+        public void AppendPacket(long utcTicks, string source, byte[] packet)
+        {
+            string stamp = new DateTime(utcTicks, DateTimeKind.Utc).ToString("o", CultureInfo.InvariantCulture);
+            Append(Record(stamp, packet), new SyslogMessage(stamp, source, packet, true));
         }
 
         public void Append(byte[] record, SyslogMessage message)
@@ -288,8 +285,8 @@ namespace NetworkTools.Syslog
                         }
                         lock (gate)
                         {
-                            // Only retire records in this snapshot. A concurrent Clear starts
-                            // a new buffer, and arrivals may already have displaced part of it.
+                            // Ignore the snapshot after Clear. Otherwise, skip snapshot
+                            // records already evicted by new arrivals.
                             if (generation == epoch)
                             {
                                 int displaced = (int)Math.Min(count, evicted - previousEvictions);

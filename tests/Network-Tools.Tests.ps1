@@ -12275,7 +12275,7 @@ Describe 'Invoke-SyslogServer' -Tag Syslog {
         }
     }
 
-    It 'uses one percent of available memory with a 64 MiB floor and a 64-bit capacity' {
+    It 'uses one percent of system memory with a 64 MiB floor and a 64-bit capacity' {
         InModuleScope Network-Tools {
             Get-NetworkToolsMemoryLimit 0 | Should -Be 64MB
             Get-NetworkToolsMemoryLimit 1GB | Should -Be 64MB
@@ -12283,16 +12283,6 @@ Describe 'Invoke-SyslogServer' -Tag Syslog {
             Get-NetworkToolsMemoryLimit 400GB | Should -Be 4GB
         }
         $logType::new(4GB).Capacity | Should -Be 4GB
-    }
-
-    It 'shows a recent drop even when a slot opens before the next status update' {
-        $window = ("$namespace.SlidingWindow" -as [type])::new(2)
-        $window.Accept(0) | Should -BeTrue
-        $window.Accept(5000) | Should -BeTrue
-        $window.State(59000) | Should -Be 'approaching'
-        $window.Accept(59999) | Should -BeFalse
-        $window.State(60001) | Should -Be 'dropping'
-        $window.State(62000) | Should -BeNullOrEmpty
     }
 
     It 'keeps terminal controls out of parsed properties and preserves the original datagram' {
@@ -12316,6 +12306,7 @@ Describe 'Invoke-SyslogServer' -Tag Syslog {
         $window.Accept(87000) | Should -BeTrue
         $window.Accept(87001) | Should -BeFalse
         $window.Count(119000) | Should -Be 1
+        $window.Count(147000) | Should -Be 0
     }
 
     It 'downloads original bytes spanning blocks and starts a fresh log on clear' {
@@ -16570,6 +16561,23 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
         }
     }
 
+    It 'defaults syslog to UDP 514 and guards Linux authorization requests' -Tag Syslog {
+        $catalog.tools.Where({ $_.id -eq 'syslog' })[0].overrides.Port.defaultValue | Should -Be 514
+        $request = @{
+            Method = 'Post'; ContentType = 'application/json'; Headers = @{ 'X-Network-Tools' = '1' }
+            Body = '{"ListenAddress":"127.0.0.1","MessagesPerSecond":100}'; SkipHttpErrorCheck = $true
+        }
+        (Invoke-WebRequest "$base/tools/syslog/elevate" @request).StatusCode | Should -Be 403
+        if (!$catalog.udpBind.available -and $catalog.udpBind.firstUnprivilegedPort -gt 514) {
+            $response = Invoke-WebRequest "$base/tools/syslog/start" @request
+            $response.StatusCode | Should -Be 403
+            $response.Content | Should -Match 'UDP port 514 requires CAP_NET_BIND_SERVICE'
+            $timeout = [Threading.CancellationTokenSource]::new(3000)
+            try { { Invoke-SyslogServer -StopToken $timeout.Token } | Should -Throw '*CAP_NET_BIND_SERVICE*' }
+            finally { $timeout.Dispose() }
+        }
+    }
+
     It 'keeps the raw syslog available through stop and restart, and clears independently of rate limiting' -Tag Syslog {
         $sender = [Net.Sockets.UdpClient]::new()
         $settings = @{ ListenAddress='127.0.0.1'; Port=0; MessagesPerSecond=1 }
@@ -16580,12 +16588,14 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             $first = Wait-WebTool syslog { param($r) $r.listening -or $r.status -eq 'Failed' }
             $first.status | Should -Be 'Running' -Because $first.message
             $first.listening.Limit | Should -Be 60
-            $first.logCapacity | Should -BeGreaterOrEqual 64MB
+            $systemBytes = [GC]::GetGCMemoryInfo().TotalAvailableMemoryBytes
+            $first.logCapacity | Should -Be ([Math]::Max([long]64MB, [long][Math]::Floor($systemBytes / 100.0)))
             foreach ($i in 1..51) { [void]$sender.Send($data,$data.Length,'127.0.0.1',$first.listening.Port) }
-            $near = Wait-WebTool syslog { param($r) $r.rate.State -eq 'approaching' }
+            $near = Wait-WebTool syslog { param($r) $r.rate.Used -eq 51 }
             $near.rows[0].Message | Should -BeExactly $raw
             foreach ($i in 1..10) { [void]$sender.Send($data,$data.Length,'127.0.0.1',$first.listening.Port) }
-            $full = Wait-WebTool syslog { param($r) $r.rate.State -eq 'dropping' }
+            $full = Wait-WebTool syslog { param($r) $r.rate.Dropped -eq 1 }
+            $full.rate.Used | Should -Be 60
             $full.rate.Dropped | Should -Be 1
             $full.rows.Count | Should -Be 60
             $snapshot = $http.GetStringAsync("$base/syslog.log").GetAwaiter().GetResult()

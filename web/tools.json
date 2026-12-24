@@ -853,7 +853,7 @@
       "fields": ["ListenAddress", "Port", "MessagesPerSecond"],
       "required": ["ListenAddress", "MessagesPerSecond"],
       "overrides": {
-        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "defaultValue": 5514, "help": "Use 514 for standard syslog if permitted, or 0 for a free port."},
+        "Port": {"label": "UDP port", "type": "number", "min": 0, "max": 65535, "defaultValue": 514, "placeholder": "514", "help": "Standard syslog uses UDP 514. Use 0 for a free port or a higher port such as 5514 for testing."},
         "MessagesPerSecond": {"label": "Messages per second", "type": "number", "min": 1, "max": 100000, "defaultValue": 100, "help": "All senders share a rolling 60-second allowance. A startup burst can use the whole allowance at once."}
       },
       "columns": ["ReceivedUtc", "Source", "Severity", "Message", "Facility", "Hostname", "AppName", "Format", "Timestamp", "ProcId", "MsgId", "StructuredData"]

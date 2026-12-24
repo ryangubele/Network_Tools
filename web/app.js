@@ -274,7 +274,7 @@ const running = run => run && ['Running','Stopping'].includes(run.status);
 const dhcpAccess = id => id === 'dhcp' ? catalog.dhcpAccess : catalog.dhcpServerAccess;
 const dhcpLocked = id => ownsDhcpTabs(id) && !dhcpAccess(id)?.available && (catalog.dhcpAccess.windows || !dhcpAccess(id)?.canElevate);
 const dhcpCapacityReached = (id,slot) => ownsDhcpTabs(id) && !runs[slot] && dhcpSlotsAvailable === 0;
-const usesUdpBind = id => ['tftpserver','snmpserver','ntpserver','ntplistener'].includes(id);
+const usesUdpBind = id => ['tftpserver','snmpserver','ntpserver','ntplistener','syslog'].includes(id);
 function linuxElevation(id,form) {
     if (usesUdpBind(id)) {
         const port = Number(form.elements.Port.value || form.elements.Port.placeholder);
@@ -1666,14 +1666,35 @@ function buildForm(t,slot) {
         setupNtpClientForm(form);
     } else if (t.id === 'syslog') {
         const meter = el('div',undefined,'syslog-buffer');
-        const progress = el('progress');
-        progress.setAttribute('aria-label','Unsaved log buffer');
-        const usage = el('span');
+        const endpoint = el('span',undefined,'syslog-endpoint');
+        meter.append(endpoint);
         const toggle = el('input');
         toggle.type = 'checkbox';
+        function addMeter(title,cls) {
+            const bar = el('progress',undefined,cls);
+            bar.setAttribute('aria-label',title);
+            const caption = el('span',undefined,'field-caption');
+            const value = el('span');
+            const help = createHelpBubble(title,'',bar);
+            const note = help.querySelector('.help-text');
+            caption.append(value,help);
+            meter.append(caption,bar);
+            return (used,total,counts,detail) => {
+                const percent = total ? used * 100 / total : 0;
+                if (bar.max !== total) bar.max = total || 1;
+                if (bar.position < 0 || bar.value !== used) bar.value = used;
+                const level = percent >= 96 ? 'red' : percent >= 85 ? 'yellow' : 'green';
+                if (cls && bar.dataset.level !== level) bar.dataset.level = level;
+                setText(value,title + ' · ' + (toggle.checked ? counts : percent.toFixed(1) + '%'));
+                setText(note,detail);
+                if (activeHelp?.element === help) activeHelp.position();
+            };
+        }
+        const bufferUsage = addMeter('Unsaved buffer');
+        const rateUsage = addMeter('Rate limit','syslog-rate');
         const label = el('label');
         label.append(toggle,' Show raw counts');
-        meter.append(usage,progress,label);
+        meter.append(label);
         form.prepend(meter);
         const save = el('button','Save log');
         save.type = 'button';
@@ -1696,29 +1717,41 @@ function buildForm(t,slot) {
         clear.type = 'button';
         clear.name = 'clearLog';
         clear.onclick = () => send(t,slot,'reset',{});
-        const download = link('Download log','/syslog.log','syslog.log');
-        download.className = 'syslog-download';
-        buttons.append(save,download,clear);
+        const download = el('button','Download','syslog-download');
+        download.type = 'button';
+        download.onclick = () => link('','/syslog.log','syslog.log').click();
+        const logActions = el('div',undefined,'syslog-log-actions');
+        logActions.setAttribute('role','group');
+        logActions.setAttribute('aria-label','Log actions');
+        logActions.append(save,download,clear);
+        buttons.classList.add('syslog-actions');
+        buttons.append(logActions);
         form.append(notice);
+        const rateInput = form.elements.MessagesPerSecond;
         toggle.onchange = () => form.syncSyslog(runs[slot]);
+        rateInput.addEventListener('input',toggle.onchange);
         form.syncSyslog = run => {
+            setText(endpoint,run?.listening ?
+                (running(run) ? 'UDP ' : 'Last bound · UDP ') + run.listening.Endpoint : '');
             const size = run?.logBytes || 0;
-            const capacity = run?.logCapacity;
+            const capacity = run?.logCapacity || catalog.syslogLogCapacity;
             const rec = run?.recording;
-            meter.hidden = !capacity;
-            if (capacity) {
-                progress.max = capacity;
-                progress.value = size;
-                const used = size < 1048576 ? size.toLocaleString() + ' bytes' : (size / 1048576).toFixed(1) + ' MiB';
-                usage.textContent = 'Unsaved buffer · ' + (toggle.checked ? used + ' of ' + (capacity / 1048576).toFixed(1) + ' MiB' :
-                    (size / capacity * 100).toFixed(1) + '%');
-            }
+            const used = size < 1048576 ? size.toLocaleString() + ' bytes' : (size / 1048576).toFixed(1) + ' MiB';
+            const space = capacity ? used + ' of ' + (capacity / 1048576).toFixed(1) + ' MiB' : used;
+            bufferUsage(size,capacity,space,countLabel(run?.unsaved || 0,'unsaved message') + ' · ' + space +
+                '. Select “Save log” to write these messages to disk and free up buffer space.');
+            // A new run has settings before its listener (and possible Linux approval) is ready.
+            const active = running(run) ? run : null;
+            const limit = active?.listening?.Limit || 60 * (active?.settings?.MessagesPerSecond || Number(rateInput.value) || 0);
+            const accepted = active?.rate?.Used || 0;
+            const counts = accepted.toLocaleString() + ' of ' + limit.toLocaleString();
+            rateUsage(accepted,limit,counts,counts + ' messages accepted in the rolling 60-second window across all senders.');
             clear.disabled = !online || pending || !(size || run?.rows?.length || run?.evicted);
-            download.hidden = !run;
-            download.textContent = rec?.active || rec?.saved ? 'Download unsaved' : 'Download log';
+            download.disabled = !online || !size;
+            download.title = 'Download unsaved messages without clearing the buffer';
             save.disabled = !online || pending || rec?.active || run?.status === 'Stopping' || (!size && !run?.listening) ||
                 (!size && run?.status !== 'Running');
-            save.title = 'Write unsaved messages now and keep appending until the listener stops';
+            save.title = 'Write unsaved messages to disk. If the listener is running, keep appending until it stops.';
             const message = rec?.error ? 'Recording stopped. ' + rec.error :
                 rec?.active ? 'Recording to ' + rec.path + ' every five seconds.' :
                 rec?.path ? 'Last saved to ' + rec.path : '';
@@ -2009,7 +2042,6 @@ function controls() {
         state = tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status;
         if (tool.id === 'syslog') {
             form.syncSyslog(run);
-            if (run?.status === 'Running' && run.listening) state = 'Listening';
         }
         if (tool.id === 'snmpserver') {
             form.syncSnmpRun(run);
@@ -2028,7 +2060,7 @@ function controls() {
             start.hidden = usesUdpBind(tool.id) && !elevate.hidden;
             if (access?.required && !run?.message) state = 'Locked';
             if (run?.status === 'Running') {
-                if (usesUdpBind(tool.id) && (run.rows.length || run.listening)) state = 'Listening';
+                if (usesUdpBind(tool.id) && (run.listening || (tool.id !== 'syslog' && run.rows.length))) state = 'Listening';
                 else if (run.elevatedBind) state = 'Waiting for approval';
             }
         }
@@ -3025,8 +3057,9 @@ function renderMonitor(box,snap) {
     while (list.children.length > events.length) list.lastElementChild.remove();
 }
 const socketOptions = {query:'',column:null,direction:1};
-const socketTextOrder = new Intl.Collator(undefined,{numeric:true,sensitivity:'accent'});
-let socketView;
+const syslogOptions = {query:'',column:'ReceivedUtc',direction:-1};
+const resultTextOrder = new Intl.Collator(undefined,{numeric:true,sensitivity:'accent'});
+let filteredView;
 
 function socketAddressKey(value) {
     let address = value.split('%',1)[0].toLowerCase();
@@ -3043,12 +3076,13 @@ function socketAddressKey(value) {
     return '6' + [...left,...zeros,...right].map(word => word.padStart(4,'0')).join('');
 }
 
-function sortedSocketEntries(entries,column,direction) {
+function sortedResultEntries(entries,column,direction) {
     if (!column) return entries;
     const address = column === 'LocalAddress' || column === 'RemoteAddress';
     const values = new Map(entries.map(entry => {
         const value = entry.row[column];
         if (value == null || value === '') return [entry,null];
+        if (column === 'Severity' && entry.row.Priority != null) return [entry,entry.row.Priority % 8];
         return [entry,address ? socketAddressKey(value) : value];
     }));
     return entries.sort((a,b) => {
@@ -3056,23 +3090,23 @@ function sortedSocketEntries(entries,column,direction) {
         if (left === null || right === null) return Number(left === null) - Number(right === null);
         if (typeof left === 'number' && typeof right === 'number') return direction * (left - right);
         if (address && left !== right) return direction * (left < right ? -1 : 1);
-        return direction * socketTextOrder.compare(a.row[column],b.row[column]);
+        return direction * resultTextOrder.compare(a.row[column],b.row[column]);
     });
 }
 
-function socketRow(row,columns) {
+function resultRow(row,columns) {
     const tr = el('tr');
     for (const key of columns) updateResultCell(tr.insertCell(),key,row[key]);
     return tr;
 }
 
-function updateSocketResults(view) {
-    const {query,column,direction} = socketOptions;
+function updateFilteredResults(view) {
+    const {query,column,direction} = view.options;
     const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const entries = sortedSocketEntries(view.entries.filter(entry => terms.every(term => entry.search.includes(term))),column,direction);
+    const entries = sortedResultEntries(view.entries.filter(entry => terms.every(term => entry.search.includes(term))),column,direction);
     view.visible = entries.map(entry => entry.row);
     hideCopyNotices();
-    view.body.replaceChildren(...entries.map(entry => entry.element ??= socketRow(entry.row,view.columns)));
+    view.body.replaceChildren(...entries.map(entry => entry.element ??= resultRow(entry.row,view.columns)));
     for (const [index,key] of view.columns.entries()) {
         const cell = view.header.cells[index];
         if (key === column) cell.setAttribute('aria-sort',direction === 1 ? 'ascending' : 'descending');
@@ -3081,71 +3115,98 @@ function updateSocketResults(view) {
 
     const count = entries.length, total = view.entries.length;
     const omitted = view.run?.omitted ?? 0;
-    byId('updated').textContent = total ? (count === total ? countLabel(total + omitted,'result') :
-        count.toLocaleString() + ' of ' + countLabel(total,'result')) : '';
-    view.download.disabled = !count;
+    const noun = view.syslog ? 'message' : 'result';
+    setText(byId('updated'),total ? (terms.length ? count.toLocaleString() + ' of ' + countLabel(total,noun) :
+        countLabel(total + omitted,noun)) : '');
+    if (view.download) view.download.disabled = !count;
     view.scroller.hidden = !total;
     view.empty.hidden = Boolean(count);
     const status = view.run?.status;
-    view.empty.textContent = total ? 'No sockets match this filter.' :
+    view.empty.textContent = total ? (view.syslog ? 'No messages match this filter.' : 'No sockets match this filter.') :
         status === 'Completed' ? 'Completed with no results.' : status === 'Failed' ? 'Run failed.' :
-        status === 'Stopped' ? 'Run stopped.' : running(view.run) ? 'Waiting for results…' : emptyMessages.sockets;
+        status === 'Stopped' ? 'Run stopped.' : running(view.run) ? (view.syslog ? 'Waiting for messages…' : 'Waiting for results…') : emptyMessages[view.id];
     view.omitted.hidden = !omitted;
-    view.omitted.textContent = omitted ? 'Showing the latest ' + total + ' rows.' : '';
+    view.omitted.textContent = view.syslog ? 'Filtering and sorting cover the latest ' + total +
+        ' messages. Download includes all unsaved messages.' : 'Showing the latest ' + total + ' rows.';
 }
 
-function createSocketView(columns) {
-    const panel = el('div',undefined,'socket-results');
-    const tableSection = table(columns,[],'sockets');
-    const scroller = tableSection.querySelector('.scroll');
-    const header = tableSection.querySelector('thead').rows[0];
+function createFilteredView(id,columns) {
+    const syslog = id === 'syslog';
+    const options = syslog ? syslogOptions : socketOptions;
+    const panel = el('div',undefined,'filtered-results');
+    const {section,body,button} = createTable(columns,false);
+    if (syslog) section.classList.add('syslog-log');
+    const scroller = section.querySelector('.scroll');
+    const header = section.querySelector('thead').rows[0];
     const empty = el('div',undefined,'empty');
     const omitted = el('p',undefined,'details');
-    const download = tableSection.firstElementChild;
-    const view = {panel,scroller,header,empty,omitted,download,columns,body:tableSection.querySelector('tbody'),entries:[],visible:[]};
+    const view = {id,syslog,options,panel,scroller,header,empty,omitted,columns,body,entries:[],visible:[]};
     for (const [index,key] of columns.entries()) {
-        const button = el('button',labels[key] || key,'socket-sort');
+        const button = el('button',labels[key] || key,'result-sort');
         button.type = 'button';
-        const icon = el('span',undefined,'socket-sort-indicator');
+        const icon = el('span',undefined,'result-sort-indicator');
         icon.setAttribute('aria-hidden','true');
         button.append(icon);
         button.onclick = () => {
-            socketOptions.direction = socketOptions.column === key ? -socketOptions.direction : 1;
-            socketOptions.column = key;
-            updateSocketResults(view);
+            options.direction = options.column === key ? -options.direction : 1;
+            options.column = key;
+            scroller.scrollTop = 0;
+            updateFilteredResults(view);
         };
         header.cells[index].replaceChildren(button);
     }
-    const label = el('label','Filter sockets');
+    const label = el('label',syslog ? 'Filter messages' : 'Filter sockets');
     const search = el('input');
     search.type = 'search';
-    search.value = socketOptions.query;
+    search.value = options.query;
     search.oninput = () => {
-        socketOptions.query = search.value;
-        updateSocketResults(view);
+        options.query = search.value;
+        scroller.scrollTop = 0;
+        updateFilteredResults(view);
     };
     label.append(search);
-    const toolbar = el('div',undefined,'filterbar socket-toolbar');
-    toolbar.append(label,download);
-    tableSection.prepend(toolbar);
-    download.onclick = () => downloadTable(columns,view.visible,'sockets');
-    panel.append(tableSection,empty,omitted);
+    const toolbar = el('div',undefined,'filterbar result-toolbar');
+    toolbar.append(label);
+    if (syslog) {
+        view.info = el('div',undefined,'syslog-info');
+        view.warning = el('p',undefined,'details field-warning');
+        toolbar.append(view.info);
+        section.prepend(view.warning);
+    } else {
+        view.download = button;
+        button.onclick = () => downloadTable(columns,view.visible,id);
+        toolbar.append(button);
+    }
+    section.prepend(toolbar);
+    panel.append(section,empty,omitted);
     return view;
 }
 
-function renderSockets(box,run) {
-    if (!socketView || socketView.panel.parentNode !== box) {
-        socketView = createSocketView(tool.columns);
-        box.replaceChildren(socketView.panel);
+function renderFilteredResults(box,run) {
+    if (filteredView?.id !== tool.id || filteredView.panel.parentNode !== box) {
+        filteredView = createFilteredView(tool.id,tool.columns);
+        box.replaceChildren(filteredView.panel);
     }
-    socketView.run = run;
-    if (socketView.source !== run?.rows) {
-        socketView.source = run?.rows;
-        socketView.entries = (run?.rows ?? []).map(row => ({
-            row,search:socketView.columns.map(key => row[key] ?? '').join('\n').toLowerCase()
+    const view = filteredView;
+    view.run = run;
+    if (view.syslog) {
+        const info = [];
+        if (run?.rate?.Dropped) info.push(run.rate.Dropped.toLocaleString() + ' dropped this run');
+        if (run?.recording?.saved) info.push(countLabel(run.recording.saved,'message') + ' saved');
+        setText(view.info,info.join(' · '));
+        const warning = run?.evicted ? countLabel(run.evicted,'message') + ' evicted since last clear. The log keeps the newest messages.' :
+            run?.logCapacity && run.logBytes >= run.logCapacity * 0.875 ? 'Large log in memory. Download before the oldest messages are evicted.' : '';
+        view.warning.hidden = !warning;
+        setText(view.warning,warning);
+    }
+    if (view.source !== run?.rows) {
+        view.source = run?.rows;
+        view.entries = (run?.rows ?? []).map(row => ({
+            row,search:view.columns.map(key => row[key] ?? '').join('\n').toLowerCase()
         }));
+        if (view.syslog) view.entries.reverse(); // Newest first for ties.
     }
-    updateSocketResults(socketView);
+    updateFilteredResults(view);
 }
 
 function tlsFingerprint(value) {
@@ -3512,6 +3573,11 @@ function render() {
         updateDiscoveryView(discoveryView,run);
         return;
     }
+    if (tool.id === 'sockets' || tool.id === 'syslog') {
+        renderFilteredResults(box,run);
+        return;
+    }
+    filteredView = null;
     byId('updated').textContent = '';
     if (tool.id === 'scan' && run?.rows?.length) {
         renderScan(box,run);
@@ -3519,9 +3585,7 @@ function render() {
     }
     scanView = null;
     const oldImg = box.querySelector('img');
-    const previousScroll = box.querySelector('.scroll');
-    const previousTop = previousScroll?.scrollTop;
-    const previousLeft = previousScroll?.scrollLeft;
+    const previousScroll = box.querySelector('.scroll')?.scrollTop || 0;
     const nodes = [];
     if (tool.id === 'tftpclient') {
         const transfer = activeTftpTransfer();
@@ -3540,15 +3604,10 @@ function render() {
         } else box.replaceChildren(el('div',message,'empty'));
         return;
     }
-    if (tool.id === 'sockets') {
-        renderSockets(box,run);
-        return;
-    }
     if (tool.id === 'tls' && run?.tls) {
         renderTls(box,run);
         return;
     }
-    socketView = null;
     if (run?.dns) {
         nodes.push(dnsReadings(run,box));
     } else if (tool.id === 'discovery-sender' && run?.sender && Object.keys(run.sender).length) {
@@ -3560,32 +3619,6 @@ function render() {
                 row.AwaitingProbe ? 'On probe' : row.NextSend ? printable('Time',row.NextSend) : null
         }));
         nodes.push(table(tool.columns,rows,null));
-    } else if (tool.id === 'syslog' && run) {
-        byId('updated').textContent = countLabel(run.rows.length + run.omitted,'message');
-        const info = el('div',undefined,'downloads');
-        if (run.listening) info.append(el('span','UDP ' + run.listening.Endpoint),
-            el('span',run.listening.Limit.toLocaleString() + ' per rolling minute'));
-        const rate = run.rate;
-        if (running(run) && rate?.State) {
-            const dropping = rate.State === 'dropping';
-            const indicator = el('span',dropping ? 'Dropping messages' : 'Approaching rate limit','syslog-rate ' + rate.State);
-            indicator.setAttribute('role','status');
-            info.append(indicator);
-        }
-        if (rate?.Dropped) info.append(el('span',rate.Dropped.toLocaleString() + ' dropped this run'));
-        const size = run.logBytes || 0;
-        const capacity = run.logCapacity;
-        if (run.recording?.saved) info.append(el('span',countLabel(run.recording.saved,'message') + ' saved'));
-        if (run.unsaved != null) info.append(el('span',run.unsaved.toLocaleString() + ' unsaved'));
-        nodes.push(info);
-        if (run.evicted) nodes.push(el('p',countLabel(run.evicted,'message') + ' evicted since last clear. The log keeps the newest messages.','details field-warning'));
-        else if (capacity && size >= capacity * 0.875) nodes.push(el('p','Large log in memory. Download before the oldest messages are evicted.','details field-warning'));
-        if (run.omitted) nodes.push(el('p','Showing the latest ' + run.rows.length + ' messages. Download includes unsaved messages only.','details'));
-        if (run.rows.length) {
-            const grid = table(tool.columns,[...run.rows].reverse(),null);
-            grid.classList.add('syslog-log');
-            nodes.push(grid);
-        } else if (running(run)) nodes.push(el('div','Waiting for messages…','empty'));
     } else if (['ntp','ntpserver','ntpcontrol','ntplistener'].includes(tool.id) && (run?.rows?.length || run?.listening) && typeof ntpReadings === 'function') {
         byId('updated').textContent = countLabel(run.rows.length + run.omitted,{ntp:'reply',ntpcontrol:'server'}[tool.id] || 'event');
         nodes.push(ntpReadings(tool.id,run,box));
@@ -3652,10 +3685,7 @@ function render() {
     box.replaceChildren(...nodes);
     if (run?.dns) updateDnsClock();
     const scroll = box.querySelector('.scroll');
-    if (scroll && previousScroll) {
-        scroll.scrollTop = previousTop;
-        scroll.scrollLeft = previousLeft;
-    }
+    if (scroll) scroll.scrollTop = previousScroll;
 }
 function refreshDhcpAccess(id) {
     const access = catalog.dhcpAccess;

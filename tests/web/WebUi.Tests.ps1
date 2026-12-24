@@ -60,7 +60,7 @@ Describe 'Web UI live results' -Tag 'WebUi' {
         @{ Renderer = 'monitor'; Behavior = 'updates SNMP rows by interface index and keeps the active filter' }
         @{ Renderer = 'bandwidth'; Behavior = 'shows Total only for multiple peers and counts live peers' }
         @{ Renderer = 'dhcp'; Behavior = 'displays DHCP lease durations and keeps a collapsed offer closed' }
-        @{ Renderer = 'syslog'; Behavior = 'renders syslog as text and shows the rolling allowance, rate warnings and download' }
+        @{ Renderer = 'syslog'; Behavior = 'sorts and filters live syslog text while preserving the meters and download controls' }
     ) {
         $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') --renderer $Renderer 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
