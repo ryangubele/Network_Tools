@@ -307,7 +307,160 @@ async function testDhcp({find, update, startDhcp}) {
     assert.equal(entry('DHCPOFFER').open,false,'The collapsed offer stays closed when an acknowledgement arrives');
 }
 
-const rendererTests = {dns:testDns, monitor:testMonitor, bandwidth:testBandwidth, dhcp:testDhcp};
+async function testSyslog({find, update, window}) {
+    const form = find('#settings');
+    const rate = form.elements.MessagesPerSecond;
+    assert.equal(rate.value,'100');
+    rate.value = '2';
+    rate.dispatchEvent(new window.Event('input'));
+    assert.match(form.textContent,/120 messages per rolling minute/);
+    const bar = find('.syslog-rate');
+    assert.equal(bar.closest('[hidden]'),null,'Both meters are visible before Start');
+    assert.equal(bar.max,120);
+    update({id:'current',rows:[],logCapacity:128*1048576,settings:{MessagesPerSecond:2}});
+    assert.equal(bar.closest('[hidden]'),null,'The rate bar stays visible while waiting for the listener');
+    assert.equal(bar.max,120);
+    const text = '<img src=x onerror=alert(1)>';
+    const run = {id:'current',rows:[{Message:text,Hostname:text,Format:'Raw'}],logCapacity:128*1048576,logBytes:64*1048576,
+        unsaved:8,listening:{Endpoint:'127.0.0.1:514',Limit:120},rate:{Used:102}};
+    update(run);
+    assert.equal(find('.syslog-rate'),bar);
+    assert.equal(find('.syslog-buffer > .syslog-endpoint:first-child').textContent,'UDP 127.0.0.1:514');
+    assert.doesNotMatch(find('#results').textContent,/UDP 127\.0\.0\.1:514/);
+    assert.equal(bar.value,102);
+    assert.equal(bar.max,120);
+    assert.equal(bar.dataset.level,'yellow');
+    assert.match(find('.syslog-buffer').textContent,/Rate limit · 85\.0%/);
+    assert.doesNotMatch(find('#results').textContent,/per rolling minute|8 unsaved/);
+    find('[aria-label="Help for Unsaved buffer"]').click();
+    const bubble = find('.syslog-buffer [role="tooltip"]:not([hidden])');
+    assert.match(bubble.textContent,/8 unsaved messages/);
+    run.unsaved = 9;
+    update(run);
+    assert.equal(bubble.hidden,false);
+    assert.match(bubble.textContent,/9 unsaved messages/);
+    find('[aria-label="Help for Rate limit"]').click();
+    const rateHelp = find('.syslog-buffer [role="tooltip"]:not([hidden])');
+    for (const [used,level] of [[114,'yellow'],[116,'red'],[120,'red'],[101,'green'],[0,'green']]) {
+        run.rate.Used = used;
+        update(run);
+        assert.equal(bar.dataset.level,level);
+        assert.equal(rateHelp.hidden,false);
+        assert.ok(rateHelp.textContent.includes(used + ' of 120 messages'));
+    }
+    assert.equal(find('.syslog-log').querySelector('img'),null);
+    assert.equal(find('.syslog-log td:nth-child(4)').textContent,text);
+    const messages = () => [...find('.syslog-log tbody').rows].map(row => row.cells[3].textContent);
+    const rows = [
+        {ReceivedUtc:'2026-01-01T00:00:01Z',Hostname:'lab',Severity:'Warning',Priority:12,Message:'Port 10 down'},
+        {ReceivedUtc:'2026-01-01T00:00:02Z',Hostname:'lab',Severity:'Critical',Priority:18,Message:'Port 2 down'},
+        {ReceivedUtc:'2026-01-01T00:00:03Z',Hostname:'other',Severity:'Alert',Priority:9,Message:'Port 5 up'}
+    ];
+    update({...run,rows});
+    const headers = find('.syslog-log thead').rows[0].cells;
+    assert.equal(headers[0].getAttribute('aria-sort'),'descending');
+    assert.deepEqual(messages(),['Port 5 up','Port 2 down','Port 10 down']);
+    headers[2].querySelector('button').click();
+    assert.deepEqual(messages(),['Port 5 up','Port 2 down','Port 10 down']);
+    headers[2].querySelector('button').click();
+    assert.deepEqual(messages(),['Port 10 down','Port 2 down','Port 5 up']);
+    headers[3].querySelector('button').click();
+    assert.equal(headers[2].hasAttribute('aria-sort'),false);
+    assert.equal(headers[3].getAttribute('aria-sort'),'ascending');
+    assert.deepEqual(messages(),['Port 2 down','Port 5 up','Port 10 down']);
+    const search = find('.syslog-log input[type=search]');
+    const filter = value => {
+        search.value = value;
+        search.dispatchEvent(new window.Event('input'));
+    };
+    search.focus();
+    filter('LAB down');
+    assert.deepEqual(messages(),['Port 2 down','Port 10 down']);
+    update({...run,rows:[...rows,{Hostname:'Lab',Message:'Port 4 down'}]});
+    assert.equal(window.document.activeElement,search);
+    assert.deepEqual(messages(),['Port 2 down','Port 4 down','Port 10 down']);
+    filter('<img');
+    assert.deepEqual(messages(),[]);
+    assert.match(find('#results').textContent,/No messages match/);
+    update(run);
+    assert.deepEqual(messages(),[text]);
+    assert.equal(find('.syslog-log').querySelector('img'),null);
+    filter('');
+    assert.equal(form.elements.clearLog.disabled,false);
+    assert.match(find('.syslog-buffer').textContent,/50\.0%/);
+    find('.syslog-buffer input').click();
+    assert.match(find('.syslog-buffer').textContent,/64\.0 MiB of 128\.0 MiB/);
+    assert.match(find('.syslog-buffer').textContent,/Rate limit · 0 of 120/);
+    assert.doesNotMatch(find('#results').textContent,/Large log in memory/);
+    run.logBytes = 112 * 1048576;
+    update(run);
+    assert.match(find('#results').textContent,/Large log in memory/);
+    find('.syslog-log .scroll').scrollLeft = 230;
+    run.evicted = 12;
+    run.rate = {Used:120,Dropped:3};
+    update(run);
+    assert.match(find('#results').textContent,/12 messages evicted/);
+    assert.equal(find('.syslog-log .scroll').scrollLeft,230);
+    assert.equal(bar.dataset.level,'red');
+    update({...run,status:'Stopped'});
+    assert.equal(find('.syslog-endpoint').textContent,'Last bound · UDP 127.0.0.1:514');
+    update({...run,id:'restart',listening:null,settings:{MessagesPerSecond:2},rate:null});
+    assert.equal(find('.syslog-endpoint').textContent,'');
+    assert.equal(find('.syslog-rate'),bar);
+    assert.equal(bar.closest('[hidden]'),null);
+    assert.equal(bar.max,120);
+    assert.equal(bar.value,0);
+    update({...run,status:'Stopped'});
+    assert.equal(find('#results').querySelector('.syslog-rate'),null);
+    assert.match(find('#results').textContent,/3 dropped this run/);
+    const download = find('.syslog-log-actions button.syslog-download');
+    assert.equal(download.disabled,false);
+    let downloaded;
+    window.HTMLAnchorElement.prototype.click = function() { downloaded = [this.getAttribute('href'),this.download]; };
+    download.click();
+    assert.deepEqual(downloaded,['/syslog.log','syslog.log']);
+    const dialog = find('#path-chooser');
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+    let submitted;
+    window.fetch = async (url,options) => {
+        if (url.startsWith('/tftp/paths?')) return {ok:true,json:async () => ({
+            path:'/tmp',entries:[{name:'old.log',directory:false},{name:'data.txt',directory:false}],nextOffset:2
+        })};
+        if (url.startsWith('/tftp/destination?')) {
+            const query = new URL(url,'http://localhost').searchParams;
+            assert.equal(query.get('path'),'/tmp');
+            return {ok:true,json:async () => ({exists:['old.log','later.log'].includes(query.get('file'))})};
+        }
+        assert.equal(url,'/tools/syslog/save');
+        submitted = JSON.parse(options.body);
+        return {ok:true};
+    };
+    const save = [...form.querySelectorAll('button')].find(button => button.textContent === 'Save log');
+    save.click();
+    await flush();
+    assert.ok(dialog.open);
+    assert.match(find('#path-filename').value,/^syslog-.*Z\.log$/);
+    assert.equal(find('#path-select').textContent,'Save log');
+    assert.equal(find('#path-items li:last-child button').disabled,true);
+    find('#path-items button').click();
+    await flush();
+    assert.equal(find('#path-select').textContent,'Append log');
+    const filename = find('#path-filename');
+    filename.value = 'later.log';
+    filename.dispatchEvent(new window.Event('input'));
+    await flush();
+    assert.equal(find('#path-select').textContent,'Append log');
+    find('#path-select').click();
+    await flush();
+    assert.deepEqual(submitted,{id:'current',directory:'/tmp',file:'later.log',append:true});
+    update({...run,recording:{active:true,path:'/tmp/later.log',saved:1},logBytes:0});
+    assert.equal(save.disabled,true);
+    assert.match(form.textContent,/Recording to \/tmp\/later.log/);
+    assert.equal(download.disabled,true);
+}
+
+const rendererTests = {dns:testDns, monitor:testMonitor, bandwidth:testBandwidth, dhcp:testDhcp, syslog:testSyslog};
 
 function testPostQuantum({find, deliver, variant}) {
     const audit = (key, signature, status, extra = {}) => ({Key:key, Signature:signature, Status:status,
@@ -396,6 +549,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
     });
     try {
         const catalog = JSON.parse(readAsset('tools.json'));
+        catalog.syslogLogCapacity = 128 * 1048576;
         catalog.fields.ListenAddress.suggestions = [{value:'192.0.2.8',label:'Test adapter'}];
         catalog.udpBind = {available:true,firstUnprivilegedPort:1024,canElevate:true};
         catalog.dhcpAccess = {available:true,windows:true,xdp:{available:true}};
@@ -656,7 +810,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
             const update = (reading, slot = renderer) => events.onmessage({data:JSON.stringify({
                 monitors:renderer === 'monitor' ? [slot] : [],
                 dnsTabs:renderer === 'dns' ? [slot] : [],
-                runs:[{tool:renderer, slot, status:'Running', omitted:0, [payload]:reading}]
+                runs:[{tool:renderer, slot, status:'Running', omitted:0, ...(payload ? {[payload]:reading} : reading)}]
             })});
             const startDhcp = async () => {
                 find('#settings button[type="submit"]').click();
@@ -742,6 +896,22 @@ async function exerciseUi(fixture, catalogSnapshot) {
             const ntpLaunch = launches.pop();
             assert.ok(ntpLaunch,'ntpserver did not start: ' + find('#problem').textContent);
             assert.match(ntpLaunch.path,/^\/tools\/ntpserver(\/[a-f0-9]{32})?\/elevate$/);
+            await navigate('syslog');
+            const syslog = find('#settings');
+            const port = syslog.elements.Port;
+            assert.equal(port.value,'514');
+            for (const value of ['0','1024','5514','514','']) {
+                port.value = value;
+                port.dispatchEvent(new window.Event('input'));
+                assert.equal(syslog.elements.LinuxElevate.hidden,Number(value || 514) >= 1024 || value === '0');
+            }
+            syslog.requestSubmit(syslog.elements.LinuxElevate);
+            await flush();
+            assert.equal(launches.pop().path,'/tools/syslog/elevate');
+            events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[
+                {id:'restart',tool:'syslog',slot:'syslog',status:'Running',rows:[{Message:'previous'}],elevatedBind:true}
+            ]})});
+            assert.equal(find('#state').textContent,'Waiting for approval');
             catalog.udpBind.available = true;
             return;
         }

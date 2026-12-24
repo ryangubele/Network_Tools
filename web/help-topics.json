@@ -132,6 +132,15 @@
       "Choose the local IPv4 address and source port, then choose the number of broadcasts and the delay between them."
     ]
   },
+  "syslog": {
+    "section": "syslog-server",
+    "options": [
+      "Choose a local address and UDP port. Set the average messages per second across all devices. A burst can use the entire 60-second allowance.",
+      "Choose Save log to write unsaved messages to a local .log file. If the listener is running, recording continues until it stops. Recording leaves at least 1 GiB free. Download takes a snapshot without emptying the buffer.",
+      "Clear log discards unsaved messages for all viewers. Restarting the listener keeps unsaved messages. Choose Save log again to resume recording. Closing the web server discards unsaved messages."
+    ],
+    "requirements": ["Allow UDP traffic from trusted senders. The default is UDP 514. On Linux, approve a restricted port with Start as administrator when available, or choose a higher port."]
+  },
   "snmpserver": {
     "section": "snmp-server-beta",
     "options": [
