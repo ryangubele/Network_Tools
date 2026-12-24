@@ -79,15 +79,39 @@ Invoke-NetworkTraceroute 4.2.2.2 -Peer workstation-b -Count 5 -AsObject |
 
 The pipeline receives one object per source, protocol and hop. Use `IsLocal` to filter by side, `Source` for the display name, and `SourceAddress` for the connection address. The local row leaves `SourceAddress` empty when the connections use different local addresses. With `-AsObject`, `Probes` includes each sample's round, time, responder address, latency and destination status. `HistoryGap` flags a missing sequence in the retained samples. A forwarded connection can show a loopback source address. Use `SourceKey` to identify the certificate across sessions, or add `-OmitSourceKey` to leave it out.
 
+### Listen in a terminal
+
+```powershell
+# On the listening machine
+Get-NetworkToolsPeer -Local
+Invoke-NetworkTraceroute -Listen -LocalAddress 192.0.2.5 -DisplayName Office
+
+# On the other machine
+Invoke-NetworkTraceroute example.org -Peer 192.0.2.5 -DisplayName Branch
+```
+
+Use `-Port` to change the listener's TCP port from 13581. If you omit `-LocalAddress`, the listener picks the only active address left after excluding loopback and link-local addresses. Otherwise it lists the choices. Both `-Listen` and `-Peer` share your short hostname or `-DisplayName` with approved peers.
+
+Press **Tab** to select a peer or trace. Compare keys as described above. **V** verifies and saves a key. **Y** pairs once or allows the selected trace. **N** refuses a pairing or request. **S** stops a trace, **D** disconnects a peer and **Q** ends the listener. Press **Enter** on an accepted trace to open the live comparison. The table stays open when the trace ends. Press **Enter** to return to the list or **Tab** to select the next item. Finished traces appear below active requests while the listener retains them. You can inspect their saved results even if they finished before you pressed **Enter**. Opening them sends no new probes. Each approval requires the selection and the entire prompt to be visible. Scroll to the top or enlarge the window, then wait a second and press the key again.
+
+On a connected peer, **A** toggles session auto-accept unless saved auto-accept is active. Wait a second after the prompt appears before turning it on. Turning it off stops the traces it accepted. After you refuse a connection, disconnect a peer, or withdraw trust, the listener ignores its startup pin and auto-accept defaults for that key until you explicitly approve it again or restore the saved permission.
+
+`-AutoAccept` allows non-loopback requests from already approved peers for this listener session. A listener with redirected input or output, `-AsObject` or a noninteractive host never prompts. It pairs only with previously verified keys or full fingerprints supplied with `-PeerFingerprint`. It declines requests that require a person, including every loopback destination. Use `-AsObject` for activity updates and Ctrl+C to stop.
+
 ### Managing saved peers
 
 `Get-NetworkToolsPeer` lists the current user's saved verified peers, including offline peers. Each result contains a full SHA-256 `Fingerprint` and an `AutoAccept` flag for saved permission. Use the 64 hexadecimal digits to select a peer.
 
 ```powershell
+Get-NetworkToolsPeer -Local
 Get-NetworkToolsPeer
+Set-NetworkToolsPeer -Fingerprint $fingerprint -AutoAccept $true
+Set-NetworkToolsPeer -Fingerprint $fingerprint -AutoAccept $false
 Get-NetworkToolsPeer -Fingerprint $fingerprint | Remove-NetworkToolsPeer -WhatIf
 Remove-NetworkToolsPeer -Fingerprint $fingerprint
 ```
+
+`Get-NetworkToolsPeer -Local` creates the local identity on first use and returns its public `Fingerprint` and five verification `Words` without connecting. `Set-NetworkToolsPeer` requires a saved verified key. Turning off saved auto-accept stops traces it authorized in running sessions using the same profile.
 
 `Remove-NetworkToolsPeer` prompts for confirmation by default. It removes the key and saved auto-accept from the current user's profile. Running copies using that profile disconnect verified sessions with that key and end sharing when they see the change. Pair again to reconnect.
 

@@ -42,7 +42,7 @@ Describe 'Invoke-NetworkTraceroute peer permission withdrawal' {
 
         It 'exports and documents the local peer commands' {
             $manifest = Import-PowerShellDataFile (Join-Path $PSScriptRoot '../Network-Tools.psd1')
-            foreach ($name in 'Get-NetworkToolsPeer', 'Remove-NetworkToolsPeer') {
+            foreach ($name in 'Get-NetworkToolsPeer', 'Set-NetworkToolsPeer', 'Remove-NetworkToolsPeer') {
                 $manifest.FunctionsToExport | Should -Contain $name
                 (Get-Command $name -Module Network-Tools -ErrorAction Stop).Parameters.Keys | Should -Contain 'Fingerprint'
                 (Get-Help $name -Full).parameters.parameter.Where({ $_.name -eq 'Fingerprint' }).description.Text |
@@ -89,6 +89,28 @@ Describe 'Invoke-NetworkTraceroute peer permission withdrawal' {
             $failures.Count | Should -Be 1
             $failures[0].Exception.Message | Should -Be "No saved peer has fingerprint $firstKey."
             Get-NetworkToolsPeer | Should -BeNullOrEmpty
+        }
+
+        It 'sets and withdraws auto-accept on verified keys only, including from a separate running copy' {
+            $client = & (Get-Module Network-Tools) { New-NetworkTraceHub -Temporary }
+            $server = $client.GetType()::new($peerProfile,$true)
+            try {
+                { Set-NetworkToolsPeer $firstKey -AutoAccept $true } | Should -Throw '*verified*'
+                $server.Listen('127.0.0.1',0)
+                $id = Connect-TestContact $client $server ([int]$server.View('').listening.Split(':')[-1])
+                $key = $client.View('').key
+                Set-NetworkToolsPeer $key -AutoAccept $true -WhatIf
+                (Get-NetworkToolsPeer $key).AutoAccept | Should -BeFalse
+                Get-NetworkToolsPeer $key | Set-NetworkToolsPeer -AutoAccept $true
+                (Get-NetworkToolsPeer $key).AutoAccept | Should -BeTrue
+                $request = $client.Compare($id,'192.0.2.10',0,2,500)
+                Wait-TracePermission { (Get-Subscription $client $request).state -eq 'Running' }
+                $task = while ($capture = $server.Next()) { if ($capture.Target -eq '192.0.2.10') { $capture } }
+                Set-NetworkToolsPeer $key -AutoAccept $false
+                [void]$server.Next()
+                $task.Token.IsCancellationRequested | Should -BeTrue
+                (Get-NetworkToolsPeer $key).AutoAccept | Should -BeFalse
+            } finally { $server.Dispose(); $client.Dispose() }
         }
 
         It 'forgets a saved peer in both running copies through the PowerShell pipeline' {

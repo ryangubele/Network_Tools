@@ -15,6 +15,11 @@ namespace NetworkTools.Traces
         readonly HashSet<string> disabledPermissions = new HashSet<string>();
         readonly HashSet<string> forgottenKeys = new HashSet<string>();
 
+        // Session defaults and command-line pins must not undo a later withdrawal.
+        readonly HashSet<string> withdrawn = new HashSet<string>();
+        readonly HashSet<string> knownVerified = new HashSet<string>();
+        readonly HashSet<string> knownAuto = new HashSet<string>();
+
         // Display only. Trust decisions always use the entire certificate fingerprint.
         static readonly SemaphoreSlim wordWorker = new SemaphoreSlim(1, 1);
         readonly Dictionary<string, Task<string>> wordTasks = new Dictionary<string, Task<string>>();
@@ -185,6 +190,31 @@ namespace NetworkTools.Traces
             catch (UnauthorizedAccessException) { return Array.Empty<string>(); }
         }
 
+        public string LocalFingerprint()
+        {
+            lock (gate) { Initialize(); return Identity.Fingerprint(identity); }
+        }
+
+        public void SetAutoAccept(string key, bool enabled)
+        {
+            lock (gate)
+            {
+                if (CommandSession || !Saved(key, ".verified"))
+                    throw new InvalidOperationException("Choose a saved verified peer key.");
+                if (!enabled) { Revoke(key, false); return; }
+                WriteRecord(KeyPath(key, ".auto-accept"), key);
+                knownVerified.Add(key);
+                knownAuto.Add(key);
+                disabledPermissions.Remove(key);
+                withdrawn.Remove(key);
+                foreach (var session in peers.Where(t => t.Key == key))
+                {
+                    session.Auto = false;
+                }
+                Changed();
+            }
+        }
+
         public object[] SavedPeers()
         {
             lock (gate) return SavedKeys(".verified")
@@ -195,7 +225,7 @@ namespace NetworkTools.Traces
         {
             if (CommandSession || !p.Verified || disabledPermissions.Contains(p.Key) ||
                 !Saved(p.Key, ".verified") || !Saved(p.Key, ".auto-accept")) return false;
-            p.SavedAuto = true;
+            if (knownAuto.Add(p.Key)) withdrawn.Remove(p.Key);
             return true;
         }
 
@@ -211,16 +241,58 @@ namespace NetworkTools.Traces
             return false;
         }
 
+        // Track grants independently of connections and UI snapshots. Only read
+        // new records, and confirm a deletion before withdrawing a live grant.
         void RefreshTrust()
         {
             if (directory == null) return;
+            // One directory listing during maintenance, no per-key reads when idle.
+            HashSet<string> records;
+            try { records = new HashSet<string>(Directory.EnumerateFiles(directory).Select(Path.GetFileName)); }
+            catch (DirectoryNotFoundException) { records = new HashSet<string>(); }
+            catch (IOException) { return; }
+            catch (UnauthorizedAccessException) { return; }
+
             bool changed = false;
-            foreach (var p in peers.Where(p => p.Verified).ToArray())
+            foreach (var key in knownVerified.ToArray())
             {
-                if (MissingRecord(KeyPath(p.Key, ".verified"))) RemovePeer(p);
-                else if (p.SavedAuto && MissingRecord(KeyPath(p.Key, ".auto-accept"))) DisableAutoAccept(p);
-                else continue;
+                if (records.Contains(key + ".verified") || !MissingRecord(KeyPath(key, ".verified"))) continue;
+                knownVerified.Remove(key);
+                knownAuto.Remove(key);
+                withdrawn.Add(key);
+                foreach (var p in peers.Where(p => p.Key == key && p.Verified).ToArray()) RemovePeer(p);
                 changed = true;
+            }
+            foreach (var key in knownAuto.ToArray())
+            {
+                if (records.Contains(key + ".auto-accept") || !MissingRecord(KeyPath(key, ".auto-accept"))) continue;
+                knownAuto.Remove(key);
+                withdrawn.Add(key);
+                foreach (var p in peers.Where(p => p.Key == key)) DisableAutoAccept(p);
+                changed = true;
+            }
+            if (!CommandSession)
+            {
+                foreach (var record in records)
+                {
+                    if (!record.EndsWith(".verified", StringComparison.Ordinal)) continue;
+                    var key = Path.GetFileNameWithoutExtension(record);
+                    if (!knownVerified.Contains(key))
+                    {
+                        if (!Saved(key, ".verified")) continue;
+                        knownVerified.Add(key);
+                        forgottenKeys.Remove(key);
+                        withdrawn.Remove(key);
+                        changed = true;
+                    }
+                    if (!knownAuto.Contains(key) && records.Contains(key + ".auto-accept") && Saved(key, ".auto-accept"))
+                    {
+                        knownAuto.Add(key);
+                        disabledPermissions.Remove(key);
+                        withdrawn.Remove(key);
+                        changed = true;
+                    }
+                }
             }
             if (!changed) return;
             Changed();
@@ -233,6 +305,7 @@ namespace NetworkTools.Traces
             if (directory == null || !Directory.Exists(directory)) return;
             if (!forgottenKeys.Contains(peer.Key) && Saved(peer.Key, ".verified"))
             {
+                knownVerified.Add(peer.Key);
                 peer.Expected = peer.Key;
                 return;
             }
@@ -253,9 +326,14 @@ namespace NetworkTools.Traces
         {
             if (directory != null)
             {
+                // Forget and enable can race across processes. A new verification
+                // must never inherit an orphaned permission from the previous one.
+                if (!Saved(peer.Key, ".verified") && Directory.Exists(directory))
+                    File.Delete(KeyPath(peer.Key, ".auto-accept"));
                 foreach (var token in Endpoints(peer))
                     WriteRecord(Path.Combine(directory, token + "." + peer.Key + ".endpoint"), peer.Key);
                 WriteRecord(KeyPath(peer.Key, ".verified"), peer.Key);
+                knownVerified.Add(peer.Key);
             }
             forgottenKeys.Remove(peer.Key);
             peer.Expected = peer.Key;
@@ -266,6 +344,7 @@ namespace NetworkTools.Traces
             if (directory == null || CommandSession || !Fingerprint(key))
                 throw new InvalidOperationException("Choose a saved peer key.");
             disabledPermissions.Add(key);
+            withdrawn.Add(key);
             if (forget) forgottenKeys.Add(key);
             // Withdraw every active grant before any potentially failing file I/O.
             foreach (var p in peers.Where(p => p.Key == key).ToArray())
@@ -279,8 +358,10 @@ namespace NetworkTools.Traces
             try
             {
                 File.Delete(KeyPath(key, ".auto-accept"));
+                knownAuto.Remove(key);
                 if (!forget) return;
                 File.Delete(KeyPath(key, ".verified"));
+                knownVerified.Remove(key);
                 foreach (var file in Directory.EnumerateFiles(directory, "*." + key + ".endpoint"))
                     File.Delete(file);
             }

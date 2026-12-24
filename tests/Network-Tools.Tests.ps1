@@ -1370,7 +1370,11 @@ public sealed class TraceTestLookup {
                     if ($contact -and !$contact.approved) { $server.Change($contact.id, 'approve', '', $contact.key) }
                     if (!$contact.ready) { continue }
                     $request = $contact.traces.Where({ $_.id -ne 'link' })[0]
-                    if ($request.state -eq 'Pending') { $server.Change($contact.id, 'allow', $request.id, $contact.key) }
+                    if ($request.state -eq 'Pending') {
+                        $server.Change($contact.id, 'allow', $request.id, $contact.key)
+                        # Keep the comparison visible to inspect its state after the command disconnects.
+                        if ($index -eq 1) { $server.Change($contact.id, 'open', $request.id, $contact.key) }
+                    }
                     while ($task = $server.Next()) {
                         $server.Publish($task,@{Sequence=1;Round=1;Hop=1;Time=1000;Address='127.0.0.1';Ms=1.0;Reached=$true})
                         if ($task.Rounds) { $server.Finish($task,'Completed') }
@@ -17521,7 +17525,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             # The Certificate tools panel uses its own upload and download endpoints.
             $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Update-SnmpMib', 'Get-NetworkHostInfo',
                 'Install-NetworkToolsXdp', 'Convert-Certificate', 'New-CertificateRequest', 'Start-NetworkToolsMcpBridge', 'Wait-NetworkToolsRun',
-                'Watch-NetworkToolsEvent', 'Invoke-NetworkToolsMcpClient', 'Get-NetworkToolsPeer', 'Remove-NetworkToolsPeer', 'Invoke-NetworkTraceroute'
+                'Watch-NetworkToolsEvent', 'Invoke-NetworkToolsMcpClient', 'Get-NetworkToolsPeer', 'Set-NetworkToolsPeer', 'Remove-NetworkToolsPeer', 'Invoke-NetworkTraceroute'
         })
         $catalogCommands = @($catalog.tools | Where-Object command | ForEach-Object command)
         $catalogCommands.Count | Should -Be $webCommands.Count

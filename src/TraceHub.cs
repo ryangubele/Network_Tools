@@ -258,7 +258,8 @@ namespace NetworkTools.Traces
         internal TcpListener PairListener;
         internal bool Paired, WireInbound, Command;
         internal string Address, LocalAddress, Key, Expected, Endpoint, Name;
-        internal bool Inbound, Approved, Accepted, Auto, SavedAuto, Closed;
+        internal bool Inbound, Approved, Accepted, Auto, Closed;
+        internal long Connection;
         internal int Port, AcceptedPort;
         internal string Host, Error;
         internal DateTime Since = DateTime.UtcNow;
@@ -358,6 +359,7 @@ namespace NetworkTools.Traces
         bool disposed;
         Capture commandCapture;
         bool commandAllowed;
+        public bool ListenerAutoAccept { get; set; }
         public bool CommandSession { get; set; }
         public bool InteractiveCommand { get; set; }
         public string CommandUdpCapture { get; set; } = "PacketMonitor";
@@ -421,7 +423,11 @@ namespace NetworkTools.Traces
         void Initialize()
         {
             if (disposed) throw new ObjectDisposedException("TraceHub");
-            if (identity == null) identity = LoadIdentity();
+            if (identity == null)
+            {
+                identity = LoadIdentity();
+                RefreshTrust();
+            }
         }
 
 
@@ -755,6 +761,7 @@ namespace NetworkTools.Traces
                 session.AcceptedPort = ((IPEndPoint)server.LocalEndpoint).Port;
                 session.Endpoint = "[" + wire.Address + "]:incoming";
             }
+            session.Connection++;
             session.Wire = wire;
             session.WireInbound = inbound;
             session.LocalAddress = wire.LocalAddress;
@@ -841,7 +848,9 @@ namespace NetworkTools.Traces
                                 x.ShareLocal = x.CanResume = false;
                             }
                         }
-                        if (peer.Inbound && !peer.Approved && peer.Exchanges.Count == 0) peers.Remove(peer);
+                        if (peer.Inbound && !peer.Approved &&
+                            !peer.Exchanges.Any(x => (x.Open && x.Id != "link") || x.Recording?.Active == true))
+                            peers.Remove(peer);
                         StopUnused();
                     }
                 }
@@ -855,6 +864,8 @@ namespace NetworkTools.Traces
             if (peer.Inbound && !peer.Approved && peers.Count(p => !p.Inbound || p.Approved) >= 16)
                 throw new InvalidOperationException("Peer limit reached. Disconnect a peer before approving another.");
             peer.Approved = true;
+            // Never grant session permission before pairing or reapply it on a maintenance tick.
+            if (ListenerAutoAccept && !withdrawn.Contains(peer.Key) && !AlwaysAccept(peer)) peer.Auto = true;
             peer.Wire.Send(new Message { Kind = "accept", Command = CommandSession });
             if (peer.Accepted) StartLink(peer);
         }
@@ -863,7 +874,7 @@ namespace NetworkTools.Traces
         {
             peer.Status = "Connected";
             peer.Wire.Send(new Message { Kind = "name", Name = displayName });
-            peer.Exchanges.RemoveAll(x => x.Id == "link");
+            if (peer.Exchanges.RemoveAll(x => x.Id == "link") > 0) StopUnused();
             CancelUnusedLookups();
             var link = new Exchange { Id = "link", Target = peer.Address, Rounds = 1, Hops = 30, Timeout = 500,
                 State = "Running", ShareLocal = true, Open = true, Probe = "ICMP" };
@@ -927,15 +938,20 @@ namespace NetworkTools.Traces
 
         void Attach(Peer peer, Exchange x, bool share, string provider = "PacketMonitor", bool operatorRetry = false)
         {
+            bool peerStarted = (x.Incoming && !CommandSession) || (x.Id == "link" && !operatorRetry);
+            var exchanges = peers.Where(p => p.Key == peer.Key).SelectMany(p => p.Exchanges);
+            if (peerStarted && exchanges.Where(e => e.Local?.PeerStarted == true)
+                .Select(e => e.Local).Distinct().Count() >= 16)
+                throw new InvalidOperationException("This peer has reached its retained trace limit.");
             if (x.Incoming)
             {
-                var held = peers.Where(p => p.Key == peer.Key).SelectMany(p => p.Exchanges)
+                var held = exchanges
                     .Where(e => e.Incoming && e.Local?.State == "Running").Select(e => e.Local).Distinct().ToArray();
                 if (held.Length >= PerKey && !held.Contains(MatchingCapture(x.Target,x.Rounds,x.Hops,x.Timeout,x.Probe,provider)))
                     throw new InvalidOperationException("This peer already has four active traces.");
             }
             x.Local = GetCapture(x.Target,x.Rounds,x.Hops,x.Timeout,x.Probe,provider,
-                (x.Incoming && !CommandSession) || (x.Id == "link" && !operatorRetry),
+                peerStarted,
                 command: CommandSession && x.Id != "link");
             x.ShareLocal = share;
             if (share) Replay(peer, x);
@@ -1236,7 +1252,6 @@ namespace NetworkTools.Traces
         void DisableAutoAccept(Peer p)
         {
             p.Auto = false;
-            p.SavedAuto = false;
             foreach (var x in p.Exchanges.Where(x => x.Automatic != null && !x.Delivery.IsCancellationRequested))
             {
                 x.Automatic.Cancel();
@@ -1244,6 +1259,16 @@ namespace NetworkTools.Traces
                 if (x.State == "Stopped" || (x.Local?.State != "Running" &&
                     x.State != "Serving" && x.State != "Running" && x.State != "Interrupted")) continue;
                 Terminate(p, x);
+            }
+        }
+
+        public void SetListenerAuto(string id, string key, long connection, bool enable)
+        {
+            lock (gate)
+            {
+                var p = peers.Find(t => t.Id == id && t.Key == key);
+                if (p == null || !p.Ready || p.Connection != connection || p.Auto == enable || AlwaysAccept(p)) return;
+                Change(id, enable ? "auto" : "manual", "", key);
             }
         }
 
@@ -1311,9 +1336,10 @@ namespace NetworkTools.Traces
                     FlushRecordings(true);
                     return;
                 }
-                if (action == "disconnect")
+                if (action == "disconnect" || action == "refuse")
                 {
                     if ((p.Key ?? "") != (key ?? "")) throw new InvalidOperationException("Peer connection changed.");
+                    if (action == "refuse") withdrawn.Add(key);
                     RemovePeer(p);
                     StopUnused();
                     FlushRecordings(true);
@@ -1326,6 +1352,11 @@ namespace NetworkTools.Traces
                         Remember(p);
                         return;
                     case "approve":
+                        withdrawn.Remove(key);
+                        if (!p.Approved) Approve(p);
+                        return;
+                    case "listenerApprove":
+                        if (withdrawn.Contains(key)) throw new InvalidOperationException("Approval was withdrawn.");
                         if (!p.Approved) Approve(p);
                         return;
                 }
@@ -1340,25 +1371,25 @@ namespace NetworkTools.Traces
                 if (action == "always")
                 {
                     if (!p.Verified) throw new InvalidOperationException("Verify this key before saving auto-accept.");
-                    if (CommandSession || directory == null) throw new InvalidOperationException("A saved web identity is required.");
-                    WriteRecord(KeyPath(p.Key, ".auto-accept"), p.Key);
-                    disabledPermissions.Remove(p.Key);
-                    foreach (var session in peers.Where(t => t.Key == key))
-                    {
-                        session.Auto = false;
-                        session.SavedAuto = true;
-                    }
+                    SetAutoAccept(key, true);
                     return;
                 }
-                if (action == "auto") { p.Auto = true; return; }
+                if (action == "auto") { withdrawn.Remove(key); p.Auto = true; return; }
                 if (action == "manual")
                 {
+                    withdrawn.Add(key);
                     DisableAutoAccept(p);
                     StopUnused();
                     FlushRecordings(true);
                     return;
                 }
                 var x = p.Exchanges.Single(e => e.Id == trace && e.Incoming);
+                if (action == "listenerOpen")
+                {
+                    // The request can finish between the keypress and acquiring the lock.
+                    if (x.State == "Serving" && !x.Open) OpenComparison(p,x);
+                    return;
+                }
                 if (action == "open" && x.Local != null && !x.Open && x.State != "Stopped")
                 {
                     OpenComparison(p,x);
@@ -1490,6 +1521,10 @@ namespace NetworkTools.Traces
         {
             foreach (var c in captures.Where(c => c != commandCapture && !c.LocalTab && c.State == "Running"))
                 if (!peers.Any(p => (p.Ready || (p.Verified && p.Approved && !p.Closed)) && p.Exchanges.Any(x => x.Local == c))) c.Stop.Cancel();
+            // Cancellation is asynchronous. A started worker owns its slot until Finish.
+            captures.RemoveAll(c => c.PeerStarted && (!c.Started || c.State != "Running") &&
+                !c.LocalTab && c.Recording?.Active != true &&
+                !peers.Any(p => p.Exchanges.Any(x => x.Local == c)));
         }
 
         public void Publish(Capture capture, Sample sample)
@@ -1578,6 +1613,21 @@ namespace NetworkTools.Traces
             }
         }
 
+        // A stopped exchange may have split off from a shared capture since the
+        // last paint. Resolve its current samples by the stable local stream ID.
+        public object[] ListenerSummary(string peerId, string streamId)
+        {
+            lock (gate)
+            {
+                var peer = peers.Find(p => p.Id == peerId);
+                var x = peer?.Exchanges.Find(e => e.RunId == streamId && e.Incoming);
+                if (x?.Local == null) return Array.Empty<object>();
+                var local = new { id = "local", name = "Local", rows = x.Local.Samples.Summary() };
+                if (!x.Open) return new object[] { local };
+                return new object[] { local, new { id = peer.Id, name = peer.Name ?? peer.Address, rows = x.Remote.Summary() } };
+            }
+        }
+
         public object View(string selected) => View(selected, null);
 
         public object View(string selected, string selectedPeer) => Snapshot(selected, selectedPeer, null);
@@ -1631,11 +1681,11 @@ namespace NetworkTools.Traces
                         dialEndpoint = p.Port == 0 ? null : new IPEndPoint(IPAddress.Parse(p.Address), p.Port).ToString(),
                         // A passive listener only knows its own port. Pair uses the same port on both ends.
                         pairEndpoint = new IPEndPoint(IPAddress.Parse(p.Address), p.Port == 0 ? p.AcceptedPort : p.Port).ToString(),
-                        command = p.Command, inbound = p.WireInbound, error = p.Error,
+                        command = p.Command, inbound = p.WireInbound, connection = p.Connection, error = p.Error,
                         retryLink = p.Ready && p.Exchanges.Any(x => x.Id == "link" && x.Local == null),
                         waitingOn = p.PairListener?.LocalEndpoint.ToString(),
                         key = p.Key, expected = p.Expected, verified = p.Verified, ready = p.Ready,
-                        approved = p.Approved, status = p.Status, auto = p.Auto, always = AlwaysAccept(p),
+                        approved = p.Approved, status = p.Status, auto = p.Auto, always = AlwaysAccept(p), withdrawn = withdrawn.Contains(p.Key),
                         loopback = IPAddress.IsLoopback(IPAddress.Parse(p.Address)),
                         direct = !IPAddress.IsLoopback(IPAddress.Parse(p.Address)) &&
                             p.Exchanges.Any(x => x.Id == "link" && x.Local != null &&

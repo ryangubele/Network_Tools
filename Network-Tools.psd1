@@ -44,6 +44,7 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
         'Invoke-NetworkScan',
         'Invoke-NetworkTraceroute',
         'Get-NetworkToolsPeer',
+        'Set-NetworkToolsPeer',
         'Remove-NetworkToolsPeer',
         'Get-SnmpInterface',
         'Invoke-SnmpBrowser',
