@@ -28,6 +28,7 @@ See [Setup](docs/setup.md) for requirements and details.
 | [Local sockets](docs/tools/get-localsocket.md) | `Get-LocalSocket` |
 | [Network scan](docs/tools/invoke-networkscan.md) | `Invoke-NetworkScan` |
 | [Traceroute](docs/tools/invoke-networktraceroute.md) | `Invoke-NetworkTraceroute` |
+| [Saved peers](docs/tools/invoke-networktraceroute.md#managing-saved-peers) | `Get-NetworkToolsPeer`, `Remove-NetworkToolsPeer` |
 | [Discovery](docs/tools/discovery.md) | `Invoke-DiscoveryListener`, `Send-DiscoveryAdvertisement` |
 | [DNS client](docs/tools/invoke-dnsquery.md) | `Invoke-DnsQuery` |
 | [SNMP server (Beta)](docs/tools/invoke-snmpserver.md) | `Invoke-SnmpServer` |

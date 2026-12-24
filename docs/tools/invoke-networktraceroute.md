@@ -10,7 +10,7 @@ Invoke-NetworkTraceroute 127.0.0.1 -AsObject -Count 3
 
 PowerShell receives one result object per hop and protocol after the trace stops. Each object includes responder addresses and reply counts, probes sent, loss percentage, and latency statistics in milliseconds. PowerShell displays the results in a table by default. `-AsObject` skips the live display and adds the individual samples in `Probes`. Both `-AsObject` and noninteractive traces default to three rounds. `-MaxHops` defaults to 30 and `-TimeoutMs` to 1000.
 
-Use `-ResolveDns` to add reverse DNS names beside the responder addresses. Lookups send hop addresses to your DNS resolver.
+Use `-ResolveDns` to add reverse DNS names beside the responder addresses. Lookups send hop addresses to your DNS resolver. Names come from this computer's resolver, so private addresses reported by peers stay numeric. A peer cannot enable lookups by requesting a trace.
 
 Each trace caches up to 128 distinct addresses, including failed lookups. Up to four lookups run concurrently in the background. Probes and latency measurements continue independently. After probing, a finite command waits up to half a second for outstanding names. Missing or invalid names leave the IP visible. Read the names from `Responders[].HostName` in the results.
 
@@ -38,3 +38,61 @@ Traceroute uses Npcap only when you specify `-UdpCapture Npcap`. Check the [Npca
 ### Linux
 
 Both protocols use sockets directly. The kernel's socket error queue identifies intermediate routers. Neither the `traceroute` nor the `ping` executable is required. UDP normally runs unprivileged. ICMP uses a datagram socket when the user's group is allowed by `net.ipv4.ping_group_range`, then tries a raw socket if permitted. If Linux denies both, Auto switches to UDP.
+
+## Comparing paths with peers
+
+Use `-Peer` to compare one local trace with up to 16 terminals. Each terminal lists the peers it wants to connect to. Connections last for the command. Use a hostname, an IP address, `host:port` or `[IPv6]:port`. The default TCP port is 13581. By default PowerShell picks the local address for each route. Use `-LocalAddress` to bind all connections to one local IP.
+
+```powershell
+# On workstation A
+Invoke-NetworkTraceroute 4.2.2.2 -Peer workstation-b -Probe Both
+
+# On workstation B
+Invoke-NetworkTraceroute 4.2.2.2 -Peer workstation-a -Probe Both
+```
+
+Compare **Yours** with **Presented** on the other machine in both directions using a trusted channel. Release the keys and wait just over a second after each prompt appears. Press **V** to verify and remember the certificate or **Y** to pair once without verification. If a remembered key changed, confirm the new full fingerprint before pressing **V**. Press **Esc**, **Q**, or **Ctrl+C** to cancel pairing or stop a live comparison. The same scroll keys work while pairing and comparing.
+
+The terminal derives five words from the entire SHA-256 fingerprint using one million iterations of PBKDF2-HMAC-SHA256 and the [EFF Large Wordlist](https://www.eff.org/dice). The first lookup can take a moment. If words are unavailable or you want higher assurance, compare the full SHA-256 fingerprints in both directions.
+
+To compare three sites, run this on workstation A and point both B and C at A with the same destination and settings. B and C do not need to connect to each other.
+
+```powershell
+Invoke-NetworkTraceroute 4.2.2.2 -Peer 'workstation-b','workstation-c' -Probe Both
+```
+
+Each pair of commands shares one request. They must agree on the resolved destination IP, probe mode, round count, hop limit and timeout. If DNS answers differ, specify the same IP on both sides. A terminal session only authorizes the specified comparison and the automatic peer link. Peer comparisons support up to 30 rounds and a maximum timeout of 3000 ms.
+
+After pairing, the first approval starts one local trace. Peers that approve later receive the retained samples from that trace, even if it has finished. An interactive terminal waits for each approval until you press **Q**. Unattended pairing and each comparison request have separate two-minute limits.
+
+If a peer declines or fails during a comparison, PowerShell warns you, keeps the samples already received and continues with the other peers. The command reports an error if the local trace fails or no peer comparison succeeds.
+
+After approval, finite terminal comparisons allow the full timeout at every hop, one second between rounds and 30 seconds of startup and delivery time. The two protocols run in parallel. The terminal lists up to 16 distinct peer responders per hop and protocol and groups additional replies under **Other responders**.
+
+For unattended comparisons, use `-AsObject` on both terminals. By default, `-AsObject` runs three rounds and never prompts locally. First verify the peer interactively or provide an independently confirmed full SHA-256 fingerprint with `-PeerFingerprint`. For multiple peers, omit `-PeerFingerprint` if all are verified, or supply one fingerprint per peer in the same order as `-Peer`. A changed saved key requires interactive verification. Local verification does not bypass the other operator's approval.
+
+```powershell
+Invoke-NetworkTraceroute 4.2.2.2 -Peer workstation-b -Count 5 -AsObject |
+    Where-Object DestinationReached |
+    Select-Object Source, SourceAddress, Protocol, Hop, Received, LossPercent, AvgMs
+```
+
+The pipeline receives one object per source, protocol and hop. Use `IsLocal` to filter by side, `Source` for the display name, and `SourceAddress` for the connection address. The local row leaves `SourceAddress` empty when the connections use different local addresses. With `-AsObject`, `Probes` includes each sample's round, time, responder address, latency and destination status. `HistoryGap` flags a missing sequence in the retained samples. A forwarded connection can show a loopback source address. Use `SourceKey` to identify the certificate across sessions, or add `-OmitSourceKey` to leave it out.
+
+### Managing saved peers
+
+`Get-NetworkToolsPeer` lists the current user's saved verified peers, including offline peers. Each result contains a full SHA-256 `Fingerprint` and an `AutoAccept` flag for saved permission. Use the 64 hexadecimal digits to select a peer.
+
+```powershell
+Get-NetworkToolsPeer
+Get-NetworkToolsPeer -Fingerprint $fingerprint | Remove-NetworkToolsPeer -WhatIf
+Remove-NetworkToolsPeer -Fingerprint $fingerprint
+```
+
+`Remove-NetworkToolsPeer` prompts for confirmation by default. It removes the key and saved auto-accept from the current user's profile. Running copies using that profile disconnect verified sessions with that key and end sharing when they see the change. Pair again to reconnect.
+
+The identity and remembered peers belong to the current OS user. On Windows the certificate is in Current User → Personal and pins are in `%LOCALAPPDATA%\NetworkTools\TracePeers\v1`. On Linux the .NET certificate store is normally in `~/.dotnet/corefx/cryptography/x509stores/my/` and pins are in `$XDG_DATA_HOME/NetworkTools/TracePeers/v1` (normally `~/.local/share/NetworkTools/TracePeers/v1`). Changing users changes the identity and remembered peers. The identity file selects the local certificate by its full fingerprint. If the certificate is missing or expired, pairing stops with an error.
+
+## Word list attribution
+
+The [EFF Large Wordlist](https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt) by the Electronic Frontier Foundation (2016) is distributed under [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/). Network Tools omits the dice numbers and groups the words on lines. The words and their order are unchanged.

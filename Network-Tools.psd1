@@ -43,6 +43,8 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
         'Resolve-MacVendor',
         'Invoke-NetworkScan',
         'Invoke-NetworkTraceroute',
+        'Get-NetworkToolsPeer',
+        'Remove-NetworkToolsPeer',
         'Get-SnmpInterface',
         'Invoke-SnmpBrowser',
         'Update-SnmpMib',

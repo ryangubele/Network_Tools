@@ -13,6 +13,8 @@ The module provides network tools, local host information, and a browser UI.
 | `Get-LocalSocket` | | Measure | Lists local TCP connections and listeners and bound UDP sockets, with process details when available. | [Local sockets](tools/get-localsocket.md) |
 | `Invoke-NetworkScan` | | Discover | Parallel ping sweep that returns each host's IP address, MAC address, latency, and optional hostname and MAC vendor as soon as it is discovered. | [Network scan](tools/invoke-networkscan.md) |
 | `Invoke-NetworkTraceroute` | | | Traces ICMP and UDP paths and shows per-hop reply counts and latency statistics. | [Traceroute](tools/invoke-networktraceroute.md) |
+| `Get-NetworkToolsPeer` | | | Lists locally saved verified peers and their saved auto-accept settings. | [Saved peers](tools/invoke-networktraceroute.md#managing-saved-peers) |
+| `Remove-NetworkToolsPeer` | | | Forgets a verified peer by full fingerprint and ends sharing with that key. | [Saved peers](tools/invoke-networktraceroute.md#managing-saved-peers) |
 | `Invoke-DiscoveryListener` | | Discover | Streams link-layer neighbors, OSPF Hellos, and local service discovery from one adapter. | [Discovery listener](tools/discovery.md#listen-for-discovery) |
 | `Send-DiscoveryAdvertisement` | | Servers | Advertises the local host over LLDP, CDP, and MNDP and answers Ubiquiti discovery probes. | [Discovery sender](tools/discovery.md#advertise-this-host) |
 | `Invoke-DnsQuery` | | Discover | Compares answers across DNS resolvers and traces delegations from the root servers. | [DNS client](tools/invoke-dnsquery.md) |

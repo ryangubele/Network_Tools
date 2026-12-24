@@ -1053,6 +1053,8 @@ Describe 'IPv4 probe worker' -Tag 'NetworkScan' {
     }
 }
 
+. (Join-Path $PSScriptRoot 'TraceRevocation.ps1')
+
 Describe 'Invoke-NetworkTraceroute' {
     BeforeAll {
         if (!('TraceTestLookup' -as [type])) {
@@ -1074,6 +1076,14 @@ public sealed class TraceTestLookup {
         function ConvertFrom-TraceTestHex([string]$Text) {
             return ,[byte[]]([regex]::Matches($Text,'..') | ForEach-Object { [Convert]::ToByte($_.Value,16) })
         }
+        function Get-TracePairTestPort {
+            # Let the IPv4 TCP stack select the port used by the loopback listeners.
+            $listener = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0)
+            try {
+                $listener.Start()
+                $listener.LocalEndpoint.Port
+            } finally { $listener.Stop() }
+        }
     }
 
     It 'preserves the provider exception type for callers handling restricted ICMP sockets' {
@@ -1082,6 +1092,329 @@ public sealed class TraceTestLookup {
             try { Invoke-NetworkTraceroute 127.0.0.1 -Probe ICMP -Count 1 -AsObject }
             catch [UnauthorizedAccessException] { $_.Exception.Message }
         } | Should -Be 'Choose UDP.'
+    }
+
+    It 'reports the provider error without PowerShell invocation wrappers on the command and hub' {
+        & (Get-Module Network-Tools) {
+            function New-NetworkTraceTask {
+                throw [Management.Automation.MethodInvocationException]::new('wrapper', [InvalidOperationException]::new('Select ICMP.'))
+            }
+            $hub = New-NetworkTraceHub -Temporary
+            try {
+                $id = $hub.StartLocal('127.0.0.1',1,1,500,'UDP','PacketMonitor')
+                $capture = $hub.Next()
+                try { Invoke-NetworkTraceroute 127.0.0.1 -Probe UDP -Count 1 -Stream -TraceHub $hub -Capture $capture }
+                catch { $_.Exception.Message }
+                $hub.View($id).locals[0].error
+            } finally { $hub.Dispose() }
+        } | Should -Be @('Select ICMP.','Select ICMP.')
+    }
+
+    It 'compares terminal peers with <PeerCount> peer(s), matching limits <Match> and AsObject <ObjectMode>' -ForEach @(
+        @{ PeerCount = 1; Match = $true; ObjectMode = $true }
+        @{ PeerCount = 2; Match = $true; ObjectMode = $true }
+        @{ PeerCount = 1; Match = $true; ObjectMode = $false }
+        @{ PeerCount = 1; Match = $false; ObjectMode = $true }
+    ) {
+        $mode = 'Both'
+        if ($IsLinux) {
+            try { Invoke-NetworkTraceroute 127.0.0.1 -Probe ICMP -Count 1 -MaxHops 1 -AsObject | Out-Null }
+            catch [UnauthorizedAccessException] { $mode = 'UDP' }
+        }
+        $port = Get-TracePairTestPort
+        $hosts = @()
+        $workers = @()
+        try {
+            foreach ($n in 0..$PeerCount) {
+                $hub = & (Get-Module Network-Tools) { New-NetworkTraceHub -Temporary }
+                $hub.Listen('127.0.0.1',0)
+                $hub.StopListening()
+                $hosts += $hub
+            }
+            $sourceKeys = @($hosts | ForEach-Object { $_.View('').key })
+            foreach ($n in 0..$PeerCount) {
+                $others = @(if ($n -eq 0) { 1..$PeerCount } else { 0 })
+                $addresses = @($others | ForEach-Object { "127.0.0.$($_+1):$port" })
+                $pins = $sourceKeys[$others]
+                $limit = if ($Match -or !$n) { 2 } else { 3 }
+                $workers += Start-ThreadJob -ArgumentList $modulePath,$hosts[$n],$pins,$n,$addresses,$limit,$ObjectMode,$mode -ScriptBlock {
+                    param ($Manifest,$TestHub,$Pin,$Index,$Addresses,$Limit,$ObjectMode,$Mode)
+                    $ErrorActionPreference = 'Stop'
+                    Import-Module $Manifest -Force
+                    try { & (Get-Module Network-Tools) {
+                        param ($TestHub,$Pin,$Index,$Addresses,$Limit,$ObjectMode,$Mode)
+                        function New-NetworkTraceHub { $TestHub }
+                        Invoke-NetworkTraceroute 127.0.0.1 -Peer $Addresses -PeerFingerprint $Pin `
+                            -LocalAddress "127.0.0.$(1+$Index)" -Probe $Mode -Count 2 -MaxHops $Limit -AsObject:$ObjectMode -OmitSourceKey:($Index -ne 0)
+                    } $TestHub $Pin $Index $Addresses $Limit $ObjectMode $Mode } catch { $_.Exception.Message }
+                }
+            }
+            $null = $workers | Wait-Job -Timeout 30
+            foreach ($worker in $workers) {
+                $rows = @(Receive-Job $worker -ErrorAction Stop)
+                $worker.State | Should -Be 'Completed'
+                if (!$Match) {
+                    $rows.Count | Should -Be 1
+                    $rows[0] | Should -Match 'different settings|Declined'
+                    continue
+                }
+                if ($rows.Count -eq 1 -and $rows[0] -is [string]) { throw $rows[0] }
+                $protocols = @('UDP')
+                if ($mode -eq 'Both') { $protocols = @('ICMP','UDP') }
+                $sources = if ($worker -eq $workers[0]) { $PeerCount + 1 } else { 2 }
+                $rows.Count | Should -Be ($sources * $protocols.Count)
+                ($rows | Out-String -Width 140) | Should -Match 'Source\s+Hop\s+Protocol\s+Responders'
+                @($rows | Where-Object IsLocal).Count | Should -Be $protocols.Count
+                ($rows | Group-Object SourceAddress).Count | Should -Be $sources
+                foreach ($source in ($rows | Group-Object SourceAddress)) {
+                    @($source.Group.Protocol | Sort-Object) | Should -Be $protocols
+                }
+                foreach ($row in $rows) {
+                    $row.PSTypeNames[0] | Should -Be 'NetworkTools.TraceComparisonHopResult'
+                    if ($worker -eq $workers[0]) {
+                        $expectedKey = $sourceKeys[[int]$row.SourceAddress.Split('.')[-1] - 1]
+                        $row.SourceKey | Should -BeExactly $expectedKey
+                        $row.SourceKey | Should -Match '^[0-9A-F]{64}$'
+                    } else {
+                        $row.PSObject.Properties.Name | Should -Not -Contain 'SourceKey'
+                    }
+                    $row.Hop | Should -Be 1
+                    $row.Sent | Should -Be 2
+                    $row.Received | Should -Be 2
+                    $row.DestinationReached | Should -BeTrue
+                    if ($ObjectMode) {
+                        $row.Probes.Round | Should -Be @(1,2)
+                        $row.Probes[0].Time | Should -BeOfType ([DateTimeOffset])
+                    } else {
+                        $row.PSObject.Properties.Name | Should -Not -Contain 'Probes'
+                    }
+                    $row.HistoryGap | Should -BeFalse
+                }
+            }
+        } finally {
+            foreach ($hub in $hosts) { $hub.Dispose() }
+            foreach ($worker in $workers) { Remove-Job $worker -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It 'keeps the shared local and second peer results when the first finite command peer <Outcome>' -ForEach @(
+        @{ Outcome = 'Declined' }
+        @{ Outcome = 'Failed' }
+    ) {
+        $servers = @(1,2 | ForEach-Object { & (Get-Module Network-Tools) { New-NetworkTraceHub -Temporary } })
+        $client = & (Get-Module Network-Tools) { New-NetworkTraceHub -Temporary }
+        $worker = $null
+        try {
+            $endpoints = foreach ($server in $servers) {
+                $server.Listen('127.0.0.1',0)
+                $server.View('').listening
+            }
+            $pins = foreach ($server in $servers) { $server.View('').key }
+            $worker = Start-ThreadJob -ArgumentList $modulePath,$client,$endpoints,$pins -ScriptBlock {
+                param ($Manifest,$Client,$Endpoints,$Pins)
+                $ErrorActionPreference = 'Stop'
+                Import-Module $Manifest -Force
+                & (Get-Module Network-Tools) {
+                    param ($Client,$Endpoints,$Pins)
+                    function New-NetworkTraceHub { $Client }
+                    Invoke-NetworkTraceroute 127.0.0.1 -Peer $Endpoints -PeerFingerprint $Pins -Count 2 -Probe UDP -MaxHops 1 -AsObject
+                } $Client $Endpoints $Pins
+            }
+            $limit = [datetime]::UtcNow.AddSeconds(30)
+            while ($worker.State -in 'NotStarted','Running' -and [datetime]::UtcNow -lt $limit) {
+                foreach ($index in 0,1) {
+                    $server = $servers[$index]
+                    $peer = $server.View('').peers[0]
+                    if (!$peer -or $peer.status -eq 'Disconnected') { continue }
+                    if (!$peer.approved) { $server.Change($peer.id,'approve','',$peer.key) }
+                    $request = $peer.traces.Where({ $_.id -ne 'link' })[0]
+                    if ($request.state -eq 'Pending') {
+                        $action = if (!$index -and $Outcome -eq 'Declined') { 'decline' } else { 'allow' }
+                        $server.Change($peer.id,$action,$request.id,$peer.key)
+                    }
+                    while ($task = $server.Next()) {
+                        if ($task.Probe -eq 'ICMP') { $server.Finish($task,'Completed'); continue }
+                        foreach ($n in 1..($index + 1)) {
+                            $server.Publish($task,@{Sequence=$n;Round=$n;Protocol='UDP';Hop=1;Time=1000*$n;Address='127.0.0.1';Ms=1.0;Reached=$true})
+                        }
+                        $server.Finish($task, $(if ($index) { 'Completed' } else { 'Failed' }))
+                    }
+                }
+                Start-Sleep -Milliseconds 30
+            }
+            $rows = @(Receive-Job $worker -ErrorAction Stop -WarningVariable warnings -WarningAction SilentlyContinue)
+            $worker.State | Should -Be 'Completed'
+            @($warnings).Count | Should -Be 1
+            "$warnings" | Should -Match ([regex]::Escape($endpoints[0]) + ".*$Outcome")
+            $rows.Where({ $_.IsLocal }).Probes.Round | Should -Be @(1,2)
+            $rows.Where({ $_.SourceKey -eq $pins[1] }).Probes.Round | Should -Be @(1,2)
+            $partial = $rows.Where({ $_.SourceKey -eq $pins[0] })
+            if ($Outcome -eq 'Failed') { $partial.Probes.Round | Should -Be 1 }
+            else { $partial.Count | Should -Be 0 }
+        } finally {
+            if ($worker) { Remove-Job $worker -Force -ErrorAction SilentlyContinue }
+            $client.Dispose()
+            foreach ($server in $servers) { $server.Dispose() }
+        }
+    }
+
+    It 'refuses an unverified or mismatched command peer without prompting or starting probes' {
+        InModuleScope Network-Tools {
+            $server = New-NetworkTraceHub -Temporary
+            $clients = @(New-NetworkTraceHub -Temporary; New-NetworkTraceHub -Temporary)
+            try {
+                $server.Listen('127.0.0.1',0)
+                $address = $server.View('').listening
+                function New-NetworkTraceHub { $clients[$which] }
+                $which = 0
+                { Invoke-NetworkTraceroute 127.0.0.1 -Peer $address -AsObject } | Should -Throw '*Unverified peer*'
+                $which = 1
+                { Invoke-NetworkTraceroute 127.0.0.1 -Peer $address -AsObject -PeerFingerprint ('1'*64) } | Should -Throw '*does not match*'
+                $server.Next() | Should -BeNullOrEmpty
+            } finally {
+                $server.Dispose()
+                foreach ($client in $clients) { $client.Dispose() }
+            }
+        }
+    }
+
+    It 'validates peer inputs before connecting' {
+        { Invoke-NetworkTraceroute 127.0.0.1 -Peer '127.0.0.1','127.0.0.1:13581' -AsObject } | Should -Throw '*Duplicate peer*'
+        { Invoke-NetworkTraceroute 127.0.0.1 -Peer '127.0.0.1','127.0.0.2' -PeerFingerprint ('a'*64) -AsObject } | Should -Throw '*same order*'
+        { Invoke-NetworkTraceroute 127.0.0.1 -Peer '127.0.0.1','127.0.0.2' -PeerFingerprint ('a'*64),'---' -AsObject } | Should -Throw '*64 hexadecimal*'
+        { Invoke-NetworkTraceroute 127.0.0.1 -Peer 127.1 -AsObject } | Should -Throw
+        { Invoke-NetworkTraceroute 127.0.0.1 -Peer 127.0.0.1 -PeerFingerprint '1234' -AsObject } | Should -Throw '*64 hexadecimal*'
+        { Invoke-NetworkTraceroute 127.0.0.1 -Peer 127.0.0.1 -Count 31 -AsObject } | Should -Throw '*30 rounds*'
+    }
+
+    It 'ignores queued and held V across two unverified command peers' {
+        InModuleScope Network-Tools {
+            $servers = @(New-NetworkTraceHub -Temporary; New-NetworkTraceHub -Temporary)
+            $client = New-NetworkTraceHub -Temporary
+            $stop = [Threading.CancellationTokenSource]::new(30000)
+            $session = @{ Verified = $false; Holding = $false }
+            function New-NetworkTraceHub { $client }
+            function Open-NetworkTraceTerminal {}
+            function Close-NetworkTraceTerminal {}
+            function Update-NetworkTraceTerminal($State, $GetFrame) {
+                $frame = & $GetFrame
+                $State.Dirty = $false
+                if ($frame.Messages -like 'Compare both ways*' -and $session.Title -ne $frame.Title) {
+                    $session.Title = $frame.Title
+                    $session.Paint = [Diagnostics.Stopwatch]::StartNew()
+                    $session.Queued = $true
+                }
+            }
+            function Read-NetworkTraceKey {
+                if (!$session.Paint) { return }
+                if ($session.Queued) {
+                    $session.Queued = $false
+                    return 'V'
+                }
+                $peers = $client.View('').peers
+                if (!$session.Holding) {
+                    if ($peers.Where({ $_.approved }).Count) { throw 'Queued V approved a peer.' }
+                    if ($session.Paint.ElapsedMilliseconds -lt 1300) { return }
+                    $session.Holding = $true
+                    $session.First = $session.Title
+                } elseif ($session.First -ne $session.Title -and $session.Paint.ElapsedMilliseconds -gt 1500) {
+                    $peers.Where({ $_.approved }).Count | Should -Be 1
+                    $peers.Where({ $_.verified }).Count | Should -Be 1
+                    $session.Verified = $true
+                    return 'Quit'
+                }
+                return 'V'
+            }
+            try {
+                $endpoints = foreach ($server in $servers) {
+                    $server.Listen('127.0.0.1',0)
+                    $server.View('').listening
+                }
+                Invoke-NetworkTraceComparison -Peer $endpoints -Target '127.0.0.1' -Probe Auto -Count 0 `
+                    -MaxHops 2 -TimeoutMs 500 -AsObject $false -Live $true -StopToken $stop.Token
+                $session.Verified | Should -BeTrue
+            } finally {
+                $stop.Dispose()
+                $client.Dispose()
+                foreach ($server in $servers) { $server.Dispose() }
+            }
+        }
+    }
+
+    It 'verifies a command peer with V, pairs once with another and keeps tracing after one stops' {
+        InModuleScope Network-Tools {
+            $servers = @(New-NetworkTraceHub -Temporary; New-NetworkTraceHub -Temporary)
+            $client = New-NetworkTraceHub -Temporary
+            $session = @{ Prompts = @{}; Tasks = @{}; Quit = $false; Stopped = $false }
+            $stop = [Threading.CancellationTokenSource]::new(30000)
+            function New-NetworkTraceHub { $client }
+            function Open-NetworkTraceTerminal {}
+            function Close-NetworkTraceTerminal {}
+            function Update-NetworkTraceTerminal($State, $GetFrame) {
+                $frame = & $GetFrame
+                $State.Dirty = $false
+                $lines = Format-NetworkTraceFrame $State 110 16 @frame
+                # Either peer can connect first, and the first one listed takes over the prompt.
+                if (!($lines -like 'Compare both ways*')) { $session.Prompt = $null }
+                elseif ($session.Prompt -ne $frame.Title) {
+                    $session.Prompt = $frame.Title
+                    $session.Key = if ($frame.Title.Contains($endpoints[1])) { [ConsoleKey]::Y } else { [ConsoleKey]::V }
+                    $session.Prompts[$session.Prompt] = [Diagnostics.Stopwatch]::StartNew()
+                }
+                $session.Rows = $frame.Rows
+            }
+            function Read-NetworkTraceKey {
+                foreach ($index in 0,1) {
+                    $server = $servers[$index]
+                    $contact = $server.View('').peers[0]
+                    if ($contact -and !$contact.approved) { $server.Change($contact.id, 'approve', '', $contact.key) }
+                    if (!$contact.ready) { continue }
+                    $request = $contact.traces.Where({ $_.id -ne 'link' })[0]
+                    if ($request.state -eq 'Pending') { $server.Change($contact.id, 'allow', $request.id, $contact.key) }
+                    while ($task = $server.Next()) {
+                        $server.Publish($task,@{Sequence=1;Round=1;Hop=1;Time=1000;Address='127.0.0.1';Ms=1.0;Reached=$true})
+                        if ($task.Rounds) { $server.Finish($task,'Completed') }
+                        else { $session.Tasks[$index] = $task }
+                    }
+                }
+                if ($session.Prompt -and $session.Prompts[$session.Prompt].ElapsedMilliseconds -gt 1300) {
+                    # A key that arrives too soon is ignored, so press it again while the prompt stays up.
+                    $session.Prompts[$session.Prompt].Restart()
+                    return $session.Key
+                }
+                if ($session.Rows.Count -ne 3) { return }
+                if (!$session.Stopped) {
+                    $connections = $client.View('').peers
+                    $connections[0].verified | Should -BeTrue
+                    $connections[1].verified | Should -BeFalse
+                    $connections[0].traces[-1].captureId | Should -Be $connections[1].traces[-1].captureId
+                    $session.Stopped = $true
+                    $servers[0].Finish($session.Tasks[0],'Stopped')
+                    $servers[1].Publish($session.Tasks[1],@{Sequence=2;Round=2;Hop=1;Time=2000;Address='127.0.0.1';Ms=2.0;Reached=$true})
+                } elseif ($session.Rows.Where({ !$_.IsLocal -and $_.Sent -eq 2 }).Count -and
+                    $session.Rows.Where({ $_.IsLocal -and $_.Sent -ge 2 }).Count) {
+                    $session.Quit = $true
+                    return 'Quit'
+                }
+            }
+            try {
+                $endpoints = foreach ($server in $servers) {
+                    $server.Listen('127.0.0.1',0)
+                    $server.View('').listening
+                }
+                $rows = @(Invoke-NetworkTraceComparison -Peer $endpoints -Target '127.0.0.1' -Probe Auto -Count 0 `
+                    -MaxHops 2 -TimeoutMs 500 -AsObject $false -Live $true -StopToken $stop.Token)
+                $session.Prompts.Count | Should -Be 2
+                $session.Quit | Should -BeTrue
+                $rows.Count | Should -Be 3
+                $rows.Where({ !$_.IsLocal }).Sent | Should -Be @(1,2)
+                $servers[1].View('').peers[0].traces[-1].state | Should -Be 'Stopped'
+            } finally {
+                $stop.Dispose()
+                foreach ($server in $servers) { $server.Dispose() }
+                $client.Dispose()
+            }
+        }
     }
 
     It 'keeps isolated destination loss on the learned hop and rediscovers a silent extension with <Mode>' -ForEach @(
@@ -1254,9 +1587,12 @@ public sealed class TraceTestLookup {
             $echo[38] = 8
             Send-PktmonTestFrame $link $echo 1
             $link.ReceiveTrace().Item1 | Should -BeNullOrEmpty
+            $link.TraceReady.WaitOne(0) | Should -BeFalse
             $beforeCapture = [Diagnostics.Stopwatch]::GetTimestamp()
             Send-PktmonTestFrame $link $tagged 1
             $afterCapture = [Diagnostics.Stopwatch]::GetTimestamp()
+            $link.TraceReady.WaitOne(0) | Should -BeTrue
+            $link.TraceReady.WaitOne(0) | Should -BeFalse
             $reading = $link.ReceiveTrace()
             $reading.Item2 | Should -BeGreaterOrEqual $beforeCapture
             $reading.Item2 | Should -BeLessOrEqual $afterCapture
@@ -1275,10 +1611,14 @@ public sealed class TraceTestLookup {
                 '6000000000383a40' + $target + $source + '0104000000000000' +
                 '6000000000181101' + $source + $target + 'c000829a00180000')
             Send-PktmonTestFrame $link $wifi 2
+            $link.TraceReady.WaitOne(0) | Should -BeTrue
             $reply = Read-TestQuote $link.ReceiveTrace().Item1 '2001:db8::2' '2001:db8::9'
             $reply.Status | Should -Be 'Success'
             $reply.Address.ToString() | Should -Be '2001:db8::9'
             $link.ReceiveUdp() | Should -BeNullOrEmpty
+            $link.Dispose()
+            Send-PktmonTestFrame $link $tagged 1
+            $link.ReceiveTrace().Item1 | Should -BeNullOrEmpty
         } finally { $link.Dispose() }
     }
 
@@ -1358,6 +1698,852 @@ public sealed class TraceTestLookup {
         $rows[1].Probes[0].Protocol | Should -Be 'UDP'
     }
 
+    It 'drains local samples between two peer stops even when Q arrives before the next feed read' {
+        InModuleScope Network-Tools {
+            $servers = @(New-NetworkTraceHub -Temporary; New-NetworkTraceHub -Temporary)
+            $client = New-NetworkTraceHub -Temporary
+            $session = @{}
+            $stop = [Threading.CancellationTokenSource]::new(30000)
+            function New-NetworkTraceHub { $client }
+            function Open-NetworkTraceTerminal {}
+            function Close-NetworkTraceTerminal {}
+            function Update-NetworkTraceTerminal {}
+            function Update-NetworkTraceJobs($Hub) {
+                while ($task = $Hub.Next()) {
+                    if ($task.Rounds) { $Hub.Finish($task,'Completed'); continue }
+                    $session.Capture = $task
+                    $Hub.Publish($task,@{Sequence=1;Round=1;Protocol='ICMP';Hop=1;Time=1000;Address='127.0.0.1';Ms=1;Reached=$true})
+                }
+            }
+            function Read-NetworkTraceKey {
+                foreach ($server in $servers) {
+                    $p = $server.View('').peers[0]
+                    if ($p.key -and !$p.approved) { $server.Change($p.id,'approve','',$p.key) }
+                    $request = @($p.traces).Where({ $_.id -ne 'link' })[0]
+                    if ($request.state -eq 'Pending') { $server.Change($p.id,'allow',$request.id,$p.key) }
+                }
+                $peers = $client.View('').peers
+                if (!$session.Capture -or $peers.traces.Where({ $_.id -ne 'link' -and $_.state -eq 'Running' }).Count -ne 2) { return }
+                $client.Change($peers[0].id,'cancel',$peers[0].traces[-1].id,$peers[0].key)
+                $client.Publish($session.Capture,@{Sequence=2;Round=2;Protocol='ICMP';Hop=1;Time=2000;Address='127.0.0.1';Ms=2;Reached=$true})
+                $client.Change($peers[1].id,'cancel',$peers[1].traces[-1].id,$peers[1].key)
+                return 'Quit'
+            }
+            try {
+                $endpoints = foreach ($server in $servers) {
+                    $server.Listen('127.0.0.1',0)
+                    $server.View('').listening
+                }
+                $pins = foreach ($server in $servers) { $server.View('').key }
+                $rows = @(Invoke-NetworkTraceComparison -Peer $endpoints -PeerFingerprint $pins -Target '127.0.0.1' `
+                    -Probe ICMP -Count 0 -MaxHops 2 -TimeoutMs 500 -AsObject $true -Live $true -StopToken $stop.Token)
+                $stop.IsCancellationRequested | Should -BeFalse
+                $rows.Probes.Sequence | Should -Be @(1,2)
+                $rows[0].HistoryGap | Should -BeFalse
+            } finally {
+                $stop.Dispose()
+                foreach ($hub in $servers + $client) { $hub.Dispose() }
+            }
+        }
+    }
+
+    It 'finishes an approved command while waiting for another request and replays the same capture to the late peer' {
+        $port = Get-TracePairTestPort
+        InModuleScope Network-Tools -Parameters @{ Port = $port } {
+            param ($Port)
+            $client = New-NetworkTraceHub -Temporary
+            $early = New-NetworkTraceHub -Temporary
+            $late = New-NetworkTraceHub -Temporary
+            $stop = [Threading.CancellationTokenSource]::new(30000)
+            $session = @{ Comparisons = 0 }
+            function New-NetworkTraceHub { $client }
+            function Open-NetworkTraceTerminal {}
+            function Close-NetworkTraceTerminal {}
+            function Update-NetworkTraceTerminal {}
+            function Read-NetworkTraceKey {
+                if (!$session.LatePeer) { $session.LatePeer = $late.Connect('127.0.0.2',$Port) }
+                foreach ($hub in $early,$late) {
+                    $p = $hub.View('').peers[0]
+                    if ($p.key -and !$p.approved) { $hub.Change($p.id,'approve','',$p.key) }
+                }
+                $peer = $early.View('').peers[0]
+                $request = $peer.traces.Where({ $_.id -ne 'link' })[0]
+                if ($request.state -eq 'Pending') {
+                    $early.Change($peer.id,'allow',$request.id,$peer.key)
+                    $early.Change($peer.id,'open',$request.id,$peer.key)
+                }
+                if ($request -and !$session.Request) {
+                    $trace = $early.View($request.id).peers[0].traces[-1]
+                    if ($trace.state -eq 'Completed' -and $trace.remote.Count) {
+                        $trace.remote[0].Ms | Should -Be 7
+                        $session.Request = $late.CompareMany([string[]]@($session.LatePeer),'127.0.0.1',1,30,500,'ICMP')
+                    }
+                }
+            }
+            # Match the automatic link's target and settings exactly. Hold the link
+            # open so that attaching to it by mistake would stall the comparison.
+            function Update-NetworkTraceJobs($Hub) {
+                foreach ($side in $client,$early,$late) {
+                    while ($task = $side.Next()) {
+                        $comparison = @($side.View('').peers.traces).Where({ $_.captureId -eq $task.Id })
+                        if (!$comparison.Count) { continue }
+                        if ($side -eq $client) {
+                            $comparison[0].state | Should -Not -Be 'Pending'
+                            $session.Comparisons++
+                        }
+                        $side.Publish($task,@{Sequence=1;Round=1;Protocol='ICMP';Hop=1;Time=1000;Address='127.0.0.1';Ms=7;Reached=$true})
+                        $side.Finish($task,'Completed')
+                    }
+                }
+            }
+            try {
+                $early.Listen('127.0.0.1',0)
+                $late.CommandSession = $true
+                $late.Listen('127.0.0.1',0)
+                $late.StopListening()
+                $addresses = @($early.View('').listening,"127.0.0.1:$Port")
+                $pins = @($early.View('').key,$late.View('').key)
+                $rows = @(Invoke-NetworkTraceComparison -Peer $addresses -PeerFingerprint $pins -LocalAddress '127.0.0.2' `
+                    -Target '127.0.0.1' -Probe ICMP -Count 1 -MaxHops 30 -TimeoutMs 500 -AsObject $true -Live $true -StopToken $stop.Token)
+                $stop.IsCancellationRequested | Should -BeFalse
+                $session.Comparisons | Should -Be 1
+                $rows.Count | Should -Be 3
+                $rows.Sent | Should -Be @(1,1,1)
+                $late.View($session.Request).peers[0].traces[-1].remote[0].Ms | Should -Be 7
+            } finally {
+                $stop.Dispose()
+                foreach ($side in $client,$early,$late) { $side.Dispose() }
+            }
+        }
+    }
+
+    It 'keeps interactive command pairings and matching requests alive while another peer is being verified' {
+        $port = Get-TracePairTestPort
+        InModuleScope Network-Tools -Parameters @{ Port = $port } {
+            param ($Port)
+            $a = New-NetworkTraceHub -Temporary
+            $b = New-NetworkTraceHub -Temporary
+            $flags = [Reflection.BindingFlags]'Instance,NonPublic'
+            function Wait-CommandPair([scriptblock]$Until) {
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                while (!(& $Until)) {
+                    if ([datetime]::UtcNow -gt $limit) { throw "Timed out waiting for $Until" }
+                    Start-Sleep -Milliseconds 20
+                }
+            }
+            try {
+                foreach ($hub in $a,$b) {
+                    $hub.CommandSession = $true
+                    $hub.InteractiveCommand = $true
+                }
+                $null = $a.Pair('127.0.0.2',$Port,'127.0.0.1')
+                $null = $b.Pair('127.0.0.1',$Port,'127.0.0.2')
+                Wait-CommandPair { $a.View('').peers[0].key -and $b.View('').peers[0].key }
+                foreach ($hub in $a,$b) {
+                    $peer = $hub.GetType().GetField('peers',$flags).GetValue($hub)[0]
+                    $peer.GetType().GetField('Since',$flags).SetValue($peer,[datetime]::UtcNow.AddMinutes(-3))
+                    $hub.InteractiveCommand = $false
+                    $hub.NextDeadline() | Should -BeLessThan ([datetime]::UtcNow)
+                    $hub.InteractiveCommand = $true
+                    $hub.NextDeadline() | Should -Be ([datetime]::MaxValue)
+                    $null = $hub.Next()
+                }
+                foreach ($hub in $a,$b) {
+                    $peer = $hub.View('').peers[0]
+                    $hub.Change($peer.id,'approve','',$peer.key)
+                }
+                Wait-CommandPair { $a.View('').peers[0].ready -and $b.View('').peers[0].ready }
+                $sender,$receiver = if ($a.View('').peers[0].inbound) { $b,$a } else { $a,$b }
+                $id = $sender.Compare($sender.View('').peers[0].id,'127.0.0.1',2,1,500)
+                Wait-CommandPair { $receiver.View('').peers[0].traces[-1].id -eq $id }
+                $peer = $receiver.GetType().GetField('peers',$flags).GetValue($receiver)[0]
+                $request = $peer.GetType().GetField('Exchanges',$flags).GetValue($peer)[1]
+                $request.GetType().GetField('Updated',$flags).SetValue($request,[datetime]::UtcNow.AddMinutes(-6))
+                $null = $receiver.Next()
+                $receiver.View('').peers[0].traces[-1].state | Should -Be 'Pending'
+                $receiver.InteractiveCommand = $false
+                $null = $receiver.Next()
+                $receiver.View('').peers[0].traces[-1].state | Should -Be 'Declined'
+            } finally { $a.Dispose(); $b.Dispose() }
+        }
+    }
+
+    It 'pairs from either side on a shared port and keeps the first peer while adding another' {
+        $port = Get-TracePairTestPort
+        InModuleScope Network-Tools -Parameters @{ Port = $port } {
+            param ($Port)
+            $a = New-NetworkTraceHub -Temporary
+            $b = New-NetworkTraceHub -Temporary
+            $c = New-NetworkTraceHub -Temporary
+            function Wait-Pair([scriptblock]$Condition) {
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                do {
+                    if (& $Condition) { return }
+                    Start-Sleep -Milliseconds 25
+                } while ([datetime]::UtcNow -lt $limit)
+                throw "Timed out waiting for $Condition"
+            }
+            function Approve-TestPair($Hub, $Id) {
+                $peer = $Hub.View('').peers.Where({ $_.id -eq $Id })[0]
+                $peer.ready | Should -BeFalse
+                $peer.approved | Should -BeFalse
+                $Hub.Change($Id, 'approve', '', $peer.key)
+            }
+            try {
+                $a.View('').displayName | Should -Not -BeNullOrEmpty
+                $b.SetDisplayName('West lab')
+                { $b.SetDisplayName("bad`nname") } | Should -Throw
+                { $b.SetDisplayName(" Local  ") } | Should -Throw
+                { $b.SetDisplayName('192.0.2.34') } | Should -Throw
+                $ab = $a.Pair('127.0.0.2', $Port, '127.0.0.1')
+                $ba = $b.Pair('127.0.0.1', $Port, '127.0.0.2')
+                Wait-Pair { $a.View('').peers[0].key -and $b.View('').peers[0].key }
+                $a.View('').peers[0].name | Should -BeNullOrEmpty
+                Approve-TestPair $a $ab
+                Approve-TestPair $b $ba
+                Wait-Pair { $a.View('').peers[0].ready -and $b.View('').peers[0].ready }
+                Wait-Pair { $a.View('').peers[0].name -eq 'West lab' }
+                $b.SetDisplayName('East lab')
+                Wait-Pair { $a.View('').peers[0].name -eq 'East lab' }
+                $a.View('').peers.Count | Should -Be 1
+                $b.View('').peers.Count | Should -Be 1
+                $a.View('').peers[0].key | Should -Be $b.View('').key
+                $a.Listen('127.0.0.1', $Port)
+                $a.StopListening()
+                $ac = $a.Pair('127.0.0.3', $Port, '127.0.0.1')
+                Wait-Pair { $a.View('').peers[1].status -eq 'Waiting for peer' }
+                $ca = $c.Pair('127.0.0.1', $Port, '127.0.0.3')
+                Wait-Pair { $a.View('').peers[1].key -and $c.View('').peers[0].key }
+                Approve-TestPair $a $ac
+                Approve-TestPair $c $ca
+                Wait-Pair { $a.View('').peers.Where({ $_.ready }).Count -eq 2 }
+                { $a.Change($ab,'disconnect','',$c.View('').key) } | Should -Throw '*changed*'
+                $a.Change($ab,'disconnect','',$b.View('').key)
+                $a.View('').peers[0].ready | Should -BeTrue
+                $a.View('').peers[0].id | Should -Be $ac
+                $a.View('').peers[0].waitingOn | Should -Be "127.0.0.1:$Port"
+            } finally { $a.Dispose(); $b.Dispose(); $c.Dispose() }
+        }
+    }
+
+    It 'recovers after <Failure> and a failed handshake, and releases a stopped listener' -ForEach @(
+        @{ Failure='ConnectionReset' }
+        @{ Failure='AccessDenied' }
+        @{ Failure='MissingEndpoint' }
+    ) {
+        if (!('TraceAcceptFixture' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Net.Sockets;
+using System.Threading.Tasks;
+public sealed class TraceAcceptFixture {
+    public int Calls;
+    public string Failure;
+    public Func<TcpListener, Task<TcpClient>> Handler => listener => {
+        if (++Calls != 1) return listener.AcceptTcpClientAsync();
+        // A socket without a remote endpoint fails during admission, after accept succeeded.
+        if (Failure == "MissingEndpoint") return Task.FromResult(new TcpClient());
+        return Task.FromException<TcpClient>(new SocketException((int)Enum.Parse<SocketError>(Failure)));
+    };
+}
+'@
+        }
+        InModuleScope Network-Tools -Parameters $_ {
+            param($Failure)
+            $server = New-NetworkTraceHub -Temporary
+            $client = New-NetworkTraceHub -Temporary
+            $fixture = [TraceAcceptFixture]::new()
+            $fixture.Failure = $Failure
+            try {
+                $server.GetType().GetField('AcceptClient','NonPublic,Instance').SetValue($server,$fixture.Handler)
+                $server.Listen('127.0.0.1',0)
+                $deadline = [datetime]::UtcNow.AddSeconds(30)
+                while ($fixture.Calls -lt 2 -and !$server.View('').listenerError -and [datetime]::UtcNow -lt $deadline) {
+                    Start-Sleep -Milliseconds 20
+                }
+                $server.View('').listenerError | Should -BeNullOrEmpty
+                $fixture.Calls | Should -Be 2
+                $port = [int]$server.View('').listening.Split(':')[-1]
+                [Net.Sockets.TcpClient]::new('127.0.0.1',$port).Dispose()
+                $null = $client.Connect('127.0.0.1',$port)
+                $deadline = [datetime]::UtcNow.AddSeconds(30)
+                while (!$server.View('').peers.Count -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
+                $fixture.Calls | Should -BeGreaterOrEqual 3
+                $server.View('').peers[0].key | Should -Be $client.View('').key
+                $server.StopListening()
+                $server.View('').listening | Should -BeNullOrEmpty
+                $server.View('').listenerError | Should -BeNullOrEmpty
+                $server.Listen('127.0.0.1',$port)
+                $server.View('').listening | Should -Be "127.0.0.1:$port"
+            } finally { $client.Dispose(); $server.Dispose() }
+        }
+    }
+
+    It 'never downloads an issuer named by an unapproved peer certificate when the hub <Side> with <Policy>' -ForEach @(
+        @{ Side = 'listens'; HubListens = $true; Policy = 'runtime defaults'; Legacy = $false }
+        @{ Side = 'connects'; HubListens = $false; Policy = 'runtime defaults'; Legacy = $false }
+        @{ Side = 'listens'; HubListens = $true; Policy = 'the compatibility filter'; Legacy = $true }
+        @{ Side = 'connects'; HubListens = $false; Policy = 'the compatibility filter'; Legacy = $true }
+    ) {
+        if ([Environment]::Version.Major -lt 8) {
+            Set-ItResult -Skipped -Because 'the test peer needs .NET 8 or later to present its certificate without downloading the issuer itself'
+            return
+        }
+        if (!('TraceCertificatePeer' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/TraceCertificatePeer.cs') }
+        $hub = & (Get-Module Network-Tools) { New-NetworkTraceHub -Temporary }
+        $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+        $made = @()
+        $policySwitch = 'NetworkTools.Traces.UseLegacyCertificatePolicy'
+        $originalPolicy = $false
+        [void][AppContext]::TryGetSwitch($policySwitch, [ref]$originalPolicy)
+        try {
+            [AppContext]::SetSwitch($policySwitch, $Legacy)
+            # Every peer has its own certificate and URL, because Windows remembers earlier downloads.
+            $made = @(1..3 | ForEach-Object { [TraceCertificatePeer]::new() })
+            $sample, $control, $peer = $made
+            $chain.ChainPolicy.RevocationMode = 'NoCheck'
+            [void]$chain.Build($sample.Certificate)
+            $sample.Requests | Should -BeGreaterThan 0 -Because 'default chain building must follow the test URL'
+
+            # The peer's own TLS stack can also download its issuer. Rule that out before blaming the hub.
+            $meeting = $control.MeetOfflinePartner($HubListens)
+            $meeting.Wait(30000) | Should -BeTrue
+            $meeting.Result | Should -Be $control.Certificate.Thumbprint
+            if ($control.Requests) {
+                Set-ItResult -Skipped -Because 'the test peer downloads its own issuer on this runtime, so requests cannot be attributed to the hub'
+                return
+            }
+
+            if ($HubListens) {
+                $hub.Listen('127.0.0.1', 0)
+                $peer.Connect([int]$hub.View('').listening.Split(':')[-1])
+            } else { [void]$hub.Connect('127.0.0.1', $peer.Listen()) }
+            $peer.Settled.Wait(30000) | Should -BeTrue -Because 'the hub must finish handling the TLS connection'
+            $peer.Requests | Should -Be 0 -Because 'an unapproved peer must not choose an address for this machine to contact'
+            $hub.View('').peers.Where({ $_.key }) | Should -BeNullOrEmpty
+            $hub.View('').peers.Where({ $_.approved -or $_.ready }) | Should -BeNullOrEmpty
+        } finally {
+            $hub.Dispose()
+            $chain.Dispose()
+            foreach ($item in $made) { $item.Dispose() }
+            [AppContext]::SetSwitch($policySwitch, $originalPolicy)
+        }
+    }
+
+    It 'connects two hubs that present ordinary identities with <Policy>' -ForEach @(
+        @{ Policy = 'runtime defaults'; Legacy = $false }
+        @{ Policy = 'the compatibility filter'; Legacy = $true }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ UseLegacyPolicy = $Legacy } {
+            $server = New-NetworkTraceHub -Temporary
+            $client = New-NetworkTraceHub -Temporary
+            $policySwitch = 'NetworkTools.Traces.UseLegacyCertificatePolicy'
+            $originalPolicy = $false
+            [void][AppContext]::TryGetSwitch($policySwitch, [ref]$originalPolicy)
+            try {
+                [AppContext]::SetSwitch($policySwitch, $UseLegacyPolicy)
+                # Use distinct local captures to exercise the link's capacity fallback.
+                if ($UseLegacyPolicy) {
+                    foreach ($n in 1..8) { $null = $server.StartLocal("192.0.2.$n",1,1,500,'ICMP','PacketMonitor') }
+                }
+                $server.Listen('127.0.0.1', 0)
+                $id = $client.Connect('127.0.0.1', [int]$server.View('').listening.Split(':')[-1])
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                do {
+                    Start-Sleep -Milliseconds 25
+                    $contact = $server.View('').peers | Select-Object -First 1
+                    $peer = $client.View('').peers[0]
+                } until (($contact.key -and $peer.key) -or [datetime]::UtcNow -gt $limit)
+                $contact.key | Should -Be $client.View('').key
+                $peer.key | Should -Be $server.View('').key
+                $contact.approved | Should -BeFalse
+                $peer.approved | Should -BeFalse
+
+                $server.Change($contact.id, 'approve', '', $contact.key)
+                $server.View('').peers[0].approved | Should -BeTrue
+                $client.View('').peers[0].approved | Should -BeFalse
+                $server.View('').peers[0].ready | Should -BeFalse
+                $client.View('').peers[0].ready | Should -BeFalse
+                $client.Change($id, 'approve', '', $peer.key)
+
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                do {
+                    Start-Sleep -Milliseconds 25
+                    $contact = $server.View('').peers[0]
+                    $peer = $client.View('').peers[0]
+                } until (($contact.ready -and $peer.ready) -or [datetime]::UtcNow -gt $limit)
+                $contact.ready | Should -BeTrue
+                $peer.ready | Should -BeTrue
+                if ($UseLegacyPolicy) {
+                    $contact.retryLink | Should -BeTrue
+                    $contact.error | Should -Match 'capacity'
+                    $server.Finish($server.Next(),'Completed')
+                    $server.Change($contact.id,'retryLink','link',$contact.key)
+                    $server.View('').peers[0].retryLink | Should -BeFalse
+                    $server.View('').peers[0].ready | Should -BeTrue
+                    $server.View('').peers[0].traces[0].localState | Should -Be 'Running'
+                }
+            } finally {
+                $server.Dispose()
+                $client.Dispose()
+                [AppContext]::SetSwitch($policySwitch, $originalPolicy)
+            }
+        }
+    }
+
+    It 'explains how to free a retained local tab without losing unsaved probes' {
+        $hub = & (Get-Module Network-Tools) { New-NetworkTraceHub -Temporary }
+        try {
+            $ids = foreach ($n in 1..48) {
+                $hub.StartLocal('127.0.0.1',1,1,500,'Auto','PacketMonitor')
+                $hub.Finish($hub.Next(),'Completed')
+            }
+            { $hub.StartLocal('127.0.0.1',1,1,500,'Auto','PacketMonitor') } | Should -Throw '*Close a finished trace tab*'
+            $hub.Change('','closeLocal',$ids[0],'')
+            $null = $hub.Next()
+            $hub.StartLocal('127.0.0.1',1,1,500,'Auto','PacketMonitor') | Should -Not -BeNullOrEmpty
+        } finally { $hub.Dispose() }
+    }
+
+    It 'preserves a disk reserve and saves only unsaved probes for the selected solo run' {
+        InModuleScope Network-Tools {
+            $hub = New-NetworkTraceHub -Temporary
+            try {
+                $type = $hub.GetType()
+                { $type::CheckRecordingSpace(1GB, 1) } | Should -Throw '*1 GiB*'
+                { $type::CheckRecordingSpace((1GB + 1MB), 4096) } | Should -Throw '*1 GiB*'
+                $type::CheckRecordingSpace(2GB, 4096)
+                $csv = Join-Path $TestDrive 'solo.csv'
+                $id = $hub.StartLocal('127.0.0.1',1,1,1000,'Auto','PacketMonitor')
+                $capture = $hub.Next()
+                Invoke-NetworkTraceroute 127.0.0.1 -Probe Auto -Stream -TraceHub $hub -Capture $capture -Count 1 -MaxHops 1
+                $hub.View($id).locals[0].rows[0].CaptureId | Should -Be $id
+                $hub.View('').storage.used | Should -BeGreaterThan 0
+                $hub.SaveCsv('', $id, $csv, $false)
+                $hub.View('').storage.used | Should -Be 0
+                $saved = Import-Csv $csv
+                $saved.Source | Should -Be 'Local'
+                $saved.PSObject.Properties.Name | Should -Not -Contain 'SourceKey'
+                $saved.Destination | Should -Be '127.0.0.1'
+                $saved.Sequence | Should -Be 1
+                $hub.Change('','closeLocal',$id,'')
+                $null = $hub.StartLocal('127.0.0.1',0,1,500,'Auto','PacketMonitor')
+                $next = $hub.Next()
+                { $hub.SaveCsv('', $id, $csv, $true) } | Should -Throw '*no longer available*'
+                $hub.Publish($next, @{ Sequence = 1; Round = 1; Hop = 1; Ms = 6; Address = '127.0.0.1'; Reached = $true })
+                $hub.SaveCsv('', $next.Id, $csv, $true)
+                $hub.View('').locals[0].recording.active | Should -BeTrue
+                $hub.Publish($next, @{ Sequence = 2; Round = 2; Hop = 1 })
+                $hub.Finish($next, 'Stopped')
+                $hub.View('').locals[0].recording.active | Should -BeFalse
+                (Import-Csv $csv).Sequence | Should -Be @('1','1','2')
+            } finally { $hub.Dispose() }
+        }
+    }
+
+    It 'shares one local capture with selected peers and isolates replay from other peers and older runs' {
+        InModuleScope Network-Tools {
+            $local = New-NetworkTraceHub -Temporary
+            $first = New-NetworkTraceHub -Temporary
+            $second = New-NetworkTraceHub -Temporary
+            function Wait-TraceComparison([scriptblock]$Ready) {
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                do {
+                    if (& $Ready) { return }
+                    Start-Sleep -Milliseconds 25
+                } while ([datetime]::UtcNow -lt $limit)
+                throw "Timed out waiting for $Ready"
+            }
+            try {
+                $ids = foreach ($hub in $first, $second) {
+                    $hub.Listen('127.0.0.1', 0)
+                    $local.Connect('127.0.0.1', [int]$hub.View('').listening.Split(':')[-1])
+                    Wait-TraceComparison { $hub.View('').peers.Count -eq 1 }
+                    $inbound = $hub.View('').peers[0]
+                    $hub.Change($inbound.id, 'approve', '', $inbound.key)
+                    Wait-TraceComparison { $local.View('').peers.Where({ $_.key -eq $hub.View('').key }).Count }
+                    $outbound = $local.View('').peers.Where({ $_.key -eq $hub.View('').key })[0]
+                    $local.Change($outbound.id, 'approve', '', $outbound.key)
+                }
+                Wait-TraceComparison { @($local.View('').peers.Where({ $_.ready })).Count -eq 2 }
+                foreach ($hub in $first, $second) { Wait-TraceComparison { $hub.View('').peers[0].ready } }
+                # Drive captures explicitly so the test can distinguish the three machines on loopback.
+                foreach ($hub in $local, $first, $second) {
+                    while ($link = $hub.Next()) { $hub.Finish($link, 'Completed') }
+                }
+                { $local.CompareMany(@($ids[0], 'missing'), '127.0.0.1', 9, 64, 500) } | Should -Throw '*unavailable*'
+                { $local.CompareMany(@($ids[0], $ids[0]), '127.0.0.1', 9, 64, 500) } | Should -Throw '*distinct*'
+                $local.Next() | Should -BeNullOrEmpty
+                $local.View('').peers[0].traces.Count | Should -Be 1
+
+                $started = $local.StartLocal('127.0.0.1', 9, 64, 500, 'Auto', 'PacketMonitor')
+                $selected = $local.CompareMany(@($ids[0]), '127.0.0.1', 9, 64, 500)
+                $capture = $local.Next()
+                $capture.Id | Should -Be $started
+                { $local.Change('', 'closeLocal', $started, '') } | Should -Throw '*comparison*'
+                $local.CompareMany($ids, '127.0.0.1', 9, 64, 500) | Should -Be $selected
+                $secondId = $local.CompareMany(@($ids[1]), '127.0.0.1', 9, 64, 500)
+                $secondId | Should -Not -Be $selected
+                $group = $local.View($selected, $ids[0])
+                foreach ($peer in $group.peers) {
+                    $peer.traces.Count | Should -Be 2
+                    $peer.traces[1].captureId | Should -Be $capture.Id
+                    $peer.traces[1].canClose | Should -BeFalse
+                }
+                { $local.Change($ids[0], 'close', $selected, $group.peers[0].key) } | Should -Throw '*Stop*'
+                { $local.Change($ids[0], 'close', 'link', $group.peers[0].key) } | Should -Throw '*Stop*'
+                $local.Next() | Should -BeNullOrEmpty
+                $ms = 10
+                foreach ($hub in $first, $second) {
+                    Wait-TraceComparison { $hub.View('').peers[0].traces.Count -eq 2 }
+                    $inbound = $hub.View('').peers[0]
+                    $request = $inbound.traces[1].id
+                    $hub.Change($inbound.id, 'allow', $request, $inbound.key)
+                    $remote = $hub.Next()
+                    $hub.Publish($remote, @{ Sequence = 1; Round = 1; Hop = 1; Address = '127.0.0.1'; Ms = $ms; Reached = $true })
+                    $hub.Finish($remote, 'Completed')
+                    $ms += 10
+                }
+                $request | Should -Not -Be $selected
+                Wait-TraceComparison { @($local.View($selected, $ids[0]).peers.Where({ $_.traces[1].state -eq 'Completed' })).Count -eq 2 }
+                $view = $local.View($selected, $ids[0])
+                $view.peers[0].traces[1].remote[0].Ms | Should -Be 10
+                $view.peers[1].traces[1].remote[0].Ms | Should -Be 20
+                $view.peers[1].traces[1].local | Should -BeNullOrEmpty
+                for ($i = 1; $i -le 513; $i++) {
+                    $local.Publish($capture, @{ Sequence = $i; Round = [math]::Ceiling($i / 64); Hop = 1 + (($i - 1) % 64)
+                        Address = '127.0.0.2'; Ms = 30; Reached = $false; Time = 0; Status = 'TtlExpired' })
+                }
+                $local.Finish($capture, 'Completed')
+                $full = $local.View($selected).peers[0].traces[1]
+                $full.local.Count | Should -Be 512
+                ($full.localTotals | Measure-Object Count -Sum).Sum | Should -Be 513
+                $full.localTotals.Where({ $_.Hop -eq 1 })[0].Count | Should -Be 9
+                $csv = Join-Path $TestDrive 'trace.csv'
+                $local.SaveCsv($ids[0], $selected, $csv, $false)
+                $saved = Import-Csv $csv
+                $saved.Count | Should -Be 515
+                $saved[0].Sequence | Should -Be 1
+                $saved[512].Sequence | Should -Be 513
+                $saved[0].TimeUTC | Should -Be '1970-01-01T00:00:00.000Z'
+                $saved[0].Status | Should -Be 'TtlExpired'
+                $saved[-1].TimeUTC | Should -BeNullOrEmpty
+                $saved[0].SourceKey | Should -BeExactly $local.View('').key
+                ($saved | Where-Object RTTms -eq '10').SourceKey | Should -BeExactly $first.View('').key
+                ($saved | Where-Object RTTms -eq '20').SourceKey | Should -BeExactly $second.View('').key
+                $local.View($selected).peers[0].traces[1].localTotals[0].Count | Should -Be 9
+                { $local.SaveCsv($ids[0], $selected, $csv, $false) } | Should -Throw
+                { $local.SaveCsv($ids[0], $selected, $csv, $true, $true) } | Should -Throw '*start a new file*'
+                $local.SaveCsv($ids[0], $selected, $csv, $true)
+                (Import-Csv $csv).Count | Should -Be 515
+                $second.Change($inbound.id, 'open', $request, $inbound.key)
+                Wait-TraceComparison { $second.View($request).peers[0].traces[1].remote.Count -eq 512 }
+                $replay = $second.View($request).peers[0].traces[1]
+                $replay.gap | Should -BeTrue
+                $replay.remote[0].Sequence | Should -Be 2
+                $replay.remote[-1].Sequence | Should -Be 513
+                @($replay.remote.Ms | Select-Object -Unique) | Should -Be @(30)
+                $first.View($selected).peers[0].traces[1].remote | Should -BeNullOrEmpty
+
+                $next = $local.CompareMany($ids, '127.0.0.1', 9, 64, 500)
+                Wait-TraceComparison { $second.View('').peers[0].traces.Count -eq 3 }
+                $second.Change($inbound.id, 'decline', $second.View('').peers[0].traces[2].id, $inbound.key)
+                Wait-TraceComparison { $local.View($next).peers[1].traces[2].state -eq 'Declined' }
+                $local.View($next).peers[0].traces[2].state | Should -Be 'Pending'
+                $local.View($next).peers[1].traces[1].remote | Should -BeNullOrEmpty
+                $local.View($selected).peers[1].traces[1].remote[0].Ms | Should -Be 20
+
+                $continuous = $local.CompareMany($ids, '127.0.0.1', 0, 1, 500, 'Both')
+                $running = $local.Next()
+                if ($running.Rounds -ne 0) { $running = $local.Next() }
+                $running.Probe | Should -Be 'Both'
+                Wait-TraceComparison { $second.View('').peers[0].traces.Count -eq 4 }
+                $inbound = $second.View('').peers[0]
+                $request = $inbound.traces[3]
+                $request.rounds | Should -Be 0
+                $request.probe | Should -Be 'Both'
+                $second.Change($inbound.id, 'allow', $request.id, $inbound.key)
+                $serving = $second.Next()
+                $second.Publish($serving, @{ Sequence = 1; Round = 1; Hop = 1; Protocol = 'ICMP'; Address = '127.0.0.1'; Ms = 1; Reached = $true })
+                $second.Publish($serving, @{ Sequence = 2; Round = 2; Hop = 1; Protocol = 'ICMP'; Address = '127.0.0.1'; Ms = 1; Reached = $true })
+                $second.Publish($serving, @{ Sequence = 3; Round = 1; Hop = 1; Protocol = 'UDP'; Address = '127.0.0.1'; Ms = 1; Reached = $true })
+                Wait-TraceComparison { $local.View($continuous).peers[1].traces[3].remote.Count -eq 3 }
+                $samples = $local.View($continuous).peers[1].traces[3].remote
+                $samples.Protocol | Should -Be @('ICMP','ICMP','UDP')
+                $samples.Round | Should -Be @(1,2,1)
+                foreach ($i in 4..519) {
+                    $second.Publish($serving, @{ Sequence = $i; Round = $i - 1; Hop = 1; Protocol = 'ICMP'; Address = '127.0.0.1'; Ms = 3; Reached = $true })
+                }
+                $second.Publish($serving, @{ Sequence = 520; Round = 519; Hop = 1; Protocol = 'ICMP' })
+                Wait-TraceComparison { $local.View($continuous).peers[1].traces[3].remote[-1].Sequence -eq 520 }
+                $current = $local.View($continuous).peers[1].traces[3]
+                $current.remote.Count | Should -Be 512
+                $current.missing | Should -BeFalse
+                $current.remoteTotals.Count | Should -Be 3
+                $icmp = $current.remoteTotals.Where({ $_.Protocol -eq 'ICMP' -and $_.Reached })[0]
+                $icmp.Count | Should -Be 518
+                $icmp.Sum | Should -Be 1550
+                $icmp.Min | Should -Be 1
+                $icmp.Max | Should -Be 3
+                $bad = Join-Path $TestDrive 'unrelated.csv'
+                Set-Content $bad 'a,b,c'
+                { $local.SaveCsv($ids[1], $request.id, $bad, $true) } | Should -Throw '*matching columns*'
+                (Get-Content $bad) | Should -Be 'a,b,c'
+                $used = $local.View($continuous).storage.used
+                $local.SaveCsv($ids[1], $request.id, $csv, $true)
+                $local.View($continuous).storage.used | Should -BeLessThan $used
+                (Import-Csv $csv).Count | Should -Be 1035
+                $second.Publish($serving, @{ Sequence = 521; Round = 520; Hop = 1; Protocol = 'ICMP'; Address = '127.0.0.1'; Ms = 7; Reached = $true })
+                Wait-TraceComparison { $local.View($continuous).peers[1].traces[3].remote[-1].Sequence -eq 521 }
+                $second.Change($inbound.id, 'cancel', $request.id, $inbound.key)
+                Wait-TraceComparison { $local.View('').peers[1].traces[3].state -eq 'Stopped' }
+                (Import-Csv $csv)[-1].Sequence | Should -Be 521
+                $serving.Token.IsCancellationRequested | Should -BeTrue
+                $running.Token.IsCancellationRequested | Should -BeFalse
+                $local.Change($ids[0], 'cancel', $continuous, $local.View('').peers[0].key)
+                Wait-TraceComparison { $first.View('').peers[0].traces[3].state -eq 'Stopped' }
+                $running.Token.IsCancellationRequested | Should -BeTrue
+                $closed = $local.View($selected)
+                $closed.peers[0].traces[1].canClose | Should -BeTrue
+                $local.Change($ids[0], 'close', $selected, $closed.peers[0].key)
+                $afterClose = $local.View('')
+                foreach ($peer in $afterClose.peers) {
+                    $peer.traces.Count | Should -Be 3
+                    $peer.traces.id | Should -Not -Contain $selected
+                    $peer.traces.id | Should -Not -Contain $secondId
+                    $peer.traces.id | Should -Contain 'link'
+                }
+
+                $tab = $local.StartLocal('127.0.0.1', 0, 4, 500, 'ICMP', 'PacketMonitor')
+                $shared = $local.Next()
+                $shared.Id | Should -Be $tab
+                $added = $local.CompareMany($ids, '127.0.0.1', 0, 4, 500, 'ICMP')
+                $local.Change($ids[0], 'stopGroup', $added, $group.peers[0].key)
+                $shared.Token.IsCancellationRequested | Should -BeTrue
+                $stopped = $local.View($added)
+                $stopped.locals | Should -BeNullOrEmpty
+                $stopped.peers[0].traces[-1].captureId | Should -Be $stopped.peers[1].traces[-1].captureId
+                $stopped.peers[1].traces[-1].canClose | Should -BeTrue
+                $local.Change($ids[0], 'close', $added, $group.peers[0].key)
+
+                $live = $local.CompareMany(@($ids[0]), '127.0.0.1', 0, 2, 500)
+                $writer = $local.Next()
+                $file = Join-Path $TestDrive 'shutdown.csv'
+                $local.Publish($writer, @{ Sequence = 1; Round = 1; Hop = 1; Ms = 0.25; Address = '127.0.0.1'; Reached = $true; Status = 'Success' })
+                $local.SaveCsv($ids[0], $live, $file, $false, $true)
+                $local.Publish($writer, @{ Sequence = 2; Round = 2; Hop = 1; Status = 'TimedOut' })
+                Wait-TraceComparison { [void]$local.Next(); @(Import-Csv $file).Count -eq 2 }
+                $local.Publish($writer, @{ Sequence = 3; Round = 3; Hop = 1; Ms = 1; Address = '127.0.0.1'; Reached = $true })
+                $local.Dispose()
+                $final = Import-Csv $file
+                $final.Sequence | Should -Be @('1','2','3')
+                $final[0].PSObject.Properties.Name | Should -Not -Contain 'SourceKey'
+                $final[0].Status | Should -Be 'Success'
+                $final[1].Status | Should -Be 'TimedOut'
+                $final[1].RTTms | Should -BeNullOrEmpty
+                $final[0].RTTms | Should -Be '0.25'
+            } finally {
+                foreach ($hub in $local, $first, $second) { $hub.Dispose() }
+            }
+        }
+    }
+
+    It 'persists web auto-accept only for verified keys and supports offline revocation' {
+        InModuleScope Network-Tools {
+            $client = New-NetworkTraceHub -Temporary
+            $profile = Join-Path $TestDrive 'trace-pins'
+            $server = $null
+            function Wait-PermissionState([scriptblock]$Ready) {
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                do {
+                    if (& $Ready) { return }
+                    Start-Sleep -Milliseconds 25
+                } while ([datetime]::UtcNow -lt $limit)
+                throw "Timed out waiting for $Ready"
+            }
+            try {
+                foreach ($pass in 1,2,3) {
+                    $server = $client.GetType()::new($profile, $true)
+                    $server.Listen('127.0.0.1', 0)
+                    $id = $client.Connect('127.0.0.1', [int]$server.View('').listening.Split(':')[-1])
+                    Wait-PermissionState { $server.View('').peers.Count -eq 1 }
+                    $p = $server.View('').peers[0]
+                    $p.ready | Should -BeFalse
+                    $server.Change($p.id, 'approve', '', $p.key)
+                    Wait-PermissionState { $client.View('').peers.Where({ $_.id -eq $id -and $_.key }).Count }
+                    $client.Change($id, 'approve', '', $server.View('').key)
+                    Wait-PermissionState {
+                        $server.View('').peers[0].ready -and $client.View('').peers.Where({ $_.id -eq $id -and $_.ready }).Count
+                    }
+                    if ($pass -eq 1) {
+                        { $server.Change($p.id, 'always', '', $p.key) } | Should -Throw '*Verify*'
+                        $server.Change($p.id, 'auto', '', $p.key)
+                        $server.View('').peers[0].auto | Should -BeTrue
+                        $server.Change($p.id, 'verify', '', $p.key)
+                        { $server.Change($p.id, 'always', '', ('0' * 64)) } | Should -Throw '*changed*'
+                        $server.Change($p.id, 'always', '', $p.key)
+                        $server.View('').savedKeys | Should -Be @($p.key)
+                    }
+                    $server.View('').peers[0].auto | Should -BeFalse
+                    $server.View('').peers[0].always | Should -Be ($pass -ne 3)
+                    $null = $client.Compare($id,'192.0.2.1',1,2,500)
+                    Wait-PermissionState { $server.View('').peers[0].traces.Count -eq 2 }
+                    $server.View('').peers[0].traces[1].state | Should -Be $(if ($pass -eq 3) { 'Pending' } else { 'Serving' })
+                    $target = @('127.0.0.1', '::1', '::ffff:127.0.0.2')[$pass-1]
+                    $pending = $client.Compare($id,$target,1,2,500)
+                    Wait-PermissionState { $server.View('').peers[0].traces[-1].id -eq $pending }
+                    $server.View('').peers[0].traces[-1].state | Should -Be 'Pending'
+                    $server.Change($p.id,'decline',$pending,$p.key)
+                    # Finish the test's queued captures in lieu of starting real probe workers.
+                    while ($job = $client.Next()) { $client.Finish($job,'Completed') }
+                    $server.Change($p.id,'disconnect','',$p.key)
+                    if ($pass -eq 2) {
+                        $replacement = New-NetworkTraceHub -Temporary
+                        try {
+                            $null = $replacement.Connect('127.0.0.1', [int]$server.View('').listening.Split(':')[-1])
+                            Wait-PermissionState { $server.View('').peers.Count -eq 1 }
+                            $changed = $server.View('').peers[0]
+                            $changed.key | Should -Not -Be $p.key
+                            $changed.expected | Should -Be $p.key
+                            $changed.always | Should -BeFalse
+                            { $server.Change($changed.id,'approve','',$changed.key) } | Should -Throw '*changed key*'
+                            $server.Change($changed.id,'verify','',$changed.key)
+                            $server.View('').verifiedKeys | Should -Contain $p.key
+                            $server.View('').verifiedKeys | Should -Contain $changed.key
+                            $server.View('').peers[0].always | Should -BeFalse
+                            $server.Change($changed.id,'disconnect','',$changed.key)
+                            $server.Change('', 'forget', '', $changed.key)
+                            $server.View('').verifiedKeys | Should -Be @($p.key)
+                        } finally { $replacement.Dispose() }
+                        { $server.Change('', 'revoke', '', '../bad') } | Should -Throw
+                        $server.Change('', 'revoke', '', $p.key)
+                        $server.View('').savedKeys | Should -BeNullOrEmpty
+                    }
+                    $server.Dispose()
+                }
+            } finally {
+                if ($server) { $server.Dispose() }
+                $client.Dispose()
+            }
+        }
+    }
+
+    It 'pairs over TLS, traces both ways and replays only requested samples' {
+        InModuleScope Network-Tools {
+            $left = New-NetworkTraceHub -Temporary
+            $right = New-NetworkTraceHub -Temporary
+            $jobs = [Collections.Generic.List[object]]::new()
+            $manifest = Join-Path (Get-Module Network-Tools).ModuleBase 'Network-Tools.psd1'
+            function Wait-TracePeerState([scriptblock]$Ready) {
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                do {
+                    Update-NetworkTraceJobs $left $jobs $manifest 12
+                    Update-NetworkTraceJobs $right $jobs $manifest 12
+                    if (& $Ready) { return }
+                    Start-Sleep -Milliseconds 50
+                } while ([datetime]::UtcNow -lt $limit)
+                throw "Timed out waiting for $Ready. Left: $($left.View('link') | ConvertTo-Json -Depth 6 -Compress). Right: $($right.View('link') | ConvertTo-Json -Depth 6 -Compress)."
+            }
+            try {
+                $right.Listen('127.0.0.1', 0)
+                $port = [int]($right.View('').listening.Split(':')[-1])
+                $id = $left.Connect('127.0.0.1', $port)
+                Wait-TracePeerState { $right.View('').peers.Count -eq 1 }
+                $incoming = $right.View('').peers[0]
+                $incoming.ready | Should -BeFalse
+                $incoming.key | Should -Be $left.View('').key
+                $incoming.traces.Count | Should -Be 0
+                $right.Change($incoming.id, 'approve', '', $incoming.key)
+                Wait-TracePeerState { $left.View('').peers[0].key }
+                $left.View('').peers[0].ready | Should -BeFalse
+                $left.View('').peers[0].traces.Count | Should -Be 0
+                $left.Change($id, 'approve', '', $right.View('').key)
+                # The automatic link check always uses ICMP. Restricted Linux
+                # hosts can still run the rest of the peer exchange over UDP.
+                Wait-TracePeerState {
+                    $links = @($left.View('link').peers[0].traces[0],$right.View('link').peers[0].traces[0])
+                    $links.Where({ $_.remote.Count -or $_.localState -eq 'Failed' }).Count -eq 2
+                }
+                foreach ($side in $left,$right) {
+                    $link = $side.View('link').peers[0].traces[0]
+                    if ($IsLinux -and $link.localState -eq 'Failed') {
+                        $link.error | Should -Match '^Linux denied ICMP sockets'
+                    } else {
+                        $link.remote[0].Reached | Should -BeTrue
+                    }
+                }
+                $left.View('link').peers[0].loopback | Should -BeTrue
+                $left.View('link').peers[0].direct | Should -BeFalse
+                $right.Change($incoming.id, 'verify', '', $incoming.key)
+                $right.View('').peers[0].verified | Should -BeTrue
+                $right.View('').peers[0].auto | Should -BeFalse
+                $request = $left.Compare($id, '127.0.0.1', 1, 2, 500)
+                Wait-TracePeerState { $right.View('').peers[0].traces.Count -eq 2 }
+                $right.View('').peers[0].traces[1].state | Should -Be 'Pending'
+                # Advance this one pending request beyond its approval deadline.
+                $flags = [Reflection.BindingFlags]'Instance,NonPublic'
+                $session = $right.GetType().GetField('peers', $flags).GetValue($right)[0]
+                $pending = $session.GetType().GetField('Exchanges', $flags).GetValue($session)[1]
+                $pending.GetType().GetField('Updated', $flags).SetValue($pending,[datetime]::UtcNow.AddMinutes(-6))
+                [void]$right.Next()
+                $right.View('').peers[0].traces[1].state | Should -Be 'Declined'
+                Wait-TracePeerState { $left.View('').peers[0].traces[1].state -eq 'Declined' }
+                $null = $right.StartLocal('127.0.0.1',2,2,500,'Auto','PacketMonitor')
+                $existing = $right.Next()
+                $right.Publish($existing, @{ Sequence = 1; Round = 1; Hop = 1; Address = '127.0.0.1'; Ms = 4.5; Reached = $true })
+                $right.Change($incoming.id, 'auto', '', $incoming.key)
+                $trace = $left.Compare($id, '127.0.0.1', 2, 2, 500)
+                Wait-TracePeerState { $right.View('').peers[0].traces.Count -eq 3 }
+                $right.View('').peers[0].traces[2].state | Should -Be 'Pending'
+                $right.Change($incoming.id, 'allow', $trace, $incoming.key)
+                Wait-TracePeerState { $left.View($trace).peers[0].traces[2].remote.Count -eq 1 }
+                $left.View($trace).peers[0].traces[2].remote[0].Ms | Should -Be 4.5
+                $right.Publish($existing, @{ Sequence = 2; Round = 2; Hop = 1; Address = $null; Ms = $null; Reached = $false })
+                $right.Finish($existing, 'Completed')
+                Wait-TracePeerState { $left.View($trace).peers[0].traces[2].state -eq 'Completed' }
+                $received = $left.View($trace).peers[0].traces[2].remote
+                $received.Count | Should -Be 2
+                $received[1].Address | Should -BeNullOrEmpty
+                $received[1].Ms | Should -BeNullOrEmpty
+                Wait-TracePeerState { $left.View($trace).peers[0].traces[2].local.Count -eq 2 }
+                $right.View($trace).peers[0].traces[2].remote.Count | Should -Be 0
+                $right.Change($incoming.id, 'open', $trace, $incoming.key)
+                Wait-TracePeerState { $right.View($trace).peers[0].traces[2].remote.Count -eq 2 }
+                $right.View($trace).peers[0].traces[2].remote.Sequence | Should -Be @(1,2)
+                $reverse = $right.Compare($incoming.id, '127.0.0.1', 1, 2, 500)
+                Wait-TracePeerState { $left.View('').peers[0].traces.Count -eq 4 }
+                $left.Change($id, 'allow', $reverse, $left.View('').peers[0].key)
+                Wait-TracePeerState { $right.View($reverse).peers[0].traces[3].remote.Count -eq 1 }
+
+                $continuous = $left.CompareMany(@($id), '127.0.0.1', 0, 1, 500, 'Auto')
+                Wait-TracePeerState { $right.View('').peers[0].traces.Count -eq 5 }
+                $right.Change($incoming.id, 'allow', $continuous, $incoming.key)
+                Wait-TracePeerState { $left.View($continuous).peers[0].traces[4].remote.Count -ge 4 }
+                $right.Change($incoming.id, 'open', $continuous, $incoming.key)
+                Wait-TracePeerState { $right.View($continuous).peers[0].traces[4].remote.Count -ge 4 }
+                $right.View($continuous).peers[0].traces[4].localState | Should -Be 'Running'
+
+                # Drop the socket without requesting a disconnect to simulate a network interruption.
+                $left.Change($id, 'verify', '', $left.View('').peers[0].key)
+                $flags = [Reflection.BindingFlags]'Instance,NonPublic'
+                $session = $left.GetType().GetField('peers', $flags).GetValue($left)[0]
+                $session.GetType().GetField('Wire', $flags).GetValue($session).Dispose()
+                Wait-TracePeerState { $left.View('').peers[0].status -eq 'Reconnecting' }
+                Wait-TracePeerState { $left.View('').peers[0].ready -and $right.View('').peers[0].ready }
+                $left.View($continuous).peers[0].traces.Where({ $_.id -eq $continuous })[0].state | Should -Be 'Stopped'
+                $right.View($continuous).peers[0].traces.Where({ $_.id -eq $continuous })[0].state | Should -Be 'Stopped'
+                $right.View('').peers[0].auto | Should -BeFalse
+                $right.View('').peers[0].verified | Should -BeTrue
+                $right.Change($incoming.id, 'disconnect', '', $incoming.key)
+                Wait-TracePeerState { $left.View('').peers[0].status -eq 'Disconnected' }
+            } finally {
+                $left.Dispose()
+                $right.Dispose()
+                foreach ($entry in $jobs) { Remove-Job $entry.Job -Force }
+            }
+        }
+    }
+
     It 'returns one hop with aggregate and individual samples from IPv4 loopback' {
         $rows = @(Invoke-NetworkTraceroute 127.0.0.1 -AsObject -Count 2 -MaxHops 2)
         $rows.Count | Should -Be 1
@@ -1399,13 +2585,16 @@ public sealed class TraceTestLookup {
     It 'keeps addresses and latency readable at <Width> columns' -ForEach @(80,120 | ForEach-Object { @{Width=$_} }) {
         & (Get-Module Network-Tools) {
             param($Width)
-            $row = [pscustomobject]@{
-                PSTypeName='NetworkTools.TraceHopResult'; Hop=1; Protocol='UDP'
-                Responders=@(@{Address='203.0.113.200'}); Sent=100; Received=100; LossPercent=0
-                LastMs=123.456; MinMs=101.123; AvgMs=120.123; MaxMs=999.123; StdDevMs=100.123
+            foreach ($kind in 'TraceHopResult','TraceComparisonHopResult') {
+                $row = [pscustomobject]@{
+                    PSTypeName="NetworkTools.$kind"; Hop=1; Protocol='UDP'; Source='Local'
+                    Responders=@(@{Address='203.0.113.200'}); Sent=100; Received=100; LossPercent=0
+                    LastMs=123.456; MinMs=101.123; AvgMs=120.123; MaxMs=999.123; StdDevMs=100.123
+                }
+                if ($kind -eq 'TraceHopResult') { $row.PSObject.Properties.Remove('Source') }
+                $row | Out-String -Width $Width
+                (Format-NetworkTraceFrame @{Scroll=0} $Width 15 'Traceroute' @($row)) -join "`n"
             }
-            $row | Out-String -Width $Width
-            (Format-NetworkTraceFrame @{Scroll=0} $Width 15 'Traceroute' @($row)) -join "`n"
         } $Width | ForEach-Object {
             $_ | Should -Match '203\.0\.113\.200'
             $_ | Should -Not -Match '…'
@@ -1488,6 +2677,38 @@ public sealed class TraceTestLookup {
         foreach ($invalid in '<svg>','=SUM(A1)',"host`e[2J","hi`nthere",'10.0.0.1','-flag','x..example',('a'*64)) {
             $type::DisplayName($invalid) | Should -BeNullOrEmpty
         }
+    }
+
+    It 'cancels queued DNS lookups on <Action>' -ForEach @('close','disable','dispose' | ForEach-Object { @{Action=$_} }) {
+        $type = & (Get-Module Network-Tools) { "$(Initialize-NetworkTraceHub).TraceHub" -as [type] }
+        $fake = [TraceTestLookup]::new()
+        $hub = $type::new($null,$true,$fake.Lookup)
+        try {
+            $id = $hub.StartLocal('127.0.0.1',1,10,500,'ICMP','PacketMonitor')
+            $hub.ResolveNames($id,'',$true)
+            $capture = $hub.Next()
+            foreach ($n in 1..10) {
+                $hub.Publish($capture,@{Sequence=$n;Round=1;Hop=$n;Protocol='ICMP';Address="192.0.2.$n";Ms=1})
+            }
+            $hub.Finish($capture,'Completed')
+            $until = [datetime]::UtcNow.AddSeconds(30)
+            while ($fake.Calls -lt 4 -and [datetime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 10 }
+            $fake.Calls | Should -Be 4
+            switch ($Action) {
+                close { $hub.Change('','closeLocal',$id,'') }
+                disable { $hub.ResolveNames($id,'',$false) }
+                dispose { $hub.Dispose() }
+            }
+            $fake.Answer.SetResult('router.test')
+            $next = [TraceTestLookup]::new()
+            $next.Answer.SetResult('next.test')
+            $dns = & (Get-Module Network-Tools) { "$(Initialize-NetworkTraceHub).TraceDns" -as [type] }
+            $cache = $dns::new($null,$next.Lookup)
+            $cache.Track('127.0.0.1',$false)
+            $cache.Complete()
+            $cache.Name('127.0.0.1',$false) | Should -Be 'next.test'
+            $fake.Calls | Should -Be 4
+        } finally { [void]$fake.Answer.TrySetResult('cleanup.test'); $hub.Dispose() }
     }
 
     It 'rejects ambiguous IPv4 spellings before sending a probe' {
@@ -16300,7 +17521,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             # The Certificate tools panel uses its own upload and download endpoints.
             $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Update-SnmpMib', 'Get-NetworkHostInfo',
                 'Install-NetworkToolsXdp', 'Convert-Certificate', 'New-CertificateRequest', 'Start-NetworkToolsMcpBridge', 'Wait-NetworkToolsRun',
-                'Watch-NetworkToolsEvent', 'Invoke-NetworkToolsMcpClient', 'Invoke-NetworkTraceroute'
+                'Watch-NetworkToolsEvent', 'Invoke-NetworkToolsMcpClient', 'Get-NetworkToolsPeer', 'Remove-NetworkToolsPeer', 'Invoke-NetworkTraceroute'
         })
         $catalogCommands = @($catalog.tools | Where-Object command | ForEach-Object command)
         $catalogCommands.Count | Should -Be $webCommands.Count
