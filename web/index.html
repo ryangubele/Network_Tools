@@ -11,6 +11,8 @@
 <script src="/certificate-tools.js" defer></script>
 <script src="/certificate-requests.js" defer></script>
 <script src="/ntp.js" defer></script>
+<script src="/traceroute.js" defer></script>
+<script src="/trace-peers.js" defer></script>
 <script src="/app.js" defer></script>
 </head>
 <body>
@@ -72,20 +74,63 @@
 <div class="tool-panel">
 <div id="tool-content">
 <div id="tool-tabs" role="group" hidden></div>
+<div id="trace-modes" hidden>
+<label class="check"><input type="checkbox" id="trace-raw-counts">Show raw counts</label>
+</div>
 <div id="tool-workspace" class="workspace">
 <section class="card settings" aria-labelledby="settings-title">
 <div class="section-head"><div>
 <h2 id="settings-title">Configuration</h2>
 <div class="tool-copy-commands">
-<button id="tool-copy-command" class="copy-command-link" type="button" hidden><span>Copy as command</span><span>Copied</span></button>
+<button id="tool-copy-command" class="copy-command-link" type="button" aria-describedby="tool-copy-reason" hidden><span>Copy as command</span><span>Copied</span></button>
 <button id="tool-copy-upload" class="copy-command-link" type="button" value="put" hidden><span>Copy upload command</span><span>Copied</span></button>
+<small id="tool-copy-reason" role="status" hidden></small>
 </div>
 </div></div><form id="settings"></form>
+<section id="trace-peers" class="trace-contacts" aria-label="Direct connections" hidden>
+<h2>Direct connections</h2>
+<form id="trace-name">
+<label>Your name<input name="name" maxlength="32" autocomplete="off"></label>
+<button disabled>Save</button>
+</form>
+<form id="trace-connect">
+<label>Peer hostname or IP<input name="address" placeholder="peer.example.org" required></label>
+<label>Port<input name="port" type="number" min="1" max="65535" value="13581" required></label>
+<div class="trace-actions"><button value="pair" class="primary">Add peer</button></div>
+</form>
+<p id="trace-pair-hint" class="trace-hint">Enter each other’s address and use the same port on both machines. Approve pairing to trace both directions.</p>
+<details id="trace-incoming">
+<summary>Listen for other peers</summary>
+<form id="trace-listen">
+<div class="trace-local-address">
+<label for="trace-listen-ip">Local IP</label>
+<div class="listen-address"><input id="trace-listen-ip" name="address" placeholder="192.168.1.20" required><select></select></div>
+</div>
+<label>Local port<input name="port" type="number" min="1" max="65535" value="13581" required></label>
+<button>Listen</button>
+</form>
+</details>
+<div id="trace-listener"></div>
+<p id="trace-connection-error" role="alert"></p>
+<div id="trace-contacts"></div>
+<details id="trace-saved" hidden><summary>Verified peers</summary><div></div></details>
+</section>
 </section>
 <section class="card output" aria-labelledby="result-title"><div class="section-head"><h2 id="result-title">Results</h2>
 <div class="result-meta"><span id="scan-progress" role="status"></span><span id="updated"></span></div>
 <button id="discovery-send-early" type="button" hidden>Send early</button></div>
-<div id="problem" role="status"></div><div id="results"></div></section>
+<div id="problem" role="status"></div>
+<section id="trace-main" aria-label="Traces" hidden>
+<p id="trace-error" role="alert"></p>
+<section id="trace-activity" aria-label="Traces">
+<div id="trace-requests" aria-live="polite" aria-relevant="additions"></div>
+<div id="trace-tabs" role="tablist" aria-label="Traces"></div>
+<div id="trace-current"></div>
+</section>
+<div id="trace-comparison" role="tabpanel" tabindex="0"></div>
+<div id="trace-local" role="tabpanel" tabindex="0" hidden></div>
+</section>
+<div id="results"></div></section>
 </div>
 <section id="certificate-tools-panel" class="card settings" hidden></section>
 </div>
@@ -128,7 +173,7 @@
 <button id="path-more" type="button" hidden>Show more</button>
 </div>
 <div class="path-nav">
-<input id="path-filename" aria-label="Log filename" hidden>
+<input id="path-filename" aria-label="Filename" hidden>
 <button id="path-cancel" type="button">Cancel</button>
 <button id="path-select" class="primary" type="button">Choose folder</button>
 </div>

@@ -1421,6 +1421,64 @@ public sealed class TraceTestLookup {
         }
     }
 
+    It 'keeps the original TTL and counts in web rows when <Scenario>' -ForEach @(
+        @{ Scenario = 'the path grows'; Before = 6; After = 7; AtSix = 30; AtSeven = 10; FirstSeven = 31 }
+        @{ Scenario = 'the path shrinks'; Before = 7; After = 6; AtSix = 10; AtSeven = 30; FirstSeven = 1 }
+        @{ Scenario = 'every intermediate router changes'; Before = 6; After = 6; AtSix = 40; AtSeven = 0; ReplaceRouters = $true }
+        @{ Scenario = 'one destination probe times out'; Before = 6; After = 6; AtSix = 39; AtSeven = 0; Miss = 20 }
+    ) {
+        InModuleScope Network-Tools -Parameters $_ {
+            param ($Before, $After, $AtSix, $AtSeven, $FirstSeven, $ReplaceRouters, $Miss)
+            # Replace only I/O and the inter-round timer. Run the actual scheduler, statistics and web row updates.
+            function New-NetworkTraceTask($Item, $Transport) {
+                if (!$Item.Hop) { return [Threading.Tasks.Task]::CompletedTask }
+                $ttl = $Item.Hop
+                $end = if ($Item.Round -le 30) { $Before } else { $After }
+                $prefix = if ($ReplaceRouters -and $Item.Round -gt 30) { '198.51.100' } else { '192.0.2' }
+                $address = [ipaddress]"$prefix.$ttl"
+                $status = 'TtlExpired'
+                if ($Item.Round -eq $Miss -and $ttl -eq 6) {
+                    $address = $null
+                    $status = 'TimedOut'
+                } elseif ($ttl -ge $end) {
+                    $address = $Transport.Target
+                    $status = 'Success'
+                }
+                return [Threading.Tasks.Task]::FromResult([pscustomobject]@{
+                    Address = $address; Status = [Net.NetworkInformation.IPStatus]$status
+                    RoundtripTime = $Item.Round; CaptureMethod = 'Fixture'
+                })
+            }
+            $run = @{ TraceRows = @{}; View = @{ rows = [Collections.Generic.Queue[object]]::new() } }
+            Invoke-NetworkTraceroute 203.0.113.42 -Probe ICMP -Count 40 -MaxHops 8 -Stream |
+                ForEach-Object { Update-NetworkTraceWebRow $run $_ }
+            $rows = $run.View.rows.ToArray()
+            $lastHop = if ($AtSeven) { 7 } else { 6 }
+            $rows.Hop | Should -Be (1..$lastHop)
+            $rows[5].Sent | Should -Be 40
+            $rows[5].DestinationReplies | Should -Be $AtSix
+            $rows[5].Responders.Where({ $_.Address -eq '203.0.113.42' })[0].Received | Should -Be $AtSix
+            if ($AtSeven) {
+                $rows[6].Sent | Should -Be $AtSeven
+                $rows[6].DestinationReplies | Should -Be $AtSeven
+                # The scripted latency equals the round number.
+                $rows[6].MinMs | Should -Be $FirstSeven
+            }
+            if ($Before -ne $After) {
+                $rows[5].Received | Should -Be 40
+                $rows[5].Responders.Where({ $_.Address -eq '192.0.2.6' })[0].Received | Should -Be $AtSeven
+            } elseif ($Miss) {
+                $rows[5].Received | Should -Be 39
+                $rows[5].LossPercent | Should -Be 2.5
+            } else {
+                foreach ($hop in 1..5) {
+                    $rows[$hop-1].Responders | ForEach-Object Address | Should -Be @("192.0.2.$hop","198.51.100.$hop")
+                    $rows[$hop-1].Responders.Received | Should -Be @(30,10)
+                }
+            }
+        }
+    }
+
     It 'keeps isolated destination loss on the learned hop and rediscovers a silent extension with <Mode>' -ForEach @(
         @{ Mode = 'Auto' }
         @{ Mode = 'Both' }
@@ -2227,6 +2285,15 @@ public sealed class TraceAcceptFixture {
                 $full.local.Count | Should -Be 512
                 ($full.localTotals | Measure-Object Count -Sum).Sum | Should -Be 513
                 $full.localTotals.Where({ $_.Hop -eq 1 })[0].Count | Should -Be 9
+                $sources = $local.AgentSummary($capture.Id)
+                $sources.id | Should -Be @('local',$ids[0],$ids[1])
+                $sources[0].rows[0].Received | Should -Be 9
+                $local.AgentProbes($capture.Id,$ids[1],0,1).rows[0].RTTms | Should -Be 20
+                $page = $local.AgentProbes($capture.Id,'local',0,500)
+                $page.rows.Count | Should -Be 500
+                $page.rows[0].Sequence | Should -Be 1
+                $page.hasMore | Should -BeTrue
+                $local.AgentProbes($capture.Id,'local',$page.nextAfter,500).rows.Count | Should -Be 13
                 $csv = Join-Path $TestDrive 'trace.csv'
                 $local.SaveCsv($ids[0], $selected, $csv, $false)
                 $saved = Import-Csv $csv
@@ -2235,10 +2302,13 @@ public sealed class TraceAcceptFixture {
                 $saved[512].Sequence | Should -Be 513
                 $saved[0].TimeUTC | Should -Be '1970-01-01T00:00:00.000Z'
                 $saved[0].Status | Should -Be 'TtlExpired'
+                $page.rows[0].Status | Should -Be 'TtlExpired'
                 $saved[-1].TimeUTC | Should -BeNullOrEmpty
                 $saved[0].SourceKey | Should -BeExactly $local.View('').key
                 ($saved | Where-Object RTTms -eq '10').SourceKey | Should -BeExactly $first.View('').key
                 ($saved | Where-Object RTTms -eq '20').SourceKey | Should -BeExactly $second.View('').key
+                $local.AgentProbes($capture.Id,'local',0,1).gap | Should -BeTrue
+                $local.AgentSummary($capture.Id)[0].rows[0].Received | Should -Be 9
                 $local.View($selected).peers[0].traces[1].localTotals[0].Count | Should -Be 9
                 { $local.SaveCsv($ids[0], $selected, $csv, $false) } | Should -Throw
                 { $local.SaveCsv($ids[0], $selected, $csv, $true, $true) } | Should -Throw '*start a new file*'
@@ -2293,6 +2363,10 @@ public sealed class TraceAcceptFixture {
                 $icmp.Sum | Should -Be 1550
                 $icmp.Min | Should -Be 1
                 $icmp.Max | Should -Be 3
+                $source = $local.AgentSummary($running.Id).Where({ $_.id -eq $ids[1] })[0]
+                $source.rows[0].Sent | Should -Be 519
+                $source.rows[0].Received | Should -Be 518
+                $source.rows[1].Protocol | Should -Be 'UDP'
                 $bad = Join-Path $TestDrive 'unrelated.csv'
                 Set-Content $bad 'a,b,c'
                 { $local.SaveCsv($ids[1], $request.id, $bad, $true) } | Should -Throw '*matching columns*'
@@ -2326,7 +2400,9 @@ public sealed class TraceAcceptFixture {
                 $shared = $local.Next()
                 $shared.Id | Should -Be $tab
                 $added = $local.CompareMany($ids, '127.0.0.1', 0, 4, 500, 'ICMP')
-                $local.Change($ids[0], 'stopGroup', $added, $group.peers[0].key)
+                $local.StopAgentRun($shared.Id) | Should -BeTrue
+                $local.StopAgentRun($shared.Id) | Should -BeFalse
+                $local.AgentRuns().Where({ $_.id -eq $shared.Id })[0].status | Should -Be 'Stopped'
                 $shared.Token.IsCancellationRequested | Should -BeTrue
                 $stopped = $local.View($added)
                 $stopped.locals | Should -BeNullOrEmpty
@@ -2717,6 +2793,29 @@ public sealed class TraceAcceptFixture {
             $cache.Name('127.0.0.1',$false) | Should -Be 'next.test'
             $fake.Calls | Should -Be 4
         } finally { [void]$fake.Answer.TrySetResult('cleanup.test'); $hub.Dispose() }
+    }
+
+    It 'publishes completed reverse lookups to web traceroute and agent summaries without a second probe' {
+        $type = & (Get-Module Network-Tools) { "$(Initialize-NetworkTraceHub).TraceHub" -as [type] }
+        $fake = [TraceTestLookup]::new()
+        $fake.Answer.SetResult('local.test')
+        $hub = $type::new($null,$true,$fake.Lookup)
+        try {
+            $id = $hub.StartLocal('127.0.0.1',1,1,500,'ICMP','PacketMonitor')
+            $hub.ResolveNames($id,'',$true)
+            $capture = $hub.Next()
+            $hub.Publish($capture,@{Sequence=1;Round=1;Hop=1;Protocol='ICMP';Address='127.0.0.1';Ms=1;Reached=$true})
+            $hub.Finish($capture,'Completed')
+            $until = [datetime]::UtcNow.AddSeconds(30)
+            do {
+                $name = $hub.View($id).locals[0].names['127.0.0.1']
+                if ($name) { break }
+                Start-Sleep -Milliseconds 10
+            } while ([datetime]::UtcNow -lt $until)
+            $name | Should -Not -BeNullOrEmpty
+            $hub.AgentSummary($id)[0].rows[0].Responders[0].HostName | Should -Be $name
+            $hub.AgentSummary($id)[0].rows[0].Sent | Should -Be 1
+        } finally { $hub.Dispose() }
     }
 
     It 'rejects ambiguous IPv4 spellings before sending a probe' {
@@ -16620,6 +16719,112 @@ Describe 'Network Tools agent prefill tickets' -Tag 'Agent' {
     }
 }
 
+Describe 'Network Tools agent traceroute consistency' -Tag 'Agent' {
+    It 'retains command-style hop statistics and reports the workspace failure across agent surfaces' {
+        InModuleScope Network-Tools {
+            $hub = New-NetworkTraceHub -Temporary
+            try {
+                $context = @{ Agent = New-NetworkToolsAgentState; TraceHub = $hub; TraceRuns = @{}; Runs = @{}; Transfers = @{} }
+                $id = $hub.StartLocal('127.0.0.1',0,2,500,'ICMP','PacketMonitor')
+                $capture = $hub.Next()
+                $hub.Publish($capture,@{Sequence=1;Round=1;Hop=1;Ms=2;Address='192.0.2.1';Status='DestinationHostUnreachable'})
+                $hub.Publish($capture,@{Sequence=2;Round=2;Hop=1;Ms=6;Address='192.0.2.2';Status='TtlExpired'})
+                $hub.Publish($capture,@{Sequence=3;Round=3;Hop=1;Ms=10;Address='192.0.2.1';Status='TtlExpired'})
+                $hub.Publish($capture,@{Sequence=4;Round=4;Hop=1;Ms=14;Address='192.0.2.1';Status='TtlExpired'})
+                foreach ($sequence in 5..520) {
+                    $hub.Publish($capture,@{Sequence=$sequence;Round=$sequence;Hop=2;Status='TimedOut'})
+                }
+                Sync-NetworkToolsAgentTraces $context
+                $reason = 'Could not open the trace capture provider.'
+                $hub.Finish($capture,'Failed',$reason)
+                Sync-NetworkToolsAgentTraces $context
+
+                $ref = @{run=$id}
+                $detail = Invoke-NetworkToolsAgentTool get_run $ref $context
+                $detail.message | Should -BeExactly $reason
+                $detail.rows[0].hop.LastMs | Should -Be 14
+                $detail.rows[0].hop.StdDevMs | Should -Be 4.472
+                $detail.rows[0].hop.RejectionStatus | Should -BeExactly 'DestinationHostUnreachable'
+                $detail.rows[0].hop.RejectionAddress | Should -BeExactly '192.0.2.1'
+                $detail.rows[1].hop.LastMs | Should -BeNullOrEmpty
+                $detail.rows[1].hop.StdDevMs | Should -BeNullOrEmpty
+                $summary = Invoke-NetworkToolsAgentTool get_trace_summary $ref $context
+                $summary.message | Should -BeExactly $reason
+                $summary.sources[0].message | Should -BeExactly $reason
+                $summary.sources[0].rows[0].LastMs | Should -Be 14
+                $waited = Invoke-NetworkToolsAgentTool wait_for_run $ref $context
+                $waited.status | Should -BeExactly 'Failed'
+                $waited.message | Should -BeExactly $reason
+                $waited.event.message | Should -BeExactly $reason
+                $context.Agent.Events[-1].message | Should -BeExactly $reason
+                $hub.Change('','closeLocal',$id,'')
+                Sync-NetworkToolsAgentTraces $context
+                (Invoke-NetworkToolsAgentTool get_run $ref $context).message | Should -BeExactly $reason
+            } finally { $hub.Dispose() }
+        }
+    }
+
+    It 'follows an open comparison from the original serving run ID until it finishes' {
+        InModuleScope Network-Tools {
+            $hub = New-NetworkTraceHub -Temporary
+            $requester = New-NetworkTraceHub -Temporary
+            function Wait-TraceAgentState([scriptblock]$Ready) {
+                $deadline = [datetime]::UtcNow.AddSeconds(30)
+                do {
+                    if (& $Ready) { return }
+                    Start-Sleep -Milliseconds 25
+                } while ([datetime]::UtcNow -lt $deadline)
+                throw "Timed out waiting for $Ready"
+            }
+            try {
+                $context = @{ Agent = New-NetworkToolsAgentState; TraceHub = $hub; TraceRuns = @{}; Runs = @{}; Transfers = @{} }
+                $hub.Listen('127.0.0.1',0)
+                $remote = $requester.Connect('127.0.0.1', [int]$hub.View('').listening.Split(':')[-1])
+                Wait-TraceAgentState { $hub.View('').peers[0].key -and $requester.View('').peers[0].key }
+                $peer = $hub.View('').peers[0]
+                $hub.Change($peer.id,'approve','',$peer.key)
+                $requester.Change($remote,'approve','',$hub.View('').key)
+                Wait-TraceAgentState { $hub.View('').peers[0].ready -and $requester.View('').peers[0].ready }
+                foreach ($endpoint in $hub,$requester) {
+                    while ($link = $endpoint.Next()) { $endpoint.Finish($link,'Completed') }
+                }
+
+                $exchange = $requester.Compare($remote,'127.0.0.1',2,3,500)
+                Wait-TraceAgentState { $hub.View('').peers[0].traces.id -contains $exchange }
+                $hub.Change($peer.id,'allow',$exchange,$peer.key)
+                $capture = $hub.Next()
+                Sync-NetworkToolsAgentTraces $context
+                $serving = $hub.AgentRuns().Where({ $_.kind -eq 'serving' })[0].id
+                $wait = Invoke-NetworkToolsAgentTool wait_for_run @{run=$serving} $context
+                $eventCursor = $context.Agent.Seq
+                $hub.Change($peer.id,'open',$exchange,$peer.key)
+                Sync-NetworkToolsAgentTraces $context
+
+                $summary = Invoke-NetworkToolsAgentTool get_trace_summary @{run=$serving} $context
+                $summary.run | Should -BeExactly $capture.Id
+                $summary.kind | Should -BeExactly 'comparison'
+                $summary.sources.Count | Should -Be 2
+                Complete-NetworkToolsAgentWait $wait $context | Should -BeNullOrEmpty
+                $context.Agent.Events.Where({ $_.seq -gt $eventCursor -and $_.type -eq 'run-finished' }).Count | Should -Be 0
+
+                $hub.Finish($capture,'Completed')
+                $requester.Finish($requester.Next(),'Completed')
+                Wait-TraceAgentState { $hub.View('').peers[0].traces.Where({ $_.id -eq $exchange })[0].state -eq 'Completed' }
+                Sync-NetworkToolsAgentTraces $context
+                $finished = $context.Agent.Events[-1]
+                $finished.status | Should -BeExactly 'Completed'
+                Test-NetworkToolsAgentWaitEvent @{Ref=$serving;RunId=$serving} $finished | Should -BeTrue
+                $result = (Complete-NetworkToolsAgentWait $wait $context).result.content[0].text | ConvertFrom-Json
+                $result.run | Should -BeExactly $capture.Id
+                $result.status | Should -BeExactly 'Completed'
+                $hub.Change($peer.id,'close',$exchange,$peer.key)
+                Sync-NetworkToolsAgentTraces $context
+                (Get-NetworkToolsAgentRunState $context $serving).status | Should -BeExactly 'Completed'
+            } finally { $hub.Dispose(); $requester.Dispose() }
+        }
+    }
+}
+
 Describe 'Linux web tool elevation' -Tag 'WebUI' {
     It 'checks the original account, groups and all five capability sets' {
         InModuleScope Network-Tools {
@@ -16664,6 +16869,26 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         function Get-WebTestPort {
             Get-TestDualProtocolPort -UsedPorts $webFixturePorts
         }
+        function Invoke-TestLocalTrace($Body) {
+            Invoke-RestMethod "$base/trace/peers" -Headers @{ Origin = $base; 'X-Network-Tools' = '1' } -Method Post `
+                -ContentType application/json -Body (ConvertTo-Json $Body)
+        }
+        function Wait-TestLocalTrace($Id,$Condition) {
+            $deadline = [datetime]::UtcNow.AddSeconds(30)
+            do {
+                $run = (Invoke-TestLocalTrace @{action='view';trace=$Id}).view.locals.Where({ $_.id -eq $Id })[0]
+                if ($run.state -eq 'Failed') { throw $run.error }
+                if (& $Condition $run) { return $run }
+                Start-Sleep -Milliseconds 100
+            } while ([datetime]::UtcNow -lt $deadline)
+            throw "Timed out waiting for local trace $Id."
+        }
+        function Stop-TestLocalTrace($Id) {
+            $null = Invoke-TestLocalTrace @{action='stopLocal';trace=$Id}
+            $run = Wait-TestLocalTrace $Id { param($state) $state.canClose }
+            $null = Invoke-TestLocalTrace @{action='closeLocal';trace=$Id}
+            $run.state
+        }
         function Send-WebToolRequest($path,$values) {
             Invoke-RestMethod "$base/tools/$path" -Method Post -ContentType application/json -Headers @{'X-Network-Tools'='1'} -Body (ConvertTo-Json -InputObject $values)
         }
@@ -16688,10 +16913,19 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $port = Get-WebTestPort
         $base = "http://127.0.0.1:$port"
         $manifest = (Resolve-Path $modulePath).Path
-        $server = Start-ThreadJob { param($manifest,$port,$folder)
+        # Use a disposable certificate as well as a private permission directory.
+        $webHub = & (Get-Module Network-Tools) {
+            param($Folder)
+            ("$(Initialize-NetworkTraceHub).TraceHub" -as [type])::new($Folder,$true)
+        } (Join-Path $TestDrive 'web-peers')
+        $server = Start-ThreadJob { param($manifest,$port,$folder,$testHub)
             Import-Module $manifest
-            Start-NetworkToolsWebUI -Port $port -NoBrowser -OutputPath $folder
-        } -ArgumentList $manifest,$port,$TestDrive
+            & (Get-Module Network-Tools) {
+                param($Port,$Folder,$TestHub)
+                function New-NetworkTraceHub { $TestHub }
+                Start-NetworkToolsWebUI -Port $Port -NoBrowser -OutputPath $Folder
+            } $port $folder $testHub
+        } -ArgumentList $manifest,$port,$TestDrive,$webHub
         $http = [Net.Http.HttpClient]::new()
         $observed = @{}
         for ($i = 0; $i -lt 60; $i++) {
@@ -16704,6 +16938,303 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         if ($reader) { $reader.Dispose() }
         if ($http) { $http.Dispose() }
         if ($server) { Stop-Job $server; Remove-Job $server -Force }
+        if ($webHub) { $webHub.Dispose() }
+    }
+
+    It 'runs web traceroute beyond three rounds by default until explicitly stopped' {
+        { Send-WebToolRequest 'traceroute/start' @{ Destination = '127.0.0.1' } } | Should -Throw '*404*'
+        $id = (Invoke-TestLocalTrace @{action='local';target='127.0.0.1';hops=1;timeout=1000}).selected
+        try {
+            $run = Wait-TestLocalTrace $id { param($state) $state.rows[0].Sent -ge 4 }
+            $run.state | Should -Be 'Running'
+            $run.rows.Count | Should -Be 1
+            $run.rows[0].Protocol | Should -BeIn 'ICMP','UDP'
+        } finally { Stop-TestLocalTrace $id | Should -Be 'Stopped' }
+    }
+
+    It 'continues web traceroute ICMP rounds while UDP is still on its first route' -Skip:(!$IsWindows -and !$IsLinux) {
+        if ($IsLinux) {
+            try { Invoke-NetworkTraceroute 127.0.0.1 -Probe ICMP -Count 1 -MaxHops 1 -AsObject | Out-Null }
+            catch [UnauthorizedAccessException] { Set-ItResult -Skipped -Because 'ICMP sockets are restricted'; return }
+        }
+        # An open, silent port suppresses the destination's UDP port-unreachable response.
+        $silent = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback,33434))
+        try {
+            $id = (Invoke-TestLocalTrace @{action='local';target='127.0.0.1';probe='Both';hops=30;timeout=250}).selected
+            $run = Wait-TestLocalTrace $id {
+                param($state)
+                $state.rows.Where({ $_.Protocol -eq 'ICMP' -and $_.Sent -ge 3 }).Count -or
+                    $state.rows.Where({ $_.Protocol -eq 'UDP' -and $_.Hop -eq 30 }).Count
+            }
+            $run.state | Should -Be 'Running'
+            $run.rows.Where({ $_.Protocol -eq 'ICMP' })[0].Received | Should -BeGreaterOrEqual 3
+            $udpRows = $run.rows.Where({ $_.Protocol -eq 'UDP' })
+            $udpRows.Count | Should -BeGreaterThan 0
+            $udpRows.Count | Should -BeLessThan 30
+            $udpRows[0].Sent | Should -Be 1
+        } finally {
+            $silent.Dispose()
+            if ($id) { Stop-TestLocalTrace $id | Should -Be 'Stopped' }
+        }
+    }
+
+    It 'signals web traceroute changes without a recurring wakeup deadline' {
+        $hub = & (Get-Module Network-Tools) { Initialize-NetworkToolsWebWakeup; New-NetworkTraceHub -Temporary }
+        try {
+            $signal = [NetworkTools.WebWakeup]::new()
+            $hub.Watch($signal.Notify)
+            $hub.NextDeadline() | Should -Be ([datetime]::MaxValue)
+            $changed = $signal.Observe()
+            $null = $hub.StartLocal('127.0.0.1',1,1,500,'ICMP','PacketMonitor')
+            $changed.IsCompleted | Should -BeTrue
+            $capture = $hub.Next()
+            $changed = $signal.Observe()
+            $hub.Publish($capture,@{Sequence=1;Round=1;Hop=1;Address='127.0.0.1';Ms=1;Reached=$true})
+            $changed.IsCompleted | Should -BeTrue
+            $changed = $signal.Observe()
+            $hub.Finish($capture,'Completed')
+            $changed.IsCompleted | Should -BeTrue
+            $hub.NextDeadline() | Should -Be ([datetime]::MaxValue)
+        } finally { $hub.Dispose() }
+    }
+
+    It 'streams web traceroute approvals, selected probe deltas and stops to independent pages' {
+        function Open-TraceEvents($Owner) {
+            [IO.StreamReader]::new($http.GetStreamAsync("$base/events?owner=$Owner").GetAwaiter().GetResult())
+        }
+        function Read-TraceEvent($Stream,[scriptblock]$Accept) {
+            $until = [datetime]::UtcNow.AddSeconds(30)
+            while ([datetime]::UtcNow -lt $until) {
+                $read = $Stream.ReadLineAsync()
+                if (!$read.Wait(30000) -or $null -eq $read.Result) { break }
+                if (!$read.Result.StartsWith('data: ')) { continue }
+                $frame = $read.Result.Substring(6) | ConvertFrom-Json -Depth 20
+                if (& $Accept $frame) { return $frame }
+            }
+            throw "Missing traceroute event: $Accept"
+        }
+        function Send-TraceAction($Owner,$Body) {
+            $headers = @{ Origin=$base; 'X-Network-Tools'='1'; 'X-Network-Tools-Owner'=$Owner }
+            Invoke-RestMethod "$base/trace/peers" -Method Post -Headers $headers -ContentType application/json -Body ($Body | ConvertTo-Json)
+        }
+        $one = [guid]::NewGuid().ToString('N')
+        $two = [guid]::NewGuid().ToString('N')
+        $other = & (Get-Module Network-Tools) { New-NetworkTraceHub -Temporary }
+        $first = $second = $stale = $peer = $null
+        try {
+            $first = Open-TraceEvents $one
+            $second = Open-TraceEvents $two
+            $listenPort = Get-WebTestPort
+            $null = Send-TraceAction $one @{action='listen';address='127.0.0.1';port=$listenPort;watch=1}
+            $otherId = $other.Connect('127.0.0.1',$listenPort)
+            $pair = Read-TraceEvent $first { param($f) $f.trace.view.peers.status -contains 'Awaiting approval' }
+            $peer = $pair.trace.view.peers[0]
+            $badge = Read-TraceEvent $second { param($f) $f.trace.activity.waiting -eq 1 }
+            $badge.trace.view | Should -BeNullOrEmpty
+            $ownKey = $pair.trace.view.key
+            $null = Send-TraceAction $one @{action='approve';peer=$peer.id;key=$peer.key;watch=2}
+            $limit = [datetime]::UtcNow.AddSeconds(30)
+            while (!$other.View('').peers[0].key -and [datetime]::UtcNow -lt $limit) { Start-Sleep -Milliseconds 10 }
+            $other.Change($otherId,'approve','',$ownKey)
+            $null = Read-TraceEvent $first { param($f) $f.trace.view.peers.ready -contains $true }
+            $null = Read-TraceEvent $second { param($f) $f.trace.activity.waiting -eq 0 }
+            while (!$other.View('').peers[0].ready -and [datetime]::UtcNow -lt $limit) { Start-Sleep -Milliseconds 10 }
+            $pending = $other.Compare($otherId,'127.0.0.1',1,1,500)
+            $null = Read-TraceEvent $first { param($f) $f.trace.view.peers.traces.id -contains $pending }
+            $null = Read-TraceEvent $second { param($f) $f.trace.activity.waiting -eq 1 }
+            $null = Send-TraceAction $one @{action='decline';peer=$peer.id;key=$peer.key;trace=$pending;watch=3}
+            $null = Send-TraceAction $two @{action='view';selectedPeer=$peer.id;trace='link';watch=1}
+            $run = Send-TraceAction $one @{action='compare';peers=@($peer.id);target='127.0.0.1';probe='Auto';rounds=3;hops=2;timeout=500;watch=4}
+            $id = $run.selected
+            $limit = [datetime]::UtcNow.AddSeconds(30)
+            while ($other.View('').peers.traces.id -notcontains $id -and [datetime]::UtcNow -lt $limit) { Start-Sleep -Milliseconds 10 }
+            $other.Change($otherId,'allow',$id,$ownKey)
+            while ($capture = $other.Next()) { if ($capture.Rounds -eq 3) { break } }
+            foreach ($n in 1,2) {
+                $other.Publish($capture,@{Sequence=$n;Round=$n;Hop=1;Address='127.0.0.1';Ms=1;Reached=$true})
+                $sample = Read-TraceEvent $first { param($f) $f.trace.watch -eq 4 -and $f.trace.view.peers[0].traces[-1].remote.Sequence -contains $n }
+                $sample.trace.view.peers[0].traces[-1].remote.Count | Should -Be 1
+                $sample.trace.activity.running | Should -BeTrue
+            }
+            $link = Read-TraceEvent $second { param($f) $f.trace.watch -eq 1 -and $f.trace.view.peers.traces.id -contains $id }
+            $link.trace.view.peers[0].traces[-1].remote | Should -BeNullOrEmpty
+            $link.trace.view.peers[0].traces[0].remote.Count | Should -Be 0
+            # Simulate reconnecting before the server notices the stale socket.
+            $stale = $first
+            $first = Open-TraceEvents $one
+            $reset = Read-TraceEvent $first { param($f) $f.reset }
+            $reset.trace.activity.running | Should -BeTrue
+            $restored = Send-TraceAction $one @{action='view';selectedPeer=$peer.id;trace=$id;watch=5}
+            $restored.view.peers[0].traces[-1].remote.Sequence | Should -Be @(1,2)
+            $other.Publish($capture,@{Sequence=3;Round=3;Hop=1;Address='127.0.0.1';Ms=1;Reached=$true})
+            $null = Read-TraceEvent $first { param($f) $f.trace.watch -eq 5 -and $f.trace.view.peers[0].traces[-1].remote.Sequence -contains 3 }
+            $other.Change($otherId,'cancel',$id,$ownKey)
+            $null = Read-TraceEvent $first { param($f) $f.trace.watch -eq 5 -and $f.trace.view.peers[0].traces[-1].state -eq 'Stopped' }
+        } finally {
+            if ($first) { $first.Dispose() }
+            if ($stale) { $stale.Dispose() }
+            if ($second) { $second.Dispose() }
+            if ($peer) { $null = Send-TraceAction $one @{action='disconnect';peer=$peer.id;key=$peer.key} }
+            $null = Send-TraceAction $one @{action='stop'}
+            $other.Dispose()
+        }
+    }
+
+    It 'runs independent web traceroute tabs and closes only finished local captures' {
+        $settings = @{action='local';target='127.0.0.1';probe='Auto';rounds=0;hops=2;timeout=500}
+        $id = (Invoke-TestLocalTrace $settings).selected
+        try {
+            (Invoke-TestLocalTrace $settings).selected | Should -Be $id
+            { Invoke-TestLocalTrace @{action='closeLocal';trace=$id} } | Should -Throw
+            $settings.rounds = 1
+            $other = (Invoke-TestLocalTrace $settings).selected
+            $other | Should -Not -Be $id
+            $deadline = [datetime]::UtcNow.AddSeconds(30)
+            do {
+                Start-Sleep -Milliseconds 100
+                $tabs = (Invoke-TestLocalTrace @{action='view';trace=$other}).view.locals
+                $tab = $tabs.Where({ $_.id -eq $other })[0]
+            } while (!$tab.canClose -and [datetime]::UtcNow -lt $deadline)
+            $tab.state | Should -Be 'Completed'
+            $tab.rows[0].CaptureId | Should -Be $other
+            $tab.rows[0].Received | Should -Be 1
+            (Invoke-TestLocalTrace @{action='closeLocal';trace=$other}).view.locals.id | Should -Be $id
+        } finally {
+            $null = Invoke-TestLocalTrace @{action='stopLocal';trace=$id}
+        }
+    }
+
+    It 'resolves web traceroute peer and target names locally and reports a busy bind without a PowerShell exception' {
+        function Invoke-TestTracePeer($Body) {
+            Invoke-RestMethod "$base/trace/peers" -Headers @{ Origin = $base; 'X-Network-Tools' = '1' } -Method Post `
+                -ContentType application/json -Body ($Body | ConvertTo-Json -Compress) -TimeoutSec 30
+        }
+        $ip = [Net.Dns]::GetHostAddresses('localhost')[0].ToString()
+        $other = & (Get-Module Network-Tools) { New-NetworkTraceHub -Temporary }
+        $other.Listen($ip,0)
+        $peerPort = [int]$other.View('').listening.Split(':')[-1]
+        $id = $null
+        try {
+            $failed = Invoke-WebRequest "$base/trace/peers" -Method Post -ContentType application/json -SkipHttpErrorCheck `
+                -Headers @{ Origin = $base; 'X-Network-Tools' = '1' } -Body (@{action='listen';address=$ip;port=$peerPort} | ConvertTo-Json)
+            $failed.StatusCode | Should -Be 400
+            $failed.Content | Should -Match "$peerPort is already in use"
+            $failed.Content | Should -Not -Match 'Exception calling'
+            $pair = Invoke-TestTracePeer @{action='pair';address='localhost';port=$peerPort}
+            $id = $pair.view.peers[0].id
+            $deadline = [datetime]::UtcNow.AddSeconds(30)
+            while (!$other.View('').peers.Count -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 30 }
+            $incoming = $other.View('').peers[0]
+            $other.Change($incoming.id, 'approve', '', $incoming.key)
+            $null = Invoke-TestTracePeer @{action='approve';peer=$id;key=$other.View('').key}
+            do {
+                $peer = (Invoke-TestTracePeer @{action='view'}).view.peers[0]
+                if ($peer.ready) { break }
+                Start-Sleep -Milliseconds 30
+            } while ([datetime]::UtcNow -lt $deadline)
+            $peer.ready | Should -BeTrue
+            $peer.dialEndpoint | Should -Be ([Net.IPEndPoint]::new([ipaddress]$ip,$peerPort).ToString())
+            $peer.pairEndpoint | Should -Be $peer.dialEndpoint
+            $other.View('').peers[0].dialEndpoint | Should -BeNullOrEmpty
+            $other.View('').peers[0].pairEndpoint | Should -Be ([Net.IPEndPoint]::new([ipaddress]$incoming.address,$peerPort).ToString())
+            $other.View('').peers[0].key | Should -Be $pair.view.key
+            # Reproduce the duplicate CLI session with a copy of the test certificate.
+            $webHub.View('').key | Should -Be $pair.view.key
+            $duplicate = & (Get-Module Network-Tools) { New-NetworkTraceHub -Temporary }
+            try {
+                $identity = $webHub.GetType().GetField('identity','NonPublic,Instance')
+                $identity.SetValue($duplicate,[Security.Cryptography.X509Certificates.X509Certificate2]::new($identity.GetValue($webHub)))
+                { & (Get-Module Network-Tools) {
+                    param($Duplicate,$Contact)
+                    function New-NetworkTraceHub { $Duplicate }
+                    Invoke-NetworkTraceroute 127.0.0.1 -Peer $Contact.dialEndpoint -PeerFingerprint $Contact.key -Count 1 -Probe Auto -AsObject
+                } $duplicate $peer } | Should -Throw '*Could not connect to*'
+            } finally { $duplicate.Dispose() }
+            $live = $other.View('').peers
+            $live.Count | Should -Be 1
+            $live[0].id | Should -Be $incoming.id
+            $live[0].ready | Should -BeTrue
+            $deadline = [datetime]::UtcNow.AddSeconds(30)
+            $result = Invoke-TestTracePeer @{action='compare';peers=@($id);target='localhost';rounds=1;hops=2;timeout=500}
+            $result.view.peers[0].traces[-1].target | Should -Be $ip
+            $runId = $result.view.peers[0].traces[-1].captureId
+            $summary = Invoke-NetworkToolsMcpClient get_trace_summary @{run=$runId} -Port $port | ConvertFrom-Json
+            $summary.kind | Should -Be 'comparison'
+            $summary.sources.id | Should -Be @('local',$id)
+            $description = Invoke-NetworkToolsMcpClient describe_tool @{tool='traceroute'} -Port $port | ConvertFrom-Json
+            $description.fields.Where({ $_.name -eq 'Peers' })[0].options.value | Should -Contain $id
+            while ($other.View('').peers[0].traces.Count -lt 2 -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 30 }
+            $other.View('').peers[0].traces[-1].target | Should -Be $ip
+        } finally {
+            if ($id) { $null = Invoke-TestTracePeer @{action='disconnect';peer=$id;key=$other.View('').key} }
+            $other.Dispose()
+        }
+    }
+
+    It 'allows a command peer to compare with a web operator who approves just that request' {
+        function Send-TestPeerAction($Body) {
+            (Invoke-RestMethod "$base/trace/peers" -Headers @{ Origin = $base; 'X-Network-Tools' = '1' } -Method Post `
+                -ContentType application/json -Body ($Body | ConvertTo-Json -Compress) -TimeoutSec 30).view
+        }
+        $port = Get-WebTestPort
+        $listener = Send-TestPeerAction @{ action='listen'; address='127.0.0.1'; port=$port }
+        $client = & (Get-Module Network-Tools) { New-NetworkTraceHub -Temporary }
+        $worker = $contact = $null
+        try {
+            $phrase = Invoke-RestMethod "$base/trace/peers" -Headers @{ Origin = $base; 'X-Network-Tools' = '1' } -Method Post `
+                -ContentType application/json -Body (@{action='words';key=$listener.key} | ConvertTo-Json -Compress)
+            $phrase.key | Should -BeExactly $listener.key
+            $phrase.words | Should -Match '^[a-z-]+( [a-z-]+){4}$'
+            $worker = Start-ThreadJob -ArgumentList $modulePath,$client,$listener.key,$port -ScriptBlock {
+                param ($Manifest,$Client,$Pin,$Port)
+                $ErrorActionPreference = 'Stop'
+                Import-Module $Manifest -Force
+                & (Get-Module Network-Tools) {
+                    param ($Client,$Pin,$Port)
+                    function New-NetworkTraceHub { $Client }
+                    Invoke-NetworkTraceroute 127.0.0.1 -Peer "127.0.0.1:$Port" -PeerFingerprint $Pin -Count 1 -Probe Auto -AsObject
+                } $Client $Pin $Port
+            }
+            $limit = [datetime]::UtcNow.AddSeconds(30)
+            do {
+                $contact = (Send-TestPeerAction @{ action='view' }).peers[0]
+                if ($contact -and !$contact.approved) {
+                    $null = Send-TestPeerAction @{action='approve';peer=$contact.id;key=$contact.key}
+                } elseif ($contact -and $contact.traces[-1].state -eq 'Pending') {
+                    $contact.auto | Should -BeFalse
+                    $null = Send-TestPeerAction @{action='allow';peer=$contact.id;key=$contact.key;trace=$contact.traces[-1].id}
+                    break
+                }
+                Start-Sleep -Milliseconds 50
+            } while ([datetime]::UtcNow -lt $limit -and $worker.State -notin 'Failed','Completed')
+            $null = $worker | Wait-Job -Timeout 30
+            $rows = @(Receive-Job $worker -ErrorAction Stop)
+            $rows.Count | Should -Be 2
+            @($rows | Where-Object DestinationReached).Count | Should -Be 2
+            $rows | Where-Object IsLocal | ForEach-Object Source | Should -Be 'Local'
+        } finally {
+            $client.Dispose()
+            if ($worker) { Remove-Job $worker -Force -ErrorAction SilentlyContinue }
+            $null = Send-TestPeerAction @{action='stop'}
+            foreach ($item in (Send-TestPeerAction @{action='view'}).peers) {
+                $null = Send-TestPeerAction @{action='disconnect';peer=$item.id;key=$item.key}
+            }
+        }
+    }
+
+    It 'updates the web traceroute hop in place across rounds' {
+        $headers = @{ Origin = $base; 'X-Network-Tools' = '1' }
+        $peerView = Invoke-RestMethod "$base/trace/peers" -Method Post -Headers $headers -ContentType application/json -Body '{"action":"view"}'
+        $peerView.view.peers.Count | Should -Be 0
+        $peerView.view.listening | Should -BeNullOrEmpty
+        $http.GetStringAsync("$base/trace-peers.js").GetAwaiter().GetResult() | Should -Match 'createTraceWorkspace'
+        $id = (Invoke-TestLocalTrace @{action='local';target='127.0.0.1';rounds=2;hops=2;timeout=1000}).selected
+        $run = Wait-TestLocalTrace $id { param($state) $state.canClose }
+        $null = Invoke-TestLocalTrace @{action='closeLocal';trace=$id}
+        $run.rows.Count | Should -Be 1
+        $run.rows[0].Sent | Should -Be 2
+        $run.rows[0].Received | Should -Be 2
+        $run.rows[0].DestinationReached | Should -BeTrue
     }
 
     It 'serves idle assets promptly with a content length and conditional caching' -Tag 'WebStartup' {
@@ -17245,7 +17776,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $init.result.protocolVersion | Should -Be '2025-03-26'
         $init.result.serverInfo.name | Should -Be 'network-tools'
         (& $invokeMcp 'tools/list' @{}).result.tools.name |
-            Should -Be @('get_status', 'list_tools', 'describe_tool', 'read_doc', 'get_run', 'prefill_form', 'wait_for_run', 'get_events', 'stop_run', 'stop_all')
+            Should -Be @('get_status', 'list_tools', 'describe_tool', 'read_doc', 'get_run', 'get_trace_summary', 'get_trace_probes', 'get_trace_graph', 'prefill_form', 'wait_for_run', 'get_events', 'stop_run', 'stop_all')
         (Invoke-RestMethod "$base/agent/info").name | Should -Be 'network-tools'
         (Invoke-WebRequest "$base/agents/skill.md").Content | Should -Match 'Security model'
         (& $invokeMcp 'resources/read' @{ uri = 'network-tools://skill' }).result.contents[0].text | Should -Match 'Never run'
@@ -17338,6 +17869,62 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         (Invoke-NetworkToolsMcpClient describe_tool '{"tool":"subnetcalc"}' -Port $port | ConvertFrom-Json).fields.name | Should -Contain 'SubnetAddress'
         { Invoke-NetworkToolsMcpClient prefill_form @{ tool = 'subnetcalc'; values = @{ subnetaddress = 'x' } } -Port $port } | Should -Throw '*case-sensitive*'
         { Invoke-NetworkToolsMcpClient bogus -Port $port } | Should -Throw '*Unknown tool: bogus. Run Invoke-NetworkToolsMcpClient without a tool name*'
+    }
+
+    It 'tracks a web traceroute prefill, pages probes, and permits only stops while agents are blocked' -Tag 'Agent' {
+        function Invoke-TraceTool($Name,$Values = @{}) {
+            Invoke-NetworkToolsMcpClient $Name $Values -Port $port | ConvertFrom-Json
+        }
+        $headers = @{ Origin = $base; 'X-Network-Tools' = '1' }
+        $post = @{ Method = 'Post'; Headers = $headers; ContentType = 'application/json' }
+        $form = Invoke-TraceTool describe_tool @{ tool='traceroute' }
+        $form.fields.name | Should -Contain 'Peers'
+        { Invoke-TraceTool prefill_form @{tool='traceroute';values=@{Peers=@('unknown')}} } | Should -Throw
+        $ticket = (Invoke-TraceTool prefill_form @{tool='traceroute';values=@{Destination='127.0.0.1';Probe='Auto';Peers=@()}}).ticket
+        $null = Invoke-RestMethod "$base/agent/prefill/$ticket" @post -Body '{"tab":"traceroute","hidden":[]}'
+        $headers['X-Network-Tools-Ticket'] = $ticket
+        $settings = @{action='local';target='127.0.0.1';probe='Auto';rounds=0;hops=2;timeout=500}
+        $url = "$base/trace/peers"
+        (Invoke-WebRequest $url @post -Body ($settings | ConvertTo-Json) -SkipHttpErrorCheck).StatusCode | Should -Be 409
+        Start-Sleep -Milliseconds 3100
+        try {
+            $id = (Invoke-RestMethod $url @post -Body ($settings | ConvertTo-Json)).selected
+            $headers.Remove('X-Network-Tools-Ticket')
+            (Invoke-TraceTool get_status).tabs.traceroute | Should -Contain $id
+            $deadline = [datetime]::UtcNow.AddSeconds(30)
+            do {
+                Start-Sleep -Milliseconds 150
+                $summary = Invoke-TraceTool get_trace_summary @{run=$ticket}
+            } while ($summary.sources[0].lastSequence -lt 2 -and [datetime]::UtcNow -lt $deadline)
+            $summary.run | Should -Be $id
+            $summary.sources[0].rows[0].Received | Should -BeGreaterThan 1
+            (Invoke-TraceTool get_run @{tool='traceroute';tab=$id}).rowsTotal | Should -Be 1
+            $page = Invoke-TraceTool get_trace_probes @{run=$id;limit=1}
+            $page.hasMore | Should -BeTrue
+            $page.rows[0].TimeUTC | Should -Not -BeNullOrEmpty
+            (Invoke-TraceTool get_trace_probes @{run=$id;after=$page.nextAfter}).rows[0].Sequence | Should -Be 2
+            $joined = (Invoke-TraceTool prefill_form @{tool='traceroute';values=@{Destination='127.0.0.1'}}).ticket
+            $headers['X-Network-Tools-Ticket'] = $joined
+            (Invoke-RestMethod $url @post -Body ($settings | ConvertTo-Json)).selected | Should -Be $id
+            $headers.Remove('X-Network-Tools-Ticket')
+            (Invoke-TraceTool get_trace_summary @{run=$joined}).run | Should -Be $id
+            $settings.hops = 3
+            $second = (Invoke-RestMethod $url @post -Body ($settings | ConvertTo-Json)).selected
+            $null = Invoke-RestMethod "$base/agent/block" @post -Body '{"blocked":true}'
+            foreach ($tool in 'get_trace_summary','get_trace_probes','get_trace_graph') {
+                { Invoke-TraceTool $tool @{run=$id} } | Should -Throw '*Block agents*'
+            }
+            (Invoke-TraceTool stop_run @{run=$ticket}).status | Should -Be 'Stopping'
+            (Invoke-TraceTool stop_all).stopped.run | Should -Contain $second
+        } finally {
+            $null = Invoke-RestMethod "$base/agent/block" @post -Body '{"blocked":false}'
+            $null = Invoke-TraceTool stop_all
+        }
+        (Invoke-TraceTool wait_for_run @{run=$ticket}).status | Should -Be 'Stopped'
+        (Invoke-TraceTool wait_for_run @{run=$joined}).status | Should -Be 'Stopped'
+        # The tickets share one capture. Wait for the independent stop_all run
+        # too, so its completion cannot leak into the next event watcher.
+        (Invoke-TraceTool wait_for_run @{run=$second}).status | Should -Be 'Stopped'
     }
 
     It 'blocks agents except for stopping, and only the page can change the block' -Tag 'Agent' {
@@ -17529,7 +18116,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             # The Certificate tools panel uses its own upload and download endpoints.
             $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Update-SnmpMib', 'Get-NetworkHostInfo',
                 'Install-NetworkToolsXdp', 'Convert-Certificate', 'New-CertificateRequest', 'Start-NetworkToolsMcpBridge', 'Wait-NetworkToolsRun',
-                'Watch-NetworkToolsEvent', 'Invoke-NetworkToolsMcpClient', 'Get-NetworkToolsPeer', 'Set-NetworkToolsPeer', 'Remove-NetworkToolsPeer', 'Invoke-NetworkTraceroute'
+                'Watch-NetworkToolsEvent', 'Invoke-NetworkToolsMcpClient', 'Get-NetworkToolsPeer', 'Set-NetworkToolsPeer', 'Remove-NetworkToolsPeer'
         })
         $catalogCommands = @($catalog.tools | Where-Object command | ForEach-Object command)
         $catalogCommands.Count | Should -Be $webCommands.Count

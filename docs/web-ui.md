@@ -69,6 +69,14 @@ See [Bandwidth test](tools/invoke-bandwidthtest.md) for how the test works and h
 
 For iperf3, iperf2, and MikroTik btest peers, select a protocol and enter its arguments as described in the [interoperability guide](bandwidth-test-interoperability.md).
 
+### Traceroute
+
+Open **Discover → Traceroute**. Enter a hostname or IP and select **Start trace**. Leave **Rounds** blank to trace until you stop. **Auto** starts with ICMP when available and tries the other protocol after a round misses the destination. **Both** runs ICMP and UDP in parallel. Each protocol starts its next round independently. Separate graphs show the share of probes answered and the minimum, average and maximum round-trip time for each hop.
+
+Under **Direct connections**, enter the other machine's hostname or IP on each side and select **Add peer** using the same port. Expand the key status to compare fingerprints. Once both operators approve, each machine traces the other once. Use **Your name** to change the label shared with approved peers. Every trace runs locally. Check any additional peers under **Request from** before selecting **Start trace**. Start the same trace again to add another peer to its tab. Use **×** to close a finished tab. The requesting machine resolves the name once so everyone traces the same IP. Each peer approves independently. Switch between comparisons using the tabs above the graph. See [peer controls and history](tools/invoke-networktraceroute.md) for details.
+
+**Copy as command** includes every checked peer under **Request from**. For incoming peers, check the assumed port before replaying. PowerShell and the web UI share an identity, so disconnect the existing session before reconnecting from PowerShell.
+
 ### Network scan
 
 Use **Network scan** under **Discover** to find hosts that respond to a ping on an IPv4 subnet. Enter a subnet such as `192.168.1.0/24` and select **Scan network**.
@@ -238,6 +246,16 @@ The bridge starts even when the web UI isn't running. It looks for the web UI on
 ### Forms that an agent fills in
 
 When an agent fills in a form, the web UI opens that tool and shows **Review agent changes before you start** under the form. The start button stays disabled for 3 seconds after each change, and the web server turns down a start for that form in that time, even from another browser window. Fields that the agent didn't set keep their values. Agents can't fill in passwords or pick a file to upload.
+
+### Traceroute and agents
+
+An agent can fill the traceroute form with connected peers for you to review. Pairing, approval and trust settings stay under your control. Agents can read cumulative hop statistics with `get_trace_summary`, page through retained timestamped samples with `get_trace_probes`, or request a PNG or SVG with `get_trace_graph`. Keep the web UI open for graph requests. The PowerShell MCP client returns PNG data as a byte array.
+
+Comparison hop tables show the last latency, standard deviation and latest rejection for each responder. The live table includes probes that have rolled out of the replay window. When replaying an earlier round, the table uses the retained probes through that round.
+
+When you open a serving trace as a comparison, agents can keep using the serving run ID and any pending waits follow the comparison. The run detail, trace summary, wait results and finished event include a failure message when a workspace trace fails.
+
+Stopping a comparison ends its trace requests and leaves the peers connected. Separate elevated workers expose hop results through `get_run`.
 
 ### Agent light and Block agents
 

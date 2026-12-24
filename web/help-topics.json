@@ -51,6 +51,27 @@
       "Windows requires administrator access. Ethernet mode uses XDP and Packet Monitor, with Npcap available as an alternative. Linux requires root or CAP_NET_RAW."
     ]
   },
+  "traceroute": {
+    "section": "traceroute",
+    "options": [
+      "Leave rounds blank to run until stopped. Both runs ICMP and UDP in parallel, with separate round counts and timers.",
+      "Resolve hostnames adds names beside hop addresses using this computer's DNS. Private addresses reported by peers stay numeric. Turn it off to avoid reverse lookups.",
+      "The UDP graph and table summarize unanswered hops after the last reply. Later replies reveal any gaps. The CSV keeps all recorded hops.",
+      "Auto starts with ICMP when available and tries the other protocol if discovery exhausts the hop limit. On Linux it can use UDP if ICMP sockets are restricted. UDP probes use destination port 33434.",
+      "A timeout at the last known destination counts as loss and ends that round. A second consecutive miss resumes discovery. A router reply there extends the trace immediately. ICMP and UDP remember their destination hops separately.",
+      "Each graph label shows the share of probes at that hop. Select Show raw counts for counts instead of percentages on all tabs. When paths start at the same router, First different reply marks the first hop where the two sides have no responder in common.",
+      "The three numbers under each hop show minimum, average and maximum latency in milliseconds. Download table CSV saves a local summary. In PowerShell pipe -AsObject results to Export-Csv. Save CSV or -CsvPath records individual probes with UTC timestamps for local and shared traces. Copy or download the full graph as SVG or PNG. Choose PNG to paste an image into chat. In PowerShell use -GraphPath with a new .svg or .png filename and add -RawCounts to show counts.",
+      "Start trace always runs locally. Check connected peers under Request from to compare paths. Start the same trace again to add peers to its tab. Close a finished tab with ×.",
+      "Under Direct connections, enter each other's hostname or IP and select Add peer on both machines using the same port. Your name defaults to the short computer name and is shared after pairing. Rename sets a nickname in this browser. Clear it to use the peer's name.",
+      "Forget verified key ends sharing with that key and clears saved auto-accept. In PowerShell, Get-NetworkToolsPeer -Local shows your fingerprint and words. Use Set-NetworkToolsPeer to change saved auto-accept or Remove-NetworkToolsPeer to forget a key. Invoke-NetworkTraceroute -Listen accepts incoming connections. Use Tab to select a peer or request, A to toggle session auto-accept and Enter to view or leave a live comparison.",
+      "Auto-accept this session lasts until disconnect. Always accept requests from this key is available only for verified peers. Revoke it under Verified peers, even when offline. The requester resolves a destination hostname once for the group. Live totals include all observed probes. The timeline shows recent samples. Save CSV frees memory as probes are written. When the shared memory buffer fills, the oldest unsaved probes expire. Recording stops if the next batch could leave less than 1 GiB of disk space free."
+    ],
+    "requirements": [
+      "Windows UDP capture defaults to Packet Monitor as administrator. Npcap requires explicit selection. Check your license before using it. Loopback needs neither.",
+      "Linux uses native sockets. If ICMP is restricted, use Start with packet access where available.",
+      "Comparing paths requires a reachable TCP listener on one machine and approval from both operators."
+    ]
+  },
   "scan": {
     "section": "network-scan",
     "options": [

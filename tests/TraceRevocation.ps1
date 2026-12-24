@@ -414,7 +414,7 @@ Describe 'Invoke-NetworkTraceroute peer permission withdrawal' {
         } finally { $a.Dispose(); $b.Dispose(); $server.Dispose() }
     }
 
-    It 'keeps individual and grouped stops across reconnect while resuming the fourth comparison' {
+    It 'keeps individual, grouped and agent stops across reconnect while resuming the fourth comparison' {
         $server = & (Get-Module Network-Tools) { New-NetworkTraceHub -Temporary }
         $client = $server.GetType()::new($null,$true)
         try {
@@ -435,7 +435,9 @@ Describe 'Invoke-NetworkTraceroute peer permission withdrawal' {
                 (Get-Subscription $server $requests[3]).state -eq 'Interrupted' }
             $client.Change($id,'cancel',$requests[0],$key)
             $client.Change($id,'stopGroup',$requests[1],$key)
-            $client.Change($id,'stopGroup',$requests[2],$key)
+            $agentRun = (Get-Subscription $client $requests[2]).captureId
+            $client.StopAgentRun($agentRun) | Should -BeTrue
+            $client.StopAgentRun($agentRun) | Should -BeFalse
             $client.Change($id,'close',$requests[1],$key)
             foreach ($n in 1..4) {
                 $server.Publish($captures["192.0.2.$n"],@{Sequence=1;Round=1;Hop=1;Address='192.0.2.9';Ms=1})

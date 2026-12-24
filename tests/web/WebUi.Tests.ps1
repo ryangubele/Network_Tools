@@ -55,12 +55,18 @@ Describe 'Web UI TLS inspection' -Tag 'WebUi', 'WebTls' {
 }
 
 Describe 'Web UI live results' -Tag 'WebUi' {
+    It 'matches the PowerShell traceroute renderer on shared graph fixtures' {
+        $output = & node (Join-Path $PSScriptRoot 'trace-graph-parity.cjs') 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+
     It '<Behavior>' -ForEach @(
         @{ Renderer = 'dns'; Behavior = 'keeps a DNS question open and replaces its answer on refresh' }
         @{ Renderer = 'monitor'; Behavior = 'updates SNMP rows by interface index and keeps the active filter' }
         @{ Renderer = 'bandwidth'; Behavior = 'shows Total only for multiple peers and counts live peers' }
         @{ Renderer = 'dhcp'; Behavior = 'displays DHCP lease durations and keeps a collapsed offer closed' }
         @{ Renderer = 'syslog'; Behavior = 'sorts and filters live syslog text while preserving the meters and download controls' }
+        @{ Renderer = 'traceroute'; Behavior = 'renders traceroute gaps, responder counts and latency statistics' }
     ) {
         $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') --renderer $Renderer 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }

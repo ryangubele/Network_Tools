@@ -82,6 +82,7 @@ const networkInputKinds = {
     stimulus:{InterfaceIP:'ipv4'},
     subnetcalc:{SubnetAddress:'subnet'},
     tcp:{ComputerName:'host'},
+    traceroute:{Destination:'host'},
     tftpclient:{TftpHost:'host'},
     tftpserver:{LocalAddress:'address'},
     tls:{ComputerName:'tls-endpoint',ServerName:'tls-name'}
@@ -168,6 +169,7 @@ const labels = {
     RemotePort:'Remote port', ProcessId:'PID', ProcessName:'Process'
 };
 const emptyMessages = {
+    traceroute:'Start a trace to see the route and hop statistics.',
     bandwidth:'Start a bandwidth test to see live readings.',
     monitor:'Start monitoring to see interface traffic and errors.',
     dns:'Enter a name to compare DNS replies.',
@@ -290,6 +292,11 @@ function linuxElevation(id,form) {
             'Approve packet access and use of UDP port 67 for this DHCP server.'};
     }
     const access = catalog.discoveryAccess;
+    if (id === 'traceroute' && access?.canElevate && !access.windows && form.elements.Probe.value !== 'UDP' &&
+        !form.querySelector('#trace-recipients input:checked')) {
+        return {required:false,canElevate:true,
+            message:'If Linux denies ICMP, approve packet access for this local trace. UDP needs no approval.'};
+    }
     if (!form.discoveryProtocols || access.windows || !access.canElevate) return;
     const sender = id === 'discovery-sender';
     if (sender && !form.discoverySenderReady) return;
@@ -313,12 +320,17 @@ function buildNav() {
         }
     }
 }
+let traceActivity;
 function renderNav() {
     for (const t of catalog.tools) {
         const link = navLinks.get(t.id);
-        const isRunning = t.id === 'tftpclient' ? activeTftp(activeTftpTransfer()) :
-            tabs[t.id] ? tabs[t.id].some(id => running(runs[id])) : running(runs[t.id]);
-        if (isRunning) link.setAttribute('aria-label',t.title + ', running');
+        const activity = t.id === 'traceroute' && traceActivity;
+        const isRunning = activity?.running || (t.id === 'tftpclient' ? activeTftp(activeTftpTransfer()) :
+            tabs[t.id] ? tabs[t.id].some(id => running(runs[id])) : running(runs[t.id]));
+        if (activity?.waiting) link.dataset.waiting = activity.waiting;
+        else delete link.dataset.waiting;
+        if (isRunning || activity?.waiting) link.setAttribute('aria-label',t.title + (isRunning ? ', running' : '') +
+            (activity?.waiting ? ', pending peer requests: ' + activity.waiting : ''));
         else link.removeAttribute('aria-label');
         link.toggleAttribute('data-running',Boolean(isRunning));
         if (t === tool) link.setAttribute('aria-current','page');
@@ -345,14 +357,17 @@ function browseLocalPath(input,mode,save) {
     const filename = byId('path-filename');
     filename.hidden = !save;
     filename.value = save?.name || '';
+    const kind = {csv:'CSV',log:'log'}[mode];
+    const allowed = name => name.length > mode.length + 1 && name.toLowerCase().endsWith('.' + mode);
+    if (save) filename.setAttribute('aria-label',kind === 'CSV' ? 'CSV filename' : 'Log filename');
     let directory, append, lookup;
     const updateSave = async () => {
         if (!save) return;
         lookup?.abort();
         const name = filename.value.trim();
         select.disabled = true;
-        select.textContent = 'Save log';
-        if (!directory || !/^.+\.log$/i.test(name) || /[\\/:]/.test(name)) return;
+        select.textContent = 'Save ' + kind;
+        if (!directory || !allowed(name) || /[\\/:]/.test(name)) return;
         // Typed names can refer to files outside the current directory page.
         const request = new AbortController();
         lookup = request;
@@ -360,7 +375,7 @@ function browseLocalPath(input,mode,save) {
             const result = await checkLocalDestination(directory,name,request.signal);
             if (request.signal.aborted) return;
             append = result.exists;
-            select.textContent = append ? 'Append log' : 'Save log';
+            select.textContent = (append ? 'Append ' : 'Save ') + kind;
             select.disabled = false;
             status.textContent = '';
         } catch (error) {
@@ -368,7 +383,7 @@ function browseLocalPath(input,mode,save) {
         }
     };
     filename.oninput = updateSave;
-    select.textContent = save ? 'Save log' : 'Choose folder';
+    select.textContent = save ? 'Save ' + kind : 'Choose folder';
     let controller;
     const choose = path => {
         input.value = path;
@@ -415,7 +430,7 @@ function browseLocalPath(input,mode,save) {
                 button.type = 'button';
                 button.append(el('span',entry.name),el('small',entry.directory ? 'Folder' : 'File'));
                 if (save && !entry.directory) {
-                    button.disabled = !/\.log$/i.test(entry.name);
+                    button.disabled = !allowed(entry.name);
                     button.onclick = () => { filename.value = entry.name; updateSave(); filename.focus(); };
                 } else button.onclick = () => entry.directory ? list(entry.path,false,0,true) : choose(entry.path);
                 item.append(button);
@@ -436,7 +451,7 @@ function browseLocalPath(input,mode,save) {
             }
         }
     }
-    byId('path-chooser-title').textContent = {folder:'Choose a folder',file:'Choose a file','file-or-folder':'Choose a file or folder',log:'Save syslog on this computer'}[mode];
+    byId('path-chooser-title').textContent = {folder:'Choose a folder',file:'Choose a file','file-or-folder':'Choose a file or folder',csv:'Save traceroute probes as CSV',log:'Save syslog on this computer'}[mode];
     select.hidden = mode === 'file';
     locationsButton.onclick = () => list('',true,0,true);
     byId('path-cancel').onclick = () => dialog.close();
@@ -619,17 +634,21 @@ function createLicenseHelp(title,description,disclaimer,linkText,url) {
     return help;
 }
 
-function createNpcapOption(label,input,field,id) {
-    const option = el('div',undefined,'npcap-option');
+function createNpcapRow(label,description) {
     const row = el('div',undefined,'license-row');
-    const help = createLicenseHelp('Npcap licensing help',field.help,
+    const help = createLicenseHelp('Npcap licensing help',description,
         'Npcap may require a paid license. Review the terms for your use.',
         'Npcap licensing terms','https://npcap.com/guide/#npcap-license');
+    row.append(label,help);
+    return row;
+}
+
+function createNpcapOption(label,input,field,id) {
+    const option = el('div',undefined,'npcap-option');
     const reason = el('p',field.disabledReason || '', 'field-note field-hint npcap-reason');
     reason.id = id + '-UseNpcap-hint';
     describe(input,reason.id);
-    row.append(label,help);
-    option.append(row,reason);
+    option.append(createNpcapRow(label,field.help),reason);
     return option;
 }
 
@@ -649,6 +668,29 @@ function setAdapterOptions(input,names,label,selected = input.value) {
     input.replaceChildren(...options);
     input.value = selected;
     fieldCopyRefresh.get(input)?.();
+}
+
+function bindListenAddressPicker(input, choices, includeWildcard = false) {
+    choices.setAttribute('aria-label','Choose a listen address');
+    choices.onchange = () => {
+        if (!choices.value) return;
+        input.value = choices.value;
+        choices.selectedIndex = 0;
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+        input.focus();
+    };
+    return suggestions => {
+        const addresses = new Map([['127.0.0.1','Loopback'],['::1','Loopback']]);
+        if (includeWildcard) {
+            addresses.set('0.0.0.0','All IPv4 interfaces');
+            addresses.set('::','All IPv6 interfaces');
+        }
+        for (const {value,label} of suggestions || []) {
+            if (!addresses.has(value)) addresses.set(value,label);
+        }
+        choices.replaceChildren(new Option('Choose an address',''),
+            ...Array.from(addresses,([ip,label]) => new Option(ip + ' — ' + label,ip)));
+    };
 }
 
 function fieldCopyButton(input,label) {
@@ -1306,7 +1348,7 @@ function buildForm(t,slot) {
         const field = isSwitch ? el('label',undefined,'check') : el('div',undefined,'field');
         const input = el(['select','textarea'].includes(f.type) ? f.type : 'input');
         input.name = key;
-        const help = f.help && key !== 'UseNpcap' ? createHelpBubble(f.label,f.help,input) : null;
+        const help = f.help && key !== 'UseNpcap' && key !== 'UdpCapture' ? createHelpBubble(f.label,f.help,input) : null;
         let wrapper = field;
         if (f.type === 'select') {
             if (f.defaultValue === undefined) {
@@ -1340,10 +1382,15 @@ function buildForm(t,slot) {
             const caption = el('label',f.label);
             caption.htmlFor = input.id;
             const heading = el('div',undefined,'field-heading');
-            const captionGroup = el('span',undefined,'field-caption');
-            captionGroup.append(caption);
-            if (help) captionGroup.append(help);
-            heading.append(captionGroup);
+            if (key === 'UdpCapture') {
+                heading.classList.add('npcap-option');
+                heading.append(createNpcapRow(caption,f.help));
+            } else {
+                const captionGroup = el('span',undefined,'field-caption');
+                captionGroup.append(caption);
+                if (help) captionGroup.append(help);
+                heading.append(captionGroup);
+            }
             if (['text','list','number','string','textarea'].includes(f.type) || key === 'InterfaceName') {
                 heading.append(fieldCopyButton(input,f.label));
             }
@@ -1393,27 +1440,11 @@ function buildForm(t,slot) {
             update();
         }
         if (['snmpserver','syslog'].includes(t.id) && key === 'ListenAddress') {
-            const address = el('div',undefined,'snmp-address');
+            const address = el('div',undefined,'listen-address');
             const choices = el('select');
-            choices.setAttribute('aria-label','Choose a listen address');
-            const refreshAddresses = () => {
-                const addresses = new Map([['127.0.0.1','Loopback'],['::1','Loopback'],
-                    ['0.0.0.0','All IPv4 interfaces'],['::','All IPv6 interfaces']]);
-                for (const item of f.suggestions || []) {
-                    if (!addresses.has(item.value)) addresses.set(item.value,item.label);
-                }
-                choices.replaceChildren(new Option('Choose an address',''),
-                    ...Array.from(addresses,([ip,label]) => new Option(ip + ' — ' + label,ip)));
-            };
-            capabilityUpdates.push(refreshAddresses);
-            refreshAddresses();
-            choices.onchange = () => {
-                if (!choices.value) return;
-                input.value = choices.value;
-                choices.selectedIndex = 0;
-                input.dispatchEvent(new Event('input',{bubbles:true}));
-                input.focus();
-            };
+            const refreshAddresses = bindListenAddressPicker(input,choices,true);
+            capabilityUpdates.push(() => refreshAddresses(f.suggestions));
+            refreshAddresses(f.suggestions);
             address.append(input,choices);
             field.append(address);
         } else if (key === 'ListenAddress' || f.suggestions?.length) {
@@ -1495,6 +1526,11 @@ function buildForm(t,slot) {
     }
     if (catalog.discoveryAccess && t.id === 'discovery') {
         configureDiscoveryAccess(form,protocolPickers.get('Protocol'));
+    }
+    if (t.id === 'traceroute') {
+        configureTraceAccess(form,capabilityUpdates);
+        if (!traceWorkspace) traceWorkspace = createTraceWorkspace();
+        traceWorkspace.mount(form);
     }
     if (t.id === 'discovery-sender') configureDiscoverySender(form,protocolPickers.get('Protocol'));
     if (t.id === 'tftpclient') {
@@ -1665,8 +1701,8 @@ function buildForm(t,slot) {
     stop.name = 'stop';
     stop.onclick = () => send(t,slot,'stop',{});
     buttons.append(start,stop);
-    if (usesUdpBind(t.id) || ownsDhcpTabs(t.id) || form.discoveryProtocols) {
-        const elevate = el('button','Start as administrator','primary');
+    if (usesUdpBind(t.id) || ownsDhcpTabs(t.id) || form.discoveryProtocols || t.id === 'traceroute') {
+        const elevate = el('button',t.id === 'traceroute' ? 'Start with packet access' : 'Start as administrator','primary');
         elevate.type = 'submit';
         elevate.name = 'LinuxElevate';
         elevate.hidden = true;
@@ -1821,6 +1857,10 @@ function buildForm(t,slot) {
             return;
         }
         const {args,emptyPicker} = readToolForm(t,form);
+        if (t.id === 'traceroute' && !elevate) {
+            await traceWorkspace.start(args);
+            return;
+        }
         if (emptyPicker) {
             byId('problem').textContent = 'Select a protocol or choose Automatic.';
             emptyPicker.field.querySelector('summary').focus();
@@ -2041,7 +2081,7 @@ function controls() {
         state = transfer?.status || (tftpClient.submitting || tftpClient.awaiting ? 'Starting' : tftpClient.error ? 'Failed' : 'Idle');
     } else {
         start.disabled = locked || !online || (tabs[tool.id] && !tabs[tool.id].includes(activeSlot())) || pending ||
-            (tool.id !== 'dnsserver' && Boolean(running(run))) || dhcpCapacityReached(tool.id,activeSlot());
+            (!['dnsserver','traceroute'].includes(tool.id) && Boolean(running(run))) || dhcpCapacityReached(tool.id,activeSlot());
         if (tool.id === 'dnsserver') {
             form.elements.ListenAddress.disabled = form.elements.Port.disabled = Boolean(running(run));
             start.textContent = running(run) ? 'Apply changes' : tool.action;
@@ -2087,6 +2127,7 @@ function controls() {
     }
     const review = form.querySelector('.agent-review');
     if (review) review.hidden = !(Number(form.dataset.agentReview || 0) > Date.now());
+    if (tool.id === 'traceroute') state = traceWorkspace.status(run) || state;
     const status = byId('state');
     setText(status,state);
     status.dataset.tone = ['Running','Watching','Listening','Downloading','Uploading','Completed'].includes(state) ? 'positive' :
@@ -2099,6 +2140,8 @@ function controls() {
     if (capacity) capacity.hidden = !dhcpCapacityReached(tool.id,activeSlot());
     const discoveryElevate = form.querySelector('[data-discovery-elevate]');
     if (discoveryElevate) discoveryElevate.setAttribute('aria-disabled',String(!online || elevating));
+    const traceElevate = byId('trace-elevate');
+    if (traceElevate) traceElevate.setAttribute('aria-disabled',String(!online || elevating));
     renderTabs();
 }
 async function elevateWebTool(id,status) {
@@ -2128,6 +2171,7 @@ function openTool() {
     if (certificates && !certificateTools) certificateTools = createCertificateTools(byId('certificate-tools-panel'));
     certificateTools?.setActive(certificates);
     byId('tool-workspace').hidden = certificates;
+    if (typeof setTraceWorkspace === 'function') setTraceWorkspace(tool.id === 'traceroute');
     byId('title').textContent = tool.title;
     setText(byId('tool-description'),tool.description);
     document.title = tool.title + ' · Network Tools';
@@ -2177,8 +2221,8 @@ function showForm() {
     const output = byId('results').closest('.output');
     output.querySelector('.snmp-source')?.remove();
     byId('settings').replaceWith(form);
+    updateToolCommandCopy(form);
     if (tool.id === 'tftpclient') updateTftpCopyCommands(form);
-    else updateToolCommandCopy(form);
     if (form.snmpSource) {
         // Keep the right-hand editor associated with this form across tool switches.
         for (const input of form.snmpSource.querySelectorAll('[name]')) input.setAttribute('form',form.id);
@@ -2364,9 +2408,12 @@ function downloadTable(columns,rows,file) {
     };
     const lines = [columns,...rows.map(row => columns.map(key => row[key]))];
     const csv = lines.map(line => line.map(cell).join(',')).join('\r\n') + '\r\n';
-    const url = URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}));
+    downloadBlob(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}), file + '.csv');
+}
+function downloadBlob(blob,file) {
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url; a.download = file + '.csv'; a.click();
+    a.href = url; a.download = file; a.click();
     setTimeout(() => URL.revokeObjectURL(url),1000);
 }
 function createTable(columns,download = true) {
@@ -3635,6 +3682,9 @@ function render() {
                 row.AwaitingProbe ? 'On probe' : row.NextSend ? printable('Time',row.NextSend) : null
         }));
         nodes.push(table(tool.columns,rows,null));
+    } else if (tool.id === 'traceroute' && run?.rows?.length) {
+        tracerouteReadings(run, box);
+        return;
     } else if (['ntp','ntpserver','ntpcontrol','ntplistener'].includes(tool.id) && (run?.rows?.length || run?.listening) && typeof ntpReadings === 'function') {
         byId('updated').textContent = countLabel(run.rows.length + run.omitted,{ntp:'reply',ntpcontrol:'server'}[tool.id] || 'event');
         nodes.push(ntpReadings(tool.id,run,box));
@@ -3780,6 +3830,10 @@ async function applyAgentPrefill(prefill) {
         ...Object.keys(values).filter(key => !t.fields.includes(key))];
     const changed = [];
     for (const key of keys) {
+        if (t.id === 'traceroute' && key === 'Peers') {
+            traceWorkspace.prefillPeers(values[key]);
+            continue;
+        }
         const picker = form.protocolPickers?.get(key);
         const field = picker?.field || form.elements.namedItem(key);
         if (!field) continue;
@@ -3949,8 +4003,15 @@ function configuredToolSecrets(tool,form) {
     return secrets;
 }
 function updateToolCommandCopy(form) {
+    const button = byId('tool-copy-command'), reason = byId('tool-copy-reason');
+    const peers = tool.id === 'traceroute' ? traceWorkspace?.commandPeers() ?? [] : [];
+    const duplicate = new Set(peers.map(peer => peer.pairEndpoint)).size < peers.length;
+    const message = duplicate ? 'Some peers share a copied address and port. Correct their addresses before replaying.' :
+        peers.some(peer => !peer.dialEndpoint) ? 'For incoming peers, the command assumes both sides use the same port.' : '';
+    setText(reason,message);
+    reason.hidden = !message;
     if (!tool.command || tool.id === 'tftpclient') return;
-    showCommandCopyActions(byId('tool-copy-command'),byId('tool-copy-secrets'),
+    showCommandCopyActions(button,byId('tool-copy-secrets'),
         Object.keys(configuredToolSecrets(tool,form)).length > 0);
 }
 function updateTftpCopyCommands(form) {
@@ -3967,8 +4028,20 @@ async function copyCurrentToolCommand(button,form,status,part = 'all') {
     const active = tool;
     const action = button.value;
     try {
+        // A peer can disconnect while the help catalog loads. Capture the selection
+        // and its trace settings together at the time of the click.
+        let traceArgs;
+        if (active.id === 'traceroute') {
+            traceArgs = readToolForm(active,form).args;
+            const peers = traceWorkspace.commandPeers();
+            if (peers.length) {
+                traceArgs.Peer = peers.map(peer => peer.pairEndpoint);
+                const name = traceWorkspace.commandName();
+                if (name) traceArgs.DisplayName = name;
+            }
+        }
         const help = await loadToolkitHelp();
-        const command = await help.toolCommand(active,form,action);
+        const command = await help.toolCommand(active,form,action,traceArgs);
         if (tool === active && form.isConnected && !form.closest('[hidden]') && command[part]) {
             await copyToClipboard(button,command[part]);
         }
@@ -3983,6 +4056,7 @@ async function loadToolCapabilities() {
     catalog.fields.InterfaceName.options = adapters;
     catalog.tools.find(t => t.id === 'dhcpserver').overrides.InterfaceName.options = serverAdapters;
     catalog.fields.ListenAddress.suggestions = listenAddresses;
+    traceWorkspace?.refreshAddresses();
     Object.assign(catalog.dhcpAccess,{automaticAdapter,xdp});
     Object.assign(catalog.discoveryAccess,{automaticAdapter,npcap});
     for (const field of [catalog.fields.UseNpcap,catalog.tools.find(t => t.id === 'bandwidth').overrides.UseNpcap]) {
@@ -4148,6 +4222,12 @@ async function init() {
     };
     events.onmessage = e => {
         const change = JSON.parse(e.data);
+        if (change.trace || change.reset) {
+            traceActivity = change.trace?.activity;
+            if (change.reset) traceWorkspace?.reset();
+            else traceWorkspace?.receive(change.trace);
+        }
+        if (change.traceOnly) { renderNav(); return; }
         dhcpSlotsAvailable = change.dhcpSlotsAvailable;
         const previousDiscovery = runs.discovery;
         if (change.reset) runs = {};
@@ -4179,7 +4259,10 @@ async function init() {
             if (!next.includes(selected[id])) selectTab(id,next[0]);
             else if (change.reset && tool.id === id) showForm();
         }
-        if (change.agent) agentState = change.agent;
+        if (change.agent) {
+            agentState = change.agent;
+            renderAgentTraceGraphs(agentState.blocked ? [] : agentState.graphs || []);
+        }
         applyPendingPrefills();
         if (change.agent) renderAgent();
         const transfer = activeTftpTransfer();
