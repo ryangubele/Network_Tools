@@ -136,7 +136,8 @@
     "section": "syslog-server",
     "options": [
       "Choose a local address and UDP port. Set the average messages per second across all devices. Bursts can use the full rolling minute.",
-      "Download the log while listening or after stopping. Clear log removes the in-memory history for all viewers. Restarting the listener keeps it."
+      "Save log writes the unsaved buffer to a local .log file and keeps appending until Stop. Recording leaves at least 1 GiB free. Download takes a snapshot of the unsaved buffer without emptying it.",
+      "Clear log discards unsaved messages for all viewers. Restarting keeps the buffer. Choose Save log again to resume recording."
     ],
     "requirements": ["Allow UDP traffic from trusted senders. If port 514 is restricted, choose a higher port."]
   },

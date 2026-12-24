@@ -326,7 +326,7 @@ function renderNav() {
     }
 }
 function fieldDef(t,key) { return t.overrides?.[key] || catalog.fields[key]; }
-function browseLocalPath(input,mode) {
+function browseLocalPath(input,mode,save) {
     const dialog = byId('path-chooser');
     const items = byId('path-items');
     const status = byId('path-status');
@@ -336,6 +336,19 @@ function browseLocalPath(input,mode) {
     const more = byId('path-more');
     const select = byId('path-select');
     const includeFiles = mode !== 'folder';
+    const filename = byId('path-filename');
+    filename.hidden = !save;
+    filename.value = save?.name || '';
+    const files = new Set();
+    let directory;
+    const updateSave = () => {
+        if (!save) return;
+        const name = filename.value.trim();
+        select.disabled = !directory || !/^.+\.log$/i.test(name) || /[\\/:]/.test(name);
+        select.textContent = files.has(name) ? 'Append log' : 'Save log';
+    };
+    filename.oninput = updateSave;
+    select.textContent = save ? 'Save log' : 'Choose folder';
     let controller;
     const choose = path => {
         input.value = path;
@@ -352,6 +365,8 @@ function browseLocalPath(input,mode) {
             items.replaceChildren();
             byId('path-list').scrollTop = 0;
             current.textContent = '';
+            directory = null;
+            files.clear();
             up.disabled = select.disabled = true;
         }
         more.hidden = true;
@@ -367,17 +382,28 @@ function browseLocalPath(input,mode) {
             up.disabled = !listing.parent;
             up.onclick = () => list(listing.parent,false,0,true);
             select.disabled = !listing.path;
-            select.onclick = () => choose(listing.path);
+            directory = listing.path;
+            select.onclick = () => {
+                if (!save) return choose(listing.path);
+                const file = filename.value.trim();
+                dialog.close();
+                save.submit({directory,file,append:files.has(file)});
+            };
             const entries = listing.entries.map(entry => {
                 const item = el('li');
                 const button = el('button');
                 button.type = 'button';
                 button.append(el('span',entry.name),el('small',entry.directory ? 'Folder' : 'File'));
-                button.onclick = () => entry.directory ? list(entry.path,false,0,true) : choose(entry.path);
+                if (save && !entry.directory) {
+                    files.add(entry.name);
+                    button.disabled = !/\.log$/i.test(entry.name);
+                    button.onclick = () => { filename.value = entry.name; updateSave(); filename.focus(); };
+                } else button.onclick = () => entry.directory ? list(entry.path,false,0,true) : choose(entry.path);
                 item.append(button);
                 return item;
             });
             items.append(...entries);
+            updateSave();
             if (focusResults && document.activeElement === locationsButton) {
                 (entries[0]?.firstElementChild || (!select.hidden && !select.disabled ? select : locationsButton)).focus();
             }
@@ -391,12 +417,12 @@ function browseLocalPath(input,mode) {
             }
         }
     }
-    byId('path-chooser-title').textContent = {folder:'Choose a folder',file:'Choose a file','file-or-folder':'Choose a file or folder'}[mode];
+    byId('path-chooser-title').textContent = {folder:'Choose a folder',file:'Choose a file','file-or-folder':'Choose a file or folder',log:'Save syslog on this computer'}[mode];
     select.hidden = mode === 'file';
     locationsButton.onclick = () => list('',true,0,true);
     byId('path-cancel').onclick = () => dialog.close();
     dialog.onclose = () => controller.abort();
-    list(input.value);
+    list(input?.value);
     dialog.showModal();
 }
 function configureTftpOverwrite(form) {
@@ -1639,13 +1665,70 @@ function buildForm(t,slot) {
     if (t.id === 'ntp' && typeof setupNtpClientForm === 'function') {
         setupNtpClientForm(form);
     } else if (t.id === 'syslog') {
+        const meter = el('div',undefined,'syslog-buffer');
+        const progress = el('progress');
+        progress.setAttribute('aria-label','Unsaved log buffer');
+        const usage = el('span');
+        const toggle = el('input');
+        toggle.type = 'checkbox';
+        const label = el('label');
+        label.append(toggle,' Show raw counts');
+        meter.append(usage,progress,label);
+        form.prepend(meter);
+        const save = el('button','Save log');
+        save.type = 'button';
+        const notice = el('p',undefined,'field-note syslog-notice');
+        notice.setAttribute('role','status');
+        save.onclick = () => {
+            const id = runs[slot].id;
+            browseLocalPath(null,'log',{
+                name:'syslog-' + new Date().toISOString().replace(/[:.]/g,'-') + '.log',
+                submit:async destination => {
+                    const ok = await send(t,slot,'save',{id,...destination});
+                    if (!ok) {
+                        notice.textContent = byId('problem').textContent;
+                        notice.classList.add('field-warning');
+                    }
+                }
+            });
+        };
         const clear = el('button','Clear log');
         clear.type = 'button';
         clear.name = 'clearLog';
         clear.onclick = () => send(t,slot,'reset',{});
         const download = link('Download log','/syslog.log','syslog.log');
         download.className = 'syslog-download';
-        buttons.append(download,clear);
+        buttons.append(save,download,clear);
+        form.append(notice);
+        toggle.onchange = () => form.syncSyslog(runs[slot]);
+        form.syncSyslog = run => {
+            const size = run?.logBytes || 0;
+            const capacity = run?.logCapacity;
+            const rec = run?.recording;
+            meter.hidden = !capacity;
+            if (capacity) {
+                progress.max = capacity;
+                progress.value = size;
+                const used = size < 1048576 ? size.toLocaleString() + ' bytes' : (size / 1048576).toFixed(1) + ' MiB';
+                usage.textContent = 'Unsaved buffer · ' + (toggle.checked ? used + ' of ' + (capacity / 1048576).toFixed(1) + ' MiB' :
+                    (size / capacity * 100).toFixed(1) + '%');
+            }
+            clear.disabled = !online || pending || !(size || run?.rows?.length || run?.evicted);
+            download.hidden = !run;
+            download.textContent = rec?.active || rec?.saved ? 'Download unsaved' : 'Download log';
+            save.disabled = !online || pending || rec?.active || run?.status === 'Stopping' || (!size && !run?.listening) ||
+                (!size && run?.status !== 'Running');
+            save.title = 'Write unsaved messages now and keep appending until the listener stops';
+            const message = rec?.error ? 'Recording stopped. ' + rec.error :
+                rec?.active ? 'Recording to ' + rec.path + ' every five seconds.' :
+                rec?.path ? 'Last saved to ' + rec.path : '';
+            if (notice.dataset.current !== message || notice.dataset.run !== run?.id) {
+                notice.dataset.current = message;
+                notice.dataset.run = run?.id || '';
+                notice.textContent = message;
+                notice.classList.toggle('field-warning',!!rec?.error);
+            }
+        };
     } else if (t.id === 'discovery') {
         const reset = el('button','Reset inventory','discovery-reset');
         reset.type = 'button';
@@ -1925,8 +2008,7 @@ function controls() {
         if (tool.id === 'discovery') form.querySelector('.discovery-reset').disabled = !online || pending || !(run?.packetCount || run?.discovery?.length || run?.rows?.length);
         state = tool.id === 'dns' && run?.status === 'Running' ? 'Watching' : run?.status;
         if (tool.id === 'syslog') {
-            form.elements.clearLog.disabled = !online || pending || !run?.logBytes;
-            form.querySelector('.syslog-download').hidden = !run;
+            form.syncSyslog(run);
             if (run?.status === 'Running' && run.listening) state = 'Listening';
         }
         if (tool.id === 'snmpserver') {
@@ -3492,10 +3574,13 @@ function render() {
         }
         if (rate?.Dropped) info.append(el('span',rate.Dropped.toLocaleString() + ' dropped this run'));
         const size = run.logBytes || 0;
-        info.append(el('span',size < 1048576 ? size.toLocaleString() + ' bytes' : (size / 1048576).toFixed(1) + ' MiB'));
+        const capacity = run.logCapacity;
+        if (run.recording?.saved) info.append(el('span',countLabel(run.recording.saved,'message') + ' saved'));
+        if (run.unsaved != null) info.append(el('span',run.unsaved.toLocaleString() + ' unsaved'));
         nodes.push(info);
-        if (size >= 64 * 1048576) nodes.push(el('p','Large log in memory. Download and clear it to free space.','details field-warning'));
-        if (run.omitted) nodes.push(el('p','Showing the latest ' + run.rows.length + ' messages. Download includes the entire log.','details'));
+        if (run.evicted) nodes.push(el('p',countLabel(run.evicted,'message') + ' evicted since last clear. The log keeps the newest messages.','details field-warning'));
+        else if (capacity && size >= capacity * 0.875) nodes.push(el('p','Large log in memory. Download before the oldest messages are evicted.','details field-warning'));
+        if (run.omitted) nodes.push(el('p','Showing the latest ' + run.rows.length + ' messages. Download includes unsaved messages only.','details'));
         if (run.rows.length) {
             const grid = table(tool.columns,[...run.rows].reverse(),null);
             grid.classList.add('syslog-log');

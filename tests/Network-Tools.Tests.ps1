@@ -12232,8 +12232,8 @@ Describe 'Invoke-SyslogServer' -Tag Syslog {
         $namespace = & (Get-Module Network-Tools) { Initialize-Syslog }
         $messageType = "$namespace.SyslogMessage" -as [type]
         $logType = "$namespace.SyslogLog" -as [type]
-        function Read-SyslogSample([string]$Text) {
-            $messageType::new('2026-01-01T00:00:00Z','127.0.0.1:1234',[Text.Encoding]::UTF8.GetBytes($Text),0)
+        function Read-SyslogSample([string]$Text, [switch]$Web) {
+            $messageType::new('2026-01-01T00:00:00Z','127.0.0.1:1234',[Text.Encoding]::UTF8.GetBytes($Text),$Web.IsPresent)
         }
     }
 
@@ -12266,12 +12266,44 @@ Describe 'Invoke-SyslogServer' -Tag Syslog {
         $ios.Message | Should -Be 'Port up'
     }
 
-    It 'falls back to raw text and escapes controls only for the terminal' {
+    It 'falls back to raw text and escapes controls for display' {
         foreach ($text in '<192>bad', '<14>1 - - - - - [broken', '<script>alert(1)</script>', "one`n`e[31mtwo") {
             $row = Read-SyslogSample $text
-            $row.Message | Should -BeExactly $text
+            $row.Message | Should -BeExactly ($text.Replace("`n",'\u000A').Replace("`e",'\u001B'))
+            [Text.Encoding]::UTF8.GetString($row.Bytes) | Should -BeExactly $text
             $row.ToString() | Should -Not -Match '[\r\n\e]'
         }
+    }
+
+    It 'uses one percent of available memory with a 64 MiB floor and a 64-bit capacity' {
+        InModuleScope Network-Tools {
+            Get-NetworkToolsMemoryLimit 0 | Should -Be 64MB
+            Get-NetworkToolsMemoryLimit 1GB | Should -Be 64MB
+            Get-NetworkToolsMemoryLimit 10GB | Should -Be 107374182
+            Get-NetworkToolsMemoryLimit 400GB | Should -Be 4GB
+        }
+        $logType::new(4GB).Capacity | Should -Be 4GB
+    }
+
+    It 'shows a recent drop even when a slot opens before the next status update' {
+        $window = ("$namespace.SlidingWindow" -as [type])::new(2)
+        $window.Accept(0) | Should -BeTrue
+        $window.Accept(5000) | Should -BeTrue
+        $window.State(59000) | Should -Be 'approaching'
+        $window.Accept(59999) | Should -BeFalse
+        $window.State(60001) | Should -Be 'dropping'
+        $window.State(62000) | Should -BeNullOrEmpty
+    }
+
+    It 'keeps terminal controls out of parsed properties and preserves the original datagram' {
+        $text = "<13>Mar  1 13:14:15 h`eost app[4`t2]: line`n`e[31m`u{E0001}`r`n`0"
+        $row = Read-SyslogSample $text
+        $row.Hostname | Should -BeExactly 'h\u001Bost'
+        $row.ProcId | Should -BeExactly '4\u00092'
+        $row.Message | Should -BeExactly 'line\u000A\u001B[31m\U000E0001'
+        $row.Raw | Should -Not -Match '[\r\n\e\t\x00]'
+        $row.Raw | Should -Match '\\U000E0001$'
+        [Text.Encoding]::UTF8.GetString($row.Bytes) | Should -BeExactly $text
     }
 
     It 'expires each accepted message separately across arbitrary minute boundaries' {
@@ -12287,10 +12319,15 @@ Describe 'Invoke-SyslogServer' -Tag Syslog {
     }
 
     It 'downloads original bytes spanning blocks and starts a fresh log on clear' {
-        $log = $logType::new()
+        $log = $logType::new(64MB)
+        $change = $log.Changed
+        $change.IsCompleted | Should -BeFalse
         $data = [byte[]]::new(70000)
         $data[65535] = 255
-        $null = $log.Append($data)
+        $log.Append($data, (Read-SyslogSample 'sample'))
+        $change.IsCompleted | Should -BeTrue
+        $null = $log.TakeChanges()
+        $log.Changed.IsCompleted | Should -BeFalse
         $out = [IO.MemoryStream]::new()
         try {
             [void]$log.Download($out).GetAwaiter().GetResult()
@@ -12301,27 +12338,140 @@ Describe 'Invoke-SyslogServer' -Tag Syslog {
         } finally { $out.Dispose() }
     }
 
-    It 'prints each datagram, appends original bytes to an existing file and releases the UDP port' {
+    It 'evicts whole records across block boundaries and retains the newest bytes in order' {
+        $log = $logType::new(70000)
+        $a = [byte[]]::new(65535)
+        $b = [byte[]]::new(4465)
+        $b[0] = 12
+        $b[4464] = 13
+        $log.Append($a, (Read-SyslogSample 'first'))
+        $log.Append($b, (Read-SyslogSample 'second'))
+        $log.TakeChanges().Evicted | Should -Be 0
+        $log.Append([byte[]]@(14), (Read-SyslogSample 'third'))
+        $view = $log.TakeChanges()
+        $view.Evicted | Should -Be 1
+        $view.Rows.Raw | Should -Be @('second','third')
+        $out = [IO.MemoryStream]::new()
+        try {
+            [void]$log.Download($out).GetAwaiter().GetResult()
+            $out.Length | Should -Be 4466
+            $out.ToArray()[0,4464,4465] | Should -Be @(12,13,14)
+        } finally { $out.Dispose() }
+        $log.Append([byte[]]::new(70000), (Read-SyslogSample 'last'))
+        $log.TakeChanges().Evicted | Should -Be 3
+        $log.Clear()
+        $log.TakeChanges().Evicted | Should -Be 0
+    }
+
+    It 'records more than the buffer capacity in order without losing the live preview' {
+        $path = Join-Path $TestDrive 'long.log'
+        $log = $logType::new(70000)
+        $expected = [Collections.Generic.List[byte]]::new()
+        $log.StartRecording($path,$false)
+        try {
+            foreach ($i in 1..5) {
+                $packet = [byte[]]::new(40000)
+                $packet[0] = $i
+                $packet[-1] = 255
+                $record = $logType::Record('2026-01-01T12:00:00.0000000Z',$packet)
+                $expected.AddRange($record)
+                $log.Append($record,(Read-SyslogSample "packet $i"))
+                $deadline = [datetime]::UtcNow.AddSeconds(4)
+                do {
+                    $view = $log.TakeChanges($true)
+                    if (!$view.Bytes -or $view.Error) { break }
+                    Start-Sleep -Milliseconds 10
+                } while ([datetime]::UtcNow -lt $deadline)
+                $view.Error | Should -BeNullOrEmpty
+                $view.Bytes | Should -Be 0
+                $view.Saved | Should -Be $i
+                $view.Evicted | Should -Be 0
+                $view.Rows.Count | Should -Be $i
+            }
+        } finally { $log.FinishRecording() }
+        [Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($path),$expected.ToArray()) | Should -BeTrue
+    }
+
+    It 'protects the disk reserve and leaves unsaved data intact when append is refused' {
+        $path = Join-Path $TestDrive 'existing.log'
+        [IO.File]::WriteAllText($path,"unrelated`n")
+        $log = $logType::new(64MB)
+        $log.Append([byte[]]@(1,2,3),(Read-SyslogSample 'unsaved'))
+        { $logType::CheckSpace($path,[long]::MaxValue) } | Should -Throw '*1 GiB*'
+        { $log.StartRecording($path,$true) } | Should -Throw '*Network Tools syslog file*'
+        [IO.File]::ReadAllText($path) | Should -BeExactly "unrelated`n"
+        $log.Length | Should -Be 3
+    }
+
+    It 'rolls back a partial batch so retry appends each record once' -Skip:(!$IsWindows) {
+        $path = Join-Path $TestDrive 'retry.log'
+        $stamp = '2026-01-01T12:00:00.0000000Z'
+        $first = "$stamp existing`n"
+        [IO.File]::WriteAllText($path,$first)
+        $log = $logType::new(64MB)
+        $record = $logType::Record($stamp,[Text.Encoding]::ASCII.GetBytes('x' * 40000))
+        1..2 | ForEach-Object { $log.Append($record,(Read-SyslogSample 'batch')) }
+        # Windows enforces byte-range locks. Fail the tail write after one complete block.
+        $reader = [IO.File]::Open($path,'Open','Read','ReadWrite')
+        try {
+            $reader.Lock(70000,1)
+            $log.StartRecording($path,$true)
+            $log.FinishRecording()
+        } finally { $reader.Dispose() }
+        $log.TakeChanges().Error | Should -Not -BeNullOrEmpty
+        [IO.File]::ReadAllText($path) | Should -BeExactly $first
+        $log.StartRecording($path,$true)
+        $log.FinishRecording()
+        $log.Length | Should -Be 0
+        [IO.File]::ReadAllText($path) | Should -BeExactly ($first + [Text.Encoding]::ASCII.GetString($record) * 2)
+    }
+
+    It 'bounds pending web previews without losing the full download' {
+        $log = $logType::new(64MB)
+        $text = "`t" * 60000
+        $sample = Read-SyslogSample $text -Web
+        $sample.Raw | Should -BeNullOrEmpty
+        $sample.Bytes | Should -BeNullOrEmpty
+        $sample.Message | Should -Match '\[truncated\]$'
+        foreach ($i in 1..40) { $log.Append([Text.Encoding]::UTF8.GetBytes($text),$sample) }
+        $view = $log.TakeChanges()
+        $view.Rows.Count | Should -BeGreaterThan 0
+        ($view | ConvertTo-Json -Compress -Depth 4).Length | Should -BeLessThan 200000
+        $view.Bytes | Should -Be 2400000
+        $view.Retained | Should -Be 40
+        $log.TakeChanges() | Should -BeNullOrEmpty
+    }
+
+    It 'prints each datagram, appends original bytes and releases the UDP port (capped = <capped>)' -ForEach @(
+        @{ capped = $true }, @{ capped = $false }
+    ) {
         $path = Join-Path $TestDrive 'server.log'
         [IO.File]::WriteAllText($path, "previous`n")
         $port = Get-TestDualProtocolPort
         $stop = [Threading.CancellationTokenSource]::new(12000)
         $sender = [Net.Sockets.UdpClient]::new()
-        $job = Start-ThreadJob -ArgumentList $modulePath,$path,$port,$stop.Token {
-            param($module,$path,$port,$token)
+        $job = Start-ThreadJob -ArgumentList $modulePath,$path,$port,$stop.Token,$capped {
+            param($module,$path,$port,$token,$capped)
             Import-Module $module -Force
-            Invoke-SyslogServer -Port $port -Count 1 -Path $path -StopToken $token -Verbose
+            $options = @{}
+            if ($capped) { $options.MaxFileBytes = 43 }
+            Invoke-SyslogServer -Port $port -Count 3 -Path $path @options -StopToken $token -Verbose
         }
         try {
             while (!$job.Verbose.Count -and !$stop.IsCancellationRequested -and !$job.Finished.WaitOne(20)) {}
             $packet = [byte[]](65,27,255,66)
-            [void]$sender.Send($packet,$packet.Length,'127.0.0.1',$port)
+            foreach ($i in 1..3) { [void]$sender.Send($packet,$packet.Length,'127.0.0.1',$port) }
             $job.Finished.WaitOne(5000) | Should -BeTrue
-            $lines = @(Receive-Job $job -ErrorAction Stop)
-            $lines.Count | Should -Be 1
+            $lines = @(Receive-Job $job -ErrorAction Stop -WarningVariable fileWarnings -WarningAction SilentlyContinue)
+            $lines.Count | Should -Be 3
+            if ($capped) {
+                $fileWarnings.Count | Should -Be 1
+                $fileWarnings[0].Message | Should -Match 'MaxFileBytes'
+            } else { $fileWarnings | Should -BeNullOrEmpty }
             $lines[0] | Should -Match '^\S+Z 127.0.0.1:\d+ A\\u001B'
             $bytes = [IO.File]::ReadAllBytes($path)
-            [Text.Encoding]::ASCII.GetString($bytes,0,$bytes.Length-5) | Should -BeExactly "previous`n$($lines[0].Split(' ')[0]) "
+            $bytes.Length | Should -Be $(if ($capped) { 43 } else { 111 })
+            [Text.Encoding]::ASCII.GetString($bytes,0,38) | Should -BeExactly "previous`n$($lines[0].Split(' ')[0]) "
             $bytes[-5..-1] | Should -Be @(65,27,255,66,10)
             $second = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback,$port))
             $second.Dispose()
@@ -16430,6 +16580,7 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             $first = Wait-WebTool syslog { param($r) $r.listening -or $r.status -eq 'Failed' }
             $first.status | Should -Be 'Running' -Because $first.message
             $first.listening.Limit | Should -Be 60
+            $first.logCapacity | Should -BeGreaterOrEqual 64MB
             foreach ($i in 1..51) { [void]$sender.Send($data,$data.Length,'127.0.0.1',$first.listening.Port) }
             $near = Wait-WebTool syslog { param($r) $r.rate.State -eq 'approaching' }
             $near.rows[0].Message | Should -BeExactly $raw
@@ -16447,6 +16598,7 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             Send-WebToolRequest 'syslog/start' $settings
             $next = Wait-WebTool syslog { param($r) $r.id -ne $first.id -and $r.listening }
             $next.rows.Count | Should -Be 60
+            $next.logCapacity | Should -Be $first.logCapacity
             foreach ($i in 1..150) { [void]$sender.Send($data,$data.Length,'127.0.0.1',$next.listening.Port) }
             $wrapped = Wait-WebTool syslog { param($r) $r.omitted -eq 10 }
             $wrapped.rows.Count | Should -Be 200
@@ -16462,6 +16614,82 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             $sender.Dispose()
             Send-WebToolRequest 'syslog/stop' @{}
             $null = Wait-WebTool syslog { param($r) $r.status -in 'Stopped','Failed' }
+        }
+    }
+
+    It 'drains syslog on save, every five seconds and on stop, then appends a stopped capture' -Tag Syslog {
+        $sender = [Net.Sockets.UdpClient]::new()
+        $settings = @{ ListenAddress='127.0.0.1'; Port=0; MessagesPerSecond=100 }
+        $file = Join-Path $TestDrive 'capture.log'
+        $save = @{ directory=$TestDrive; file='capture.log'; append=$false }
+        $request = @{
+            Method='Post'; ContentType='application/json'; SkipHttpErrorCheck=$true
+            Headers=@{ 'X-Network-Tools'='1'; Origin=$base }
+        }
+        function Save-TestSyslog {
+            (Invoke-WebRequest "$base/tools/syslog/save" @request -Body ($save | ConvertTo-Json)).StatusCode
+        }
+        function Send-TestSyslog([string]$text) {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+            [void]$sender.Send($bytes,$bytes.Length,'127.0.0.1',$capture.listening.Port)
+        }
+        try {
+            $old = $observed.syslog.id
+            Send-WebToolRequest 'syslog/start' $settings
+            $capture = Wait-WebTool syslog { param($r) $r.id -ne $old -and $r.listening }
+            Send-WebToolRequest 'syslog/reset' @{}
+            $null = Wait-WebTool syslog { param($r) !$r.rows.Count -and !$r.logBytes }
+            Send-TestSyslog 'before'
+            $null = Wait-WebTool syslog { param($r) $r.rows[0].Message -eq 'before' }
+            $snapshot = $http.GetStringAsync("$base/syslog.log").GetAwaiter().GetResult()
+            $save.id = 'stale'
+            Save-TestSyslog | Should -Be 409
+            $save.id = $capture.id
+            $save.file = '../capture.log'
+            Save-TestSyslog | Should -Be 400
+            $save.file = 'capture.log'
+            Save-TestSyslog | Should -Be 204
+            $flushed = Wait-WebTool syslog { param($r) $r.recording.saved -eq 1 }
+            $flushed.recording.active | Should -BeTrue
+            $flushed.logBytes | Should -Be 0
+            $flushed.rows[0].Message | Should -Be 'before'
+            $readerForLog = [IO.StreamReader]::new([IO.File]::Open($file, 'Open', 'Read', 'ReadWrite'))
+            try { $readerForLog.ReadToEnd() | Should -BeExactly $snapshot }
+            finally { $readerForLog.Dispose() }
+            Save-TestSyslog | Should -Be 409
+            Send-TestSyslog 'during'
+            $batch = Wait-WebTool syslog { param($r) $r.recording.saved -eq 2 } 12
+            $batch.logBytes | Should -Be 0
+            $http.GetStringAsync("$base/syslog.log").GetAwaiter().GetResult() | Should -BeNullOrEmpty
+            Send-TestSyslog 'final'
+            $null = Wait-WebTool syslog { param($r) $r.rows.Count -eq 3 }
+            Send-WebToolRequest 'syslog/stop' @{}
+            $stopped = Wait-WebTool syslog { param($r) $r.status -eq 'Stopped' }
+            $stopped.recording.active | Should -BeFalse
+            $stopped.recording.saved | Should -Be 3
+            $stopped.logBytes | Should -Be 0
+            ([IO.File]::ReadAllLines($file) -replace '^\S+Z ') | Should -Be @('before','during','final')
+            $old = $capture.id
+            Send-WebToolRequest 'syslog/start' $settings
+            $capture = Wait-WebTool syslog { param($r) $r.id -ne $old -and $r.listening }
+            Send-TestSyslog 'later'
+            $null = Wait-WebTool syslog { param($r) $r.unsaved -eq 1 }
+            Send-WebToolRequest 'syslog/stop' @{}
+            $null = Wait-WebTool syslog { param($r) $r.status -eq 'Stopped' }
+            $save.id = $capture.id
+            Save-TestSyslog | Should -Be 400
+            $save.append = $true
+            Save-TestSyslog | Should -Be 204
+            $done = Wait-WebTool syslog { param($r) $r.recording.saved -eq 4 }
+            $done.recording.active | Should -BeFalse
+            $done.logBytes | Should -Be 0
+            ([IO.File]::ReadAllLines($file) -replace '^\S+Z ') | Should -Be @('before','during','final','later')
+        } finally {
+            $sender.Dispose()
+            Send-WebToolRequest 'syslog/stop' @{}
+            $null = Wait-WebTool syslog { param($r) $r.status -in 'Stopped','Failed' }
+            Send-WebToolRequest 'syslog/reset' @{}
+            $null = Wait-WebTool syslog { param($r) !$r.rows.Count }
         }
     }
 

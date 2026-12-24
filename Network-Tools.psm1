@@ -21939,10 +21939,14 @@ function Invoke-SyslogServer {
     Average rate across all senders. Each rolling minute accepts up to 60 times this many messages.
     .PARAMETER Path
     Append UTC timestamps and original payload bytes to this file. Creates the file if needed.
+    File output stops if the next record would leave less than 1 GiB of free disk space.
+    .PARAMETER MaxFileBytes
+    Stop appending before the file would exceed this many bytes, including existing content.
+    Optional. There is no file size limit by default. Terminal output continues.
     .PARAMETER Count
     Stop after this many accepted messages. Zero listens until stopped.
     .PARAMETER AsObject
-    Return parsed messages with the original decoded text in Raw.
+    Return parsed messages with escaped text in Raw and the original datagram in Bytes.
     .EXAMPLE
     Invoke-SyslogServer
     .EXAMPLE
@@ -21956,6 +21960,7 @@ function Invoke-SyslogServer {
         [ValidateRange(0,65535)][int]$Port = 5514,
         [ValidateRange(1,100000)][int]$MessagesPerSecond = 100,
         [ValidateNotNullOrEmpty()][string]$Path,
+        [ValidateRange(1,[long]::MaxValue)][long]$MaxFileBytes,
         [ValidateRange(0,[int]::MaxValue)][int]$Count = 0,
         [switch]$AsObject,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
@@ -21988,18 +21993,18 @@ function Invoke-SyslogServer {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $received = $dropped = $reported = $nextUpdate = 0L
         $state = ''
-        $dropping = $false
+        $nextWarning = $warned = 0L
         $peer = $null
         while (!$StopToken.IsCancellationRequested -and (!$Count -or $received -lt $Count)) {
             $now = $clock.ElapsedMilliseconds
             if ($now -ge $nextUpdate) {
-                $used = $window.Count($now)
-                if ($used -lt $limit) { $dropping = $false }
-                $nextState = if ($dropping) { 'dropping' } elseif ($used -ge $limit * 0.85) { 'approaching' } else { '' }
+                $nextState = $window.State($now)
                 if ($WebLog -and ($state -ne $nextState -or $reported -ne $dropped)) {
                     [pscustomobject]@{ Event = 'Rate'; State = $nextState; Dropped = $dropped }
-                } elseif (!$WebLog -and $reported -ne $dropped) {
+                } elseif (!$WebLog -and $warned -ne $dropped -and $now -ge $nextWarning) {
                     Write-Warning "Syslog rate limit ($limit per rolling minute) dropped $dropped messages so far."
+                    $nextWarning = $now + 10000
+                    $warned = $dropped
                 }
                 $reported = $dropped
                 $state = $nextState
@@ -22008,23 +22013,53 @@ function Invoke-SyslogServer {
             if (!$udp.Client.Poll(100000, [Net.Sockets.SelectMode]::SelectRead)) { continue }
             $packet = $udp.Receive([ref]$peer)
             $arrived = [datetime]::UtcNow
-            if (!$window.Accept($clock.ElapsedMilliseconds)) { $dropping = $true; $dropped++; continue }
+            if (!$window.Accept($clock.ElapsedMilliseconds)) { $dropped++; continue }
             $stamp = $arrived.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
-            $generation = 0
-            if ($WebLog -or $file) {
-                $record = $logType::Record($stamp, $packet)
-                if ($WebLog) { $generation = $WebLog.Append($record) }
-                if ($file) { $file.Write($record, 0, $record.Length); $file.Flush() }
+            $message = $messageType::new($stamp, $peer.ToString(), $packet, [bool]$WebLog)
+            if ($WebLog) {
+                $WebLog.Append($logType::Record($stamp, $packet), $message)
+            } else {
+                if ($file) {
+                    $record = $logType::Record($stamp, $packet)
+                    try {
+                        if ($MaxFileBytes -and $file.Position -gt $MaxFileBytes - $record.Length) {
+                            throw "The next record would exceed -MaxFileBytes ($MaxFileBytes)."
+                        }
+                        $logType::CheckSpace($target, $record.Length)
+                        $file.Write($record, 0, $record.Length)
+                        $file.Flush()
+                    } catch {
+                        $reason = $_.Exception.GetBaseException().Message
+                        try { $file.Dispose() } catch {}
+                        $file = $null
+                        Write-Warning "Stopped writing syslog to '$Path'. $reason Listening continues."
+                    }
+                }
+                if ($AsObject) { $message } else { $message.ToString() }
             }
-            $message = $messageType::new($stamp, $peer.ToString(), $packet, $generation)
-            if ($AsObject -or $WebLog) { $message } else { $message.ToString() }
             $received++
         }
         if ($WebLog -and $reported -ne $dropped) { [pscustomobject]@{ Event = 'Rate'; State = ''; Dropped = $dropped } }
+        if (!$WebLog -and $warned -ne $dropped) { Write-Warning "Syslog rate limit dropped $dropped messages in total." }
     } finally {
         $udp.Dispose()
         if ($file) { $file.Dispose() }
     }
+}
+function Update-SyslogWebView {
+    param ($Log, $View, [switch]$Force)
+    $snapshot = $Log.TakeChanges($Force.IsPresent)
+    if (!$snapshot) { return $false }
+    $View.rows = $snapshot.Rows
+    $View.omitted = $snapshot.Saved + $snapshot.Retained - $snapshot.Rows.Length
+    $View.logBytes = $snapshot.Bytes
+    $View.logCapacity = $Log.Capacity
+    $View.evicted = $snapshot.Evicted
+    $View.unsaved = $snapshot.Retained
+    $View.recording = @{
+        active = $snapshot.Recording; path = $snapshot.Path; error = $snapshot.Error; saved = $snapshot.Saved
+    }
+    return $true
 }
 #endregion Syslog server
 
@@ -29043,19 +29078,13 @@ function Get-NetworkHostDns {
     [pscustomobject]@{ Servers = $null; SearchDomains = $null; Source = $null }
 }
 
-function Get-NetworkHostSystem {
-    $cpu = $null
+function Get-NetworkHostMemory {
     $total = $available = $null
     if ($IsLinux) {
-        $cpuInfo = Read-NetworkHostFile '/proc/cpuinfo'
-        if ($cpuInfo -match '(?m)^(?:model name|Hardware)\s*:\s*(.+)$') { $cpu = $Matches[1].Trim() }
         $memory = Read-NetworkHostFile '/proc/meminfo'
         if ($memory -match '(?m)^MemTotal:\s+(\d+)\s+kB') { $total = [long]$Matches[1] * 1KB }
         if ($memory -match '(?m)^MemAvailable:\s+(\d+)\s+kB') { $available = [long]$Matches[1] * 1KB }
     } elseif ($IsWindows) {
-        try {
-            $cpu = Get-ItemPropertyValue -LiteralPath 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -Name ProcessorNameString -ErrorAction Stop
-        } catch { Write-Verbose "Could not read the Windows processor name: $_" }
         if (!('NetworkTools.HostMemory' -as [type])) {
             try {
                 Add-Type -ErrorAction Stop -TypeDefinition @'
@@ -29084,12 +29113,32 @@ namespace NetworkTools {
             if ($memory.TotalPhysical) { $total = $memory.TotalPhysical; $available = $memory.AvailablePhysical }
         }
     }
+    [pscustomobject]@{ TotalBytes = $total; AvailableBytes = $available }
+}
+
+function Get-NetworkToolsMemoryLimit {
+    # Sample once when creating a store. Never shrink an existing capture as memory use changes.
+    param ([long]$AvailableBytes = (Get-NetworkHostMemory).AvailableBytes)
+    [Math]::Max([long]64MB, [long][Math]::Floor($AvailableBytes / 100.0))
+}
+
+function Get-NetworkHostSystem {
+    $cpu = $null
+    if ($IsLinux) {
+        $cpuInfo = Read-NetworkHostFile '/proc/cpuinfo'
+        if ($cpuInfo -match '(?m)^(?:model name|Hardware)\s*:\s*(.+)$') { $cpu = $Matches[1].Trim() }
+    } elseif ($IsWindows) {
+        try {
+            $cpu = Get-ItemPropertyValue -LiteralPath 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -Name ProcessorNameString -ErrorAction Stop
+        } catch { Write-Verbose "Could not read the Windows processor name: $_" }
+    }
+    $memory = Get-NetworkHostMemory
     [pscustomobject]@{
         OS = [Runtime.InteropServices.RuntimeInformation]::OSDescription
         CpuModel = if ($cpu) { $cpu.Trim() }
         LogicalProcessors = [Environment]::ProcessorCount
-        MemoryTotalBytes = $total
-        MemoryAvailableBytes = $available
+        MemoryTotalBytes = $memory.TotalBytes
+        MemoryAvailableBytes = $memory.AvailableBytes
         Disks = @(foreach ($drive in [IO.DriveInfo]::GetDrives()) {
             try {
                 if ($drive.DriveType -ne 'Fixed' -or !$drive.IsReady) { continue }
@@ -33715,12 +33764,6 @@ function Start-NetworkToolsWebUI {
                 $warnings = @()
                 $errorsSeen = @()
                 $complete = $job.State -in 'Failed','Stopped','Completed'
-                # One web update serializes the entire visible table. Drain syslog in
-                # batches during bursts, and always drain the final batch on stop.
-                if ($run.View.tool -eq 'syslog' -and !$complete) {
-                    if ($run.NextRefresh -gt [datetime]::UtcNow) { continue }
-                    $run.NextRefresh = [datetime]::UtcNow.AddMilliseconds(200)
-                }
                 $records = @(Receive-Job $job -ErrorAction SilentlyContinue -ErrorVariable errorsSeen -WarningAction SilentlyContinue -WarningVariable warnings)
                 foreach ($msg in @($errorsSeen) + @($warnings)) {
                     if ($msg) { $run.View.message = [string]$msg; $version++ }
@@ -33744,8 +33787,6 @@ function Start-NetworkToolsWebUI {
                         $run.View.listening = $record
                     } elseif ($run.View.tool -eq 'syslog' -and $record.Event -eq 'Rate') {
                         $run.View.rate = $record
-                    } elseif ($run.View.tool -eq 'syslog' -and $record.Generation -ne $syslogLog.Generation) {
-                        continue
                     } elseif ($record.PSObject.TypeNames -contains 'NetworkTools.DhcpServerSnapshot') {
                         $run.View.leases = $record.Leases
                     } elseif ($run.View.tool -eq 'discovery-sender') {
@@ -33792,7 +33833,14 @@ function Start-NetworkToolsWebUI {
                     }
                     $version++
                 }
-                if ($records.Count -and $run.View.tool -eq 'syslog') { $run.View.logBytes = $syslogLog.Length }
+                # Batch only the table, never delay listener status or the final update.
+                if ($run.View.tool -eq 'syslog' -and ($complete -or $run.NextRefresh -le [datetime]::UtcNow)) {
+                    if ($complete) { $syslogLog.FinishRecording() }
+                    if (Update-SyslogWebView $syslogLog $run.View) {
+                        $run.NextRefresh = [datetime]::UtcNow.AddMilliseconds(200)
+                        $version++
+                    }
+                }
                 if ($records.Count -and $null -ne $run.DiscoveryEvidence) {
                     $run.View.discovery = @($run.DiscoveryEvidence.Values)
                 }
@@ -33928,9 +33976,13 @@ function Start-NetworkToolsWebUI {
             }
 
             if (!$pending.IsCompleted) {
+                # Wait on new log data while idle. Only a pending batch needs a timer.
+                $logSignal = if ($runs.syslog.Job) { $syslogLog.Changed }
+                $logPending = $logSignal -and $logSignal.IsCompleted
                 $tasks = [Threading.Tasks.Task[]]@(
                     $pending
                     $changed
+                    if ($logSignal -and !$logPending) { $logSignal }
                     foreach ($download in $downloads) { $download.Copy }
                     foreach ($client in $clients) { if ($client.Write) { $client.Write } }
                     foreach ($stream in $agentStreams) { if ($stream.Write) { $stream.Write } }
@@ -33941,7 +33993,9 @@ function Start-NetworkToolsWebUI {
                     foreach ($run in $runs.Values) { if ($run.DnsListener) { $run.DnsListener.Failure } }
                 )
                 $deadline = [datetime]::UtcNow.AddSeconds(5) # Owner leases, prefill expiry, and keepalives.
-                if ($runs.syslog.Job -and $runs.syslog.NextRefresh -lt $deadline) { $deadline = $runs.syslog.NextRefresh }
+                if ($logPending -and $runs.syslog.NextRefresh -lt $deadline) {
+                    $deadline = $runs.syslog.NextRefresh ?? [datetime]::UtcNow
+                }
                 foreach ($wait in $agentWaits) {
                     if ($wait.Deadline -lt $deadline) { $deadline = $wait.Deadline }
                 }
@@ -34381,12 +34435,12 @@ function Start-NetworkToolsWebUI {
                     $filePath = $null
                     $recording = $null
                     if ($path -ceq '/syslog.log' -and $syslogLog) {
+                        # Each reader can pin one complete generation of the log.
+                        if ($downloads.Where({ $_.Syslog }).Count -ge 2) { $response.StatusCode = 503; continue }
                         $response.ContentType = 'application/octet-stream'
                         $response.Headers['Content-Disposition'] = 'attachment; filename="syslog.log"'
-                        $response.Headers['X-Content-Type-Options'] = 'nosniff'
-                        $response.Headers['Cache-Control'] = 'no-store'
                         $response.SendChunked = $true
-                        $downloads.Add(@{ Response = $response; Copy = $syslogLog.Download($response.OutputStream) })
+                        $downloads.Add(@{ Syslog = $true; Response = $response; Copy = $syslogLog.Download($response.OutputStream) })
                         $isStream = $true
                         continue
                     }
@@ -34595,12 +34649,13 @@ function Start-NetworkToolsWebUI {
                         Response = $response }
                     $isStream = $true
                     $wakeup.WatchProcess($elevation.Process)
-                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(discovery-sender|[a-z]+)(?:/([a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply|reset|send-early|browse)$') {
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(discovery-sender|[a-z]+)(?:/([a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply|reset|send-early|browse|save)$') {
                     $id = $Matches[1]
                     $slot = if ($Matches[2]) { $Matches[2] } else { $id }
                     # Tab ids are only unique within a tool, so runs are keyed by tool/tab.
                     $runKey = if ($slot -ceq $id) { $id } else { "$id/$slot" }
                     $action = $Matches[3]
+                    if ($action -eq 'save' -and $id -ne 'syslog') { $response.StatusCode = 404; continue }
                     $launcher = $null
                     if ($action -eq 'elevate') {
                         if ($id -in 'tftpserver','snmpserver','ntpserver','ntplistener' -and $slot -eq $id) {
@@ -34692,9 +34747,7 @@ function Start-NetworkToolsWebUI {
                     if ($action -eq 'reset') {
                         if ($id -eq 'syslog' -and $run) {
                             $syslogLog.Clear()
-                            $run.View.rows.Clear()
-                            $run.View.omitted = 0
-                            $run.View.logBytes = 0
+                            $null = Update-SyslogWebView $syslogLog $run.View
                             $run.Version = ++$version
                             $response.StatusCode = 204
                             continue
@@ -34737,7 +34790,12 @@ function Start-NetworkToolsWebUI {
                     if ($action -eq 'stop') {
                         if ($run -and (Stop-NetworkToolsWebRun $run $agent)) { $run.Version = ++$version }
                     } else {
-                        if ($action -eq 'browse') {
+                        if ($action -eq 'save') {
+                            if ($request.Headers['Origin'] -cne $address) { $response.StatusCode = 403; continue }
+                            if (!$run -or $run.View.status -eq 'Stopping' -or $run.View.recording.active) {
+                                $response.StatusCode = 409; continue
+                            }
+                        } elseif ($action -eq 'browse') {
                             if ($id -ne 'snmp') { $response.StatusCode = 404; continue }
                             if ($request.Headers['Origin'] -cne $address) { $response.StatusCode = 403; continue }
                             if (!$run.Job -or $run.View.status -ne 'Running' -or $run.BrowserActions.Count -ge 32) {
@@ -34766,6 +34824,24 @@ function Start-NetworkToolsWebUI {
                             }
                         } finally { $reader.Dispose(); $read = $null }
                         if ($argsMap -isnot [Collections.IDictionary]) { throw 'Expected a JSON object.' }
+                        if ($action -eq 'save') {
+                            if ($argsMap.id -isnot [string] -or $argsMap.id -cne $run.View.id) { $response.StatusCode = 409; continue }
+                            if ($argsMap.file -isnot [string] -or $argsMap.file -match '[/\\:\x00-\x1f]' -or
+                                $argsMap.file -notmatch '^.+\.log$' -or $argsMap.append -isnot [bool]) { throw 'Choose a .log filename.' }
+                            $directory = $argsMap.directory
+                            if ($directory -isnot [string] -or ![IO.Path]::IsPathFullyQualified($directory) -or
+                                ($IsWindows -and ($directory.StartsWith('\') -or $directory.StartsWith('/') -or
+                                    [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory)).DriveType -eq 'Network'))) {
+                                throw 'Choose a folder on a local drive.'
+                            }
+                            try { $syslogLog.StartRecording([IO.Path]::Combine($directory, $argsMap.file), $argsMap.append) }
+                            catch { throw $_.Exception.GetBaseException().Message }
+                            if (!$run.Job) { $syslogLog.FinishRecording() }
+                            $null = Update-SyslogWebView $syslogLog $run.View -Force
+                            $run.Version = ++$version
+                            $response.StatusCode = 204
+                            continue
+                        }
                         if ($action -eq 'browse') {
                             if ($argsMap.id -isnot [string] -or $argsMap.id -cne $run.View.id) { $response.StatusCode = 409; continue }
                             if ($argsMap.kind -isnot [string] -or $argsMap.kind -cnotin 'open','close','watch','unwatch','clear-watches','refresh','more','compact','import','update' -or
@@ -35027,11 +35103,12 @@ function Start-NetworkToolsWebUI {
                         }
                         $reuseBoard = $id -eq 'discovery' -and $null -ne $run.DiscoveryEvidence
                         if ($id -eq 'syslog') {
-                            if (!$syslogLog) { $syslogLog = ("$(Initialize-Syslog).SyslogLog" -as [type])::new() }
+                            if (!$syslogLog) {
+                                $syslogLog = ("$(Initialize-Syslog).SyslogLog" -as [type])::new((Get-NetworkToolsMemoryLimit))
+                            }
                             $argsMap.WebLog = $syslogLog
                         }
-                        $reuseRows = $reuseBoard -or ($id -eq 'syslog' -and $null -ne $run)
-                        $resultRows = if ($reuseRows) { ,$run.View.rows } else { ,[Collections.Generic.Queue[object]]::new() }
+                        $resultRows = if ($reuseBoard) { ,$run.View.rows } else { ,[Collections.Generic.Queue[object]]::new() }
                         $workerArgs = @($manifest, $tool.command, $argsMap)
                         if ($launcher) { $workerArgs += $launcher }
                         $plotWatcher = if ($dir) {
@@ -35048,7 +35125,7 @@ function Start-NetworkToolsWebUI {
                             }
                             throw
                         }
-                        $wakeup.WatchJob($job, ($id -ne 'syslog'))
+                        $wakeup.WatchJob($job, $true)
                         $runs[$runKey] = @{
                             Key = $runKey; Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($dir) { Join-Path $dir 'plot.svg' }
                             PlotWatcher = $plotWatcher
@@ -35061,10 +35138,10 @@ function Start-NetworkToolsWebUI {
                                 elseif ($id -eq 'discovery') { ,[Collections.Generic.Queue[object]]::new() }
                             DiscoveryResetAfter = if ($reuseBoard) { $run.DiscoveryResetAfter } else { [datetime]::MinValue }
                             Owner = $owner; OwnerUntil = [datetime]::UtcNow.AddSeconds(20)
-                            RowLimit = if ($owner -or $id -eq 'syslog') { 200 } else { 2000 }
+                            RowLimit = if ($owner) { 200 } else { 2000 }
                             ScanRows = if ($id -eq 'scan') { @{} }
                             View = @{ id=$runId; tool=$id; slot=$slot; settings=$settings; status='Running'; started=[datetime]::UtcNow.ToString('o')
-                                rows=$resultRows; omitted=if ($reuseRows) { $run.View.omitted } else { 0 }; message=''; monitor=$null; plot=$null; files=@()
+                                rows=$resultRows; omitted=if ($reuseBoard) { $run.View.omitted } else { 0 }; message=''; monitor=$null; plot=$null; files=@()
                                 sender = if ($id -eq 'discovery-sender') { [ordered]@{} }
                                 boardId = if ($reuseBoard) { $run.View.boardId } elseif ($id -eq 'discovery') { [guid]::NewGuid().ToString('N') }
                                 discovery = if ($reuseBoard) { ,@($run.DiscoveryEvidence.Values) } elseif ($id -eq 'discovery') { ,@() }
@@ -35072,7 +35149,9 @@ function Start-NetworkToolsWebUI {
                                 packetNumber = if ($reuseBoard) { $run.View.packetNumber } elseif ($id -eq 'discovery') { 0 }
                             }
                         }
-                        if ($id -eq 'syslog') { $runs[$runKey].View.logBytes = $syslogLog.Length }
+                        if ($id -eq 'syslog') {
+                            $null = Update-SyslogWebView $syslogLog $runs[$runKey].View -Force
+                        }
                         if ($launcher) { $runs[$runKey].View.elevatedBind = $true }
                         Register-NetworkToolsAgentRunStart $agent $runs[$runKey] $agentTicket
                         $version++
@@ -35150,6 +35229,11 @@ function Start-NetworkToolsWebUI {
             }
             if ($r.StopSource) { $r.StopSource.Dispose() }
             if ($r.SendEarly) { $r.SendEarly.Dispose() }
+        }
+        if ($syslogLog) {
+            $syslogLog.FinishRecording()
+            $lastLog = $syslogLog.TakeChanges()
+            if ($lastLog.Error) { Write-Warning "Syslog recording stopped. $($lastLog.Error)" }
         }
         foreach ($download in $downloads) {
             $download.Response.Abort()

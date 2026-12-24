@@ -159,7 +159,15 @@ See [TFTP](tools/tftp.md) for CLI examples and share settings.
 
 Choose **Servers → Syslog server**. Leave the address at `127.0.0.1` for local testing or choose the interface that receives logs from your devices. Match the UDP port on both ends. The default is 5514.
 
-The table shows the newest 200 messages first. **Download log** saves the entire in-memory log with UTC arrival times and original payloads, including messages from earlier runs. Stop and restart preserve it. **Clear log** clears it for every viewer without interrupting the listener. Closing the web server releases the log. At 64 MiB the UI reminds you to download and clear it.
+The table shows up to 200 recent messages, fewer for large messages. **Download log** takes a snapshot of unsaved messages, including those from earlier runs, without emptying the buffer. Both downloads and recordings preserve UTC arrival times and original payloads.
+
+Choose **Save log** at any time to write the unsaved buffer to a local `.log` file on the computer running Network Tools. Use the suggested UTC filename or choose an existing Network Tools syslog file and select **Append log**. The listener releases saved messages from the buffer and keeps the live table visible. **Download unsaved** only includes the messages still in memory.
+
+During a run, recording continues every five seconds or sooner if the buffer reaches half capacity. Stop and normal web server shutdown flush the final batch. Saving after Stop writes the buffer once. Restarting the listener keeps the unsaved buffer and starts without a recording file selected.
+
+Recording stops if a write fails or would leave less than 1 GiB free. The listener stays active. Unsaved messages remain available within the buffer limit. Choose another file or free space and save again.
+
+The buffer holds 1% of available physical memory measured at first start, with a minimum capacity of 64 MiB. Select **Show raw counts** to see the amount used and the limit. The UI warns at 87.5% full. When space runs out, the oldest complete messages are evicted. The UI counts evictions separately from rate-limit drops. **Clear log** discards unsaved messages, the preview and their counters for all viewers. It leaves recording active and does not undo writes already underway. Closing the web server releases the buffer.
 
 **Messages per second** sets a rolling 60-second allowance. Yellow means at least 85% is in use. Red means the listener has started dropping messages. The dropped count covers this run. See [Syslog server](tools/invoke-syslogserver.md) for burst handling and the file format.
 
