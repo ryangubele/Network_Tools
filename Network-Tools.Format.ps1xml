@@ -2,6 +2,43 @@
 <Configuration>
   <ViewDefinitions>
     <View>
+      <Name>NetworkToolsTraceHopResult</Name>
+      <ViewSelectedBy><TypeName>NetworkTools.TraceHopResult</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Hop</Label><Width>3</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Protocol</Label><Width>8</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Responders</Label><Width>23</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Sent</Label><Width>6</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Received</Label><Width>8</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Loss%</Label><Width>6</Width></TableColumnHeader>
+          <TableColumnHeader><Label>LastMs</Label><Width>9</Width></TableColumnHeader>
+          <TableColumnHeader><Label>MinMs</Label><Width>9</Width></TableColumnHeader>
+          <TableColumnHeader><Label>AvgMs</Label><Width>9</Width></TableColumnHeader>
+          <TableColumnHeader><Label>MaxMs</Label><Width>9</Width></TableColumnHeader>
+          <TableColumnHeader><Label>StdDevMs</Label><Width>9</Width></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <Wrap/>
+            <TableColumnItems>
+              <TableColumnItem><PropertyName>Hop</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Protocol</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($_.Responders.Count) { ($_.Responders | ForEach-Object { if ($_.HostName) { "$($_.Address) $($_.HostName)" } else { $_.Address } }) -join ', ' } else { '*' }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><PropertyName>Sent</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Received</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>LossPercent</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>LastMs</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>MinMs</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>AvgMs</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>MaxMs</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>StdDevMs</PropertyName></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+    <View>
       <Name>NetworkToolsNtpQueryResult</Name>
       <ViewSelectedBy><TypeName>NetworkTools.NtpQueryResult</TypeName></ViewSelectedBy>
       <TableControl>

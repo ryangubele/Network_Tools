@@ -42,6 +42,7 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
         'Test-TcpPort',
         'Resolve-MacVendor',
         'Invoke-NetworkScan',
+        'Invoke-NetworkTraceroute',
         'Get-SnmpInterface',
         'Invoke-SnmpBrowser',
         'Update-SnmpMib',

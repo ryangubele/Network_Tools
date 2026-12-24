@@ -23981,11 +23981,14 @@ namespace __NAMESPACE__ {
         private const int QueueCapacity = 512;
         private readonly ConcurrentQueue<byte[]> frames = new ConcurrentQueue<byte[]>();
         private readonly ConcurrentQueue<byte[]> udpFrames = new ConcurrentQueue<byte[]>();
+        private bool traceClosed;
+        public AutoResetEvent TraceReady { get; }
+        private readonly ConcurrentQueue<(byte[], long)> traceFrames = new ConcurrentQueue<(byte[], long)>();
         private readonly DataCallback callback;
-        private readonly bool captureTopology, captureOspf, captureDhcp;
+        private readonly bool captureTopology, captureOspf, captureDhcp, captureTrace;
         private readonly HashSet<int> udpPorts;
         private IntPtr handle, session, stream;
-        private int queued, udpQueued;
+        private int queued, udpQueued, traceQueued;
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate void DataCallback(IntPtr context, ref StreamData data);
@@ -24034,8 +24037,13 @@ namespace __NAMESPACE__ {
             }
         }
 
-        internal PktmonDiscoveryLink(bool captureTopology, bool captureOspf, int[] ports, bool captureDhcp) {
+        internal PktmonDiscoveryLink(bool captureTopology, bool captureOspf, int[] ports, bool captureDhcp)
+            : this(captureTopology, captureOspf, ports, captureDhcp, false) { }
+
+        internal PktmonDiscoveryLink(bool captureTopology, bool captureOspf, int[] ports, bool captureDhcp, bool captureTrace) {
             callback = Capture;
+            this.captureTrace = captureTrace;
+            if (captureTrace) TraceReady = new AutoResetEvent(false);
             this.captureTopology = captureTopology;
             this.captureOspf = captureOspf;
             this.captureDhcp = captureDhcp;
@@ -24045,17 +24053,25 @@ namespace __NAMESPACE__ {
         public PktmonDiscoveryLink(string adapterId, string description, byte[] mac, bool captureTopology,
                                    bool captureOspf, int[] ports) : this(adapterId, description, mac, captureTopology, captureOspf, ports, false) { }
 
+        // The traceroute assembly is compiled independently. Only pass BCL types across that boundary.
+        public static Tuple<IDisposable, Func<(byte[], long)>, WaitHandle> OpenTrace(System.Net.NetworkInformation.NetworkInterface adapter) {
+            var link = new PktmonDiscoveryLink(adapter.Id, adapter.Description, adapter.GetPhysicalAddress().GetAddressBytes(),
+                false, false, Array.Empty<int>(), false, true);
+            return Tuple.Create<IDisposable, Func<(byte[], long)>, WaitHandle>(link, link.ReceiveTrace, link.TraceReady);
+        }
+
         internal PktmonDiscoveryLink(string adapterId, string description, byte[] mac, bool captureTopology,
-                                     bool captureOspf, int[] ports, bool captureDhcp) : this(captureTopology, captureOspf, ports, captureDhcp) {
+                                     bool captureOspf, int[] ports, bool captureDhcp, bool captureTrace = false)
+            : this(captureTopology, captureOspf, ports, captureDhcp, captureTrace) {
             try {
                 Check(PacketMonitorInitialize(ApiVersion, IntPtr.Zero, out handle), "open Packet Monitor");
-                string tool = captureDhcp ? "DHCP" : "discovery";
+                string tool = captureTrace ? "traceroute" : captureDhcp ? "DHCP" : "discovery";
                 Check(PacketMonitorCreateLiveSession(handle, "Network Tools " + tool + " " + Guid.NewGuid(), out session), "create a capture session");
                 SelectAdapter(adapterId, description, mac);
                 var config = new StreamConfiguration {
                     DataCallback = Marshal.GetFunctionPointerForDelegate(callback),
                     BufferMultiplier = 2,
-                    TruncationSize = CaptureSize
+                    TruncationSize = captureTrace ? (ushort)256 : CaptureSize
                 };
                 Check(PacketMonitorCreateRealtimeStream(handle, ref config, out stream), "open the packet stream");
                 Check(PacketMonitorAttachOutputToSession(session, stream), "attach the packet stream");
@@ -24110,6 +24126,7 @@ namespace __NAMESPACE__ {
         }
 
         private void Capture(IntPtr context, ref StreamData data) {
+            long received = captureTrace ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             if (data.Data == IntPtr.Zero || data.PacketOffset > data.DataSize || data.PacketLength < 14 ||
                 data.PacketLength > CaptureSize || data.PacketLength > data.DataSize - data.PacketOffset ||
                 data.MetadataOffset > data.DataSize || data.DataSize - data.MetadataOffset < 16) return;
@@ -24120,13 +24137,17 @@ namespace __NAMESPACE__ {
             if (packetType == Wifi) {
                 bytes = ReadWifiFrame(packet, size, out bool udp);
                 if (bytes == null) return;
-                if (udp) Enqueue(udpFrames, ref udpQueued, bytes);
+                if (captureTrace) EnqueueTrace(bytes, received);
+                else if (udp) Enqueue(udpFrames, ref udpQueued, bytes);
                 else Enqueue(frames, ref queued, bytes);
             } else if (packetType == Ethernet) {
                 int offset = 14, type = ReadU16(packet, 12);
-                if (captureDhcp) {
-                    bytes = ReadDhcpFrame(packet, size, 0, 6, type, offset);
-                    if (bytes != null) Enqueue(frames, ref queued, bytes);
+                if (captureDhcp || captureTrace) {
+                    bytes = captureTrace ? ReadTraceFrame(packet, size, type, offset) : ReadDhcpFrame(packet, size, 0, 6, type, offset);
+                    if (bytes != null) {
+                        if (captureTrace) EnqueueTrace(bytes, received);
+                        else Enqueue(frames, ref queued, bytes);
+                    }
                     return;
                 }
                 if (!ReadVlanType(packet, size, ref offset, ref type)) return;
@@ -24139,9 +24160,18 @@ namespace __NAMESPACE__ {
             }
         }
 
-        private static void Enqueue(ConcurrentQueue<byte[]> frames, ref int queued, byte[] bytes) {
+        private void EnqueueTrace(byte[] bytes, long received) {
+            // A native callback can finish after the stream is closed.
+            lock (traceFrames) {
+                if (traceClosed) return;
+                Enqueue(traceFrames, ref traceQueued, (bytes, received));
+                TraceReady.Set();
+            }
+        }
+
+        private static void Enqueue<T>(ConcurrentQueue<T> frames, ref int queued, T frame) {
             if (Interlocked.Increment(ref queued) > QueueCapacity) { Interlocked.Decrement(ref queued); return; }
-            frames.Enqueue(bytes);
+            frames.Enqueue(frame);
         }
 
         private byte[] ReadWifiFrame(IntPtr packet, int size, out bool udp) {
@@ -24163,6 +24193,7 @@ namespace __NAMESPACE__ {
                 (Marshal.ReadByte(packet, header + 4) << 8) | Marshal.ReadByte(packet, header + 5);
             bool lengthEncoded = vendor == 0x00000c;
             int type = (Marshal.ReadByte(packet, header + 6) << 8) | Marshal.ReadByte(packet, header + 7);
+            if (captureTrace) return vendor == 0 ? ReadTraceFrame(packet, size, type, header + 8) : null;
             if (captureDhcp) return vendor == 0 ? ReadDhcpFrame(packet, size, dst, src, type, header + 8) : null;
             if (vendor != 0 && !lengthEncoded) return null;
             if (lengthEncoded) {
@@ -24185,6 +24216,22 @@ namespace __NAMESPACE__ {
             bytes[12] = (byte)(field >> 8);
             bytes[13] = (byte)field;
             Marshal.Copy(IntPtr.Add(packet, offset), bytes, 14, payload);
+            return bytes;
+        }
+
+        private static byte[] ReadTraceFrame(IntPtr packet, int size, int type, int offset) {
+            if (!ReadVlanType(packet, size, ref offset, ref type)) return null;
+            bool v6 = type == 0x86dd;
+            if ((!v6 && type != 0x0800) || size - offset < (v6 ? 40 : 20) ||
+                Marshal.ReadByte(packet, offset + (v6 ? 6 : 9)) != (v6 ? 58 : 1)) return null;
+            int header = v6 ? 40 : (Marshal.ReadByte(packet, offset) & 15) * 4;
+            if (header < 20 || size - offset < header + 8) return null;
+            int icmp = Marshal.ReadByte(packet, offset + header);
+            if (v6 ? icmp != 1 && icmp != 3 : icmp != 3 && icmp != 11) return null;
+            // Normalize Wi-Fi and VLAN encapsulation for the common ICMP quote parser.
+            var bytes = new byte[14 + Math.Min(size - offset, 178)];
+            Wire.Set16(bytes, 12, type);
+            Marshal.Copy(IntPtr.Add(packet, offset), bytes, 14, bytes.Length - 14);
             return bytes;
         }
 
@@ -24267,20 +24314,25 @@ namespace __NAMESPACE__ {
             return ReadU16(packet, offset) == port || ReadU16(packet, offset + 2) == port;
         }
 
-        private static byte[] Dequeue(ConcurrentQueue<byte[]> frames, ref int queued) {
-            if (!frames.TryDequeue(out var frame)) return null;
+        private static T Dequeue<T>(ConcurrentQueue<T> frames, ref int queued) {
+            if (!frames.TryDequeue(out var frame)) return default;
             Interlocked.Decrement(ref queued);
             return frame;
         }
 
         public byte[] Receive() { return Dequeue(frames, ref queued); }
         public byte[] ReceiveUdp() { return Dequeue(udpFrames, ref udpQueued); }
+        public (byte[], long) ReceiveTrace() { return Dequeue(traceFrames, ref traceQueued); }
 
         public void Dispose() {
             if (session != IntPtr.Zero) { PacketMonitorSetSessionActive(session, 0); }
             if (stream != IntPtr.Zero) { PacketMonitorCloseRealtimeStream(stream); stream = IntPtr.Zero; }
             if (session != IntPtr.Zero) { PacketMonitorCloseSessionHandle(session); session = IntPtr.Zero; }
             if (handle != IntPtr.Zero) { PacketMonitorUninitialize(handle); handle = IntPtr.Zero; }
+            if (captureTrace) lock (traceFrames) {
+                traceClosed = true;
+                TraceReady.Dispose();
+            }
             GC.KeepAlive(callback);
         }
     }
@@ -33130,6 +33182,34 @@ namespace NetworkTools
 '@
 }
 
+function Initialize-NetworkTraceHub {
+    $sources = foreach ($file in 'TraceDns.cs') {
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$file"))
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($sources -join "`n"))), 0, 8).Replace('-', '') }
+    finally { $sha.Dispose() }
+    $namespace = "NetworkTools.Traces.N$digest"
+    $lock = [string]::Intern($namespace)
+    [Threading.Monitor]::Enter($lock)
+    try {
+        if (!("$namespace.TraceDns" -as [type])) {
+            # Keep the using directives inside their respective namespaces.
+            $code = foreach ($source in $sources) {
+                $parts = $source -split 'namespace NetworkTools\.Traces\s*\{', 2
+                "namespace $namespace {`n" + $parts[0] + $parts[1]
+            }
+            Add-Type -TypeDefinition ($code -join "`n") -ErrorAction Stop
+        }
+    } finally { [Threading.Monitor]::Exit($lock) }
+    $namespace
+}
+
+function New-NetworkTraceDns {
+    ("$(Initialize-NetworkTraceHub).TraceDns" -as [type])::new($null)
+}
+
+
 function Start-NetworkToolsWebUI {
     <#
     .SYNOPSIS
@@ -35166,6 +35246,548 @@ function Start-NetworkToolsWebUI {
     }
 }
 
+function Test-NetworkTraceRejection {
+    param ([string]$Status)
+    $Status -in 'DestinationUnreachable','DestinationNetworkUnreachable','DestinationHostUnreachable',
+        'DestinationProtocolUnreachable','DestinationPortUnreachable','DestinationProhibited','DestinationScopeMismatch'
+}
+
+function Add-NetworkTraceReading {
+    param ($Hops, $Number, $Protocol, $Started, $Address, $Elapsed, $Reached, $CaptureMethod, $IncludeProbes, $Status)
+    $key = "$Protocol/$Number"
+    if (!$Hops.ContainsKey($key)) {
+        $Hops[$key] = @{
+            FirstProbeUTC = if ($null -ne $Started) { $Started.UtcDateTime.ToString('o') }
+            Number = $Number; Protocol = $Protocol; Sent = 0L; Received = 0L; DestinationReplies = 0L
+            CaptureMethod = $CaptureMethod
+            Responders = @{}; LastMs = $null; MinMs = $null; MaxMs = $null
+            MeanMs = 0.0; M2 = 0.0
+            Probes = if ($IncludeProbes) { ,([Collections.Generic.List[object]]::new()) }
+        }
+    }
+    $hop = $Hops[$key]
+    $hop.Sent++
+    $hop.LastProbeUTC = if ($null -ne $Started) { $Started.UtcDateTime.ToString('o') }
+    $hop.LastMs = $Elapsed
+    if ($CaptureMethod) { $hop.CaptureMethod = $CaptureMethod }
+    if ($Address -and !$Reached -and (Test-NetworkTraceRejection $Status)) {
+        $hop.RejectionStatus = $Status
+        $hop.RejectionAddress = $Address
+    }
+    if ($null -ne $Elapsed) {
+        $hop.Responders[$Address]++
+        $hop.Received++
+        if ($null -eq $hop.MinMs -or $Elapsed -lt $hop.MinMs) { $hop.MinMs = $Elapsed }
+        if ($null -eq $hop.MaxMs -or $Elapsed -gt $hop.MaxMs) { $hop.MaxMs = $Elapsed }
+        $delta = $Elapsed - $hop.MeanMs
+        $hop.MeanMs += $delta / $hop.Received
+        $hop.M2 += $delta * ($Elapsed - $hop.MeanMs)
+        if ($Reached) { $hop.DestinationReplies++ }
+    }
+    $hop
+}
+
+function Get-NetworkTraceHopResult {
+    param ($Hop, [string]$Destination, [int]$MaxHops, [switch]$IncludeProbes)
+
+    $received = $Hop.Received
+    $result = [pscustomobject][ordered]@{
+        PSTypeName = 'NetworkTools.TraceHopResult'
+        Hop = $Hop.Number
+        Protocol = $Hop.Protocol
+        CaptureMethod = $Hop.CaptureMethod
+        FirstProbeUTC = $Hop.FirstProbeUTC
+        LastProbeUTC = $Hop.LastProbeUTC
+        Destination = $Destination
+        MaxHops = $MaxHops
+        DestinationReached = $Hop.DestinationReplies -gt 0
+        DestinationReplies = $Hop.DestinationReplies
+        RejectionStatus = $Hop.RejectionStatus
+        RejectionAddress = $Hop.RejectionAddress
+        Responders = @($Hop.Responders.GetEnumerator() | Sort-Object -Property Key | ForEach-Object {
+            [pscustomobject]@{
+                Address = $_.Key; Received = $_.Value
+                HostName = if ($Hop.Resolver) { $Hop.Resolver.Name($_.Key,$false) }
+            }
+        })
+        Sent = $Hop.Sent
+        Received = $received
+        LossPercent = [Math]::Round(100.0 * ($Hop.Sent - $received) / $Hop.Sent, 1)
+        LastMs = $Hop.LastMs
+        MinMs = $Hop.MinMs
+        AvgMs = if ($received) { [Math]::Round($Hop.MeanMs, 3) }
+        MaxMs = $Hop.MaxMs
+        StdDevMs = if ($received) { [Math]::Round([Math]::Sqrt([Math]::Max(0.0, $Hop.M2 / $received)), 3) }
+    }
+    if ($IncludeProbes) {
+        $result | Add-Member -NotePropertyName Probes -NotePropertyValue $Hop.Probes.ToArray()
+    }
+    $result
+}
+
+function Get-NetworkTraceTitle {
+    param ($Hops, [string]$Destination, [int]$MaxHops)
+    $reached = @($Hops.Values.Where({ $_.DestinationReplies }) | Sort-Object Protocol,Number)
+    $status = if ($reached) { ($reached | ForEach-Object { "$($_.Protocol) reached at hop $($_.Number)" }) -join ', ' }
+        else { "Tracing up to $MaxHops hops" }
+    $rejections = @($Hops.Values.Where({ $_.RejectionStatus }) | Sort-Object Protocol,Number | ForEach-Object {
+        "$($_.Protocol) rejected at hop $($_.Number) by $($_.RejectionAddress) ($($_.RejectionStatus))"
+    })
+    if ($rejections) {
+        $status = if ($reached) { (@($status) + $rejections) -join ', ' } else { $rejections -join ', ' }
+    }
+    "Traceroute to $Destination  ·  $status"
+}
+
+function Initialize-NetworkTraceProbe {
+    param ([ValidateSet('WindowsTraceUdp','LinuxTraceProbe')][string]$Class)
+    $source = if ($Class -eq 'LinuxTraceProbe') {
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/LinuxTraceProbe.cs'))
+    } else {
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/NpcapApi.cs')) + [Environment]::NewLine +
+            [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/TraceUdp.cs'))
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($source)), 0, 8).Replace('-', '') }
+    finally { $sha.Dispose() }
+    $namespace = "NetworkTools.Trace.N$digest"
+    $lock = [string]::Intern($namespace)
+    [Threading.Monitor]::Enter($lock)
+    try {
+        if (!("$namespace.$Class" -as [type])) {
+            $ref = Join-Path $PSHOME 'ref'
+            $missing = @(foreach ($assembly in 'Microsoft.Win32.Registry.dll', 'System.Security.Principal.Windows.dll') {
+                if ($Class -eq 'WindowsTraceUdp' -and ![IO.File]::Exists((Join-Path $ref $assembly))) { Join-Path $PSHOME $assembly }
+            })
+            $compiler = @{}
+            if ($missing.Count) { $compiler.ReferencedAssemblies = [IO.Directory]::GetFiles($ref, '*.dll') + $missing }
+            Add-Type -TypeDefinition $source.Replace('namespace NetworkTools', "namespace $namespace") -ErrorAction Stop @compiler
+        }
+    } finally { [Threading.Monitor]::Exit($lock) }
+    "$namespace.$Class" -as [type]
+}
+
+function New-WindowsTraceUdp {
+    param ([Net.IPAddress]$Address, [string]$Method = 'PacketMonitor')
+    $type = Initialize-NetworkTraceProbe WindowsTraceUdp
+    $openMonitor = $null
+    if ($Method -ne 'Npcap' -and ![Net.IPAddress]::IsLoopback($Address) -and (Test-DhcpPacketPrivileges)) {
+        $link = "$(Initialize-DhcpClient).PktmonDiscoveryLink" -as [type]
+        if ($link::IsAvailable) {
+            $openMonitor = [Func[Net.NetworkInformation.NetworkInterface,Tuple[IDisposable,Func[ValueTuple[byte[],long]],Threading.WaitHandle]]]$link::OpenTrace
+        }
+    }
+    $type::new($Address, ($Method -eq 'Npcap'), $openMonitor)
+}
+
+function New-NetworkTraceTask {
+    param ($Item, $Transport)
+    if (!$Item.Hop) { return [Threading.Tasks.Task]::Delay(1000, $Transport.Token) }
+    if ($IsLinux) {
+        return $Transport.LinuxProbe::ProbeAsync($Transport.Target, ($Item.Protocol -eq 'UDP'), $Item.Hop, $Transport.TimeoutMs, $Transport.Token)
+    }
+    if ($Item.Protocol -eq 'UDP') {
+        if (!$Transport.Udp) {
+            $Item.OpeningUdp = $true
+            $Transport.Udp = New-WindowsTraceUdp $Transport.Target $Transport.UdpCapture
+            $Item.OpeningUdp = $false
+            Write-Verbose "UDP replies via $($Transport.Udp.CaptureMethod)."
+        }
+        return $Transport.Udp.ProbeAsync($Item.Hop, $Transport.TimeoutMs, $Transport.Token)
+    }
+    $Transport.Options.Ttl = $Item.Hop
+    if ($IsWindows) {
+        return $Transport.WindowsProbe::PingAsync($Transport.Ping, $Transport.Target, $Transport.TimeoutMs, $Transport.Payload, $Transport.Options)
+    }
+    return $Transport.Ping.SendPingAsync($Transport.Target, $Transport.TimeoutMs, $Transport.Payload, $Transport.Options)
+}
+
+function Get-NetworkTraceCause {
+    param ([Exception]$Exception)
+    # Strip invocation wrappers while preserving the capture provider's guidance.
+    while ($Exception.InnerException -and ($Exception -is [Management.Automation.MethodInvocationException] -or
+        $Exception -is [Reflection.TargetInvocationException] -or $Exception -is [AggregateException])) {
+        $Exception = $Exception.InnerException
+    }
+    $Exception
+}
+
+function Get-NetworkTraceError {
+    param ([Exception]$Exception)
+    $cause = Get-NetworkTraceCause $Exception
+    if ($cause.Message) { return $cause.Message }
+    'The traceroute worker stopped unexpectedly.'
+}
+
+function Resolve-NetworkTraceTarget {
+    param ([string]$Name)
+    try { $address = [Net.Dns]::GetHostAddresses($Name) | Select-Object -First 1 }
+    catch [Net.Sockets.SocketException] { $address = $null }
+    if (!$address) { throw "Could not resolve '$Name'. Check the hostname or enter an IP address." }
+    $address
+}
+
+function Get-NetworkTraceSocketFailure {
+    param ([Exception]$Exception)
+    $cause = $Exception.GetBaseException()
+    if ($cause -is [Net.Sockets.SocketException]) { $code = $cause.SocketErrorCode }
+    elseif ($IsWindows -and $cause -is [ComponentModel.Win32Exception]) {
+        # Windows Ping can surface IP Helper and Win32 errors without a reply.
+        $code = switch ($cause.NativeErrorCode) {
+            { $_ -in 1231,11002,11012 } { 'NetworkUnreachable' }
+            { $_ -in 1232,11003 } { 'HostUnreachable' }
+            11010 { 'TimedOut' }
+            default { [Net.Sockets.SocketError]$cause.NativeErrorCode }
+        }
+    }
+    else { return }
+    if ($code -in 'NetworkDown','NetworkUnreachable','NetworkReset','HostDown','HostUnreachable','AddressNotAvailable',
+        'ConnectionAborted','ConnectionReset','ConnectionRefused','TryAgain','Interrupted','WouldBlock','NoBufferSpaceAvailable','TimedOut') {
+        $code.ToString()
+    }
+}
+
+function Open-NetworkTraceTerminal {
+    param ([hashtable]$State)
+
+    $State.Encoding = [Console]::OutputEncoding
+    $State.TreatControlC = [Console]::TreatControlCAsInput
+    $State.Active = $true
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    [Console]::TreatControlCAsInput = $true
+    [Console]::Write("`e[?1049h`e[?25l")
+}
+
+function Close-NetworkTraceTerminal {
+    param ([hashtable]$State)
+
+    if ($State.Active) {
+        try { [Console]::Write("`e[0m`e[?25h`e[?1049l") }
+        finally {
+            [Console]::TreatControlCAsInput = $State.TreatControlC
+            [Console]::OutputEncoding = $State.Encoding
+        }
+    }
+}
+
+function Read-NetworkTraceKey {
+    param ([hashtable]$State)
+
+    while ([Console]::KeyAvailable) {
+        $inputKey = [Console]::ReadKey($true)
+        $scroll = Invoke-NetworkToolsScrollKey $State $inputKey
+        if ($scroll -eq $false) { return 'Quit' }
+        if ($scroll) { $State.Dirty = $true }
+    }
+}
+
+function Format-NetworkTraceFrame {
+    param ([hashtable]$State, [int]$Width, [int]$Height, [string]$Title, [object[]]$Rows)
+
+    $usable = $Width - 1
+    $lines = [Collections.Generic.List[string]]::new()
+    if ($Height -gt 1) { $lines.Add((Get-SnmpFitText $Title $usable)) }
+    if ($Rows.Count) {
+        # Page the rendered lines so a wrapped IPv6 address or hostname can
+        # never push the headings or another responder out of the viewport.
+        $table = if ($usable -lt 79) {
+            $columns = @(@{n='Hop';e={$_.Hop};width=3}, @{n='Protocol';e={$_.Protocol};width=8}, @{ n='Responders'; e={
+                if ($_.Responders.Count) { ($_.Responders | ForEach-Object { if ($_.HostName) { "$($_.Address) $($_.HostName)" } else { $_.Address } }) -join ', ' } else { '*' }
+            } }, @{ n='Loss%'; e={$_.LossPercent}; width=6 }, @{n='AvgMs';e={$_.AvgMs};width=9})
+            $Rows | Format-Table -Property $columns -Wrap
+        } else { $Rows | Format-Table }
+        $rendered = @($table | Out-String -Stream -Width $usable | Where-Object { $_.Trim() })
+        $heading = 0
+        while ($heading -lt $rendered.Count -and $rendered[$heading] -notmatch '^\s*(?:\x1b\[[0-9;]*m)*-') { $heading++ }
+        $heading = [Math]::Min($heading + 1, $rendered.Count)
+        if ($heading -lt $Height - $lines.Count - 1) {
+            for ($i = 0; $i -lt $heading; $i++) { $lines.Add($rendered[$i]) }
+        }
+        $Rows = @($rendered | Select-Object -Skip $heading)
+    }
+    $State.PageSize = [Math]::Max(0, $Height - $lines.Count - 1)
+    $State.Scroll = [Math]::Clamp([int64]$State.Scroll, 0L, [Math]::Max(0, $Rows.Count - $State.PageSize))
+    $end = [Math]::Min($Rows.Count, $State.Scroll + $State.PageSize)
+    for ($i = $State.Scroll; $i -lt $end; $i++) { $lines.Add($Rows[$i]) }
+    while ($lines.Count -lt $Height - 1) { $lines.Add('') }
+    $keys = ' Esc/Q/Ctrl+C quit  ↑/↓ PgUp/PgDn Home/End scroll'
+    if ($Rows.Count -gt $State.PageSize -and $State.PageSize) {
+        $more = "rows $($State.Scroll + 1)-$end of $($Rows.Count)"
+        $gap = $usable - $keys.Length - $more.Length
+        $keys = if ($gap -gt 0) { $keys + (' ' * $gap) + $more } else { "$more  $keys" }
+    }
+    $lines.Add("`e[7m$(Get-SnmpFitText $keys $usable)`e[0m")
+    return ,$lines.ToArray()
+}
+
+function Update-NetworkTraceTerminal {
+    param ([hashtable]$State, [scriptblock]$GetFrame)
+
+    $width = [Console]::WindowWidth
+    $height = [Console]::WindowHeight
+    if ($width -lt 2 -or $height -lt 1) { return }
+    if ($width -ne $State.Width -or $height -ne $State.Height) {
+        [Console]::Write("`e[2J")
+        $State.Width = $width
+        $State.Height = $height
+        $State.Dirty = $true
+    }
+    if ($State.Dirty) {
+        $frame = & $GetFrame
+        $lines = Format-NetworkTraceFrame $State $width $height @frame
+        Write-NetworkToolsTerminalFrame $lines $height
+        $State.Dirty = $false
+    }
+}
+
+function Invoke-NetworkTraceroute {
+    <#
+    .SYNOPSIS
+    Trace an IP route and measure how each hop responds.
+    .DESCRIPTION
+    Show a live hop table in an interactive terminal. Press Esc, Q or Ctrl+C to stop.
+    Scroll with Up and Down, Page Up and Page Down, or Home and End.
+    The command returns one result object per hop and protocol after the trace stops.
+    Use AsObject to skip the live display and include the individual probes.
+    Loss is the percentage of probes that did not get a usable reply at that hop.
+    .PARAMETER Destination
+    Hostname or IP address to trace. A hostname is resolved once per run.
+    .PARAMETER Count
+    Number of trace rounds. Live terminal traces run until stopped by default.
+    AsObject and noninteractive traces default to three rounds.
+    .PARAMETER Probe
+    Auto starts with ICMP and tries the other protocol if discovery exhausts the hop limit.
+    One timeout at a known destination ends the round. A second consecutive miss resumes discovery.
+    Both runs ICMP and UDP independently with Count rounds per protocol. UDP uses destination port 33434.
+    .PARAMETER UdpCapture
+    Windows UDP reply capture defaults to PacketMonitor as administrator. Select Npcap
+    only if your license permits this use. Loopback needs neither.
+    .PARAMETER MaxHops
+    Highest TTL or IPv6 hop limit to probe.
+    .PARAMETER TimeoutMs
+    Time to wait for each probe reply in milliseconds.
+    .PARAMETER AsObject
+    Skip the live terminal display, default to three rounds and include each hop's individual
+    samples in Probes.
+    .PARAMETER ResolveDns
+    Look up responder hostnames in the background. Responders retain their IP address.
+    Missing names do not affect probe results.
+    .OUTPUTS
+    NetworkTools.TraceHopResult
+    .EXAMPLE
+    Invoke-NetworkTraceroute router.example.net
+    .EXAMPLE
+    Invoke-NetworkTraceroute 127.0.0.1 -Count 3 -AsObject
+    #>
+    [CmdletBinding()]
+    [OutputType('NetworkTools.TraceHopResult')]
+    param (
+        [Parameter(Mandatory, Position = 0)][ValidateNotNullOrEmpty()][string]$Destination,
+        [switch]$ResolveDns,
+        [ValidateRange(1, 1000)][int]$Count,
+        [ValidateRange(1, 64)][int]$MaxHops = 30,
+        [ValidateRange(100, 10000)][int]$TimeoutMs = 1000,
+        [ValidateSet('Auto','ICMP','UDP','Both')][string]$Probe = 'Auto',
+        [ValidateSet('PacketMonitor','Npcap')][string]$UdpCapture = 'PacketMonitor',
+        [switch]$AsObject,
+        [Parameter(DontShow)][switch]$Stream,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $Destination = $Destination.Trim()
+    $target = ConvertTo-NetworkInput $Destination -Field 'Destination' -AllowHostname -NormalizeHostname
+    if ($target -is [string]) {
+        $target = Resolve-NetworkTraceTarget $target
+    }
+    if ($target.IsIPv4MappedToIPv6) { $target = $target.MapToIPv4() }
+    if ($target.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6 -and !$target.IsIPv6LinkLocal -and $target.ScopeId) {
+        $target = [ipaddress]::new($target.GetAddressBytes())
+    }
+    if ($target.Equals([ipaddress]::Any) -or $target.Equals([ipaddress]::IPv6Any)) {
+        throw 'Enter a single unicast IP address.'
+    }
+    $targetText = $target.ToString()
+    $live = !$AsObject -and !$Stream -and $Host.Name -eq 'ConsoleHost' -and $Host.UI.SupportsVirtualTerminal -and
+        ![Console]::IsInputRedirected -and ![Console]::IsOutputRedirected
+    if (!$Count -and !$live -and !$Stream) { $Count = 3 }
+    $Probe = @('Auto','ICMP','UDP','Both').Where({ $_ -eq $Probe }, 'First')[0]
+    if (!$IsWindows -and $PSBoundParameters.ContainsKey('UdpCapture')) { throw 'UdpCapture selects a Windows capture provider. On Linux, use -Probe UDP.' }
+    $resolver = if ($ResolveDns) { New-NetworkTraceDns }
+    $protocols = if ($Probe -eq 'Both') { 'UDP','ICMP' } elseif ($Probe -eq 'UDP') { 'UDP' } else { 'ICMP' }
+    $udpAvailable = $IsWindows -or $IsLinux
+    if ($Probe -in 'UDP','Both' -and !$udpAvailable) { throw 'UDP requires Windows or Linux.' }
+    $icmpAvailable = $true
+    $linuxProbe = if ($IsLinux) { Initialize-NetworkTraceProbe LinuxTraceProbe }
+    $windowsProbe = if ($IsWindows) { Initialize-NetworkTraceProbe WindowsTraceUdp }
+    $includeProbes = $AsObject -and !$Stream
+    $hops = @{}
+    $destinationHop = @{}
+    $counter = 0L
+    $quit = $false
+    $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
+    $transport = @{
+        Target = $target; TimeoutMs = $TimeoutMs; Token = $cancel.Token
+        LinuxProbe = $linuxProbe; WindowsProbe = $windowsProbe; Udp = $null; UdpCapture = $UdpCapture
+        Ping = [Net.NetworkInformation.Ping]::new()
+        Options = [Net.NetworkInformation.PingOptions]::new(); Payload = [byte[]]::new(32)
+    }
+    $pending = [Collections.Generic.List[object]]::new()
+    $terminal = @{ Scroll = 0; PageSize = 1 }
+    $getFrame = {
+        @{
+            Title = Get-NetworkTraceTitle $hops $targetText $MaxHops
+            Rows = @($hops.Values | Sort-Object Number,Protocol | ForEach-Object {
+                Get-NetworkTraceHopResult $_ $targetText $MaxHops
+            })
+        }
+    }
+    # At most one in-flight probe per protocol. Publish in completion order on this runspace.
+    $launch = {
+        param([string]$Kind, [int]$Hop, [long]$Round)
+        $item = @{ Protocol = $Kind; Hop = $Hop; Round = $Round; Started = [DateTimeOffset]::UtcNow }
+        try { $item.Task = New-NetworkTraceTask $item $transport }
+        catch { $item.Task = [Threading.Tasks.Task]::FromException($_.Exception) }
+        $pending.Add($item)
+    }
+    $traceState = 'Failed'
+    try {
+        if ($live) { Open-NetworkTraceTerminal $terminal }
+        # Hop zero starts a round. A delay belongs only to its own protocol, so a
+        # silent route never holds up the next round of the other protocol.
+        foreach ($kind in $protocols) {
+            $pending.Add(@{ Protocol = $kind; Hop = 0; Round = 1L; Task = [Threading.Tasks.Task]::CompletedTask })
+        }
+        while ($pending.Count) {
+            if ($StopToken.IsCancellationRequested) { $quit = $true; break }
+            if ($live) {
+                if ((Read-NetworkTraceKey $terminal) -eq 'Quit') { $quit = $true; break }
+                Update-NetworkTraceTerminal $terminal $getFrame
+            }
+            $index = [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$pending.Task, 30)
+            if ($index -lt 0) { continue }
+            $item = $pending[$index]
+            $pending.RemoveAt($index)
+            $protocol = $item.Protocol
+            $ttl = $item.Hop
+            $round = $item.Round
+            if (!$ttl) {
+                & $launch $protocol 1 $round
+                continue
+            }
+            $started = $item.Started
+            $transientFailure = $null
+            try { $reply = $item.Task.GetAwaiter().GetResult() }
+            catch {
+                $transientFailure = Get-NetworkTraceSocketFailure $_.Exception
+                if ($transientFailure) {
+                    Write-Verbose "$protocol probe at hop $ttl failed with $transientFailure."
+                    $routeLost = $transientFailure -in 'NetworkDown','NetworkReset','NetworkUnreachable','HostDown','HostUnreachable','AddressNotAvailable'
+                    if ($protocol -eq 'UDP' -and $transport.Udp -and $routeLost) {
+                        $transport.Udp.Dispose()
+                        $transport.Udp = $null
+                    }
+                    $failureStatus = if ($routeLost) { 'BadRoute' } elseif ($transientFailure -eq 'TimedOut') { 'TimedOut' } else { 'Unknown' }
+                    $reply = @{ Status = $failureStatus; Address = $null; RoundtripTime = 0 }
+                } elseif ($Probe -eq 'Auto' -and $IsLinux -and $protocol -eq 'ICMP' -and
+                    ($_.Exception -is [UnauthorizedAccessException] -or $_.Exception.InnerException -is [UnauthorizedAccessException])) {
+                    Write-Verbose "Continuing with UDP. $(Get-NetworkTraceError $_.Exception)"
+                    $icmpAvailable = $false
+                    & $launch UDP 1 $round
+                    continue
+                } elseif ($Probe -eq 'Auto' -and $item.OpeningUdp) {
+                    Write-Verbose "Continuing with ICMP. $(Get-NetworkTraceError $_.Exception)"
+                    $udpAvailable = $false
+                    & $launch ICMP 1 $round
+                    continue
+                } else { throw }
+            }
+            if (!$reply -or $StopToken.IsCancellationRequested) { $quit = $true; break }
+            $counter++
+            $address = $reply.Address
+            $status = $reply.Status.ToString()
+            if ($IsWindows -and $protocol -eq 'ICMP' -and $target.IsIPv6LinkLocal -and $target.ScopeId -and
+                $address.IsIPv6LinkLocal -and !$address.ScopeId -and $address.Equals([Net.IPAddress]::new($target.GetAddressBytes()))) {
+                $address = [Net.IPAddress]::new($address.GetAddressBytes(), $target.ScopeId)
+            }
+            $received = $status -ne 'TimedOut' -and
+                $null -ne $address -and !$address.Equals([Net.IPAddress]::Any) -and !$address.Equals([Net.IPAddress]::IPv6Any)
+            $reached = $received -and $status -eq 'Success' -and $address.Equals($target)
+            $rejected = $received -and (Test-NetworkTraceRejection $status)
+            $addressText = $elapsed = $null
+            if ($received) {
+                $addressText = $address.ToString()
+                $elapsed = [double]$reply.RoundtripTime
+            }
+            $method = if ($IsLinux) { $reply.CaptureMethod } elseif ($protocol -eq 'UDP') { $transport.Udp.CaptureMethod }
+            $hop = Add-NetworkTraceReading $hops $ttl $protocol $started $addressText $elapsed $reached $method $includeProbes $status
+            if ($resolver) {
+                $hop.Resolver = $resolver
+                $resolver.Track($addressText,$false)
+            }
+            if ($includeProbes) {
+                $hop.Probes.Add([pscustomobject]@{
+                    Sequence = $counter; Round = $round; Time = $started; Protocol = $protocol
+                    Address = if ($received) { $addressText }
+                    Status = $status; LatencyMs = $hop.LastMs; Reached = $reached
+                })
+            }
+            if ($Stream) { Get-NetworkTraceHopResult $hop $targetText $MaxHops }
+            $terminal.Dirty = $true
+            if ($StopToken.IsCancellationRequested) { $quit = $true; break }
+            # A single lost destination reply is not evidence of another hop.
+            # Consume the learned limit on a miss so the next round can discover
+            # a longer path even when the new intermediate router stays silent.
+            $destinationMiss = $false
+            if ($reached) {
+                $destinationHop[$protocol] = $ttl
+            } elseif ($ttl -eq $destinationHop[$protocol]) {
+                $destinationMiss = $status -eq 'TimedOut' -or $transientFailure
+                $destinationHop.Remove($protocol)
+            }
+            if (!$reached -and !$rejected -and !$destinationMiss -and $ttl -lt $MaxHops) {
+                & $launch $protocol ($ttl + 1) $round
+            } elseif (!$Count -or $round -lt $Count) {
+                if ($Probe -eq 'Auto' -and !$reached -and !$destinationMiss -and $udpAvailable -and $icmpAvailable) {
+                    $protocol = if ($protocol -eq 'ICMP') { 'UDP' } else { 'ICMP' }
+                }
+                & $launch $protocol 0 ($round + 1)
+            }
+        }
+        $traceState = if ($quit) { 'Stopped' } else { 'Completed' }
+    } catch {
+        # Preserve typed failures so callers can handle restricted ICMP sockets.
+        throw (Get-NetworkTraceCause $_.Exception)
+    } finally {
+        try {
+            $cancel.Cancel()
+            foreach ($item in $pending) {
+                if (!$item.Hop) { continue }
+                if (!$IsLinux -and $item.Protocol -eq 'ICMP') { $transport.Ping.SendAsyncCancel() }
+                try { [void]$item.Task.GetAwaiter().GetResult() } catch { Write-Verbose $_.Exception.Message }
+            }
+            $cancel.Dispose()
+            if ($transport.Udp) { $transport.Udp.Dispose() }
+            $transport.Ping.Dispose()
+        } finally {
+            Close-NetworkTraceTerminal $terminal
+            if ($resolver) {
+                if (!$live -and !$quit -and $traceState -eq 'Completed') { $resolver.Complete() }
+                $resolver.Cancel()
+            }
+        }
+    }
+    if ($Stream) {
+        if ($resolver) {
+            foreach ($hop in $hops.Values) { Get-NetworkTraceHopResult $hop $targetText $MaxHops }
+        }
+        return
+    }
+    $hops.Values | Sort-Object Number,Protocol | ForEach-Object {
+        Get-NetworkTraceHopResult $_ $targetText $MaxHops -IncludeProbes:$includeProbes
+    }
+}
+
 Export-ModuleMember -Function @(
     'Get-TlsCertificate',
     'New-CertificateRequest',
@@ -35175,6 +35797,7 @@ Export-ModuleMember -Function @(
     'Test-TcpPort',
     'Resolve-MacVendor',
     'Invoke-NetworkScan',
+    'Invoke-NetworkTraceroute',
     'Get-SnmpInterface',
     'Invoke-BandwidthMonitor',
     'Invoke-BandwidthTest',

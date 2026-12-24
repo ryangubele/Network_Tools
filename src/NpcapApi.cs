@@ -20,6 +20,8 @@ namespace NetworkTools
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate int CaptureOperation(IntPtr capture);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr CaptureEvent(IntPtr capture);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate int ConfigureNonblock(IntPtr capture, int enabled, [Out] byte[] error);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate int CompileFilter(IntPtr capture, ref FilterProgram program, string expression, int optimize, uint mask);
@@ -76,6 +78,10 @@ namespace NetworkTools
             Stats = Resolve<ReadStatistics>("pcap_stats");
             Close = Resolve<CloseCapture>("pcap_close");
         }
+
+        // Resolve the traceroute-specific functions only for callers that need them.
+        internal int SetImmediateMode(IntPtr capture) => Resolve<ConfigureCapture>("pcap_set_immediate_mode")(capture, 1);
+        internal IntPtr GetEvent(IntPtr capture) => Resolve<CaptureEvent>("pcap_getevent")(capture);
 
         internal static NpcapApi TryLoad()
         {

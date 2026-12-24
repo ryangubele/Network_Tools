@@ -1053,6 +1053,448 @@ Describe 'IPv4 probe worker' -Tag 'NetworkScan' {
     }
 }
 
+Describe 'Invoke-NetworkTraceroute' {
+    BeforeAll {
+        if (!('TraceTestLookup' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
+public sealed class TraceTestLookup {
+    public int Calls;
+    public readonly TaskCompletionSource<string> Answer = new TaskCompletionSource<string>();
+    public Func<IPAddress,Task<string>> Lookup => ip => {
+        Interlocked.Increment(ref Calls);
+        return Answer.Task;
+    };
+}
+"@
+        }
+        function ConvertFrom-TraceTestHex([string]$Text) {
+            return ,[byte[]]([regex]::Matches($Text,'..') | ForEach-Object { [Convert]::ToByte($_.Value,16) })
+        }
+    }
+
+    It 'preserves the provider exception type for callers handling restricted ICMP sockets' {
+        & (Get-Module Network-Tools) {
+            function New-NetworkTraceTask { throw [UnauthorizedAccessException]::new('Choose UDP.') }
+            try { Invoke-NetworkTraceroute 127.0.0.1 -Probe ICMP -Count 1 -AsObject }
+            catch [UnauthorizedAccessException] { $_.Exception.Message }
+        } | Should -Be 'Choose UDP.'
+    }
+
+    It 'keeps isolated destination loss on the learned hop and rediscovers a silent extension with <Mode>' -ForEach @(
+        @{ Mode = 'Auto' }
+        @{ Mode = 'Both' }
+    ) {
+        InModuleScope Network-Tools -Parameters $_ {
+            param ($Mode)
+            function New-NetworkTraceTask($Item, $Transport) {
+                if (!$Item.Hop) { return [Threading.Tasks.Task]::CompletedTask }
+                # UDP reaches the destination one hop later than ICMP. Both lose
+                # isolated replies, then the old destination hop goes silent.
+                $end = if ($Item.Protocol -eq 'ICMP') { 6 } else { 7 }
+                $status = 'TtlExpired'
+                $address = [ipaddress]"192.0.2.$($Item.Hop)"
+                if (($Item.Hop -eq 3 -and $Item.Round -eq 1) -or
+                    ($Item.Hop -eq $end -and $Item.Round -in 2,4,5,6)) {
+                    $address = $null
+                    $status = 'TimedOut'
+                } elseif ($Item.Hop -ge $end) {
+                    $address = $Transport.Target
+                    $status = 'Success'
+                }
+                [Threading.Tasks.Task]::FromResult([pscustomobject]@{
+                    Address = $address; Status = [Net.NetworkInformation.IPStatus]$status
+                    RoundtripTime = 12; CaptureMethod = 'Fixture'
+                })
+            }
+            $rows = @(Invoke-NetworkTraceroute 127.0.0.1 -Probe $Mode -Count 6 -MaxHops 10 -AsObject)
+            $protocols = if ($Mode -eq 'Both') { 'ICMP','UDP' } else { 'ICMP' }
+            @($rows.Protocol | Sort-Object -Unique) | Should -Be @($protocols)
+            foreach ($protocol in $protocols) {
+                $end = if ($protocol -eq 'ICMP') { 6 } else { 7 }
+                $path = $rows.Where({ $_.Protocol -eq $protocol })
+                $path.Hop | Should -Be (1..($end+1))
+                $path[$end-1].Probes.Round | Should -Be (1..6)
+                $path[$end-1].Probes.Status | Should -Be @('Success','TimedOut','Success','TimedOut','TimedOut','TimedOut')
+                $path[$end-1].LossPercent | Should -Be 66.7
+                $path[$end].Probes.Round | Should -Be @(5,6)
+                $path[$end].DestinationReplies | Should -Be 2
+            }
+        }
+    }
+
+    It 'ends only the rejected round in <Mode> and preserves the reason' -ForEach @(
+        @{ Mode = 'Auto' }
+        @{ Mode = 'ICMP' }
+        @{ Mode = 'UDP' }
+        @{ Mode = 'Both' }
+    ) -Skip:(!$IsWindows -and !$IsLinux) {
+        InModuleScope Network-Tools -Parameters $_ {
+            param ($Mode)
+            function New-NetworkTraceTask($Item, $Transport) {
+                if (!$Item.Hop) { return [Threading.Tasks.Task]::CompletedTask }
+                $address = $Transport.Target
+                $status = switch ($Item.Hop) {
+                    1 { $address = $null; 'TimedOut' }
+                    2 {
+                        if ($Item.Round -eq 1) {
+                            if ($Item.Protocol -eq 'ICMP') { $address = [ipaddress]'192.0.2.2' }
+                            'DestinationProhibited'
+                        } else { $address = [ipaddress]'192.0.2.2'; 'TtlExpired' }
+                    }
+                    3 { 'Success' }
+                }
+                [Threading.Tasks.Task]::FromResult(@{ Address = $address; Status = $status; RoundtripTime = 12 })
+            }
+            $rows = @(Invoke-NetworkTraceroute 127.0.0.1 -Probe $Mode -Count 2 -MaxHops 30 -AsObject)
+            $rejections = @($rows.Where({ $_.RejectionStatus }))
+            $rejections.Count | Should -Be $(if ($Mode -eq 'Both') { 2 } else { 1 })
+            foreach ($rejection in $rejections) {
+                $rejection.Hop | Should -Be 2
+                $rejection.RejectionStatus | Should -Be 'DestinationProhibited'
+                $rejection.RejectionAddress | Should -Be $(if ($rejection.Protocol -eq 'ICMP') { '192.0.2.2' } else { '127.0.0.1' })
+                $rejection.DestinationReached | Should -BeFalse
+                $rejection.Probes[0].Reached | Should -BeFalse
+                $rejection.Probes[0].LatencyMs | Should -Be 12
+            }
+            $arrivals = @($rows.Where({ $_.DestinationReached }))
+            $arrivals.Count | Should -Be $rejections.Count
+            $arrivals.Hop | Should -Be (@(3) * $arrivals.Count)
+            $arrivals.Probes.Round | Should -Be (@(2) * $arrivals.Count)
+            $rows.Hop | Measure-Object -Maximum | Select-Object -ExpandProperty Maximum | Should -Be 3
+        }
+    }
+
+    It 'records temporary route loss and continues both probe protocols' -Skip:(!$IsWindows -and !$IsLinux) {
+        InModuleScope Network-Tools {
+            function New-NetworkTraceTask($Item, $Transport) {
+                if (!$Item.Hop) { return [Threading.Tasks.Task]::CompletedTask }
+                if ($Item.Protocol -eq 'UDP' -and $Item.Round -eq 1 -and $Item.Hop -eq 1) {
+                    throw [Net.Sockets.SocketException]::new([int][Net.Sockets.SocketError]::NetworkUnreachable)
+                }
+                if ($Item.Protocol -eq 'ICMP' -and $Item.Round -eq 1 -and $Item.Hop -eq 1) {
+                    $errorTask = [Net.Sockets.SocketException]::new([int][Net.Sockets.SocketError]::HostUnreachable)
+                    return [Threading.Tasks.Task]::FromException($errorTask)
+                }
+                [Threading.Tasks.Task]::FromResult(@{ Address = $Transport.Target; Status = 'Success'; RoundtripTime = 0 })
+            }
+            $rows = @(Invoke-NetworkTraceroute 127.0.0.1 -Probe Both -Count 2 -MaxHops 5 -AsObject)
+            foreach ($protocol in 'ICMP','UDP') {
+                $path = $rows.Where({ $_.Protocol -eq $protocol })
+                $path.Hop | Should -Be @(1,2)
+                $path[0].Probes.Status | Should -Be @('BadRoute','Success')
+                $path[0].Probes[0].Address | Should -BeNullOrEmpty
+                $path[0].LossPercent | Should -Be 50
+                $path[1].Probes.Round | Should -Be 1
+                $path[1].DestinationReached | Should -BeTrue
+            }
+        }
+    }
+
+    It 'uses the Windows ICMP target scope only when a matching link-local reply omits it' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            function New-NetworkTraceTask($Item, $Transport) {
+                if (!$Item.Hop) { return [Threading.Tasks.Task]::CompletedTask }
+                $address = if ($Item.Round -eq 1) { [ipaddress]'fe80::123' } else { [ipaddress]'fe80::123%8' }
+                [Threading.Tasks.Task]::FromResult(@{ Address = $address; Status = 'Success'; RoundtripTime = 0 })
+            }
+            $row = Invoke-NetworkTraceroute 'fe80::123%7' -Probe ICMP -Count 2 -MaxHops 1 -AsObject
+            ($row.Probes | ForEach-Object Address) | Should -Be @('fe80::123%7','fe80::123%8')
+            $row.Probes.Reached | Should -Be @($true,$false)
+            $row.DestinationReplies | Should -Be 1
+        }
+    }
+
+    It 'times Npcap delivery independently of drifting packet timestamps' {
+        $udp = & (Get-Module Network-Tools) { Initialize-NetworkTraceProbe WindowsTraceUdp }
+        $read = $udp.GetMethod('ReadNpcapFrame',[Reflection.BindingFlags]'Static,NonPublic')
+        $header = [Runtime.InteropServices.Marshal]::AllocHGlobal(16)
+        try {
+            [Runtime.InteropServices.Marshal]::WriteInt32($header,8,1)
+            $frequency = [Diagnostics.Stopwatch]::Frequency
+            foreach ($drift in -60,0,60) {
+                [Runtime.InteropServices.Marshal]::WriteInt32($header,0,1700000000+$drift)
+                $values = @($header,$header,[byte[]]::new(192),[long]$frequency,[long]($frequency*1.125),0.0)
+                $read.Invoke($null,$values).Length | Should -Be 1
+                $values[5] | Should -Be 125
+            }
+        } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($header) }
+    }
+
+    It 'uses a UDP socket for a local LAN address even with Npcap selected' -Skip:(!$IsWindows) {
+        $address = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces().Where({
+            $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -ne 'Loopback'
+        }).GetIPProperties().UnicastAddresses.Address.Where({ $_.AddressFamily -eq 'InterNetwork' }) | Select-Object -First 1
+        if (!$address) { Set-ItResult -Skipped -Because 'No local IPv4 adapter'; return }
+        $row = Invoke-NetworkTraceroute $address -Probe UDP -UdpCapture Npcap -Count 1 -MaxHops 1 -AsObject
+        $row.CaptureMethod | Should -Be 'Socket'
+        $row.DestinationReached | Should -BeTrue
+    }
+
+    It 'matches only the current UDP probe in tagged Ethernet and Wi-Fi Packet Monitor errors' {
+        $linkType = & (Get-Module Network-Tools) { "$(Initialize-DhcpClient).PktmonDiscoveryLink" -as [type] }
+        $udp = & (Get-Module Network-Tools) { Initialize-NetworkTraceProbe WindowsTraceUdp }
+        $parse = $udp.GetMethod('Parse',[Reflection.BindingFlags]'Static, NonPublic')
+        $constructor = $linkType.GetConstructor([Reflection.BindingFlags]'Instance, NonPublic', $null,
+            [type[]]@([bool],[bool],[int[]],[bool],[bool]), $null)
+        $link = $constructor.Invoke(@($false,$false,[int[]]@(),$false,$true))
+        function Read-TestQuote([byte[]]$Bytes, [ipaddress]$LocalIP, [ipaddress]$TargetIP, [int]$Size = 16) {
+            $parse.Invoke($null,@([ReadOnlyMemory[byte]]::new($Bytes),$LocalIP,$TargetIP,49152,$Size))
+        }
+        try {
+            $tagged = ConvertFrom-TraceTestHex (
+                '000000000000000000000000810000180800' +
+                '450000380000000040010000c0000201c0000202' + '0b00000000000000' +
+                '4500002c0000000001110000c0000202cb007109' + 'c000829a00180000')
+            Send-PktmonTestFrame $link $tagged[0..22] 1
+            $echo = $tagged.Clone()
+            $echo[38] = 8
+            Send-PktmonTestFrame $link $echo 1
+            $link.ReceiveTrace().Item1 | Should -BeNullOrEmpty
+            $beforeCapture = [Diagnostics.Stopwatch]::GetTimestamp()
+            Send-PktmonTestFrame $link $tagged 1
+            $afterCapture = [Diagnostics.Stopwatch]::GetTimestamp()
+            $reading = $link.ReceiveTrace()
+            $reading.Item2 | Should -BeGreaterOrEqual $beforeCapture
+            $reading.Item2 | Should -BeLessOrEqual $afterCapture
+            $frame = $reading.Item1
+            $reply = Read-TestQuote $frame '192.0.2.2' '203.0.113.9'
+            $reply.Status | Should -Be 'TtlExpired'
+            $reply.Address.ToString() | Should -Be '192.0.2.1'
+            Read-TestQuote $frame '192.0.2.2' '203.0.113.9' 17 | Should -BeNullOrEmpty
+            Read-TestQuote $frame '192.0.2.2' '203.0.113.8' | Should -BeNullOrEmpty
+            $frame[33] = 3
+            Read-TestQuote $frame '192.0.2.2' '203.0.113.9' | Should -BeNullOrEmpty
+
+            $source = '20010db8000000000000000000000002'
+            $target = '20010db8000000000000000000000009'
+            $wifi = ConvertFrom-TraceTestHex ('08' + ('00' * 23) + 'aaaa0300000086dd' +
+                '6000000000383a40' + $target + $source + '0104000000000000' +
+                '6000000000181101' + $source + $target + 'c000829a00180000')
+            Send-PktmonTestFrame $link $wifi 2
+            $reply = Read-TestQuote $link.ReceiveTrace().Item1 '2001:db8::2' '2001:db8::9'
+            $reply.Status | Should -Be 'Success'
+            $reply.Address.ToString() | Should -Be '2001:db8::9'
+            $link.ReceiveUdp() | Should -BeNullOrEmpty
+        } finally { $link.Dispose() }
+    }
+
+    It 'keeps Windows loopback independent of capture drivers' -Skip:(!$IsWindows) {
+        foreach ($provider in 'PacketMonitor','Npcap') {
+            $row = Invoke-NetworkTraceroute 127.0.0.1 -Probe UDP -UdpCapture $provider -Count 1 -AsObject
+            $row.CaptureMethod | Should -Be 'Socket'
+            $row.DestinationReached | Should -BeTrue
+        }
+    }
+
+    It 'reads Linux ICMP error queue addresses and rejects truncated or local errors' {
+        $type = & (Get-Module Network-Tools) { Initialize-NetworkTraceProbe LinuxTraceProbe }
+        $parse = $type.GetMethod('ReadError',[Reflection.BindingFlags]'Static, NonPublic')
+        $reply = [Activator]::CreateInstance($type.GetNestedType('Reply'))
+        $header = [IntPtr]::Size + 8
+        $size = $header + 32
+        $control = [Runtime.InteropServices.Marshal]::AllocHGlobal($size)
+        try {
+            [Runtime.InteropServices.Marshal]::WriteIntPtr($control,[IntPtr]$size)
+            [Runtime.InteropServices.Marshal]::WriteInt32($control,[IntPtr]::Size,0)
+            [Runtime.InteropServices.Marshal]::WriteInt32($control,[IntPtr]::Size+4,11)
+            $data = ConvertFrom-TraceTestHex ('00000000020b0000000000000000000002000000c00002010000000000000000')
+            [Runtime.InteropServices.Marshal]::Copy($data,0,[IntPtr]::Add($control,$header),32)
+            $argsList = @($control,$size,[ipaddress]'203.0.113.9',$true,$reply)
+            $parse.Invoke($null,$argsList) | Should -BeTrue
+            $reply.Address.ToString() | Should -Be '192.0.2.1'
+            $reply.Status | Should -Be 'TtlExpired'
+            [Runtime.InteropServices.Marshal]::WriteByte($control,$header+5,3)
+            [Runtime.InteropServices.Marshal]::WriteByte($control,$header+6,13)
+            $parse.Invoke($null,$argsList) | Should -BeTrue
+            $reply.Status | Should -Be 'DestinationProhibited'
+            [Runtime.InteropServices.Marshal]::WriteByte($control,$header+6,3)
+            $parse.Invoke($null,$argsList) | Should -BeTrue
+            $reply.Status | Should -Be 'DestinationPortUnreachable'
+            $argsList[2] = [ipaddress]'192.0.2.1'
+            $parse.Invoke($null,$argsList) | Should -BeTrue
+            $reply.Status | Should -Be 'Success'
+            $argsList[1] = $size - 1
+            $parse.Invoke($null,$argsList) | Should -BeFalse
+            $argsList[1] = $size
+            [Runtime.InteropServices.Marshal]::WriteByte($control,$header+4,1)
+            $parse.Invoke($null,$argsList) | Should -BeFalse
+        } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($control) }
+    }
+
+    It 'uses native Linux UDP and Auto probes without utilities on PATH' -Skip:(!$IsLinux) {
+        $original = $env:PATH
+        try {
+            $env:PATH = '/nonexistent'
+            foreach ($destination in '127.0.0.1','::1') {
+                foreach ($mode in 'UDP','Auto') {
+                    $row = Invoke-NetworkTraceroute $destination -Probe $mode -MaxHops 1 -Count 1 -AsObject
+                    $row.DestinationReached | Should -BeTrue
+                    $row.CaptureMethod | Should -BeIn 'Datagram socket','Raw socket'
+                }
+            }
+        } finally { $env:PATH = $original }
+    }
+
+    It 'counts ICMP and UDP rounds separately and keeps separate hop rows' -Skip:(!$IsWindows -and !$IsLinux) {
+        if ($IsLinux) {
+            try { Invoke-NetworkTraceroute 127.0.0.1 -Probe ICMP -Count 1 -MaxHops 1 -AsObject | Out-Null }
+            catch [UnauthorizedAccessException] { Set-ItResult -Skipped -Because 'ICMP sockets are restricted'; return }
+        }
+        $rows = @(Invoke-NetworkTraceroute 127.0.0.1 -Probe Both -Count 2 -AsObject -MaxHops 1)
+        $rows.Protocol | Should -Be @('ICMP','UDP')
+        $rows[0].Probes.Round | Should -Be @(1,2)
+        $rows[1].Probes.Round | Should -Be @(1,2)
+        foreach ($row in $rows) {
+            $row.DestinationReplies | Should -Be 2
+            $row.FirstProbeUTC | Should -Be $row.Probes[0].Time.UtcDateTime.ToString('o')
+            $row.LastProbeUTC | Should -Be $row.Probes[-1].Time.UtcDateTime.ToString('o')
+        }
+        @($rows.Probes.Sequence | Sort-Object) | Should -Be @(1,2,3,4)
+        $rows[1].DestinationReached | Should -BeTrue
+        $rows[1].Probes[0].Protocol | Should -Be 'UDP'
+    }
+
+    It 'returns one hop with aggregate and individual samples from IPv4 loopback' {
+        $rows = @(Invoke-NetworkTraceroute 127.0.0.1 -AsObject -Count 2 -MaxHops 2)
+        $rows.Count | Should -Be 1
+        $hop = $rows[0]
+        $hop.PSTypeNames[0] | Should -Be 'NetworkTools.TraceHopResult'
+        $hop.Hop | Should -Be 1
+        $hop.DestinationReached | Should -BeTrue
+        $hop.Sent | Should -Be 2
+        $hop.Received | Should -Be 2
+        $hop.LossPercent | Should -Be 0
+        $hop.Responders.Count | Should -Be 1
+        $hop.Responders[0].Address | Should -Be '127.0.0.1'
+        $hop.Responders[0].Received | Should -Be 2
+        $hop.Probes.Sequence | Should -Be @(1, 2)
+        $statistics = $hop.Probes.LatencyMs | Measure-Object -Minimum -Average -Maximum
+        $hop.MinMs | Should -Be $statistics.Minimum
+        $hop.AvgMs | Should -Be ([Math]::Round($statistics.Average, 3))
+        $hop.MaxMs | Should -Be $statistics.Maximum
+    }
+
+    It 'pipes a typed hop with a default table view without AsObject' {
+        $job = Start-ThreadJob -ArgumentList $modulePath -ScriptBlock {
+            param ($Manifest)
+            Import-Module $Manifest
+            Invoke-NetworkTraceroute 127.0.0.1 -Probe Auto -Count 1 -MaxHops 1
+        }
+        try {
+            $rows = @(Receive-Job $job -Wait -ErrorAction Stop)
+            $rows.Count | Should -Be 1
+            $rows[0].PSTypeNames[0] | Should -Be 'NetworkTools.TraceHopResult'
+            $rows[0].PSObject.Properties.Name | Should -Not -Contain 'Probes'
+            ($rows | Where-Object DestinationReached).Hop | Should -Be 1
+            $table = $rows | Out-String -Width 100
+            $table | Should -Match 'Hop\s+Protocol\s+Responders'
+            $table | Should -Match '127\.0\.0\.1'
+        } finally { Remove-Job $job -Force }
+    }
+
+    It 'keeps addresses and latency readable at <Width> columns' -ForEach @(80,120 | ForEach-Object { @{Width=$_} }) {
+        & (Get-Module Network-Tools) {
+            param($Width)
+            $row = [pscustomobject]@{
+                PSTypeName='NetworkTools.TraceHopResult'; Hop=1; Protocol='UDP'
+                Responders=@(@{Address='203.0.113.200'}); Sent=100; Received=100; LossPercent=0
+                LastMs=123.456; MinMs=101.123; AvgMs=120.123; MaxMs=999.123; StdDevMs=100.123
+            }
+            $row | Out-String -Width $Width
+            (Format-NetworkTraceFrame @{Scroll=0} $Width 15 'Traceroute' @($row)) -join "`n"
+        } $Width | ForEach-Object {
+            $_ | Should -Match '203\.0\.113\.200'
+            $_ | Should -Not -Match '…'
+            $_ | Should -Match '123[.,]456'
+            if ($Width -eq 120) {
+                $_ | Should -Match '101[.,]123'
+                $_ | Should -Match '999[.,]123'
+            }
+        }
+    }
+
+    It 'scrolls the traceroute viewport by row and page and clamps it after resizing' {
+        InModuleScope Network-Tools {
+            $state = @{ Scroll = 0 }
+            $hops = @{}
+            $rows = @(foreach ($n in 1..10) {
+                $hop = Add-NetworkTraceReading $hops $n ICMP ([DateTimeOffset]::UtcNow) "192.0.2.$n" 1 $false $null $false
+                Get-NetworkTraceHopResult $hop '192.0.2.99' 10
+            })
+            $frame = Format-NetworkTraceFrame $state 100 7 'Traceroute' $rows
+            $frame.Count | Should -Be 7
+            $frame[-1] | Should -Match 'Esc/Q/Ctrl\+C quit.*rows 1-3 of 10'
+            $frame[3] | Should -Match '192\.0\.2\.1\s'
+            $keys = @(
+                @{ Key = 'DownArrow'; First = 2; Last = 4 }
+                @{ Key = 'PageDown'; First = 5; Last = 7 }
+                @{ Key = 'UpArrow'; First = 4; Last = 6 }
+                @{ Key = 'PageUp'; First = 1; Last = 3 }
+                @{ Key = 'End'; First = 8; Last = 10 }
+                @{ Key = 'Home'; First = 1; Last = 3 }
+            )
+            foreach ($test in $keys) {
+                Invoke-NetworkToolsScrollKey $state ([ConsoleKeyInfo]::new([char]0, $test.Key, $false, $false, $false)) | Should -BeTrue
+                $frame = Format-NetworkTraceFrame $state 100 7 'Traceroute' $rows
+                $frame[-1] | Should -Match "rows $($test.First)-$($test.Last) of 10"
+                $frame[3] | Should -Match "192\.0\.2\.$($test.First)\s"
+            }
+            $state.Scroll = 7
+            $frame = Format-NetworkTraceFrame $state 55 12 'Traceroute' $rows
+            $state.Scroll | Should -Be 2
+            $frame[-1] | Should -Match 'rows 3-10 of 10'
+            foreach ($key in 'Escape','Q','C') {
+                Invoke-NetworkToolsScrollKey $state ([ConsoleKeyInfo]::new([char]0, $key, $false, $false, $key -eq 'C')) | Should -BeFalse
+            }
+        }
+    }
+
+    It 'keeps DNS opt-in on the command and identifies responders by address' {
+        $plain = Invoke-NetworkTraceroute 127.0.0.1 -AsObject -Count 1
+        $plain.Responders[0].HostName | Should -BeNullOrEmpty
+        $named = & (Get-Module Network-Tools) {
+            function New-NetworkTraceDns {
+                $fake = [TraceTestLookup]::new()
+                $fake.Answer.SetResult('local.test')
+                ("$(Initialize-NetworkTraceHub).TraceDns" -as [type])::new($null,$fake.Lookup)
+            }
+            Invoke-NetworkTraceroute 127.0.0.1 -AsObject -Count 1 -ResolveDns
+        }
+        $named.Responders[0].Address | Should -Be '127.0.0.1'
+        $named.Responders[0].HostName | Should -Be 'local.test'
+        $named.LastMs | Should -Be $named.Probes[0].LatencyMs
+    }
+
+    It 'bounds DNS, caches replies, and keeps local-only names out of peer results' {
+        $type = & (Get-Module Network-Tools) { "$(Initialize-NetworkTraceHub).TraceDns" -as [type] }
+        $fake = [TraceTestLookup]::new()
+        $fake.Answer.SetResult('local.test')
+        $dns = $type::new($null,$fake.Lookup)
+        foreach ($ip in '127.0.0.1','10.0.0.1','172.16.0.1','192.168.1.1','169.254.1.1','100.64.0.1','::ffff:10.0.0.1','::1','fe80::1','fc00::2') {
+            $dns.Track($ip,$true)
+        }
+        $dns.Count | Should -Be 0
+        $dns.Track('127.0.0.1',$false)
+        $dns.Track('127.0.0.1',$false)
+        $dns.Complete()
+        $dns.Count | Should -Be 1
+        $dns.Name('127.0.0.1',$false) | Should -Be 'local.test'
+        $dns.Name('127.0.0.1',$true) | Should -BeNullOrEmpty
+        $type::DisplayName('router.example.org.') | Should -Be 'router.example.org'
+        foreach ($invalid in '<svg>','=SUM(A1)',"host`e[2J","hi`nthere",'10.0.0.1','-flag','x..example',('a'*64)) {
+            $type::DisplayName($invalid) | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'rejects ambiguous IPv4 spellings before sending a probe' {
+        { Invoke-NetworkTraceroute 127.1 -AsObject } | Should -Throw '*not a valid IPv4 address*'
+    }
+}
+
 Describe 'Test-TcpPort' {
     Context 'Mixed loopback port results' {
         It 'distinguishes a listening TCP port from a bound port without a listener in both output modes' {
@@ -15858,7 +16300,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             # The Certificate tools panel uses its own upload and download endpoints.
             $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Update-SnmpMib', 'Get-NetworkHostInfo',
                 'Install-NetworkToolsXdp', 'Convert-Certificate', 'New-CertificateRequest', 'Start-NetworkToolsMcpBridge', 'Wait-NetworkToolsRun',
-                'Watch-NetworkToolsEvent', 'Invoke-NetworkToolsMcpClient'
+                'Watch-NetworkToolsEvent', 'Invoke-NetworkToolsMcpClient', 'Invoke-NetworkTraceroute'
         })
         $catalogCommands = @($catalog.tools | Where-Object command | ForEach-Object command)
         $catalogCommands.Count | Should -Be $webCommands.Count
