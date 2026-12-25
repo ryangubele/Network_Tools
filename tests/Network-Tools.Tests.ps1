@@ -14641,7 +14641,17 @@ ns.child.home.test. A 127.0.0.1
 '@
             # The listener stays on loopback. Queries go to its Answer method with a chosen client address and time.
             function Start-LimitedDnsServer($Settings) {
-                $listener = & $dnsModule { param($settings) Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings } $Settings
+                # TCP port 0 can pick a port already in use by UDP. Retry the paired bind on a fresh port.
+                for ($attempt = 1; $attempt -le 8; $attempt++) {
+                    try {
+                        $listener = $serverType::new([ipaddress]::Loopback, 0, $Settings)
+                        break
+                    } catch {
+                        $bindError = $_.Exception.GetBaseException()
+                        if ($attempt -eq 8 -or $bindError -isnot [Net.Sockets.SocketException] -or
+                            $bindError.SocketErrorCode -ne [Net.Sockets.SocketError]::AddressAlreadyInUse) { throw }
+                    }
+                }
                 $script:limitClock = 5000
                 $limit = $serverType.GetField('clientLimit', $instance).GetValue($listener)
                 $limit.GetType().GetField('clock', $instance).SetValue($limit, [Func[long]]{ $script:limitClock })
@@ -14775,6 +14785,7 @@ ns.child.home.test. A 127.0.0.1
         It 'refuses a remote lookup at once when 128 are in progress, still answers local records, and frees them afterwards' {
             $silent = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 4, 0, 0, $false)
             $stop = [Threading.CancellationTokenSource]::new()
+            $probeStop = [Threading.CancellationTokenSource]::new()
             try {
                 $listener = Start-LimitedDnsServer ($settingsType::new('Forward', @($limitZone), @($silent.Endpoint), $null, 0))
                 $slots = Get-DnsServerLookupSlots $listener
@@ -14794,15 +14805,23 @@ ns.child.home.test. A 127.0.0.1
                 $stop.Cancel()
                 [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]$tasks, 5000) | Should -BeTrue
                 $slots.CurrentCount | Should -Be 3
-                $task = Start-DnsServerQuery $listener (New-DnsServerQuery fresh.example.test.)
+                # The upstream records this name without replying. Receipt proves the probe took a slot.
+                $probeName = 'silent.example.test.'
+                $task = Start-DnsServerQuery $listener (New-DnsServerQuery $probeName) -Cancel $probeStop.Token
+                [Threading.SpinWait]::SpinUntil([Func[bool]]{ $silent.Requests.Name -contains $probeName }, 1000) |
+                    Should -BeTrue -Because 'the recursive lookup must reach the upstream'
+                $task.IsCompleted | Should -BeFalse
                 $slots.CurrentCount | Should -Be 2
-                $task.Wait(10000) | Should -BeTrue
+                $probeStop.Cancel()
+                $task.Wait(5000) | Should -BeTrue
                 $slots.CurrentCount | Should -Be 3
             } finally {
                 $stop.Cancel()
+                $probeStop.Cancel()
                 if ($listener) { $listener.Dispose() }
                 $silent.Dispose()
                 $stop.Dispose()
+                $probeStop.Dispose()
             }
         }
 
