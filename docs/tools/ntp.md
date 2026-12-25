@@ -6,7 +6,7 @@
 
 ```powershell
 Invoke-NtpQuery
-Invoke-NtpQuery 192.0.2.123, 198.51.100.123
+Invoke-NtpQuery 192.0.2.123, 198.51.100.123 -Count 1
 Invoke-NtpQuery 192.0.2.123, '[2001:db8::123]:1123' -TimeoutMs 500
 ```
 
@@ -14,7 +14,7 @@ With no server, the command queries the servers that DHCP supplied. See [Servers
 
 The client starts with a burst of up to eight requests per server about two seconds apart. Four usable replies typically provide enough samples to make a first report in six to eight seconds. It stops the startup burst for a silent server after four attempts. A longer reply timeout or NTS key exchange can extend startup.
 
-Each association keeps an eight-stage clock filter and an octal reach register. The [RFC 5905](https://www.rfc-editor.org/rfc/rfc5905.html) selection process requires a majority among eligible associations, rejects falsetickers, removes cluster outliers and combines the remaining offsets. A single eligible server produces a result marked **Not cross-checked**. When two eligible servers disagree and no majority is possible, both appear in the report with no combined result. The maximum peer distance is one second plus the dispersion allowance for one poll interval.
+Each association keeps an eight-stage clock filter and an octal reach register. Three consecutive polls without a usable reply remove a server from selection until it answers again. The [RFC 5905](https://www.rfc-editor.org/rfc/rfc5905.html) selection process requires a majority among eligible associations, rejects falsetickers, removes cluster outliers and combines the remaining offsets. A single eligible server produces a result marked **Not cross-checked**. When two eligible servers disagree and no majority is possible, both appear in the report with no combined result. The maximum peer distance is one second plus the dispersion allowance for one poll interval.
 
 The terminal shows samples as they arrive, followed by the combined result and one association row per server. Scripts get these same association rows in the pipeline. Each row keeps the query result fields and adds `Selection`, `SelectionReason`, `Reach`, `JitterMs`, `Samples` and the shared `System` result. The system offset is measured against this computer's clock. The reported clock action and frequency correction apply to an in-memory clock. An offset beyond the panic threshold is reported with the reason the simulated clock declines the adjustment.
 
@@ -48,12 +48,12 @@ Invoke-NtpQuery local, 192.0.2.123
 ### Monitor over time
 
 ```powershell
-Invoke-NtpQuery 192.0.2.123, 198.51.100.123 -Count 30
-Invoke-NtpQuery 192.0.2.123 -Count 0
+Invoke-NtpQuery 192.0.2.123, 198.51.100.123
+Invoke-NtpQuery 192.0.2.123 -Count 1 -AsObject
 Invoke-NtpQuery 192.0.2.123 -Sntp -Count 3 -IntervalSeconds 16
 ```
 
-`-Count` sets the number of reports, and `0` keeps querying until you press Ctrl+C. After startup, the poll interval starts at 64 seconds and adapts as the simulated clock settles. Set `-IntervalSeconds` to use a fixed interval after the burst. A server that returns `RATE` is polled less often. `DENY` and `RSTR` stop the association. With `-Sntp`, `-Count` sets the number of single-request rounds and `-IntervalSeconds` defaults to 16.
+Full NTP keeps running by default. Press Ctrl+C to stop, or use `-Count` to limit the number of reports. `-AsObject` gives scripts one report by default. Use `-AsObject -Count 0` to stream association reports until stopped. After startup, the poll interval starts at 64 seconds and adapts as the simulated clock settles. Set `-IntervalSeconds` to use a fixed interval after the burst. A server that returns `RATE` is polled less often. `DENY` and `RSTR` stop the association. With `-Sntp`, the default is one single-request round and `-IntervalSeconds` defaults to 16.
 
 Fault and authentication settings apply to each request in either mode. Full NTP excludes authentication failures from the clock filter. With `-Nts`, each association reuses the cookies from earlier replies and renews its session when needed.
 
@@ -107,12 +107,12 @@ Each request is logged with its decoded fields and raw bytes. The log also shows
 | Source | Behavior |
 | --- | --- |
 | `System` | Serves this computer's clock at stratum 1 with reference ID `LOCL`. Change them with `-Stratum` and `-ReferenceId`. |
-| `Upstream` | Polls the `-Upstream` servers every `-UpstreamPollSeconds` (default 64) and serves this computer's clock corrected by the offset of the best reply. The stratum is one more than the upstream server's, and the reference ID is its IPv4 address, or a hash of its IPv6 address. Until a server answers, the server retries after 2, 4, 8, and more seconds, and replies carry leap indicator 3, stratum 0, and reference ID `INIT`, so clients don't synchronize. |
+| `Upstream` | Uses the full NTP client to filter, select and combine samples from the `-Upstream` servers. Serves this computer's clock corrected by the combined offset. The stratum is one more than the system peer's, and the reference ID is that peer's IPv4 address or a hash of its IPv6 address. |
 | `Custom` | `-StartTime` serves that time when the server starts and lets it advance. `-ClockOffsetSeconds` shifts this computer's clock instead. `-Frozen` serves the same time in every reply. `-ClockRatePpm` makes the clock run fast or slow. |
 
 `-TimeSource` can be omitted. `-Upstream` selects Upstream, and any custom clock parameter selects Custom. A start time without a time zone is UTC. The server warns when the time it serves differs from this computer's clock, or falls in NTP era 1, because every client receives it.
 
-An upstream server that sends kiss-o'-death `RATE` is polled half as often. One that sends `DENY` or `RSTR` is no longer polled.
+Upstream polling starts with the same short burst as the NTP client and adapts its interval after startup. Use `-UpstreamPollSeconds` to set a fixed interval. `RATE` backs off the association, and `DENY` or `RSTR` stops it. The server advertises unsynchronized time while acquiring samples, if no eligible consensus remains, if the upstream time grows too uncertain, or if the combined offset exceeds 1,000 seconds.
 
 ### Ports and permissions
 
@@ -215,6 +215,6 @@ Invoke-NtpQuery 127.0.0.1:1123 -LocalAddress 127.0.0.2
 
 ## Web UI
 
-Open **Discover → NTP client** to query servers, or **Servers → NTP server** to serve time. Set **Rounds** above 1, or to 0 to keep going, and the client charts each server's offset and round-trip delay over time, with a table of loss, offset range, and jitter. **NTP control query** shows a device's associations and variables, and **NTP broadcast listener** lists broadcast senders and their packets. Turn on **Use NTS** or **Offer NTS** for Network Time Security, or enter symmetric keys under **More options**. The server form shows the fields for the selected time source. **More options** also holds the custom clock, the NTS certificate, the faults, and the clients that get them. Key and password fields aren't shown to other browser tabs. Use **+** to run servers on several addresses or ports. The results list each client with its request count and clock offset, followed by every packet. Expand a packet to see its decoded fields, its raw bytes, and what a client would notice about it.
+Open **Discover → NTP client** to monitor servers, or **Servers → NTP server** to serve time. The NTP client runs until you press **Stop** or reach the number entered in **Reports**. Results include a combined offset chart and the latest sample from each server. Select **SNTP** for one exchange per server by default. **NTP control query** shows a device's associations and variables, and **NTP broadcast listener** lists broadcast senders and their packets. Turn on **Use NTS** or **Offer NTS** for Network Time Security, or enter symmetric keys under **More options**. The server form shows the fields for the selected time source. **More options** also holds the custom clock, the NTS certificate, the faults, and the clients that get them. Key and password fields aren't shown to other browser tabs. Use **+** to run servers on several addresses or ports. The results list each client with its request count and clock offset, followed by every packet. Expand a packet to see its decoded fields, its raw bytes, and what a client would notice about it.
 
 See [RFC 5905](https://www.rfc-editor.org/rfc/rfc5905.html) for NTPv4 and [RFC 4330](https://www.rfc-editor.org/rfc/rfc4330.html) for SNTP.

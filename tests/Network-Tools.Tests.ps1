@@ -16263,6 +16263,13 @@ Describe 'NTP clock algorithms' -Tag 'Ntp' {
         $algorithms::Select(@($peers[0], $peers[3])) | Should -BeNullOrEmpty
         $algorithms::Select(@($peers[0], $peers[1])).Truechimers.Count | Should -Be 2
         $algorithms::Select(@($peers[0])).Truechimers.Count | Should -Be 1
+
+        $overlapping = @(
+            $candidate::new(0, 2, 0, 0.010, 0.001)
+            $candidate::new(1, 2, 0.005, 0.010, 0.001)
+            $candidate::new(2, 2, 0.0115, 0.001, 0.001)
+        )
+        $algorithms::Select($overlapping).Truechimers.Count | Should -Be 3
     }
 
     It 'drops a cluster outlier only when it reduces jitter and leaves three survivors' {
@@ -16289,8 +16296,9 @@ Describe 'NTP clock algorithms' -Tag 'Ntp' {
         $combined = $algorithms::Combine($cluster, -1)
         $combined.Peer.Association | Should -Be 0
         [Math]::Round($combined.Offset, 9) | Should -Be 0.010285714
-        [Math]::Round($combined.PeerJitter, 9) | Should -Be 0.001309307
-        [Math]::Round($combined.Jitter, 9) | Should -Be 0.003422614
+        $combined.PeerJitter | Should -Be 0.001
+        [Math]::Round($combined.Jitter, 9) | Should -Be 0.003316625
+        $algorithms::Combine($algorithms::Cluster(@($peers[0])), -1).Jitter | Should -Be 0.001
         $algorithms::Combine($cluster, 1).Peer.Association | Should -Be 1
 
         $filtered = $algorithms::Filter(@($sample::new(0, 0.020, 0, 1)) * 8, 1, 1e-6)
@@ -16337,12 +16345,30 @@ Describe 'NTP clock algorithms' -Tag 'Ntp' {
         $association.NextPoll | Should -Be 70
         $association.UpdatePoll(7)
         $association.NextPoll | Should -Be 134
+
+        $spike = $resultType::new()
+        $spike.Responded = $spike.Usable = $true
+        $resultType.GetField('Genuine', $fields).SetValue($spike, $true)
+        $resultType.GetField('ReplyPacket', $fields).SetValue($spike, $packet)
+        $resultType.GetField('DelaySeconds', $fields).SetValue($spike, [double]0.001)
+        $resultType.GetField('OffsetSeconds', $fields).SetValue($spike, [double]0.025)
+        $previousSample = $association.Filtered.Sample
+        $association.BeginPoll(134)
+        $association.Record($spike, 134.01)
+        [object]::ReferenceEquals($association.Filtered.Sample, $previousSample) | Should -BeTrue
+        $association.Filtered.Jitter | Should -BeGreaterThan 0.001
+
         $silent = $resultType::new()
         $silent.Status = 'No reply'
         foreach ($poll in 1..8) {
             $now = $association.NextPoll
             $association.BeginPoll($now)
             $association.Record($silent, $now + 1)
+            if ($poll -eq 3) {
+                $association.Reach | Should -BeGreaterThan 0
+                $association.Candidate($now + 1, [ref]$reason) | Should -BeNullOrEmpty
+                $reason | Should -Be 'Three consecutive polls without a usable reply'
+            }
         }
         $association.Reach | Should -Be 0
         $association.Candidate($association.NextPoll, [ref]$reason) | Should -BeNullOrEmpty
@@ -16764,24 +16790,30 @@ public static class NtpDhcpTestRequest$PID {
         } finally { Stop-NtpTestServer $server }
     }
 
-    It 'follows an upstream server without changing the local clock' {
-        $upstream = Start-NtpTestServer @{ ClockOffsetSeconds = 3600; Stratum = 2; ReferenceId = '192.0.2.1' }
-        $server = $null
+    It 'serves the combined upstream time and rejects a falseticker' {
+        $first = $second = $bad = $server = $null
         try {
-            $server = Start-NtpTestServer @{ Upstream = $upstream.Endpoint; UpstreamPollSeconds = 16 }
+            $first = Start-NtpTestServer @{ ClockOffsetSeconds = 0.05; Stratum = 2; ReferenceId = '192.0.2.1' }
+            $second = Start-NtpTestServer @{ ClockOffsetSeconds = 0.06; Stratum = 2; ReferenceId = '192.0.2.2' }
+            $bad = Start-NtpTestServer @{ ClockOffsetSeconds = 5; Stratum = 2; ReferenceId = '192.0.2.3' }
+            $server = Start-NtpTestServer @{ Upstream = @($first.Endpoint, $second.Endpoint, $bad.Endpoint); ControlQueries = $true }
             $synced = $null
             for ($i = 0; $i -lt 50 -and !$synced; $i++) {
                 $synced = (Read-NtpTestEvents $server 1) | Where-Object Event -eq 'Synchronized'
             }
             $synced | Should -Not -BeNullOrEmpty
+            $synced.Upstream[0].System.Survivors | Should -Be 2
+            $synced.Upstream[2].Selection | Should -Be 'falsetick'
+            $synced.Upstream[0].Samples.Count | Should -BeGreaterOrEqual 4
             $result = Invoke-NtpQuery -Sntp $server.Endpoint -AsObject
             $result.Stratum | Should -Be 3
             $result.ReferenceId | Should -Be '127.0.0.1'
-            [Math]::Abs($result.OffsetMs - 3600000) | Should -BeLessThan 500
+            [Math]::Abs($result.OffsetMs - 55) | Should -BeLessThan 30
+            $control = Invoke-NtpControlQuery $server.Endpoint -AsObject
+            $control.Peers.Selection | Should -Contain 'falsetick'
             [Math]::Abs(([datetime]::UtcNow - (Get-Date).ToUniversalTime()).TotalSeconds) | Should -BeLessThan 5
         } finally {
-            if ($server) { Stop-NtpTestServer $server }
-            Stop-NtpTestServer $upstream
+            foreach ($item in $server, $first, $second, $bad) { if ($item) { Stop-NtpTestServer $item } }
         }
     }
 
@@ -21646,7 +21678,7 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             Send-WebToolRequest "ntpserver/$slot/start" @{ Port = 0 }
             $server = Wait-WebTool $slot { param($r) $r.listening -or $r.status -eq 'Failed' }
             $server.status | Should -Be 'Running' -Because $server.message
-            $settings = @{ Server = @($server.listening.Endpoint); TimeoutMs = 500 }
+            $settings = @{ Server = @($server.listening.Endpoint); TimeoutMs = 500; Count = 1 }
             $previousId = $observed['ntp'].id
             Send-WebToolRequest 'ntp/start' $settings
             $started = Wait-WebTool ntp { param($r) $r.id -ne $previousId -and
@@ -21661,6 +21693,7 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             $report.System.CrossChecked | Should -BeFalse
             $report.Samples.Count | Should -BeGreaterOrEqual 4
 
+            $settings.Remove('Count')
             $settings.Sntp = $true
             Send-WebToolRequest 'ntp/start' $settings
             $single = Wait-WebTool ntp { param($r) $r.id -ne $final.id -and $r.status -in 'Completed', 'Failed' }
@@ -21669,9 +21702,9 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             $single.rows[0].ResultKind | Should -BeNullOrEmpty
 
             $settings.Sntp = $false
-            $settings.Count = 0
             Send-WebToolRequest 'ntp/start' $settings
-            $monitor = Wait-WebTool ntp { param($r) $r.id -ne $single.id -and $r.rows.ResultKind -contains 'Sample' }
+            $monitor = Wait-WebTool ntp { param($r) $r.id -ne $single.id -and $r.rows.ResultKind -contains 'Association' }
+            $monitor.status | Should -Be 'Running'
             Send-WebToolRequest 'ntp/stop' @{}
             $null = Wait-WebTool ntp { param($r) $r.id -eq $monitor.id -and $r.status -eq 'Stopped' }
         } finally {

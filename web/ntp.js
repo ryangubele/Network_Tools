@@ -16,22 +16,11 @@ function ntpToggle(form,keys,shown) {
 }
 
 function setupNtpClientForm(form) {
-    const count = form.elements.Count;
-    const continuous = el('label',undefined,'check');
-    const keepRunning = el('input');
-    keepRunning.type = 'checkbox';
-    continuous.append(keepRunning,el('span','Keep running'));
-    const sntpField = form.elements.Sntp.closest('.switch-option') || form.elements.Sntp.closest('.check');
-    sntpField.after(continuous);
-    keepRunning.addEventListener('input',() => {
-        count.value = keepRunning.checked ? '0' : '1';
-        count.dispatchEvent(new Event('input',{bubbles:true}));
-    });
     const update = () => {
         const nts = form.elements.Nts.checked;
         ntpToggle(form,['NtsPort','CertificateFingerprint','SkipCertificateCheck'],nts);
         ntpToggle(form,['Key','KeyId'],!nts);
-        keepRunning.checked = count.value !== '' && Number(count.value) === 0;
+        form.elements.Count.placeholder = form.elements.Sntp.checked ? '1' : 'Until stopped';
         form.elements.IntervalSeconds.placeholder = form.elements.Sntp.checked ? '16' : 'Automatic';
     };
     form.addEventListener('input',update);
@@ -411,6 +400,7 @@ function ntpAssociationReadings(run,box) {
         const state = el('span',row?.Selection || sample?.Status,'result-state');
         if (row?.Selection === 'system peer' || row?.Selection === 'candidate') state.dataset.tone = 'positive';
         summary.append(el('strong',server),state);
+        if (sample && row) summary.append(el('span',sample.Status + ' · ' + ntpTime.format(new Date(sample.Time))));
         if (row?.Source || sample?.Source) summary.append(el('span','From ' + (row?.Source || sample.Source)));
         if (row?.OffsetMs != null) {
             summary.append(el('span','Offset ' + ntpDuration(row.OffsetMs) + ' · Delay ' + ntpDuration(row.DelayMs) +
@@ -419,7 +409,7 @@ function ntpAssociationReadings(run,box) {
         if (row?.Reach) summary.append(el('span','Reach ' + row.Reach + ' · Poll ' + row.PollIntervalSeconds + ' s'));
         entry.append(summary);
         if (row?.SelectionReason) entry.append(el('p',row.SelectionReason,'dhcp-meta'));
-        if (sample && row && sample.Time > row.Time) {
+        if (sample && row && new Date(sample.Time) > new Date(row.Time)) {
             entry.append(el('p','Latest sample ' + sample.Status + ' · Offset ' + ntpDuration(sample.OffsetMs),'dhcp-meta'));
         }
         const history = row?.Samples?.length ? row.Samples :
@@ -493,7 +483,7 @@ function ntpServerReadings(run,box) {
             if (row.ClientClock) entry.append(el('p','Client clock ' + row.ClientClock + ', from its transmit timestamp.','dhcp-meta'));
             ntpEntryBody(entry,row);
             for (const result of row.Upstream || []) {
-                entry.append(el('p',result.Server + ' · ' + result.Status + (result.Responded ? ' · offset ' + ntpDuration(result.OffsetMs) +
+                entry.append(el('p',result.Server + ' · ' + (result.Selection || result.Status) + (result.Responded ? ' · offset ' + ntpDuration(result.OffsetMs) +
                     ' · delay ' + ntpDuration(result.DelayMs) + ' · stratum ' + result.Stratum : '') + (result.Error ? ' · ' + result.Error : ''),'dhcp-meta'));
             }
             section.prepend(entry);

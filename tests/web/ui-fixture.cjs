@@ -2107,17 +2107,17 @@ async function exerciseUi(fixture, catalogSnapshot) {
             note.querySelector('button').click();
             ntpLookups[5](found('192.0.2.6'));
             await flush();
-            const keepRunning = [...form.querySelectorAll('label.check')].find(field => field.textContent === 'Keep running').querySelector('input');
-            keepRunning.click();
-            assert.equal(form.elements.Count.value,'0');
+            assert.equal(form.elements.Count.value,'');
+            assert.equal(form.elements.Count.placeholder,'Until stopped');
             input(form.elements.Sntp,true);
+            assert.equal(form.elements.Count.placeholder,'1');
             assert.equal(form.elements.IntervalSeconds.placeholder,'16');
             form.dispatchEvent(new window.Event('submit',{cancelable:true}));
             await flush();
             assert.equal(ntpStarts.length,1);
             assert.equal(ntpStarts[0].UseDhcp,true);
             assert.equal(ntpStarts[0].Sntp,true);
-            assert.equal(ntpStarts[0].Count,0);
+            assert.equal(ntpStarts[0].Count,undefined);
 
             update(4);
             await flush();

@@ -395,7 +395,7 @@ function Invoke-NtpQuery {
     Maintains an association with each server and applies the RFC 5905 clock filter, selection,
     clustering and combining algorithms. Reports the combined offset, jitter, root distance and why
     each server was selected or rejected. The local clock is never changed.
-    A default run collects a short burst of samples and returns one report. Use -Sntp for a single exchange.
+    Full NTP collects an initial burst and keeps polling until stopped. Use -Sntp for a single exchange.
     .PARAMETER Server
     NTP server names or IP addresses, with an optional port such as 192.0.2.123:1123 or [2001:db8::123]:123.
     Use local for the servers this computer's time service uses. Names in the public NTP pool are skipped there, and queried only if you enter them.
@@ -431,7 +431,8 @@ function Invoke-NtpQuery {
     .PARAMETER SkipCertificateCheck
     Accept any NTS-KE server certificate. Use only for lab servers.
     .PARAMETER Count
-    Number of reports. Defaults to 1. Use 0 to keep running until stopped. With -Sntp, this is the number of request rounds.
+    Number of reports. Full NTP defaults to 0 and keeps running until stopped. With -AsObject or -Sntp,
+    the default is 1. Use an explicit -Count 0 to stream results until stopped.
     .PARAMETER IntervalSeconds
     Set a fixed poll interval in seconds after the startup burst. Full NTP otherwise adapts its interval, starting at 64 seconds.
     Servers can request a slower interval. With -Sntp, this is the interval between rounds and defaults to 16 seconds.
@@ -442,7 +443,7 @@ function Invoke-NtpQuery {
     .EXAMPLE
     Invoke-NtpQuery 192.0.2.123, 198.51.100.123
     .EXAMPLE
-    Invoke-NtpQuery 192.0.2.123 -Count 0
+    Invoke-NtpQuery 192.0.2.123 -Count 1
     .EXAMPLE
     Invoke-NtpQuery 192.0.2.123 -Sntp
     .EXAMPLE
@@ -469,7 +470,7 @@ function Invoke-NtpQuery {
         [ValidateRange(1, 65535)][int]$NtsPort = 4460,
         [string]$CertificateFingerprint,
         [switch]$SkipCertificateCheck,
-        [ValidateRange(0, [int]::MaxValue)][int]$Count = 1,
+        [ValidateRange(0, [int]::MaxValue)][int]$Count = 0,
         [ValidateRange(1, 86400)][double]$IntervalSeconds = 16,
         [switch]$AsObject,
         [Parameter(DontShow)][switch]$StreamSamples,
@@ -477,6 +478,7 @@ function Invoke-NtpQuery {
     )
 
     $ErrorActionPreference = 'Stop'
+    if (!$PSBoundParameters.ContainsKey('Count') -and ($Sntp -or ($AsObject -and !$StreamSamples))) { $Count = 1 }
     $namespace = Initialize-Ntp
     $plan = ConvertFrom-NtpFaultText $Fault
     $options = ("$namespace.NtpQueryOptions" -as [type])::new()
@@ -550,6 +552,7 @@ function Invoke-NtpQuery {
         $interval = if ($PSBoundParameters.ContainsKey('IntervalSeconds')) { $IntervalSeconds } else { 0 }
         $client = $fullClientType::new([string[]]$unique, $addresses, $errors, $options, $interval)
         $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
+        $task = $null
         try {
             $task = $client.Run($Count, $cancel.Token)
             do {
@@ -589,6 +592,7 @@ function Invoke-NtpQuery {
             if (!$StopToken.IsCancellationRequested) { throw $_.Exception.GetBaseException() }
         } finally {
             $cancel.Cancel()
+            if ($task) { try { $null = $task.Wait(5000) } catch {} }
             $cancel.Dispose()
         }
         return
@@ -691,7 +695,7 @@ function New-NtpServerSettings {
     }
     $settings.TimeSource = $TimeSource
     $settings.Stratum = $Stratum
-    $settings.UpstreamPollSeconds = $UpstreamPollSeconds
+    if ($Bound.Contains('UpstreamPollSeconds')) { $settings.UpstreamPollSeconds = $UpstreamPollSeconds }
     if ($ReferenceId) {
         $planType = "$namespace.FaultPlan" -as [type]
         $settings.ReferenceId = Invoke-NtpParser { $planType::ParseReferenceId($ReferenceId) }
@@ -833,7 +837,7 @@ function Invoke-NtpServer {
     System serves this computer's clock, Upstream follows -Upstream servers, and Custom serves a clock set with
     -StartTime, -ClockOffsetSeconds, -Frozen, or -ClockRatePpm. Inferred from the other parameters when omitted.
     .PARAMETER Upstream
-    NTP servers to follow in Upstream mode. The server answers as unsynchronized until one of them replies.
+    NTP servers to follow in Upstream mode. The full NTP client filters and combines their samples before the server advertises synchronized time.
     .PARAMETER Stratum
     Stratum for System and Custom modes. Defaults to 1.
     .PARAMETER ReferenceId
@@ -847,7 +851,7 @@ function Invoke-NtpServer {
     .PARAMETER ClockRatePpm
     Make the custom clock run fast (positive) or slow (negative) by this many parts per million.
     .PARAMETER UpstreamPollSeconds
-    How often to query upstream servers. Defaults to 64.
+    Fixed poll interval after the startup burst. By default the upstream associations adapt their poll intervals, starting at 64 seconds.
     .PARAMETER Fault
     Test settings, one per line, such as 'stratum 0', 'origin random', or 'drop 30%'. See the NTP documentation.
     .PARAMETER FaultClient

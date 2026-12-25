@@ -1146,6 +1146,7 @@ namespace NetworkTools.Ntp
         internal bool Genuine;
         internal bool Authenticated;
         internal long ReceivedStamp;
+        internal int SelectionCode;
         internal IPAddress LocalAddress;
         internal double OffsetSeconds;
         internal double DelaySeconds;
@@ -1530,7 +1531,7 @@ namespace NetworkTools.Ntp
         public double ClockRatePpm;
         public IPEndPoint[] Upstreams = new IPEndPoint[0];
         public string[] UpstreamNames = new string[0];
-        public int UpstreamPollSeconds = 64;
+        public int UpstreamPollSeconds;
         public int UpstreamTimeoutMs = 2000;
         public FaultPlan Fault;
         public NetworkPrefix[] FaultClients = new NetworkPrefix[0];
@@ -1554,22 +1555,10 @@ namespace NetworkTools.Ntp
         public int AssociationId;
         public string Name;
         public IPEndPoint Endpoint;
-        public int Reach;
+        public int Reach { get { return Last?.Reach == null ? 0 : Convert.ToInt32(Last.Reach, 8); } }
         public int Events;
-        public bool Selected;
+        public bool Selected { get { return Last != null && Last.SelectionCode == 6; } }
         public NtpQueryResult Last;
-        public readonly List<double> Offsets = new List<double>();
-
-        public double Jitter
-        {
-            get
-            {
-                if (Offsets.Count < 2) return 0;
-                double sum = 0;
-                for (int i = 1; i < Offsets.Count; i++) sum += Math.Pow(Offsets[i] - Offsets[i - 1], 2);
-                return Math.Sqrt(sum / (Offsets.Count - 1));
-            }
-        }
     }
 
     public sealed class NtpServerEvent
@@ -1635,6 +1624,9 @@ namespace NetworkTools.Ntp
         private byte[] upstreamReferenceId = new byte[4];
         private double upstreamRootDelay;
         private double upstreamRootDispersion;
+        private double upstreamUpdatedAt;
+        private double upstreamJitter;
+        private int upstreamLeap;
         private DateTime lastSyncReal;
 
         public IPEndPoint Endpoint { get; private set; }
@@ -1802,7 +1794,7 @@ namespace NetworkTools.Ntp
             {
                 lock (clockLock)
                 {
-                    if (!synchronized)
+                    if (!UpstreamInSync())
                     {
                         reply.Leap = 3;
                         reply.Stratum = 0;
@@ -1810,11 +1802,11 @@ namespace NetworkTools.Ntp
                         reply.RootDispersion = NtpTime.SecondsToShort(16);
                         return reply;
                     }
-                    reply.Stratum = Math.Min(16, upstreamStratum + 1);
-                    if (reply.Stratum >= 16) reply.Leap = 3;
+                    reply.Stratum = upstreamStratum;
+                    reply.Leap = upstreamLeap;
                     reply.ReferenceId = (byte[])upstreamReferenceId.Clone();
                     reply.RootDelay = NtpTime.SecondsToShort(upstreamRootDelay);
-                    double age = Math.Max(0, (receivedReal - lastSyncReal).TotalSeconds);
+                    double age = Math.Max(0, elapsed.Elapsed.TotalSeconds - upstreamUpdatedAt);
                     reply.RootDispersion = NtpTime.SecondsToShort(upstreamRootDispersion + 15e-6 * age);
                     reply.ReferenceTime = NtpTime.Encode(lastSyncReal.AddTicks((long)Math.Round(upstreamOffset * TimeSpan.TicksPerSecond)));
                     return reply;
@@ -2196,16 +2188,16 @@ namespace NetworkTools.Ntp
 
         private int SystemWord()
         {
-            bool synced;
-            lock (clockLock) synced = settings.TimeSource != "Upstream" || synchronized;
-            int leap = synced ? 0 : 3;
+            int leap = 0;
+            if (settings.TimeSource == "Upstream")
+                lock (clockLock) leap = UpstreamInSync() ? upstreamLeap : 3;
             int source = settings.TimeSource == "Upstream" ? 6 : 5;
             return (leap << 14) | (source << 8);
         }
 
         private static int PeerWord(UpstreamPeer peer)
         {
-            int select = peer.Selected ? 6 : peer.Last != null && peer.Last.Usable ? 4 : 0;
+            int select = peer.Last?.SelectionCode ?? 0;
             return NtpControl.PeerWord(true, peer.Reach != 0, select, peer.Events, 0);
         }
 
@@ -2228,13 +2220,18 @@ namespace NetworkTools.Ntp
             add("clock", NtpControl.Timestamp(NtpTime.Encode(Served(now))));
             UpstreamPeer selected;
             lock (peers) selected = peers.FirstOrDefault(peer => peer.Selected);
-            add("peer", selected != null ? selected.AssociationId.ToString(CultureInfo.InvariantCulture) : "0");
-            add("tc", Math.Max(4, (int)Math.Round(Math.Log(settings.UpstreamPollSeconds, 2))).ToString(CultureInfo.InvariantCulture));
-            double offset;
-            lock (clockLock) offset = settings.TimeSource == "Upstream" ? upstreamOffset : (Served(now) - now).TotalSeconds;
+            add("peer", selected != null && reply.Leap != 3 ? selected.AssociationId.ToString(CultureInfo.InvariantCulture) : "0");
+            double interval = selected?.Last?.PollIntervalSeconds ?? Math.Max(64, settings.UpstreamPollSeconds);
+            add("tc", Math.Ceiling(Math.Log(interval, 2)).ToString(CultureInfo.InvariantCulture));
+            double offset, jitter;
+            lock (clockLock)
+            {
+                offset = settings.TimeSource == "Upstream" ? upstreamOffset : (Served(now) - now).TotalSeconds;
+                jitter = reply.Leap == 3 ? 0 : upstreamJitter;
+            }
             add("offset", NtpControl.Milliseconds(offset));
             add("frequency", (settings.TimeSource == "Custom" ? settings.ClockRatePpm : 0).ToString("0.000", CultureInfo.InvariantCulture));
-            add("sys_jitter", NtpControl.Milliseconds(selected != null ? selected.Jitter : 0));
+            add("sys_jitter", NtpControl.Milliseconds(jitter));
             add("clk_jitter", "0.000");
             add("clk_wander", "0.000");
             add("timesource", NtpControl.Quote(settings.TimeSource));
@@ -2253,9 +2250,9 @@ namespace NetworkTools.Ntp
             add("stratum", (last != null && last.Stratum.HasValue ? last.Stratum.Value : 16).ToString(CultureInfo.InvariantCulture));
             add("refid", last != null && last.ReferenceId != null ? last.ReferenceId : "INIT");
             add("reach", Convert.ToString(peer.Reach, 8));
-            int poll = (int)Math.Round(Math.Log(settings.UpstreamPollSeconds, 2));
+            int poll = (int)Math.Ceiling(Math.Log(last?.PollIntervalSeconds ?? Math.Max(64, settings.UpstreamPollSeconds), 2));
             add("hpoll", poll.ToString(CultureInfo.InvariantCulture));
-            add("ppoll", poll.ToString(CultureInfo.InvariantCulture));
+            add("ppoll", (last?.Reply?.Poll ?? poll).ToString(CultureInfo.InvariantCulture));
             if (last != null && last.ReplyPacket != null)
             {
                 add("rootdelay", NtpControl.Milliseconds(NtpTime.ShortToSeconds(last.ReplyPacket.RootDelay)));
@@ -2264,9 +2261,9 @@ namespace NetworkTools.Ntp
                 add("rec", NtpControl.Timestamp(NtpTime.Encode(last.Received ?? DateTime.UtcNow)));
                 add("xmt", NtpControl.Timestamp(last.ReplyPacket.TransmitTime));
             }
-            add("offset", NtpControl.Milliseconds(last != null ? last.OffsetSeconds : 0));
-            add("delay", NtpControl.Milliseconds(last != null ? last.DelaySeconds : 0));
-            add("jitter", NtpControl.Milliseconds(peer.Jitter));
+            add("offset", (last?.OffsetMs ?? 0).ToString("0.000", CultureInfo.InvariantCulture));
+            add("delay", (last?.DelayMs ?? 0).ToString("0.000", CultureInfo.InvariantCulture));
+            add("jitter", (last?.JitterMs ?? 0).ToString("0.000", CultureInfo.InvariantCulture));
             return list;
         }
 
@@ -2379,98 +2376,88 @@ namespace NetworkTools.Ntp
             return (address.GetAddressBytes()[0] & 0xF0) == 0xE0;
         }
 
+        private bool UpstreamInSync()
+        {
+            const double tolerance = NtpClockAlgorithms.FrequencyTolerance;
+            double age = Math.Max(0, elapsed.Elapsed.TotalSeconds - upstreamUpdatedAt);
+            return synchronized && upstreamRootDelay / 2 + upstreamRootDispersion + tolerance * age <= NtpClockAlgorithms.MaxDistance;
+        }
+
         private async Task PollUpstream()
         {
-            var active = settings.Upstreams.Select((endpoint, index) => new { Endpoint = endpoint, Name = settings.UpstreamNames[index] }).ToList();
-            int interval = settings.UpstreamPollSeconds;
-            int retry = 2;
-            while (!stop.IsCancellationRequested && active.Count > 0)
+            var options = new NtpQueryOptions { TimeoutMs = settings.UpstreamTimeoutMs };
+            var client = new NtpFullClient(settings.UpstreamNames, settings.Upstreams, new string[peers.Count],
+                options, settings.UpstreamPollSeconds);
+            try { await client.Run(0, stop.Token, ReportUpstream).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (ObjectDisposedException) when (stop.IsCancellationRequested) { }
+            catch (Exception failure)
             {
-                var queries = active.Select(server => Task.Run(() =>
-                    NtpClient.Query(server.Name, server.Endpoint, 4, settings.UpstreamTimeoutMs, null, stop.Token))).ToArray();
-                NtpQueryResult[] results;
-                try { results = await Task.WhenAll(queries).ConfigureAwait(false); }
-                catch (OperationCanceledException) { return; }
-                catch (ObjectDisposedException) { return; }
-                DateTime now = DateTime.UtcNow;
-                var best = results.Where(result => result.Usable)
-                    .OrderBy(result => result.RootDistanceMs.Value + result.DelayMs.Value / 2).FirstOrDefault();
-                lock (peers)
-                {
-                    foreach (var peer in peers)
-                    {
-                        var result = results.FirstOrDefault(r => r.Server == peer.Name);
-                        if (result == null) continue;
-                        peer.Reach = ((peer.Reach << 1) | (result.Responded ? 1 : 0)) & 0xFF;
-                        peer.Selected = result == best;
-                        if (result.Responded) { peer.Last = result; peer.Events = Math.Min(15, peer.Events + 1); }
-                        if (result.Usable)
-                        {
-                            peer.Offsets.Add(result.OffsetSeconds);
-                            if (peer.Offsets.Count > 8) peer.Offsets.RemoveAt(0);
-                        }
-                    }
-                }
-                var item = new NtpServerEvent { Time = now, Upstream = results, Faults = new string[0], Notes = new string[0] };
-                item.Warnings = results.Where(result => !result.Usable).Select(result => result.Server + ": " +
-                    (result.Error ?? result.Warnings.FirstOrDefault() ?? result.Status)).ToArray();
-                if (best != null)
-                {
-                    var packet = best.ReplyPacket;
-                    lock (clockLock)
-                    {
-                        bool first = !synchronized;
-                        synchronized = true;
-                        upstreamOffset = best.OffsetSeconds;
-                        upstreamStratum = packet.Stratum;
-                        var address = IPAddress.Parse(best.Address);
-                        if (address.AddressFamily == AddressFamily.InterNetwork) upstreamReferenceId = address.GetAddressBytes();
-                        else using (var md5 = MD5.Create()) upstreamReferenceId = md5.ComputeHash(address.GetAddressBytes()).Take(4).ToArray();
-                        upstreamRootDelay = NtpTime.ShortToSeconds(packet.RootDelay) + Math.Max(0, best.DelaySeconds);
-                        upstreamRootDispersion = NtpTime.ShortToSeconds(packet.RootDispersion) + Math.Pow(2, settings.Precision) + Math.Abs(best.DelaySeconds) / 2;
-                        lastSyncReal = now;
-                        item.Event = first ? "Synchronized" : "Upstream";
-                    }
-                    item.Summary = "Using " + best.Server + " (" + best.Address + "), stratum " + packet.Stratum + ", offset " +
-                        NtpTime.Duration(best.OffsetSeconds) + ", delay " + NtpTime.Duration(best.DelaySeconds) + ". Serving stratum " + Math.Min(16, packet.Stratum + 1) + ".";
-                }
-                else
-                {
-                    item.Event = "Upstream failed";
-                    bool wasSynchronized;
-                    lock (clockLock) wasSynchronized = synchronized;
-                    item.Summary = wasSynchronized
-                        ? "No usable upstream reply. Serving the last offset with growing dispersion."
-                        : "No usable upstream reply. Replies stay unsynchronized (leap indicator 3) until an upstream server answers.";
-                }
-                foreach (var result in results.Where(result => result.Genuine))
-                {
-                    if (result.KissCode == "DENY" || result.KissCode == "RSTR")
-                    {
-                        active.RemoveAll(server => server.Name == result.Server && server.Endpoint.Address.ToString() == result.Address);
-                        item.Warnings = item.Warnings.Concat(new[] { result.Server + " sent kiss-o'-death " + result.KissCode + ". It won't be polled again." }).ToArray();
-                    }
-                    else if (result.KissCode == "RATE")
-                    {
-                        interval = Math.Max(interval, Math.Min(1024, interval * 2));
-                        retry = interval;
-                        item.Warnings = item.Warnings.Concat(new[] { result.Server + " sent kiss-o'-death RATE. Polling every " + interval + " s." }).ToArray();
-                    }
-                }
-                Emit(item);
-                if (active.Count == 0)
-                {
-                    Emit(new NtpServerEvent { Time = DateTime.UtcNow, Event = "Upstream failed", Summary = "Every upstream server refused access. Restart with other upstream servers." });
-                    return;
-                }
-                // Until the first sync, retry sooner (2, 4, 8 s...) so a device being bootstrapped isn't kept waiting a full poll interval.
-                bool synced;
-                lock (clockLock) synced = synchronized;
-                int wait = synced ? interval : Math.Min(interval, retry);
-                retry = Math.Min(retry * 2, interval);
-                try { await Task.Delay(TimeSpan.FromSeconds(wait), stop.Token).ConfigureAwait(false); }
-                catch (OperationCanceledException) { return; }
+                lock (clockLock) synchronized = false;
+                Emit(new NtpServerEvent { Time = DateTime.UtcNow, Event = "Upstream failed", Summary = failure.Message });
             }
+        }
+
+        private void ReportUpstream(NtpClientEvent reading)
+        {
+            if (reading.Sample != null)
+            {
+                if (reading.Sample.Responded)
+                {
+                    lock (peers)
+                    {
+                        UpstreamPeer peer = peers.First(p => p.Name == reading.Sample.Server);
+                        peer.Events = Math.Min(15, peer.Events + 1);
+                    }
+                }
+                return;
+            }
+
+            NtpQueryResult[] results = reading.Results;
+            DateTime now = DateTime.UtcNow;
+            NtpSystemResult system = results[0].System;
+            var item = new NtpServerEvent { Time = now, Upstream = results, Faults = Array.Empty<string>(), Notes = Array.Empty<string>() };
+            item.Warnings = results.Where(result => result.SelectionCode == 0).Select(result => result.Server + ": " +
+                (result.Error ?? result.SelectionReason ?? result.Status)).ToArray();
+            string problem = null;
+            if (system == null) problem = results[0].SystemStatus;
+            else if (Math.Abs(system.OffsetMs) > NtpSimulatedClock.PanicThreshold * 1000)
+                problem = "Combined offset exceeds the 1000 s panic threshold";
+            else if (system.Stratum >= 16) problem = "Upstream would produce stratum 16";
+            else if (Math.Max(0, system.RootDelayMs) / 2000 + system.ServingDispersion > NtpClockAlgorithms.MaxDistance)
+                problem = "Combined time exceeds the root distance limit";
+
+            if (problem != null)
+            {
+                lock (clockLock) synchronized = false;
+                item.Event = "Upstream failed";
+                item.Summary = problem + ". Replies are unsynchronized.";
+            }
+            else
+            {
+                NtpQueryResult best = results.First(result => result.SelectionCode == 6);
+                lock (clockLock)
+                {
+                    bool first = !UpstreamInSync();
+                    synchronized = true;
+                    upstreamOffset = system.OffsetMs / 1000;
+                    upstreamStratum = system.Stratum;
+                    upstreamLeap = system.Leap;
+                    upstreamReferenceId = NtpClient.AddressReferenceId(IPAddress.Parse(best.Address));
+                    upstreamRootDelay = Math.Max(0, system.RootDelayMs / 1000);
+                    upstreamRootDispersion = system.ServingDispersion;
+                    upstreamUpdatedAt = elapsed.Elapsed.TotalSeconds;
+                    upstreamJitter = system.JitterMs / 1000;
+                    lastSyncReal = system.SampleTime;
+                    item.Event = first ? "Synchronized" : "Upstream";
+                }
+                item.Summary = "System peer " + best.Server + ", " +
+                    (system.CrossChecked ? system.Survivors + " servers combined" : "not cross-checked") +
+                    ", offset " + NtpTime.Duration(system.OffsetMs / 1000) + ". Serving stratum " + system.Stratum + ".";
+            }
+            lock (peers)
+                for (int i = 0; i < peers.Count; i++) peers[i].Last = results[i];
+            Emit(item);
         }
 
         public void Dispose()
