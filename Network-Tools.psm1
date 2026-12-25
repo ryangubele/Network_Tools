@@ -2,36 +2,13 @@
 # the folder of the file that uses it.
 $script:NetworkToolsRoot = $PSScriptRoot
 
-$script:NetworkInputSource = [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/StrictNetworkInput.cs'))
-
-function ConvertTo-NetworkInput {
-    param ([string]$Value, [string]$Field = 'Address', [switch]$AllowHostname,
-        [switch]$IPv4Only, [switch]$NoScope, [switch]$NormalizeHostname, [switch]$Uri)
-
-    if (!$script:NetworkInputType) {
-        $sha = [Security.Cryptography.SHA256]::Create()
-        try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:NetworkInputSource)), 0, 8).Replace('-', '') }
-        finally { $sha.Dispose() }
-        $namespace = "NetworkTools.Input.N$digest"
-        $typeName = "$namespace.StrictNetworkInput"
-        $compileLock = [string]::Intern($namespace)
-        [Threading.Monitor]::Enter($compileLock)
-        try {
-            if (!($typeName -as [type])) {
-                Add-Type -TypeDefinition ($script:NetworkInputSource.Replace('namespace NetworkTools', "namespace $namespace")) -ErrorAction Stop
-            }
-        } finally { [Threading.Monitor]::Exit($compileLock) }
-        $script:NetworkInputType = $typeName -as [type]
-    }
-    try {
-        if ($Uri) { return $script:NetworkInputType::ParseUri($Value.Trim(), $Field) }
-        $address = $script:NetworkInputType::Parse($Value, $Field, $AllowHostname.IsPresent, $IPv4Only.IsPresent, !$NoScope)
-        if ($null -eq $address -and $NormalizeHostname) { return $script:NetworkInputType::Hostname($Value, $Field) }
-        $address
-    } catch [Management.Automation.MethodInvocationException] {
-        throw $_.Exception.GetBaseException()
-    }
-}
+# Load each feature in the module's scope, where they share private functions and $script: variables.
+# Stop if one can't load, so a blocked or damaged file never leaves half a module.
+try {
+    . "$PSScriptRoot/features/Common.ps1"
+    . "$PSScriptRoot/features/Terminal.ps1"
+    . "$PSScriptRoot/features/Elevation.ps1"
+} catch { throw }
 
 function Get-ArpTable {
     [CmdletBinding()]
@@ -4415,22 +4392,6 @@ function Format-SnmpBitRateShort {
     return "$number$($units[$unit])"
 }
 
-function Get-SnmpFitText {
-    param ([string]$Text, [int]$Width, [switch]$AlignRight)
-
-    $Text = $Text ?? ''
-    if ($Width -le 0) {
-        return ''
-    }
-    if ($Text.Length -gt $Width) {
-        return $Text.Substring(0, [Math]::Max(0, $Width - 1)) + [char]0x2026
-    }
-    if ($AlignRight) {
-        return $Text.PadLeft($Width)
-    }
-    return $Text.PadRight($Width)
-}
-
 function Format-SnmpInterfaceLabel {
     # Fits an interface name into $Width: first abbreviates well-known prefixes
     # (GigabitEthernet -> Gi, ...), then truncates. 'Start' drops leading characters, keeping
@@ -5029,88 +4990,6 @@ function Format-BandwidthMonitorList {
     return , $lines.ToArray()
 }
 
-function New-BandwidthPart {
-    param ([string]$Text, [string]$Code = '')
-
-    [PSCustomObject]@{ Text = $Text; Code = $Code }
-}
-
-function New-BandwidthSegment {
-    # One header item made of coloured parts. On narrow terminals segments with the highest
-    # Priority number are dropped first.
-    param ([object[]]$Parts, [double]$Priority = 5)
-
-    [PSCustomObject]@{
-        Parts    = $Parts
-        Priority = $Priority
-        Length   = [int](($Parts | ForEach-Object { $_.Text.Length } | Measure-Object -Sum).Sum)
-    }
-}
-
-function Join-BandwidthHeader {
-    # Lays out header segments on one line of $Width visible characters (one space of padding at
-    # each end): left segments from the left, right segments flush right. Segments are admitted
-    # in priority order and admission stops at the first one that does not fit, so a less
-    # important item never displaces a more important one.
-    param (
-        [object[]]$Left = @(),
-        [object[]]$Right = @(),
-        [int]$Width,
-        [string]$BaseCode = '',
-        [string]$Separator = '  ',
-        [switch]$NoColor
-    )
-
-    if ($Width -lt 2) { return (' ' * [Math]::Max(0, $Width)) }
-    $inner = $Width - 2
-    $all = @($Left) + @($Right)
-    $order = @{}
-    for ($i = 0; $i -lt $all.Count; $i++) { $order[$all[$i]] = $i }
-    $kept = [System.Collections.Generic.HashSet[object]]::new()
-    $used = 0
-    foreach ($segment in ($all | Sort-Object -Property Priority, @{ Expression = { $order[$_] } })) {
-        $extra = $segment.Length + $(if ($kept.Count -gt 0) { $Separator.Length } else { 0 })
-        if ($used + $extra -gt $inner) {
-            break
-        }
-        [void]$kept.Add($segment)
-        $used += $extra
-    }
-
-    $escape = [char]27
-    $render = {
-        param ([object[]]$Segments)
-        $builder = [System.Text.StringBuilder]::new()
-        $visible = 0
-        $first = $true
-        foreach ($segment in $Segments) {
-            if (-not $kept.Contains($segment)) { continue }
-            if (-not $first) {
-                if (-not $NoColor) { [void]$builder.Append("$escape[0;$(if ($BaseCode) { $BaseCode } else { '0' })m") }
-                [void]$builder.Append($Separator)
-                $visible += $Separator.Length
-            }
-            $first = $false
-            foreach ($part in $segment.Parts) {
-                if (-not $NoColor) {
-                    $code = (@($BaseCode, $part.Code) | Where-Object { $_ }) -join ';'
-                    [void]$builder.Append("$escape[0;$(if ($code) { $code } else { '0' })m")
-                }
-                [void]$builder.Append($part.Text)
-                $visible += $part.Text.Length
-            }
-        }
-        [PSCustomObject]@{ Text = $builder.ToString(); Length = $visible }
-    }
-
-    $leftText = & $render $Left
-    $rightText = & $render $Right
-    $gap = [Math]::Max(0, $inner - $leftText.Length - $rightText.Length)
-    $base = if ($NoColor) { '' } else { "$escape[0;$(if ($BaseCode) { $BaseCode } else { '0' })m" }
-    $end = if ($NoColor) { '' } else { "$escape[0m" }
-    return $base + ' ' + $leftText.Text + $base + (' ' * $gap) + $rightText.Text + $base + ' ' + $end
-}
-
 function Get-BandwidthLoadCode {
     param ([double]$Percent)
 
@@ -5279,17 +5158,6 @@ function Get-BandwidthMonitorHeader {
     return , [string[]]@($line1, $line2)
 }
 
-function Write-NetworkToolsTerminalFrame {
-    param ([string[]]$Lines, [int]$Height)
-    $escape = [char]27
-    $frame = [System.Text.StringBuilder]::new()
-    for ($i = 0; $i -lt [Math]::Min($Lines.Count, $Height); $i++) {
-        [void]$frame.Append("$escape[$($i + 1);1H").Append($Lines[$i]).Append("$escape[0m$escape[K")
-    }
-    [void]$frame.Append("$escape[J")
-    [Console]::Write($frame.ToString())
-}
-
 function Format-BandwidthMonitorFrame {
     # Returns the screen as an array of lines (ANSI-coloured unless -NoColor), each at most $Width-1 visible chars.
     param ([hashtable]$State, [int]$Width, [int]$Height, [switch]$NoColor)
@@ -5334,43 +5202,6 @@ function Format-BandwidthMonitorFrame {
     $lines.Add((& $sgr '7') + (Get-SnmpFitText ($keys + (' ' * $gap) + $more) $usable) + $reset)
 
     return , $lines.ToArray()
-}
-
-function Get-BandwidthNextStep {
-    # Next/previous value in a list of steps relative to $Current (which may not be in the list).
-    param ([double[]]$Steps, [double]$Current, [switch]$Down)
-
-    if ($Down) {
-        $lower = @($Steps | Where-Object { $_ -lt $Current - 1e-9 })
-        if ($lower.Count -gt 0) { return $lower[-1] }
-        return $Steps[0]
-    }
-    $higher = @($Steps | Where-Object { $_ -gt $Current + 1e-9 })
-    if ($higher.Count -gt 0) { return $higher[0] }
-    return $Steps[-1]
-}
-
-function Invoke-NetworkToolsScrollKey {
-    # Returns false to quit, true for a scroll key, or nothing for other keys.
-    param ([hashtable]$State, [System.ConsoleKeyInfo]$Key)
-
-    $control = ($Key.Modifiers -band [System.ConsoleModifiers]::Control) -ne 0
-    if ($control -and $Key.Key -eq [System.ConsoleKey]::C) {
-        return $false
-    }
-
-    switch ($Key.Key) {
-        'Escape' { return $false }
-        'Q' { return $false }
-        'UpArrow' { $State.Scroll-- }
-        'DownArrow' { $State.Scroll++ }
-        'PageUp' { $State.Scroll -= [Math]::Max(1, $State.PageSize) }
-        'PageDown' { $State.Scroll += [Math]::Max(1, $State.PageSize) }
-        'Home' { $State.Scroll = 0 }
-        'End' { $State.Scroll = [int]::MaxValue }
-        default { return }
-    }
-    return $true
 }
 
 function Invoke-BandwidthMonitorKey {
@@ -6510,10 +6341,6 @@ function Get-SnmpInterface {
             Close-SnmpSession -Session $session
         }
     }
-}
-
-function Test-BandwidthMonitorTerminal {
-    return (-not ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected))
 }
 
 function Invoke-BandwidthMonitor {
@@ -20568,20 +20395,6 @@ $script:DnsTxtProviderMemo = $null
 $script:DnsTxtProviderAttemptedAt = [datetime]::MinValue
 $script:DnsTxtProviderUpgradeWarned = $false
 
-function Get-NetworkToolsCachePath {
-    param ([string]$FileName)
-
-    $directory = $env:NETWORK_TOOLS_CACHE_DIR
-    if (!$directory) {
-        $base = if ($IsWindows -and $env:LOCALAPPDATA) { $env:LOCALAPPDATA }
-        elseif ($env:XDG_CACHE_HOME) { $env:XDG_CACHE_HOME }
-        elseif ($HOME) { Join-Path $HOME '.cache' }
-        else { [IO.Path]::GetTempPath() }
-        $directory = Join-Path $base 'Network-Tools'
-    }
-    Join-Path $directory $FileName
-}
-
 function Get-DnsTxtProviderCachePath {
     Get-NetworkToolsCachePath "txt-verification-providers.v$($script:DnsTxtProviderSchemaVersion).json"
 }
@@ -26673,30 +26486,6 @@ function New-DhcpNpcapLink {
     $type::new(('\Device\NPF_' + $Adapter.Id), $Adapter.Name, $ethernetMac)
 }
 
-function Start-NetworkToolsWebElevation {
-    param ([string]$Manifest, [string]$OutputPath, [ValidateSet('dhcp','discovery','discovery-sender','traceroute')][string]$Tool)
-
-    $executable = Join-Path $PSHOME 'pwsh.exe'
-    $escapedManifest = $Manifest.Replace("'", "''")
-    $escapedOutput = $OutputPath.Replace("'", "''")
-    $webUiCommand = "Import-Module -Name '$escapedManifest' -ErrorAction Stop; Start-NetworkToolsWebUI -OutputPath '$escapedOutput' -InitialTool '$Tool'"
-    $webUiArgs = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($webUiCommand))
-    $request = @"
-try {
-    Start-Process -FilePath '$($executable.Replace("'", "''"))' -Verb RunAs -ArgumentList '-NoProfile','-EncodedCommand','$webUiArgs' -ErrorAction Stop
-} catch {
-    `$errorCode = `$_.Exception.GetBaseException().NativeErrorCode
-    if (`$errorCode -eq 1223) { exit 2 }
-    exit 1
-}
-"@
-    $launch = [Diagnostics.ProcessStartInfo]@{ FileName = $executable; UseShellExecute = $false; CreateNoWindow = $true }
-    $launch.ArgumentList.Add('-NoProfile')
-    $launch.ArgumentList.Add('-EncodedCommand')
-    $launch.ArgumentList.Add([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($request)))
-    [Diagnostics.Process]::Start($launch)
-}
-
 function Format-DhcpEvent {
     param ($Event)
 
@@ -30089,234 +29878,6 @@ function Initialize-Tftp {
         } finally { [Threading.Monitor]::Exit($compileLock) }
     }
     $namespace
-}
-
-function Get-LinuxElevationLauncher {
-    if ($IsLinux -and ($env:DISPLAY -or $env:WAYLAND_DISPLAY)) {
-        (Get-Command pkexec -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-    }
-}
-
-function Get-UdpServerBindAccess {
-    $access = @{ available = $true; firstUnprivilegedPort = 0; launcher = $null }
-    if (!$IsLinux) { return $access }
-    $access.firstUnprivilegedPort = 1024
-    try {
-        $threshold = [IO.File]::ReadAllText('/proc/sys/net/ipv4/ip_unprivileged_port_start').Trim()
-        if ($threshold -match '^\d{1,5}$') { $access.firstUnprivilegedPort = [int]$threshold }
-    } catch [IO.IOException], [UnauthorizedAccessException] {}
-    if (!$access.firstUnprivilegedPort) { return $access }
-    $access.available = $false
-    try {
-        $status = [IO.File]::ReadAllText('/proc/self/status')
-        if ($status -match '(?m)^CapEff:[ \t]+([0-9a-f]+)') {
-            $access.available = ([Convert]::ToUInt64($Matches[1], 16) -band 0x400) -ne 0
-        }
-    } catch [IO.IOException], [UnauthorizedAccessException] {}
-    if (!$access.available) { $access.launcher = Get-LinuxElevationLauncher }
-    $access
-}
-
-function Get-UdpServerBindMessage {
-    param([int]$Port, [int]$FirstUnprivilegedPort)
-    "UDP port $Port requires CAP_NET_BIND_SERVICE on Linux. Start PowerShell with sudo or use -Port 0 or a port at or above $FirstUnprivilegedPort."
-}
-
-function ConvertTo-UdpElevationSettings {
-    # A SecureString doesn't survive JSON, so it travels as text through the helper's stdin, never its command line.
-    param([Collections.IDictionary]$Arguments)
-    $settings = @{}
-    foreach ($name in $Arguments.Keys) {
-        if ($name -in 'StopToken','SendEarly','WebLog') { continue }
-        $value = $Arguments[$name]
-        if ($value -is [securestring]) { $value = @{ SecureString = [Net.NetworkCredential]::new('', $value).Password } }
-        $settings[$name] = $value
-    }
-    $settings
-}
-
-function ConvertFrom-UdpElevationSettings {
-    param([Collections.IDictionary]$Settings)
-    foreach ($name in @($Settings.Keys)) {
-        $value = $Settings[$name]
-        if ($value -is [Collections.IDictionary] -and $value.Count -eq 1 -and $value.Contains('SecureString')) {
-            $Settings[$name] = ConvertTo-SecureString -String $value['SecureString'] -AsPlainText -Force
-        }
-    }
-    $Settings
-}
-
-function Get-LinuxToolIdentity {
-    param([string]$Status)
-
-    $uid = [regex]::Match($Status, '(?m)^Uid:[ \t]+\d+[ \t]+(\d+)').Groups[1].Value
-    $gid = [regex]::Match($Status, '(?m)^Gid:[ \t]+\d+[ \t]+(\d+)').Groups[1].Value
-    $groups = [regex]::Match($Status, '(?m)^Groups:[ \t]*([0-9 \t]*)').Groups[1].Value.Trim()
-    if (!$uid -or !$gid -or $uid -eq '0') { throw 'Could not identify the Linux user requesting elevation. Start the web UI as a regular user.' }
-    ,([uint32[]]@($uid, $gid; if ($groups) { $groups -split '\s+' }))
-}
-
-function Assert-LinuxToolAccess {
-    param([string]$Status, [uint32[]]$Identity, [int]$Mask)
-
-    $actual = Get-LinuxToolIdentity $Status
-    if (($actual -join ',') -cne ($Identity -join ',') -or
-        $Status -notmatch '(?m)^Uid:[ \t]+(\d+)(?:[ \t]+\1){3}\r?$' -or
-        $Status -notmatch '(?m)^Gid:[ \t]+(\d+)(?:[ \t]+\1){3}\r?$') {
-        throw 'Linux elevation did not restore the requesting account. Check the polkit configuration.'
-    }
-    foreach ($field in 'CapEff','CapAmb','CapPrm','CapInh','CapBnd') {
-        if ($Status -notmatch "(?m)^$($field):[ \t]+([0-9a-f]+)\r?$" -or [Convert]::ToUInt64($Matches[1],16) -ne $Mask) {
-            throw "Linux elevation did not grant the expected capabilities ($field). Check setpriv and the host capability policy."
-        }
-    }
-}
-
-function Invoke-NetworkToolsWebCommand {
-    param([string]$Command, [Collections.IDictionary]$Settings)
-
-    switch ($Command) {
-        'Invoke-DhcpClient' { Invoke-DhcpClientSession @Settings -AsObject }
-        'Invoke-DhcpServer' { Invoke-DhcpServer @Settings -AsObject -LeaseSnapshot }
-        default { & $Command @Settings }
-    }
-}
-
-function Invoke-LinuxToolWorker {
-    param([string]$Command, [uint32[]]$Identity, [int]$Mask)
-
-    if ($Mask) {
-        Assert-LinuxToolAccess ([IO.File]::ReadAllText('/proc/self/status')) $Identity $Mask
-        [Console]::WriteLine('{"Approved":true}')
-    }
-    $settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::ReadLine())) | ConvertFrom-Json -AsHashtable
-    $settings = ConvertFrom-UdpElevationSettings $settings
-    $namespace = Initialize-Tftp
-    $serverType = "$namespace.Server" -as [type]
-    $sendEarly = if ($Command -eq 'Send-DiscoveryAdvertisement') { [Threading.AutoResetEvent]::new($false) }
-    $stop = $serverType::StopWhenInputCloses($sendEarly)
-    try {
-        $settings.StopToken = $stop.Token
-        if ($sendEarly) { $settings.SendEarly = $sendEarly }
-        Invoke-NetworkToolsWebCommand $Command $settings 3>&1 | ForEach-Object {
-            $row = if ($_ -is [Management.Automation.WarningRecord]) { @{ BindWarning = $_.Message } } else { $_ }
-            [Console]::WriteLine((ConvertTo-Json -InputObject $row -Depth 12 -Compress))
-        }
-    } finally {
-        $stop.Dispose()
-        if ($sendEarly) { $sendEarly.Dispose() }
-    }
-}
-
-function Start-LinuxToolElevation {
-    param([string]$Launcher, [string]$Manifest, [Collections.IDictionary]$Arguments,
-        [ValidateSet('Start-TftpServer','Invoke-SnmpServer','Invoke-NtpServer','Invoke-NtpListener','Invoke-SyslogServer','Invoke-DhcpClient','Invoke-DhcpServer',
-            'Invoke-DiscoveryListener','Send-DiscoveryAdvertisement','Invoke-NetworkTraceroute')][string]$Command)
-
-    $stopToken = $Arguments.StopToken
-    $settings = ConvertTo-UdpElevationSettings $Arguments
-    $identity = Get-LinuxToolIdentity ([IO.File]::ReadAllText('/proc/self/status'))
-    $mask = 0
-    if ($Command -in 'Start-TftpServer','Invoke-SnmpServer','Invoke-NtpServer','Invoke-NtpListener','Invoke-SyslogServer') {
-        $settings.BindIdentity = $identity
-    } else {
-        $mask = 0x2000
-        $caps = '-all,+net_raw'
-        if ($Command -eq 'Invoke-DhcpServer' -and (Get-UdpServerBindAccess).firstUnprivilegedPort -gt 67) {
-            $mask = $mask -bor 0x400
-            $caps += ',+net_bind_service'
-        }
-    }
-    $encodedSettings = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $settings -Depth 12 -Compress)))
-    $request = @"
-`$ErrorActionPreference = 'Stop'
-try {
-    `$module = Import-Module -Name '$($Manifest.Replace("'", "''"))' -PassThru
-    & `$module { Invoke-LinuxToolWorker '$Command' @($($identity -join ',')) $mask }
-} catch {
-    [Console]::Error.WriteLine(`$_.Exception.Message)
-    exit 1
-}
-"@
-    $launch = [Diagnostics.ProcessStartInfo]@{
-        FileName = $Launcher; UseShellExecute = $false
-        RedirectStandardInput = $true; RedirectStandardOutput = $true; RedirectStandardError = $true
-    }
-    $launch.ArgumentList.Add('--disable-internal-agent')
-    $launch.ArgumentList.Add('--keep-cwd')
-    if ($mask) {
-        # Linux capabilities are per thread. Drop privileges before exec so every
-        # PowerShell thread starts with the same restricted capability sets.
-        # Check the polkit caller before changing identity. setpriv resets HOME
-        # (needed by .NET named mutexes) and clears the rest of the environment.
-        $check = 'if [ "$PKEXEC_UID" != "$1" ] || [ "$1" = 0 ]; then ' +
-            'echo "Invalid polkit user. Restart the web UI as a regular user." >&2; exit 1; fi; ' +
-            'shift; exec /usr/bin/setpriv --reset-env --no-new-privs "$@"'
-        $groups = if ($identity.Length -gt 2) { '--groups=' + ($identity[2..($identity.Length - 1)] -join ',') } else { '--clear-groups' }
-        foreach ($arg in '/bin/sh','-c',$check,'network-tools',$identity[0],"--reuid=$($identity[0])","--regid=$($identity[1])",
-            $groups,"--bounding-set=$caps","--inh-caps=$caps","--ambient-caps=$caps") {
-            $launch.ArgumentList.Add($arg)
-        }
-    }
-    foreach ($arg in (Join-Path $PSHOME 'pwsh'),'-NoLogo','-NoProfile','-NonInteractive',
-        '-EncodedCommand',([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($request)))) {
-        $launch.ArgumentList.Add($arg)
-    }
-    $stopToken.ThrowIfCancellationRequested()
-    $process = [Diagnostics.Process]::Start($launch)
-    try {
-        $errors = $process.StandardError.ReadToEndAsync()
-        # Keep credentials and large OID lists out of argv. Don't block on a
-        # full pipe while the desktop authorization dialog is still open.
-        $write = $process.StandardInput.WriteLineAsync($encodedSettings)
-        $stopping = $null
-        $record = $process.StandardOutput.ReadLineAsync()
-        while ($true) {
-            if ($stopToken.IsCancellationRequested -and !$stopping) {
-                if (!$write.IsCompleted) { break }
-                $process.StandardInput.Close()
-                $stopping = [Diagnostics.Stopwatch]::StartNew()
-            }
-            if ($stopping -and $stopping.ElapsedMilliseconds -ge 3000) { break }
-            if (!$stopping -and $Arguments.SendEarly -and $write.IsCompletedSuccessfully -and $Arguments.SendEarly.WaitOne(0)) {
-                $process.StandardInput.WriteLine('send-early')
-            }
-            if (!$record.IsCompleted -and !$record.Wait(50)) { continue }
-            $line = $record.GetAwaiter().GetResult()
-            if ($null -eq $line) { break }
-            $event = $line | ConvertFrom-Json -AsHashtable
-            if ($event.BindWarning) { Write-Warning $event.BindWarning }
-            elseif ($event.Approved) { [pscustomobject]@{ PSTypeName = 'NetworkTools.ElevationApproved' } }
-            elseif ($Command -eq 'Invoke-SyslogServer' -and $event.Event -eq 'Syslog') {
-                $Arguments.WebLog.AppendPacket($event.Ticks, $event.Source, [Convert]::FromBase64String($event.Data))
-            }
-            else {
-                $row = [pscustomobject]$event
-                if ($Command -eq 'Invoke-DhcpServer' -and $event.Contains('Leases')) {
-                    $row.PSObject.TypeNames.Insert(0, 'NetworkTools.DhcpServerSnapshot')
-                }
-                $row
-            }
-            $record = $process.StandardOutput.ReadLineAsync()
-        }
-        if (!$stopToken.IsCancellationRequested) {
-            if (!$process.WaitForExit(1000)) { throw 'The Linux elevation process did not exit. Stop the tool and retry.' }
-            switch ($process.ExitCode) {
-                0 { [void]$write.GetAwaiter().GetResult() }
-                126 { throw 'Linux elevation was canceled.' }
-                127 { throw 'Linux elevation was unavailable. Check the desktop polkit agent or start PowerShell with sudo.' }
-                default {
-                    $message = $errors.GetAwaiter().GetResult().Trim()
-                    if (!$message) { $message = "The elevated tool exited with code $($process.ExitCode). Check the Linux permissions and retry." }
-                    throw $message
-                }
-            }
-        }
-    } finally {
-        try { if (!$process.HasExited) { $process.Kill() } } catch {}
-        try { $process.StandardInput.Close() } catch {}
-        $process.Dispose()
-    }
 }
 
 function Start-TftpServer {

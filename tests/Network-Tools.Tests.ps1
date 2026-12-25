@@ -50,7 +50,9 @@ Describe 'Module import' -Tag 'ModuleImport' {
         foreach ($file in 'Network-Tools.psd1','Network-Tools.psm1','Network-Tools.Format.ps1xml') {
             Copy-Item -LiteralPath (Join-Path $source $file) -Destination $importRoot
         }
-        Copy-Item -LiteralPath (Join-Path $source 'src') -Destination $importRoot -Recurse
+        foreach ($folder in 'features','src') {
+            Copy-Item -LiteralPath (Join-Path $source $folder) -Destination $importRoot -Recurse
+        }
         $importManifest = (Join-Path $importRoot 'Network-Tools.psd1').Replace("'", "''")
         # The module compiles C# with Add-Type, so record any call instead of running it.
         $importCommand = "`$ErrorActionPreference = 'Stop'; `$compiled = `$false; function Add-Type { `$global:compiled = `$true }; " +
@@ -18747,7 +18749,9 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         foreach ($file in 'Network-Tools.psd1','Network-Tools.psm1','Network-Tools.Format.ps1xml','web/tools.json','web/app.js','web/index.html') {
             [IO.File]::Copy((Join-Path $source $file), (Join-Path $fixtureRoot $file))
         }
-        Copy-Item -LiteralPath (Join-Path $source 'src') -Destination $fixtureRoot -Recurse
+        foreach ($folder in 'features','src') {
+            Copy-Item -LiteralPath (Join-Path $source $folder) -Destination $fixtureRoot -Recurse
+        }
         $fixture = @'
 function Wait-FixtureRelease ($Name) {
     $release = Join-Path $PSScriptRoot $Name
@@ -19630,7 +19634,9 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
         foreach ($file in 'Network-Tools.psd1','Network-Tools.psm1','Network-Tools.Format.ps1xml','web/tools.json') {
             [IO.File]::Copy((Join-Path $source $file), (Join-Path $fixtureRoot $file))
         }
-        Copy-Item -LiteralPath (Join-Path $source 'src') -Destination $fixtureRoot -Recurse
+        foreach ($folder in 'features','src') {
+            Copy-Item -LiteralPath (Join-Path $source $folder) -Destination $fixtureRoot -Recurse
+        }
         $fixture = @"
 function Invoke-NetworkScanProbe {
     param(`$Addresses,`$TimeoutMs,`$ThrottleLimit,`$Worker,`$OnIdle,[Threading.CancellationToken]`$StopToken)
