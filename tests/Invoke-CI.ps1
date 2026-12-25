@@ -186,8 +186,13 @@ function Invoke-OrdinaryPester {
     if (!$expected.Tests.Count -or $expected.FailedContainersCount -or $expected.FailedBlocksCount) {
         throw 'Pester discovery failed or found zero tests.'
     }
-    $containers = @($expected.Containers | Where-Object { $_.TotalCount -gt 0 } | ForEach-Object { $_.Item })
-    if (Compare-Object @($Paths) $containers -CaseSensitive) {
+    $containers = @($expected.Containers | ForEach-Object { $_.Item.FullName })
+    $include = Join-Path $PSScriptRoot 'TraceRevocation.ps1'
+    $filesWithCases = @($expected.Tests.ScriptBlock.File | ForEach-Object {
+        if ($_ -ceq $include) { Join-Path $PSScriptRoot 'Network-Tools.Tests.ps1' } else { $_ }
+    } | Sort-Object -Unique -CaseSensitive)
+    if ((Compare-Object $Paths $containers -CaseSensitive) -or
+        (Compare-Object $Paths $filesWithCases -CaseSensitive)) {
         throw 'Pester did not discover cases in exactly the assigned containers.'
     }
 
@@ -284,7 +289,8 @@ function Invoke-Job {
         [IO.File]::Move($temporary, $receiptPath)
     }
     $counts = if ($totals) { " passed=$($totals.Passed) failed=0 skipped=$($totals.Skipped) discovered=$($totals.Discovered)" }
-    "JOB PASS job=$($Definition.Id) commit=$($Before.Commit) tree=$($Before.Tree) os=$distribution pwsh=$($PSVersionTable.PSVersion) dirty=$($Before.Dirty)$counts"
+    $pesterCell = [int]($Definition.Kind -eq 'Pester')
+    "JOB PASS job=$($Definition.Id) commit=$($Before.Commit) tree=$($Before.Tree) os=$distribution pwsh=$($PSVersionTable.PSVersion) dirty=$($Before.Dirty) Pester=$pesterCell/$($testJobs.Count) smoke=$(1 - $pesterCell)/$($smokeJobs.Count)$counts"
 }
 
 function Confirm-Results {
@@ -368,14 +374,34 @@ function Invoke-HostPlan {
     $completePester = @($passed | Where-Object Kind -eq Pester).Count
     $completeSmoke = $passed.Count - $completePester
     $missing = @($plan.Id | Where-Object { $_ -notin $passed.Id })
+    $versions = $PSVersionTable.PSVersion.ToString()
+    $counts = ''
+    if (!$Checkout.Dirty -and $passed.Count) {
+        $results = @($passed | ForEach-Object {
+            Get-Content -LiteralPath (Join-Path $Directory "$($_.Id).json") -Raw | ConvertFrom-Json
+        })
+        $versions = ($results.PowerShell | Sort-Object -Unique) -join ','
+        $ordinaryResults = @($results | Where-Object Job -like 'Pester-*')
+        if ($ordinaryResults) {
+            $totals = $ordinaryResults.Tests
+            $counts = " passed=$(($totals.Passed | Measure-Object -Sum).Sum) skipped=$(($totals.Skipped | Measure-Object -Sum).Sum) discovered=$(($totals.Discovered | Measure-Object -Sum).Sum)"
+        }
+    }
     $status = if ($failed) { 'FAIL' } else { 'PASS' }
-    "HOST $status commit=$($Checkout.Commit) tree=$($Checkout.Tree) os=$(Get-Distribution) pwsh=$($PSVersionTable.PSVersion) dirty=$($Checkout.Dirty) Pester=$completePester/$($testJobs.Count) smoke=$completeSmoke/$($smokeJobs.Count) missing=$($missing -join ',')"
+    "HOST $status commit=$($Checkout.Commit) tree=$($Checkout.Tree) os=$(Get-Distribution) pwsh=$versions dirty=$($Checkout.Dirty) Pester=$completePester/$($testJobs.Count) smoke=$completeSmoke/$($smokeJobs.Count) missing=$($missing -join ',')$counts"
     if ($failed) { exit 1 }
 }
 
 $location = Get-Location
 $hostLock = $null
+$consoleEncoding = $null
 try {
+    if ($IsWindows) {
+        # Node web fixtures write UTF-8 even when the calling console uses another code page.
+        $consoleEncoding = [Console]::OutputEncoding
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $OutputEncoding = [Console]::OutputEncoding
+    }
     Set-Location -LiteralPath $root
     $checkout = Get-Checkout
     switch ($PSCmdlet.ParameterSetName) {
@@ -407,5 +433,6 @@ try {
     exit 1
 } finally {
     if ($hostLock) { $hostLock.Dispose() }
+    if ($consoleEncoding) { [Console]::OutputEncoding = $consoleEncoding }
     Set-Location -LiteralPath $location.Path
 }
