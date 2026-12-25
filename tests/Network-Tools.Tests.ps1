@@ -18785,11 +18785,13 @@ function Get-LocalSocket {
         $wait = '[void][Threading.Tasks.Task]::WaitAny($tasks, $timeout)'
         $observeWait = @'
 if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
-                    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'waiting-for-result'), '')
+                    [IO.File]::WriteAllText((Join-Path $script:NetworkToolsRoot 'waiting-for-result'), '')
                 }
 '@
-        $fixtureSource = [IO.File]::ReadAllText($fixtureModule).Replace($wait, "$observeWait`n                $wait")
-        [IO.File]::WriteAllText($fixtureModule, "$fixtureSource`n$fixture`n")
+        $fixtureWebUI = Join-Path $fixtureRoot 'features/WebUI.ps1'
+        $webUISource = [IO.File]::ReadAllText($fixtureWebUI).Replace($wait, "$observeWait`n                $wait")
+        [IO.File]::WriteAllText($fixtureWebUI, $webUISource)
+        [IO.File]::AppendAllText($fixtureModule, "`n$fixture`n")
         $fixturePort = Get-WebTestPort
         $fixtureBase = "http://127.0.0.1:$fixturePort"
         $fixtureServer = Start-ThreadJob -ArgumentList (Join-Path $fixtureRoot 'Network-Tools.psd1'),$fixturePort {
