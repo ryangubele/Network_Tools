@@ -411,7 +411,8 @@ function createCertificateRequestTools(panel) {
             const data = new Blob([text]);
             if (!text.trim()) throw Error('Enter a config or restore the values from the form.');
             if (data.size > 65536) throw Error('Keep the request settings within 64 KiB.');
-            const headers = {'X-Certificate-Operation':editor ? 'csr-import' : 'csr-prepare', 'X-Certificate-Output':'json'};
+            const headers = {'X-Certificate-Operation':editor ? 'csr-import' : 'csr-prepare',
+                'X-Certificate-Output':'json','X-Network-Tools-Owner':clientOwner};
             if (editor) headers['X-Csr-Template'] = editor.syntax;
             if (lookupKey) {
                 if (!lookupKey.size || lookupKey.size > 4 * 1024 * 1024)

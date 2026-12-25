@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 
 namespace NetworkTools.Traces
 {
@@ -17,7 +18,11 @@ namespace NetworkTools.Traces
         Capture capture;
         (Peer Peer, Exchange Trace)[] sources;
         readonly string path;
-        readonly FileStream file;
+        readonly bool append;
+        FileStream file;
+        internal Task Writer { get; private set; } = Task.CompletedTask;
+        Batch writing, queued;
+        internal bool Shares(Capture other) => capture?.Samples.Archive == other.Samples.Archive;
         DateTime next;
         internal bool Active { get; private set; }
         internal string Error { get; private set; }
@@ -33,7 +38,7 @@ namespace NetworkTools.Traces
 
         internal void Include(Peer peer, Exchange trace)
         {
-            if (!Active || sources.Any(pair => pair.Trace == trace)) return;
+            if (!Active || writing?.Final == true || queued?.Final == true || sources.Any(pair => pair.Trace == trace)) return;
             sources = sources.Append((peer,trace)).ToArray();
             trace.Recording = this;
         }
@@ -51,12 +56,6 @@ namespace NetworkTools.Traces
             return checked((long)available);
         }
 
-        void CheckSpace()
-        {
-            long count = (capture?.Samples.Retained ?? 0) + sources.Sum(pair => (long)pair.Trace.Remote.Retained);
-            TraceHub.CheckRecordingSpace(AvailableBytes(path),count);
-        }
-
         internal TraceRecording(string path, bool append, Capture capture, (Peer Peer, Exchange Trace)[] sources,
             bool includeSourceKeys, string localSourceKey, bool command = false)
         {
@@ -70,10 +69,16 @@ namespace NetworkTools.Traces
                 "\"Destination\",\"Protocol\",\"Round\",\"Hop\",\"Sequence\",\"Responder\",\"RTTms\",\"TimeUTC\",\"Reached\",\"Status\"";
             if (!Path.IsPathFullyQualified(path) || !String.Equals(Path.GetExtension(path), ".csv", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Choose a local .csv file.");
+            this.append = append;
+            Active = true;
+        }
+
+        internal void Open(long count)
+        {
             if (append && (File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
                 throw new ArgumentException("Choose a regular CSV file.");
-            CheckSpace();
-            file = new FileStream(path, append ? FileMode.Open : FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
+            TraceHub.CheckRecordingSpace(AvailableBytes(path), count);
+            file = new FileStream(path, append ? FileMode.Open : FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read, 1);
             try
             {
                 if (append)
@@ -89,7 +94,6 @@ namespace NetworkTools.Traces
                     file.Seek(-1,SeekOrigin.End);
                     if (file.ReadByte() != '\n') throw new IOException("The CSV ends with an incomplete row.");
                 }
-                Active = true;
             }
             catch { file.Dispose(); throw; }
         }
@@ -101,12 +105,21 @@ namespace NetworkTools.Traces
             return "\"" + value.Replace("\"","\"\"") + "\"";
         }
 
-        void Write(StreamWriter writer, ProbeHistory points, string source, string address, string sourceKey, string target)
+        sealed class Batch
+        {
+            internal bool Final;
+            internal long Count;
+            internal readonly Dictionary<ProbeHistory, long> Through = new Dictionary<ProbeHistory, long>();
+            internal readonly List<(IEnumerable<Sample> Points, string Source, string Address, string Key, string Target)> Rows =
+                new List<(IEnumerable<Sample>, string, string, string, string)>();
+        }
+
+        void Write(StreamWriter writer, IEnumerable<Sample> points, string source, string address, string sourceKey, string target)
         {
             var prefix = Quote(source) + "," + Quote(address) + ",";
             if (includeSourceKeys) prefix += Quote(sourceKey) + ",";
             prefix += Quote(target) + ",";
-            foreach (var s in points.Pending())
+            foreach (var s in points)
             {
                 var utc = s.Timestamp?.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",CultureInfo.InvariantCulture);
                 writer.WriteLine(prefix + String.Join(",", Quote(s.Protocol), Quote(s.Round.ToString(CultureInfo.InvariantCulture)),
@@ -116,9 +129,13 @@ namespace NetworkTools.Traces
             }
         }
 
-        internal DateTime NextWrite => next;
-        internal bool Flush(bool force, bool shutdown, List<Peer> peers)
+        internal DateTime NextWrite => writing == null ? next : DateTime.MaxValue;
+
+        // Called under the hub lock. One writer owns the stream. Repeated stops
+        // coalesce into at most one follow-up batch, fenced at the final stop.
+        internal void Queue(bool force, bool shutdown, List<Peer> peers, object gate, Action changed)
         {
+            if (writing?.Final == true || queued?.Final == true) return;
             bool solo = sources.Length == 0;
             bool complete = shutdown;
             // The command owns its recording until shutdown, including the time
@@ -131,39 +148,74 @@ namespace NetworkTools.Traces
                     pair.Trace.State == "Serving" || capture.State == "Running" && !capture.Token.IsCancellationRequested));
                 complete = !localRunning && !peerRunning;
             }
-            if (!force && !complete && DateTime.UtcNow < next) return false;
-            next = DateTime.UtcNow.AddSeconds(5);
+            if (!force && !complete && DateTime.UtcNow < NextWrite) return;
+            var batch = new Batch { Final = complete };
+            void Add(ProbeHistory points, string source, string address, string key, string target)
+            {
+                long after = 0;
+                writing?.Through.TryGetValue(points, out after);
+                batch.Through.Add(points, points.Last);
+                var pending = points.Pending(after, out int count);
+                batch.Count += count;
+                batch.Rows.Add((pending, source, address, key, target));
+            }
+
+            var first = sources.FirstOrDefault();
+            bool link = !solo && first.Trace.Id == "link";
+            if (capture != null)
+                Add(capture.Samples, "Local", first.Peer?.LocalAddress, localSourceKey,
+                    solo ? capture.Target : link ? first.Peer.Address : first.Trace.Target);
+            foreach (var pair in sources)
+                Add(pair.Trace.Remote, pair.Peer.Name ?? pair.Peer.Address, pair.Peer.Address, pair.Peer.Key,
+                    link ? pair.Peer.LocalAddress : pair.Trace.Target);
+
+            if (writing != null) { queued = batch; return; }
+            writing = batch;
+            Writer = Task.Run(() => {
+                while (batch != null)
+                {
+                    string error = Flush(batch);
+                    lock (gate)
+                    {
+                        Error = error;
+                        Active = error == null && !batch.Final;
+                        if (error == null)
+                            foreach (var item in batch.Through) item.Key.Saved(item.Value);
+                        next = DateTime.UtcNow.AddSeconds(5);
+                        batch = writing = Active ? queued : null;
+                        queued = null;
+                        changed();
+                    }
+                }
+            });
+        }
+
+        string Flush(Batch batch)
+        {
             long start = -1;
             try
             {
+                if (file == null) Open(batch.Count);
+                else TraceHub.CheckRecordingSpace(AvailableBytes(path), batch.Count);
                 start = file.Position;
-                CheckSpace();
-                var first = sources.FirstOrDefault();
-                bool link = !solo && first.Trace.Id == "link";
                 using (var writer = new StreamWriter(file, new UTF8Encoding(true), 65536, true) { NewLine = "\r\n" })
                 {
                     if (start == 0) writer.WriteLine(header);
-                    if (capture != null)
-                        Write(writer,capture.Samples,"Local",first.Peer?.LocalAddress,localSourceKey,
-                            solo ? capture.Target : link ? first.Peer.Address : first.Trace.Target);
-                    foreach (var pair in sources)
-                        Write(writer,pair.Trace.Remote,pair.Peer.Name ?? pair.Peer.Address,pair.Peer.Address,pair.Peer.Key,
-                            link ? pair.Peer.LocalAddress : pair.Trace.Target);
+                    foreach (var row in batch.Rows)
+                        Write(writer, row.Points, row.Source, row.Address, row.Key, row.Target);
                 }
                 file.Flush(true);
-                if (complete) { file.Dispose(); Active = false; }
-                capture?.Samples.Saved();
-                foreach (var pair in sources) pair.Trace.Remote.Saved();
+                if (batch.Final) file.Dispose();
+                return null;
             }
             catch (Exception e)
             {
                 // Roll back this batch only. A retry can write the retained probes again.
-                Error = "CSV recording stopped. " + e.Message;
-                Active = false;
-                try { if (start >= 0) file.SetLength(start); } catch { Error += " Check the last rows before retrying."; }
-                try { file.Dispose(); } catch (IOException) { Error += " Could not close the CSV cleanly."; }
+                string error = "CSV recording stopped. " + e.Message;
+                try { if (start >= 0) file.SetLength(start); } catch { error += " Check the last rows before retrying."; }
+                try { file?.Dispose(); } catch (IOException) { error += " Could not close the CSV cleanly."; }
+                return error;
             }
-            return true;
         }
     }
 
@@ -180,6 +232,7 @@ namespace NetworkTools.Traces
                     throw new InvalidOperationException("Start CSV recording before starting the trace command.");
                 commandRecording = new TraceRecording(path, append, null, Array.Empty<(Peer, Exchange)>(),
                     CommandSession && !omitSourceKey, null, command: true);
+                commandRecording.Open(0);
                 recordings.Add(commandRecording);
             }
         }
@@ -195,12 +248,16 @@ namespace NetworkTools.Traces
 
         public void FlushCommand(bool force)
         {
+            Task pending;
             lock (gate)
             {
                 if (commandRecording == null) return;
                 FlushRecordings(force);
-                if (commandRecording.Error != null) throw new IOException(commandRecording.Error);
+                pending = commandRecording.Writer;
             }
+            if (force) pending.GetAwaiter().GetResult();
+            string error = CommandRecordingError;
+            if (error != null) throw new IOException(error);
         }
     }
 }
