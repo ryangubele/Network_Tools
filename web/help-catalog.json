@@ -5283,14 +5283,14 @@
         },
         {
           "name": "ListenAddress",
-          "type": "IPAddress",
+          "type": "String",
           "kind": "text",
           "array": false,
           "multiline": false,
           "switch": false,
-          "default": "[ipaddress]::Loopback",
+          "default": "'127.0.0.1'",
           "aliases": [],
-          "description": "Local IP address. Defaults to 127.0.0.1.",
+          "description": "Local IP address. Defaults to 127.0.0.1.\nEnter all four decimal octets for IPv4, without leading zeros.",
           "choices": [],
           "validation": [],
           "sets": [
@@ -7834,14 +7834,14 @@
       "parameters": [
         {
           "name": "ListenAddress",
-          "type": "IPAddress",
+          "type": "String",
           "kind": "text",
           "array": false,
           "multiline": false,
           "switch": false,
-          "default": "[Net.IPAddress]::Loopback",
+          "default": "'127.0.0.1'",
           "aliases": [],
-          "description": "IPv4 or IPv6 address of a local interface. Defaults to 127.0.0.1. Use 0.0.0.0 or :: to answer on every interface.",
+          "description": "IPv4 or IPv6 address of a local interface. Defaults to 127.0.0.1. Use 0.0.0.0 or :: to answer on every interface.\nEnter all four decimal octets for IPv4, without leading zeros.",
           "choices": [],
           "validation": [],
           "sets": [
@@ -8640,14 +8640,14 @@
       "parameters": [
         {
           "name": "ListenAddress",
-          "type": "IPAddress",
+          "type": "String",
           "kind": "text",
           "array": false,
           "multiline": false,
           "switch": false,
-          "default": "[Net.IPAddress]::Any",
+          "default": "'0.0.0.0'",
           "aliases": [],
-          "description": "Local address to receive on. Defaults to 0.0.0.0, which receives broadcasts on every IPv4 interface.",
+          "description": "Local address to receive on. Defaults to 0.0.0.0, which receives broadcasts on every IPv4 interface.\nEnter all four decimal octets for IPv4, without leading zeros.",
           "choices": [],
           "validation": [],
           "sets": [

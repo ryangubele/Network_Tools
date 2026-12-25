@@ -60,6 +60,32 @@ Describe 'Network endpoint parsing' {
             { Resolve-TlsInspectorEndpoint 'example.test:443' 444 } | Should -Throw '*different ports*'
         }
     }
+
+    It '<Command> rejects <Address> before binding a socket' -ForEach @(
+        foreach ($command in 'Invoke-NtpServer','Invoke-NtpListener','Invoke-SnmpServer') {
+            foreach ($address in '127.1','127.000.000.001') { @{ Command = $command; Address = $address } }
+        }
+    ) {
+        { & $Command -ListenAddress $Address -Port 0 -StopToken ([Threading.CancellationToken]::new($true)) } |
+            Should -Throw '*-ListenAddress*'
+    }
+
+    It 'still accepts an IPAddress object as the SNMP listen address' {
+        $stop = [Threading.CancellationTokenSource]::new(5000)
+        $settings = @{
+            ListenAddress = [Net.IPAddress]::Loopback
+            Port = 0
+            Object = @{ Oid = '1.3.6.1.2.1.1.1.0'; Type = 'OctetString'; Value = 'fixture' }
+            StopToken = $stop.Token
+        }
+        try {
+            $events = Invoke-SnmpServer @settings | ForEach-Object {
+                if ($_.Operation -eq 'Listen') { $stop.Cancel() }
+                $_
+            }
+        } finally { $stop.Dispose() }
+        ($events | Where-Object Operation -eq 'Listen').Endpoint | Should -Match '^127\.0\.0\.1:\d+$'
+    }
 }
 
 Describe 'Module import' -Tag 'ModuleImport' {
@@ -21877,6 +21903,25 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             (Invoke-WebRequest "$base/tools/validate" -Method Post -Headers $blocked -ContentType application/json -Body $valid -SkipHttpErrorCheck).StatusCode |
                 Should -Be 403
         }
+    }
+
+    It 'validates <Kind> input <Value> as <Valid> without starting the tool' -Tag 'StrictNetworkInput' -ForEach @(
+        @{ Kind = 'address'; Value = '127.1'; Valid = $false }
+        @{ Kind = 'address'; Value = '::1'; Valid = $true }
+        @{ Kind = 'ntp-servers'; Value = 'local, correction.example.invalid:123 [2001:db8::1]:8123'; Valid = $true }
+        @{ Kind = 'ntp-servers'; Value = 'local, 10.1'; Valid = $false }
+        @{ Kind = 'ntp-server'; Value = 'example.invalid:65536'; Valid = $false }
+        @{ Kind = 'ntp-local-address'; Value = '::1'; Valid = $true }
+        @{ Kind = 'ntp-local-address'; Value = 'example.invalid'; Valid = $false }
+        @{ Kind = 'ntp-broadcasts'; Value = '192.0.2.255:123, ff02::101'; Valid = $true }
+        @{ Kind = 'ntp-broadcasts'; Value = 'ntp.example.invalid'; Valid = $false }
+        @{ Kind = 'ntp-multicast-groups'; Value = '224.0.1.1, ff02::101'; Valid = $true }
+        @{ Kind = 'ntp-multicast-groups'; Value = '127.0.0.1'; Valid = $false }
+        @{ Kind = 'peer-host'; Value = 'peer.example.invalid'; Valid = $true }
+        @{ Kind = 'peer-host'; Value = 'peer..example.invalid'; Valid = $false }
+    ) {
+        $reply = Send-WebToolRequest 'validate' @{ kind = $Kind; value = $Value }
+        $reply.ok | Should -Be $Valid -Because $reply.message
     }
 
     It 'rejects a noncontiguous scan target mask on the loopback endpoint' {

@@ -816,7 +816,7 @@ async function testTraceroute({find, update, window, catalog, clipboard, agentUp
         if (url === '/help/catalog') return {ok:true,json:() => helpCatalog.promise};
         if (url === '/tools/validate') {
             const {kind,value} = JSON.parse(options.body);
-            assert.equal(kind,value === '::1' ? 'address' : 'host');
+            assert.equal(kind,value === '::1' ? 'address' : value === 'example.org' ? 'host' : 'peer-host');
             return {ok:true,json:async () => value === 'bad..host' ? {ok:false,message:'Invalid hostname.'} : {ok:true}};
         }
         if (url.startsWith('/tftp/paths?')) return {ok:true,json:async () => ({
@@ -1795,6 +1795,12 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 })};
             }
             if (fixture === 'ntp-dhcp') {
+                if (path === '/tools/validate') {
+                    const {kind,value} = JSON.parse(options.body);
+                    assert.equal(kind,'ntp-servers');
+                    return {ok:true,json:async () => value === '10.1' ?
+                        {ok:false,message:'Enter four decimal octets.'} : {ok:true}};
+                }
                 if (path === '/ntp/dhcp-servers') {
                     assert.equal(options.headers['X-Network-Tools'],'1');
                     const reply = Promise.withResolvers();
@@ -1814,7 +1820,11 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 launches.push({path,args:JSON.parse(options.body)});
                 return {ok:true};
             }
-            if (linux && path === '/tools/validate') return {ok:true,json:async () => ({ok:true})};
+            if (linux && path === '/tools/validate') {
+                const {value} = JSON.parse(options.body);
+                return {ok:true,json:async () => value === '127.1' ?
+                    {ok:false,message:'Enter four decimal octets.'} : {ok:true}};
+            }
             if (linux && path.endsWith('/elevate')) {
                 launches.push({path,headers:options.headers,args:JSON.parse(options.body)});
                 return {ok:true};
@@ -2086,9 +2096,10 @@ async function exerciseUi(fixture, catalogSnapshot) {
             catalog.udpBind.available = false;
             ntp.elements.ListenAddress.value = '127.0.0.2';
             ntp.elements.Port.value = '123';
-            ntp.elements.Port.dispatchEvent(new window.Event('input'));
+            ntp.elements.ListenAddress.dispatchEvent(new window.Event('input',{bubbles:true}));
             assert.equal(ntp.elements.LinuxElevate.hidden,false,'ntpserver offers approval for a protected port');
             assert.equal(find('#state').textContent,'Locked');
+            await new Promise(resolve => setTimeout(resolve,200));
             ntp.requestSubmit(ntp.elements.LinuxElevate);
             await flush();
             const ntpLaunch = launches.pop();
@@ -2097,6 +2108,16 @@ async function exerciseUi(fixture, catalogSnapshot) {
             await navigate('syslog');
             const syslog = find('#settings');
             const port = syslog.elements.Port;
+            const listen = syslog.elements.ListenAddress;
+            listen.value = '127.1';
+            listen.dispatchEvent(new window.Event('input',{bubbles:true}));
+            await new Promise(resolve => setTimeout(resolve,200));
+            assert.equal(listen.getAttribute('aria-invalid'),'true');
+            assert.equal(syslog.elements.LinuxElevate.disabled,true);
+            listen.value = '127.0.0.1';
+            listen.dispatchEvent(new window.Event('input',{bubbles:true}));
+            await new Promise(resolve => setTimeout(resolve,200));
+            assert.equal(listen.getAttribute('aria-invalid'),null);
             assert.equal(port.value,'514');
             for (const value of ['0','1024','5514','514','']) {
                 port.value = value;
@@ -2181,7 +2202,13 @@ async function exerciseUi(fixture, catalogSnapshot) {
             update(3);
             await flush();
             assert.equal(ntpLookups.length,4,'Turning DHCP off stops the checks');
+            input(Server,'10.1');
+            assert.equal(start.disabled,true,'Wait for the NTP server address check');
+            await new Promise(resolve => setTimeout(resolve,200));
+            assert.equal(Server.getAttribute('aria-invalid'),'true');
+            assert.equal(start.disabled,true,'An invalid NTP server address blocks the query');
             input(Server,'local');
+            await new Promise(resolve => setTimeout(resolve,200));
             assert.equal(start.disabled,false);
             input(Server,'');
             input(UseDhcp,true);
@@ -2975,6 +3002,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
                     return {ok:true};
                 }
                 const request = JSON.parse(options.body);
+                if (request.kind === 'address') return {ok:true,json:async () => ({ok:true})};
                 validations.push(request);
                 if (disconnected) return {ok:false,status:409};
                 if (busy > 0) {
@@ -3023,6 +3051,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
         assert.ok(faults.checked && faults.disabled);
         assert.equal(find('.snmp-value-warning').hidden,false);
         serverEvent('Stopped',remote);
+        await new Promise(resolve => setTimeout(resolve,200));
         snmp.requestSubmit();
         await flush();
         assert.deepEqual(submitted,{ListenAddress:'127.0.0.1',Mode:'Host',Version:'1/2c'});
@@ -3033,12 +3062,14 @@ async function exerciseUi(fixture, catalogSnapshot) {
         chooser.dispatchEvent(new window.Event('change'));
         assert.equal(snmp.elements.ListenAddress.value,'192.0.2.8');
         snmp.elements.ListenAddress.value = '127.0.0.2';
+        snmp.elements.ListenAddress.dispatchEvent(new window.Event('input',{bubbles:true}));
         catalog.udpBind.available = false;
         const portInput = () => snmp.elements.Port.dispatchEvent(new window.Event('input'));
         portInput();
         assert.equal(find('#state').textContent,'Locked');
         assert.equal(snmp.elements.LinuxElevate.hidden,false);
         route = '/tools/snmpserver/elevate';
+        await new Promise(resolve => setTimeout(resolve,200));
         snmp.requestSubmit(snmp.elements.LinuxElevate);
         await flush();
         assert.equal(submitted.ListenAddress,'127.0.0.2');
@@ -3051,9 +3082,11 @@ async function exerciseUi(fixture, catalogSnapshot) {
         snmp.elements.Port.value = '';
         portInput();
         snmp.elements.ListenAddress.value = '127.0.0.1';
+        snmp.elements.ListenAddress.dispatchEvent(new window.Event('input',{bubbles:true}));
         assert.equal(snmp.elements.Mode.value,'Host');
         const host = find('.output #snmp-tab-Host'), custom = find('.output #snmp-tab-Custom');
         assert.equal(host.getAttribute('aria-selected'),'true');
+        await new Promise(resolve => setTimeout(resolve,200));
         snmp.requestSubmit();
         await flush();
         assert.deepEqual(submitted,{ListenAddress:'127.0.0.1',Mode:'Host',Version:'1/2c'});
@@ -3271,6 +3304,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
         assert.equal(snmp.elements.Port.value,'');
         host.click();
         assert.equal(warning.hidden,true);
+        await waitForValidation();
         snmp.requestSubmit();
         await flush();
         assert.deepEqual(submitted,{ListenAddress:'127.0.0.1',Version:'3',UserName:'lab',Mode:'Host'});

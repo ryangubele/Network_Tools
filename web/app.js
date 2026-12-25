@@ -78,9 +78,15 @@ const networkInputKinds = {
     dnsserver:{ListenAddress:'address',Forwarder:'dns-forwarders'},
     interfaces:{ComputerName:'host'},
     monitor:{ComputerName:'host'},
+    ntp:{Server:'ntp-servers',LocalAddress:'ntp-local-address'},
+    ntpcontrol:{Server:'ntp-server'},
+    ntplistener:{ListenAddress:'address',MulticastGroup:'ntp-multicast-groups',InterfaceAddress:'ntp-local-address'},
+    ntpserver:{ListenAddress:'address',Upstream:'ntp-servers',Broadcast:'ntp-broadcasts'},
     scan:{Target:'scan-target'},
+    snmpserver:{ListenAddress:'address'},
     stimulus:{InterfaceIP:'ipv4'},
     subnetcalc:{SubnetAddress:'subnet'},
+    syslog:{ListenAddress:'address'},
     tcp:{ComputerName:'host'},
     traceroute:{Destination:'host'},
     tftpclient:{TftpHost:'host'},
@@ -1017,7 +1023,7 @@ function bindSnmpValidation(control,read,show) {
     };
 }
 
-function configureSnmpServer(form) {
+function configureSnmpServer(form,checkAddresses) {
     const {Mode,OidJson,AllowWrite,AllowFaults,Version,Community,UserName,AuthProtocol,AuthPassword,PrivProtocol,PrivPassword,Context} = form.elements;
     AuthProtocol.options[0].text = 'No authentication';
     PrivProtocol.options[0].text = 'No encryption';
@@ -1301,6 +1307,7 @@ function configureSnmpServer(form) {
                 input.disabled = input.closest('.field').hidden;
             }
         }
+        checkAddresses();
     };
     for (const field of [Mode,AllowWrite,Version,AuthProtocol,PrivProtocol]) field.addEventListener('change',update);
     AllowFaults.addEventListener('change',() => {
@@ -1645,7 +1652,7 @@ function buildForm(t,slot) {
         form.addEventListener('change',update);
         update();
     }
-    if (t.id === 'snmpserver') configureSnmpServer(form);
+    if (t.id === 'snmpserver') configureSnmpServer(form,checkAddresses);
     if (t.id === 'dnsserver') {
         const {ListenAddress,Port,Mode,ClientQueriesPerSecond,Forwarder,ZoneText} = form.elements;
         const listenerFields = el('div',undefined,'dns-listener-fields');
@@ -2110,7 +2117,6 @@ function controls() {
             form.elements.ListenAddress.disabled = form.elements.Port.disabled = Boolean(running(run));
             start.textContent = running(run) ? 'Apply changes' : tool.action;
         }
-        start.disabled ||= networkInputBlocked(form);
         if (form.discoveryProtocols) start.disabled ||= form.discoveryProtocols.read()?.length === 0;
         if (form.ntpServerMissing) start.disabled ||= form.ntpServerMissing();
         if (tool.id === 'discovery-sender') {
@@ -2129,6 +2135,7 @@ function controls() {
             start.disabled ||= form.snmpRecordsBlocked();
             if (run?.status === 'Running') state = run.rows.length ? 'Listening' : 'Starting';
         }
+        start.disabled ||= networkInputBlocked(form);
         const elevate = form.elements.LinuxElevate;
         if (elevate) {
             const access = !running(run) && linuxElevation(tool.id,form);
