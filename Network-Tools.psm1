@@ -30,6 +30,7 @@ try {
     . "$PSScriptRoot/features/Discovery.ps1"
     . "$PSScriptRoot/features/Xdp.ps1"
     . "$PSScriptRoot/features/Certificates.ps1"
+    . "$PSScriptRoot/features/TlsReport.ps1"
     . "$PSScriptRoot/features/Peers.ps1"
     . "$PSScriptRoot/features/Traceroute.ps1"
     . "$PSScriptRoot/features/AgentAccess.ps1"

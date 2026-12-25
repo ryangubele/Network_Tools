@@ -496,6 +496,10 @@ table{border-collapse:collapse;width:100%;font-size:13px;white-space:nowrap;font
 .dns-spf-references>li{padding:8px 0;border-bottom:1px solid var(--line)}
 .tls-results{display:grid;gap:16px;padding:16px;min-width:0}
 .tls-results h3{margin:0;font-size:15px}
+.tls-report-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.tls-report-actions label{display:inline-flex;align-items:center;gap:5px;font-size:12px}
+.tls-report-actions select,.tls-report-actions input{width:auto}
+.tls-report-actions a{font-size:13px}
 .tls-views{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:10px}
 .tls-view,.tls-cert,.tls-external-chain{min-width:0;border:1px solid var(--line);border-radius:6px}
 .tls-view{padding:12px}

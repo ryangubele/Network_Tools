@@ -273,20 +273,20 @@ namespace NetworkTools
         // A new name beside the file, so moving it into place is a rename and Windows permissions are inherited.
         public static string TemporaryPath(string path) { return path + "." + Guid.NewGuid().ToString("N") + ".tmp"; }
 
-        public static void Publish(string temporary, string path)
+        public static void Publish(string temporary, string path, bool overwrite = true)
         {
             GiveToOwner(temporary);
-            File.Move(temporary, path, true);
+            File.Move(temporary, path, overwrite);
         }
 
-        public static void Save(string path, string text)
+        public static void Save(string path, string text, bool overwrite = true)
         {
             CreateFolder(Path.GetDirectoryName(Path.GetFullPath(path)));
             string temporary = TemporaryPath(path);
             try
             {
                 File.WriteAllText(temporary, text);
-                Publish(temporary, path);
+                Publish(temporary, path, overwrite);
             }
             finally { File.Delete(temporary); }
         }

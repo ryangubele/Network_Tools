@@ -2550,7 +2550,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
             testPostQuantum({find,deliver,variant:tlsCase.slice('post-quantum-'.length)});
             return;
         }
-        if (['external','leaf','bundles'].includes(tlsCase)) {
+        if (['external','leaf','bundles','csr'].includes(tlsCase)) {
             await navigate('tls');
             if (tlsCase === 'csr') {
                 const inspector = find('#settings');
@@ -2581,7 +2581,8 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 local.PresentedCount = 2;
                 Object.assign(leaf,{Source:'Presented',PresentedPosition:[1]});
                 issuer.Source = 'Missing from handshake';
-                local.Certificates.push({Name:'Extra peer certificate',Fingerprint:'EE',Source:'Presented',PresentedPosition:[2]});
+                local.Certificates.push({Name:'Extra peer certificate',Fingerprint:'EE',Source:'Presented',PresentedPosition:[2],
+                    ValidityStatus:'Expired',Issues:[{Validity:true,Severity:'Warning',Message:'Expired unused certificate'}]});
             }
             events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[
                 {id:'a'.repeat(32),slot:'tls',tool:'tls',status:'Completed',tls:{Local:local,External:external}}
@@ -2609,6 +2610,23 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 assert.ok(find('section.tls-chain > .tls-downloads a[href$="/all/pem"]'));
                 assert.ok(find('[data-detail="local-trust-path"] > .tls-downloads a[href$="/path/pem"]'),
                     'Expected a separate trust path download');
+                assert.equal(find('.tls-cert[data-detail$="-EE"] .tls-badge[data-tone="Warning"]').textContent,'Expired');
+                const actions = find('.tls-report-actions');
+                const download = actions.querySelector('a');
+                assert.equal(download.getAttribute('href'),'/tools/tls/report/' + 'a'.repeat(32) + '/text');
+                const format = actions.querySelector('select');
+                format.value = 'json';
+                actions.querySelector('input[type="checkbox"]').checked = true;
+                format.dispatchEvent(new window.Event('change',{bubbles:true}));
+                const href = '/tools/tls/report/' + 'a'.repeat(32) + '/json?details=1';
+                assert.equal(download.getAttribute('href'),href);
+                window.fetch = async path => {
+                    assert.equal(path,href);
+                    return {ok:true,text:async () => '{"Result":"1 warning"}'};
+                };
+                actions.querySelector('button').click();
+                await flush();
+                assert.equal(copied,'{"Result":"1 warning"}');
             }
             return;
         }

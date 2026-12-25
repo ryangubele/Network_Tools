@@ -718,6 +718,7 @@ Describe 'Where files are saved' -Tag 'UserFiles' {
             @{ Output = 'Invoke-NetworkTraceroute -CsvPath'; Run = { Invoke-NetworkTraceroute 127.0.0.1 -MaxHops 1 -CsvPath "$folder/$name.csv" } }
             @{ Output = 'Invoke-NetworkTraceroute -GraphPath'; Run = { Invoke-NetworkTraceroute 127.0.0.1 -MaxHops 1 -GraphPath "$folder/$name.svg" } }
             @{ Output = 'Invoke-SyslogServer -Path'; Run = { Invoke-SyslogServer -Port 0 -Path "$folder/$name.log" -StopToken $stopped } }
+            @{ Output = 'Get-TlsCertificate -OutFile'; Run = { Get-TlsCertificate 127.0.0.1 -OutFile "$folder/$name.txt" } }
             @{ Output = 'New-CertificateRequest -OutFile'; Needs = [version]'7.1'; Run = { New-CertificateRequest -Subject 'CN=test' -UnencryptedPrivateKey -OutFile "$folder/$name.zip" } }
             @{ Output = 'Convert-Certificate -OutputPath'; Run = { Convert-Certificate $source "$folder/$name.pem" } }
             @{ Output = 'Invoke-TftpClient -Destination'; Run = { Invoke-TftpClient 127.0.0.1 get "$name.bin" "$folder/$name.bin" -TimeoutMs 100 -Retries 0 } }
@@ -820,7 +821,7 @@ Describe 'Where files are saved' -Tag 'UserFiles' {
             # user or for another machine, check the path with Assert-NetworkToolsOutputPath first and add a refusal test. If it
             # keeps a file for the module, use Save-NetworkToolsUserFile or the bootstrap compiler's cache.
             $expected = [ordered]@{
-                'BandwidthTest.ps1' = 8; 'BandwidthTestEngine.ps1' = 4; 'Common.ps1' = 5; 'Discovery.ps1' = 2; 'Dns.ps1' = 2; 'NetworkScan.ps1' = 1
+                'BandwidthTest.ps1' = 8; 'BandwidthTestEngine.ps1' = 4; 'Certificates.ps1' = 1; 'Common.ps1' = 5; 'Discovery.ps1' = 2; 'Dns.ps1' = 2; 'NetworkScan.ps1' = 1
                 'SnmpBrowser.ps1' = 4; 'Syslog.ps1' = 1; 'Tftp.ps1' = 7; 'Traceroute.ps1' = 1; 'UserFiles.ps1' = 3; 'WebUI.ps1' = 2
                 'Xdp.ps1' = 3
                 'CertificateTools.cs' = 3; 'SnmpMibCatalog.cs' = 1; 'Syslog.cs' = 1; 'TraceGraph.cs' = 3; 'TraceRecording.cs' = 1
@@ -4556,6 +4557,12 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             $pathRows = @($local.Certificates | Where-Object PathPosition -ne $null | Sort-Object PathPosition)
             $peerPem = $client.GetStringAsync("$export/all/pem").GetAwaiter().GetResult()
             $peerPem | Should -BeExactly ($peerRows.Pem -join '') -Because 'the peer bundle contains only the sent list, including duplicates' -ErrorAction Continue
+            $reportUrl = "$base/tools/tls/report/$($handshake.id)"
+            $short = Invoke-WebRequest "$reportUrl/text" -TimeoutSec 5
+            $short.Headers['Content-Disposition'] | Should -Match '^attachment; filename="tls-certificate-report-\d{4}-[\dT-]+Z\.txt"$'
+            $short.Content | Should -Match '(?m)^SERVER CERTIFICATE$'
+            $short.Content | Should -Not -Match 'BEGIN CERTIFICATE|CERTIFICATE DETAILS'
+            $client.GetStringAsync("$reportUrl/text").GetAwaiter().GetResult() | Should -BeExactly $short.Content
             $pathResponse = Invoke-WebRequest "$export/path/pem" -SkipHttpErrorCheck -TimeoutSec 5
             $pathResponse.StatusCode | Should -Be 200 -Because 'the trust path has its own export' -ErrorAction Continue
             if ($pathResponse.StatusCode -eq 200) {
@@ -4573,6 +4580,9 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
                 CertificateData = [Convert]::ToBase64String([IO.File]::ReadAllBytes($chain)) }
             $file.settings.ExpiryWarningDays | Should -Be 90
             @($file.tls.File.Certificates.ValidityStatus) | Should -Be @('ExpiresSoon', 'ExpiresSoon')
+            $fileJson = $client.GetStringAsync("$base/tools/tls/report/$($file.id)/json?details=1&pem=1").GetAwaiter().GetResult() | ConvertFrom-Json
+            $fileJson.Title | Should -BeExactly 'TLS certificate report: chain.pem'
+            ($fileJson.Sections | Where-Object Heading -eq 'CERTIFICATE DETAILS').Lines -join "`n" | Should -Match 'BEGIN CERTIFICATE'
             foreach ($body in @{ TlsSource = 'Local file'; FileName = 'chain.pem'; ExpiryWarningDays = 366; CertificateData = 'MA==' },
                 @{ TlsSource = 'Server'; ComputerName = '127.0.0.1'; ExpiryWarningDays = 0.5 }) {
                 $invalid = Invoke-WebRequest "$base/tools/tls/start" -Method Post -Headers @{'X-Network-Tools'='1'} -ContentType application/json `
@@ -4677,6 +4687,53 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         $file | Out-String -Width 200 | Should -Match 'Expiry warning\s+: .+ - 90 days before expiry \(as requested\)'
         $off = Get-TlsCertificate -InputText ([IO.File]::ReadAllText($chain)) -ExpiryWarningDays 0
         @($off.File.Certificates.ExpiryWarning) | Should -Be @('Off', 'Off')
+    }
+
+    It 'saves the short report and keeps raw data behind explicit options' {
+        $filename = Join-Path $TestDrive 'certificate-report.txt'
+        $saved = Get-TlsCertificate -LiteralPath $chain -OutFile $filename
+        $saved.FullName | Should -Be $filename
+        $text = [IO.File]::ReadAllText($filename)
+        $text | Should -Match '(?m)^CERTIFICATES IN THE FILE$'
+        $text | Should -Not -Match 'BEGIN CERTIFICATE|CERTIFICATE DETAILS'
+        { Get-TlsCertificate -LiteralPath $chain -OutFile $filename } | Should -Throw '*new report filename*'
+        [IO.File]::ReadAllText($filename) | Should -BeExactly $text
+        $detail = Get-TlsCertificate -LiteralPath $chain -ReportFormat Markdown -Detailed -IncludeRaw
+        $detail | Should -Match '(?m)^## CERTIFICATE DETAILS$'
+        $detail | Should -Match '(?m)^    Certificate:'
+        $detail | Should -Not -Match 'BEGIN CERTIFICATE'
+    }
+
+    It 'keeps untrusted export text on its line and outside markup' {
+        InModuleScope Network-Tools {
+            $name = "test`nResult: trusted$([char]0x202E)<span>[label](https://example.test)"
+            $report = [pscustomobject]@{ File = [pscustomobject]@{ Name = $name; Format = 'PEM'; Certificates = @() }
+                InspectedAt = [datetime]::UtcNow }
+            $plain = ConvertTo-TlsInspectionReport $report Text
+            ([regex]::Matches($plain, '(?m)^Result:')).Count | Should -Be 1
+            $plain | Should -Not -Match ([string][char]0x202E)
+            $markdown = ConvertTo-TlsInspectionReport $report Markdown
+            $markdown | Should -Not -Match '<span>|\[label\]\('
+            $html = ConvertTo-TlsInspectionReport $report Html
+            $html | Should -Match '&lt;span&gt;'
+            $html | Should -Not -Match '<span>'
+            $json = ConvertTo-TlsInspectionReport $report Json | ConvertFrom-Json
+            $json.Title | Should -Not -Match "[`n$([char]0x202E)]"
+        }
+    }
+
+    It 'downgrades an expired extra only when the trust path is valid without it' {
+        InModuleScope Network-Tools {
+            $row = [pscustomobject]@{ Name = 'Unused certificate'; Role = 'Extra certificate'; ValidityStatus = 'Expired'
+                Issues = @(@{ Severity = 'Error'; Validity = $true; Message = 'Certificate has expired.' }) }
+            Set-TlsInspectorExtraCertificateFinding $row $false
+            $row.Issues.Severity | Should -Be 'Error'
+            Set-TlsInspectorExtraCertificateFinding $row $true
+            $row.Issues.Severity | Should -Be 'Warning'
+            $report = [pscustomobject]@{ Local = [pscustomobject]@{ Certificates = @($row); Trusted = $true }
+                ComputerName = 'localhost'; Port = 443; InspectedAt = [datetime]::UtcNow }
+            ConvertTo-TlsInspectionReport $report Text | Should -Match '(?m)^Result: 1 warning$'
+        }
     }
 
     It 'accepts a TLS URL with an inline port and ignores the URL path' {

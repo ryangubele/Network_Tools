@@ -12,6 +12,10 @@ Use four decimal octets without leading zeros for IPv4. An IPv6 endpoint can inc
 
 Open a certificate to see its parsed fields. Expand **X.509 certificate details** for public key data, certificate extensions, and the signature. Expand **PEM certificate** to copy its PEM encoding.
 
+Use **Copy report** to paste the findings into a ticket or chat, or **Download report** to save the same content with a timestamped filename. The default is a short plain-text report. Choose Markdown, HTML, or JSON from **Report format**. Select **Full details** for each certificate's fields and the post-quantum probe results. **Include PEM** and **Include raw details** add the original certificate or request text on demand.
+
+An expired extra certificate sent by the server is a warning when this machine built a valid trust path without it.
+
 TLS 1.2 capture reads the certificate message received during the platform handshake. On Windows, TLS 1.3 capture uses a probe with AES-GCM, ChaCha20-Poly1305 where supported, RSA or ECDSA authentication, and the X25519, P-256, P-384, or P-521 key agreement groups. Peers restricted to other algorithms, such as X448, depend on the platform handshake. If the platform completes TLS 1.3 without exposing the peer list, the report gives the leaf and available trust path and marks the sent list unavailable.
 
 ## Post-quantum readiness
@@ -82,6 +86,13 @@ Get-TlsCertificate -InputText (Get-Content ./renewal.csr -Raw) -As Text
 ```
 
 The default output is a report. Use `-As Leaf` for the server's leaf certificate object or `-As Certificates` for individual certificate objects. For a server, `Certificates` includes the available handshake certificates and any additional certificates used to build the local trust path. For a file, it returns every certificate.
+
+Use `-ReportFormat Text` for the same short report as in the web UI. The other formats are `Markdown`, `Html`, and `Json`. Add `-Detailed`, `-IncludePem`, or `-IncludeRaw` to include more detail. `-OutFile` saves one report to a new file and defaults to plain text. `-As Text` continues to return the certificate's X.509 text.
+
+```powershell
+Get-TlsCertificate example.org -ReportFormat Text
+Get-TlsCertificate example.org -ReportFormat Markdown -Detailed -OutFile ./certificate-report.md
+```
 
 ```powershell
 Get-TlsCertificate example.org -As Pem | Set-Content ./leaf.pem

@@ -10,7 +10,8 @@
         "Get-TlsCertificate example.org",
         "Get-TlsCertificate 192.0.2.5 8443 -Sni app.example.org -As Pem",
         "Get-ChildItem ./certs -File -Filter '*.pem' | Get-TlsCertificate -As Certificates",
-        "'example.org', 'example.net' | Get-TlsCertificate"
+        "'example.org', 'example.net' | Get-TlsCertificate",
+        "Get-TlsCertificate example.org -ReportFormat Markdown -Detailed -OutFile ./certificate-report.md"
       ],
       "parameters": [
         {
@@ -162,6 +163,115 @@
           "validation": [
             "[ValidateSet('Report', 'Leaf', 'Certificates', 'Pem', 'Text')]"
           ],
+          "sets": [
+            "Server",
+            "File",
+            "Text"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
+          "name": "ReportFormat",
+          "type": "String",
+          "kind": "text",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "Format the inspection as Text, Markdown, Html, or Json. Use with -As Report.",
+          "choices": [
+            "Text",
+            "Markdown",
+            "Html",
+            "Json"
+          ],
+          "validation": [
+            "[ValidateSet('Text', 'Markdown', 'Html', 'Json')]"
+          ],
+          "sets": [
+            "Server",
+            "File",
+            "Text"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
+          "name": "OutFile",
+          "type": "String",
+          "kind": "text",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "Save one report to a new file. Defaults to plain text unless -ReportFormat is specified.",
+          "choices": [],
+          "validation": [
+            "[ValidateNotNullOrEmpty()]"
+          ],
+          "sets": [
+            "Server",
+            "File",
+            "Text"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
+          "name": "Detailed",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "Include full certificate and handshake details in the formatted report.",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "Server",
+            "File",
+            "Text"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
+          "name": "IncludePem",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "Include certificate or signing request PEM in the formatted report.",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "Server",
+            "File",
+            "Text"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
+          "name": "IncludeRaw",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "Include the raw X.509 certificate or signing request details in the formatted report.",
+          "choices": [],
+          "validation": [],
           "sets": [
             "Server",
             "File",

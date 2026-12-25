@@ -1645,6 +1645,25 @@ function Start-NetworkToolsWebUI {
                     continue
                 }
                 if ($request.HttpMethod -eq 'GET') {
+                    if ($path -cmatch '^/tools/tls/report/([a-f0-9]{32})/(text|markdown|html|json)$') {
+                        $run = $runs['tls']
+                        if ($run.View.id -cne $Matches[1] -or !$run.View.tls) { $response.StatusCode = 404; continue }
+                        $format = $Matches[2]
+                        $content = ConvertTo-TlsInspectionReport $run.View.tls $format -Detailed:($request.QueryString['details'] -ceq '1') `
+                            -IncludePem:($request.QueryString['pem'] -ceq '1') -IncludeRaw:($request.QueryString['raw'] -ceq '1')
+                        $extension, $media = switch ($format) {
+                            'text' { 'txt'; 'text/plain' }
+                            'markdown' { 'md'; 'text/markdown' }
+                            'html' { 'html'; 'text/html' }
+                            'json' { 'json'; 'application/json' }
+                        }
+                        $response.ContentType = "$media; charset=utf-8"
+                        Set-WebDownloadName $response "tls-certificate-report.$extension"
+                        $payload = [Text.Encoding]::UTF8.GetBytes($content)
+                        $response.ContentLength64 = $payload.Length
+                        $response.OutputStream.Write($payload, 0, $payload.Length)
+                        continue
+                    }
                     if ($path -cmatch '^/tools/tls/export/([a-f0-9]{32})/(all|path|[0-9]{1,3})/(pem|der|base64|pkcs7|pkcs12)$') {
                         $run = $runs['tls']
                         if ($run.View.id -cne $Matches[1] -or !$run.View.tls) { $response.StatusCode = 404; continue }
