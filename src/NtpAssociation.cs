@@ -504,7 +504,8 @@ namespace NetworkTools.Ntp
     public sealed class NtpSimulatedClock
     {
         private const double StepThreshold = 0.125;
-        internal const double PanicThreshold = 1000;
+        private const double PanicThreshold = 1000;
+        internal const string PanicAction = "Panic threshold exceeded";
         private const double Stepout = 900;
         private const double Allan = 1500;
         private const double PllGain = 65536;
@@ -542,9 +543,9 @@ namespace NetworkTools.Ntp
             double elapsed = now - lastMeasurement;
             Advance(now);
             double offset = measuredOffset - Correction;
-            Panic = Math.Abs(offset) > PanicThreshold;
+            Panic = ExceedsPanicThreshold(offset);
             if (Panic)
-                return "Panic threshold exceeded";
+                return PanicAction;
 
             bool step = Math.Abs(offset) > StepThreshold;
             if (double.IsNaN(frequencyEpoch))
@@ -607,6 +608,16 @@ namespace NetworkTools.Ntp
                 hysteresis = 0;
             }
             return "Slew";
+        }
+
+        internal void LatchPanic(double measuredOffset)
+        {
+            Panic |= ExceedsPanicThreshold(measuredOffset - Correction);
+        }
+
+        private static bool ExceedsPanicThreshold(double offset)
+        {
+            return Math.Abs(offset) > PanicThreshold;
         }
 
         private static double ClampFrequency(double frequency)
@@ -946,13 +957,17 @@ namespace NetworkTools.Ntp
             NtpAssociation peer = target.Association;
             NtpClockSample sample = peer.Filtered.Sample;
             NtpQueryResult reply = peer.CurrentReply;
-            string clockAction = simulatedClock.Panic ? "Panic threshold exceeded" : "No new system-peer sample";
+            string clockAction = "No new system-peer sample";
             if (sample.Epoch > systemEpoch)
             {
                 systemEpoch = sample.Epoch;
                 clockAction = simulatedClock.Observe(sample.Epoch, combined.Offset);
             }
             simulatedClock.Advance(now);
+            // An older selected sample cannot discipline the clock, but its offset can still make the report unsafe to serve.
+            simulatedClock.LatchPanic(combined.Offset);
+            if (simulatedClock.Panic)
+                clockAction = NtpSimulatedClock.PanicAction;
             double rootDelay = peer.RootDelay + sample.Delay;
             double rootDispersion = NtpClockAlgorithms.SystemDispersion(peer.Filtered,
                 peer.RootDispersion, combined.Offset, now - sample.Epoch);

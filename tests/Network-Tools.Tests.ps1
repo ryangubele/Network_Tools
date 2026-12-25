@@ -16344,6 +16344,68 @@ Describe 'NTP clock algorithms' -Tag 'Ntp' {
         $clock.Panic | Should -BeFalse
     }
 
+    It 'flags a panic when switching to a peer with an older selected sample' {
+        $clientType = "$namespace.NtpFullClient" -as [type]
+        $optionsType = "$namespace.NtpQueryOptions" -as [type]
+        $resultType = "$namespace.NtpQueryResult" -as [type]
+        $packetType = "$namespace.NtpPacket" -as [type]
+        $endpoints = [Net.IPEndPoint[]]@(
+            [Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 9123)
+            [Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 9124)
+        )
+        $client = $clientType::new([string[]]@('near', 'far'), $endpoints, [string[]]::new(2), $optionsType::new(), 0)
+        $privateFields = [Reflection.BindingFlags]'NonPublic, Instance'
+        $targets = $clientType.GetField('targets', $privateFields).GetValue($client)
+        $association = $targets[0].GetType().GetField('Association', $privateFields)
+        $near = $association.GetValue($targets[0])
+        $far = $association.GetValue($targets[1])
+        $snapshot = $clientType.GetMethod('Snapshot', $privateFields)
+        $record = {
+            param($peer, [double]$epoch, [double]$offset, [double]$delay, [int]$rootDispersion = 0)
+            $reply = $resultType::new()
+            $reply.Server = if ($peer.Id -eq 0) { 'near' } else { 'far' }
+            $reply.Address = $endpoints[$peer.Id].Address.ToString()
+            $reply.Port = $endpoints[$peer.Id].Port
+            $reply.Responded = $reply.Usable = $true
+            $header = $packetType::new()
+            $header.Stratum = 2
+            $header.Precision = -20
+            $header.RootDispersion = $rootDispersion * 65536
+            $resultType.GetField('Genuine', $privateFields).SetValue($reply, $true)
+            $resultType.GetField('ReplyPacket', $privateFields).SetValue($reply, $header)
+            $resultType.GetField('DelaySeconds', $privateFields).SetValue($reply, $delay)
+            $resultType.GetField('OffsetSeconds', $privateFields).SetValue($reply, $offset)
+            $peer.BeginPoll($epoch)
+            $peer.Record($reply, $epoch + 0.01)
+        }
+
+        foreach ($epoch in 0, 2, 4) { & $record $far $epoch 1200 0.02 }
+        & $record $far 6 1200 0.02 5
+        foreach ($epoch in 8, 10, 12, 14) { & $record $near $epoch 0 0.02 }
+        $first = $snapshot.Invoke($client, [object[]](14.02, 1))[0].System
+        $first.Peer | Should -Be 'near'
+        $first.Panic | Should -BeFalse
+
+        & $record $near 16 0 0.03 5
+        & $record $far 16 1200 0.03
+        $far.Filtered.Sample.Epoch | Should -Be 6.01
+        $switched = $snapshot.Invoke($client, [object[]](16.02, 2))[0].System
+        $switched.Peer | Should -Be 'far'
+        $switched.OffsetMs | Should -Be 1200000
+        $switched.Panic | Should -BeTrue
+        $switched.ClockAction | Should -Be 'Panic threshold exceeded'
+
+        & $record $near 18 0 0.03
+        & $record $far 18 1200 0.03 5
+        $stale = $snapshot.Invoke($client, [object[]](18.02, 3))[0].System
+        $stale.Peer | Should -Be 'near'
+        $stale.Panic | Should -BeTrue
+
+        & $record $near 20 0 0.01
+        $fresh = $snapshot.Invoke($client, [object[]](20.02, 4))[0].System
+        $fresh.Panic | Should -BeFalse
+    }
+
     It 'advances poll deadlines, shifts reach and loses a peer that stops responding' {
         $association = ("$namespace.NtpAssociation" -as [type])::new(0, 0)
         $packet = ("$namespace.NtpPacket" -as [type])::new()
