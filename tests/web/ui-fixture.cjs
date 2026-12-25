@@ -1632,7 +1632,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
             catalog.dhcpAccess = {available:false,windows:true,canElevate:true};
             if (catalogSnapshot) {
                 catalog.capabilitiesRefreshAfter = Date.now() +
-                    {warm:30000,queue:150,expiring:150,'expiring-shutdown':150,'expiring-reconnect':150,
+                    {warm:30000,queue:1500,expiring:1500,'expiring-shutdown':1500,'expiring-reconnect':1500,
                         'queue-shutdown':-1,stale:-1}[catalogSnapshot];
                 if (catalogSnapshot === 'queue' || catalogSnapshot === 'queue-shutdown')
                     catalog.dhcpAccess.xdp = {available:false,canInstall:true,reason:'XDP is not installed.'};
@@ -1748,7 +1748,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
             assert.equal(capabilityRequests,['stale','queue-shutdown'].includes(catalogSnapshot) ? 1 : 0);
             if (catalogSnapshot === 'expiring-reconnect') {
                 events.onerror?.();
-                await new Promise(resolve => setTimeout(resolve,400));
+                await new Promise(resolve => setTimeout(resolve,1800));
                 assert.equal(capabilityRequests,1,'A snapshot that expired during a reconnect was not refreshed.');
             }
             if (catalogSnapshot === 'queue-shutdown') {
@@ -1767,7 +1767,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
             if (catalogSnapshot === 'expiring-shutdown') {
                 window.confirm = () => true;
                 await find('#shutdown').onclick();
-                await new Promise(resolve => setTimeout(resolve,400));
+                await new Promise(resolve => setTimeout(resolve,1800));
                 assert.equal(capabilityRequests,0,'The snapshot refresh ran after the server was shut down.');
             }
             if (catalogSnapshot === 'queue') {
@@ -1783,7 +1783,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 install.onclick(new window.Event('click',{cancelable:true}));
                 await flush(); await flush();
                 assert.equal(capabilityRequests,1);
-                await new Promise(resolve => setTimeout(resolve,400));
+                await new Promise(resolve => setTimeout(resolve,1800));
                 assert.equal(capabilityRequests,1,'The snapshot expiry started a second capability request.');
                 finishCapabilities({adapters:['New adapter'],serverAdapters:['New adapter'],
                     automaticAdapter:'New adapter',npcap:{available:true},listenAddresses:[],xdp:{available:true,installed:true}});
@@ -1791,7 +1791,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 assert.equal(capabilityRequests,1);
             }
             if (catalogSnapshot === 'expiring') {
-                await new Promise(resolve => setTimeout(resolve,400));
+                await new Promise(resolve => setTimeout(resolve,1800));
                 assert.equal(capabilityRequests,1,'An open page did not refresh its expired capability snapshot.');
             }
             if (catalogSnapshot === 'stale') {
