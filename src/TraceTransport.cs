@@ -99,6 +99,12 @@ namespace NetworkTools.Traces
         SslStream tls;
         int closed;
         volatile bool discardPending;
+        // Nothing more is sent, but the connection stays open briefly for messages in transit.
+        volatile bool ending;
+        internal bool Ending => ending;
+        internal static int CloseWait = 1000;
+        volatile bool closeAtOnce;
+        readonly TaskCompletionSource<bool> done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly TaskCompletionSource<bool> sent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task Sent => sent.Task;
         public string Key { get; private set; }
@@ -176,23 +182,25 @@ namespace NetworkTools.Traces
                 throw new InvalidDataException("Incompatible traceroute protocol. Update both peers.");
         }
 
-        public void Send(Message message)
+        public void Send(Message message) => Queue(message, null);
+
+        // A full queue means the peer has stopped reading.
+        void Queue(Message message, Sample[] batch)
         {
-            if (Volatile.Read(ref closed) == 0 && !outgoing.Writer.TryWrite((message, null)))
-                Dispose();
+            if (!outgoing.Writer.TryWrite((message, batch)) && !ending) Dispose();
         }
 
         // One bounded history snapshot occupies one queue slot. The single
         // writer preserves its order relative to approval, live samples and end.
-        internal void Replay(string id, Sample[] batch, CancellationToken delivery)
-        {
-            if (!outgoing.Writer.TryWrite((new Message { Kind = "sample", Id = id, Delivery = delivery }, batch))) Dispose();
-        }
+        internal void Replay(string id, Sample[] batch, CancellationToken delivery) =>
+            Queue(new Message { Kind = "sample", Id = id, Delivery = delivery }, batch);
 
-        public void Disconnect(bool discard = false)
+        public void Disconnect(bool discard = false, bool wait = true)
         {
             if (discard) discardPending = true;
+            if (!wait) closeAtOnce = true;
             Send(new Message { Kind = "disconnect" });
+            ending = true;
             outgoing.Writer.TryComplete();
         }
 
@@ -271,7 +279,16 @@ namespace NetworkTools.Traces
             catch (IOException) { }
             catch (SocketException) { }
             catch (ObjectDisposedException) { }
-            finally { Dispose(); sent.TrySetResult(true); }
+            finally
+            {
+                // Closing now could lose the last messages in either direction. After a failed write,
+                // read what already arrived. After a disconnect, let the peer read it and close first.
+                ending = true;
+                outgoing.Writer.TryComplete();
+                if (!closeAtOnce) await Task.WhenAny(done.Task, Task.Delay(CloseWait)).ConfigureAwait(false);
+                Dispose();
+                sent.TrySetResult(true);
+            }
         }
 
         public void Dispose()
@@ -280,6 +297,7 @@ namespace NetworkTools.Traces
             outgoing.Writer.TryComplete();
             socket.Dispose();
             tls?.Dispose();
+            done.TrySetResult(true);
         }
     }
 

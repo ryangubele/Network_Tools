@@ -1084,6 +1084,72 @@ public sealed class TraceTestLookup {
                 $listener.LocalEndpoint.Port
             } finally { $listener.Stop() }
         }
+        function Wait-TraceClosing([scriptblock]$Ready) {
+            $limit = [datetime]::UtcNow.AddSeconds(15)
+            while (!(& $Ready)) {
+                if ([datetime]::UtcNow -gt $limit) { throw "Timed out waiting for $Ready." }
+                Start-Sleep -Milliseconds 20
+            }
+        }
+        function New-TraceClosingPair([switch]$Command, [string[]]$Approve = @('Hub','Peer'), [int]$CloseWait = 1000) {
+            # Two connected hubs, with the parts a test needs to stall or break one direction.
+            $flags = [Reflection.BindingFlags]'NonPublic,Public,Instance'
+            $pair = @{}
+            foreach ($side in 'Hub','Peer') {
+                $pair[$side] = InModuleScope Network-Tools { New-NetworkTraceHub -Temporary }
+                $pair[$side].CommandSession = [bool]$Command
+            }
+            $hub = $pair.Hub; $peer = $pair.Peer
+            try {
+                $port = Get-TracePairTestPort
+                $peer.Listen('127.0.0.2',$port)
+                $pair.Id = $hub.Pair('127.0.0.2',$port,'127.0.0.1')
+                Wait-TraceClosing { $hub.View('').peers[0].key -and $peer.View('').peers.Count }
+                $pair.PeerId = $peer.View('').peers[0].id
+                foreach ($action in 'verify','approve') {
+                    if ('Hub' -in $Approve) { $hub.Change($pair.Id,$action,'',$peer.View('').key) }
+                    if ('Peer' -in $Approve) { $peer.Change($pair.PeerId,$action,'',$hub.View('').key) }
+                }
+                # The names are the last messages of the setup.
+                if ($Approve.Count -eq 2) { Wait-TraceClosing { $hub.View('').peers[0].name -and $peer.View('').peers[0].name } }
+                foreach ($side in 'Hub','Peer') {
+                    $type = $pair[$side].GetType()
+                    $pair["${side}Gate"] = $type.GetField('gate',$flags).GetValue($pair[$side])
+                    $pair["${side}Item"] = $type.GetField('peers',$flags).GetValue($pair[$side])[0]
+                    $pair["${side}Wire"] = $pair["${side}Item"].GetType().GetField('Wire',$flags).GetValue($pair["${side}Item"])
+                }
+                $type = $pair.HubWire.GetType()
+                $pair.HubSocket = $type.GetField('socket',$flags).GetValue($pair.HubWire)
+                # A long wait keeps a slow computer from missing the state under test.
+                $pair.CloseWait = $type.GetField('CloseWait','NonPublic,Static')
+                $pair.CloseWait.SetValue($null,$CloseWait)
+                $pair
+            } catch { $hub.Dispose(); $peer.Dispose(); throw }
+        }
+        function Close-TraceClosingPair($Pair) {
+            foreach ($side in 'Hub','Peer') {
+                while ([Threading.Monitor]::IsEntered($Pair["${side}Gate"])) { [Threading.Monitor]::Exit($Pair["${side}Gate"]) }
+            }
+            $Pair.Hub.Dispose(); $Pair.Peer.Dispose()
+            $Pair.CloseWait.SetValue($null,1000)
+        }
+        function Get-TraceClosingState($Wire, [string]$Name) {
+            [bool]$Wire.GetType().GetField($Name,[Reflection.BindingFlags]'NonPublic,Instance').GetValue($Wire)
+        }
+        function Stop-TraceClosingWrite($Pair) {
+            # The peer cannot react to the end of this side's stream while its lock is held.
+            [Threading.Monitor]::Enter($Pair.PeerGate)
+            $Pair.HubSocket.Client.Shutdown('Send')
+            Send-TraceClosing $Pair.HubWire keepalive
+            Wait-TraceClosing { Get-TraceClosingState $Pair.HubWire ending }
+        }
+        function Send-TraceClosing($Wire, [string]$Kind, [hashtable]$Fields = @{}) {
+            $send = $Wire.GetType().GetMethod('Send',[Reflection.BindingFlags]'Public,Instance')
+            $message = [Activator]::CreateInstance($send.GetParameters()[0].ParameterType,$true)
+            $message.Kind = $Kind
+            foreach ($name in $Fields.Keys) { $message.$name = $Fields[$name] }
+            $null = $send.Invoke($Wire,@($message))
+        }
     }
 
     It 'preserves the provider exception type for callers handling restricted ICMP sockets' {
@@ -2296,6 +2362,172 @@ public sealed class TraceHeldAccept {
                 $hub.View('').peers[0].connection | Should -Be 1
             } finally { $peer.Dispose(); $hub.Dispose() }
         }
+    }
+
+    It 'learns <What> when the peer leaves while this side <State>' -ForEach @(
+        @{ What = 'that its request was declined'; State = 'is slow to read'; Declines = $true; CanSend = $true }
+        @{ What = 'that its request was declined'; State = 'can no longer send'; Declines = $true; CanSend = $false }
+        @{ What = 'not to reconnect to a saved peer'; State = 'is slow to read'; Declines = $false; CanSend = $true }
+        @{ What = 'not to reconnect to a saved peer'; State = 'can no longer send'; Declines = $false; CanSend = $false }
+    ) {
+        $pair = New-TraceClosingPair -Command -CloseWait 10000
+        $hub = $pair.Hub; $peer = $pair.Peer
+        try {
+            if ($Declines) {
+                $null = $hub.CompareMany([string[]]@($pair.Id),'127.0.0.1',2,2,1000,'UDP','PacketMonitor')
+                Wait-TraceClosing { $peer.View('').peers[0].traces.Where({ $_.id -ne 'link' }).Count }
+                $trace = $peer.View('').peers[0].traces.Where({ $_.id -ne 'link' })[0].id
+            }
+            # This side reads only the first message, a name, until its lock is free again.
+            [Threading.Monitor]::Enter($pair.HubGate)
+            $peer.SetDisplayName('Peer')
+            if ($Declines) { $peer.Change($pair.PeerId,'decline',$trace,$hub.View('').key) }
+            $leaving = [Threading.Tasks.Task]::Run([Action][Delegate]::CreateDelegate([Action],$peer,'CloseCommand'))
+            Wait-TraceClosing { Get-TraceClosingState $pair.PeerWire ending }
+            if ($CanSend) { foreach ($n in 1..4) { Send-TraceClosing $pair.HubWire keepalive; Start-Sleep -Milliseconds 25 } }
+            else { Stop-TraceClosingWrite $pair }
+            [Threading.Monitor]::Exit($pair.HubGate)
+            Wait-TraceClosing { $hub.View('').peers[0].status -ne 'Connected' }
+            $view = $hub.View('').peers[0]
+            if ($Declines) { $view.traces.Where({ $_.id -ne 'link' })[0].state | Should -Be 'Declined' }
+            else {
+                $view.status | Should -Be 'Disconnected'
+                $view.approved | Should -BeFalse
+            }
+        } finally { Close-TraceClosingPair $pair; if ($leaving) { $null = $leaving.Wait(5000) } }
+    }
+
+    It 'still limits <Limit> while a connection closes' -ForEach @(
+        @{ Limit = 'messages after a failed write'; Fails = $true; Messages = $true }
+        @{ Limit = 'messages after this side leaves'; Fails = $false; Messages = $true }
+        @{ Limit = 'the time after a failed write'; Fails = $true; Messages = $false }
+        @{ Limit = 'the time after this side leaves'; Fails = $false; Messages = $false }
+    ) {
+        $pair = New-TraceClosingPair -CloseWait $(if ($Messages) { 60000 } else { 1000 })
+        try {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            if ($Fails) {
+                Stop-TraceClosingWrite $pair
+                $closing = $pair.HubWire; $item = $pair.HubItem; $sender = $pair.PeerWire
+            } else {
+                # The peer reads nothing and never closes its side.
+                [Threading.Monitor]::Enter($pair.HubGate)
+                $pair.Peer.Change($pair.PeerId,'disconnect','',$pair.Hub.View('').key)
+                $closing = $pair.PeerWire; $item = $pair.PeerItem; $sender = $pair.HubWire
+            }
+            if ($Messages) {
+                # Use up the allowance, so the next message is one too many.
+                $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+                $allowance = $closing.GetType().GetField('Controls',$flags).GetValue($closing)
+                foreach ($name in 'rate','remaining') { $allowance.GetType().GetField($name,$flags).SetValue($allowance,0) }
+                Wait-TraceClosing { Get-TraceClosingState $closing ending }
+                Get-TraceClosingState $closing closed | Should -BeFalse
+                Send-TraceClosing $sender name @{ Name = 'Peer' }
+            }
+            Wait-TraceClosing {
+                if (!$Messages) { Send-TraceClosing $sender keepalive }
+                Get-TraceClosingState $closing closed
+            }
+            if ($Messages) {
+                $item.GetType().GetField('Error',$flags).GetValue($item) | Should -BeLike '*exceeded the control message limit*'
+            } else {
+                $clock.ElapsedMilliseconds | Should -BeGreaterThan 900
+                $clock.ElapsedMilliseconds | Should -BeLessThan 10000
+            }
+        } finally { Close-TraceClosingPair $pair }
+    }
+
+    It 'starts nothing new after a failed write when <Case>' -ForEach @(
+        @{ Case = 'the peer sends a request'; Approve = @('Hub','Peer') }
+        @{ Case = 'the peer approves'; Approve = @('Hub') }
+        @{ Case = 'the operator approves'; Approve = @() }
+        @{ Case = 'the operator compares paths'; Approve = @('Hub','Peer') }
+    ) {
+        $pair = New-TraceClosingPair -Approve $Approve -CloseWait 10000
+        $hub = $pair.Hub; $key = $pair.Peer.View('').key
+        try {
+            $id = [guid]::NewGuid().ToString('N')
+            if ($Case -like '*request') { $hub.Change($pair.Id,'auto','',$key) }
+            Stop-TraceClosingWrite $pair
+            if ($Case -like '*compares*') {
+                { $hub.CompareMany([string[]]@($pair.Id),'192.0.2.1',1,1,100,'ICMP','PacketMonitor') } | Should -Throw '*selected peer is unavailable*'
+                $hub.View('').peers[0].traces.id | Should -Be 'link'
+                return
+            }
+            if ($Case -like '*operator*') {
+                { $hub.Change($pair.Id,'approve','',$key) } | Should -Throw '*Peer connection changed.*'
+                $hub.View('').peers[0].approved | Should -BeFalse
+                return
+            }
+            if ($Case -like '*request') {
+                Send-TraceClosing $pair.PeerWire request @{ Id=$id; Target='192.0.2.1'; Rounds=1; Hops=1; Timeout=100; Probe='ICMP' }
+            } else { Send-TraceClosing $pair.PeerWire accept }
+            Send-TraceClosing $pair.PeerWire disconnect
+            Wait-TraceClosing { $hub.View('').peers[0].status -eq 'Disconnected' }
+            $expected = if ($Case -like '*request') { 'link' } else { $null }
+            $hub.View('').peers[0].traces.id | Should -Be $expected
+        } finally { Close-TraceClosingPair $pair }
+    }
+
+    It 'tells a saved peer about a stopped trace after reconnecting when this side could no longer send' {
+        $pair = New-TraceClosingPair -CloseWait 10000
+        try {
+            $null = $pair.Hub.CompareMany([string[]]@($pair.Id),'192.0.2.1',1,1,100,'ICMP','PacketMonitor')
+            $trace = $pair.Hub.View('').peers[0].traces.id.Where({ $_ -ne 'link' })[0]
+            function Get-ServedTrace { $pair.Peer.View('').peers[0].traces.Where({ $_.id -eq $trace }) }
+            Wait-TraceClosing { Get-ServedTrace }
+            $pair.Peer.Change($pair.PeerId,'allow',$trace,$pair.Hub.View('').key)
+            Wait-TraceClosing { $pair.Hub.View('').peers[0].traces.Where({ $_.id -eq $trace })[0].state -eq 'Running' }
+            Stop-TraceClosingWrite $pair
+            $pair.Hub.Change($pair.Id,'cancel',$trace,$pair.Peer.View('').key)
+            [Threading.Monitor]::Exit($pair.PeerGate)
+            Wait-TraceClosing { $pair.Peer.View('').peers[0].connection -eq 2 }
+            Wait-TraceClosing { (Get-ServedTrace)[0].state -eq 'Stopped' }
+        } finally { Close-TraceClosingPair $pair }
+    }
+
+    It 'keeps the last results of a peer that leaves when this side can no longer send' {
+        $pair = New-TraceClosingPair -CloseWait 10000
+        try {
+            $null = $pair.Hub.CompareMany([string[]]@($pair.Id),'192.0.2.1',1,1,100,'ICMP','PacketMonitor')
+            $trace = $pair.Hub.View('').peers[0].traces.id.Where({ $_ -ne 'link' })[0]
+            Stop-TraceClosingWrite $pair
+            Send-TraceClosing $pair.PeerWire allowed @{ Id = $trace }
+            Send-TraceClosing $pair.PeerWire sample @{ Id = $trace; Point = @{ Hop = 1; Round = 1; Sequence = 1 } }
+            Send-TraceClosing $pair.PeerWire end @{ Id = $trace; State = 'Completed' }
+            Send-TraceClosing $pair.PeerWire disconnect
+            Wait-TraceClosing { $pair.Hub.View('').peers[0].status -eq 'Disconnected' }
+            $pair.Hub.View('').peers[0].traces.Where({ $_.id -eq $trace })[0].state | Should -Be 'Completed'
+            $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+            $exchange = $pair.HubItem.GetType().GetField('Exchanges',$flags).GetValue($pair.HubItem)[-1]
+            $exchange.GetType().GetField('Last',$flags).GetValue($exchange) | Should -Be 1
+        } finally { Close-TraceClosingPair $pair }
+    }
+
+    It 'does not wait for a removed peer to close when many connections are already closing' {
+        $pair = New-TraceClosingPair -CloseWait 60000
+        try {
+            $leaving = $pair.Peer.GetType().GetField('leaving','NonPublic,Instance').GetValue($pair.Peer)
+            foreach ($n in 1..12) { $null = $leaving.Add([Activator]::CreateInstance($pair.PeerWire.GetType(),@([Net.Sockets.TcpClient]::new()))) }
+            [Threading.Monitor]::Enter($pair.HubGate)
+            $pair.Peer.Change($pair.PeerId,'disconnect','',$pair.Hub.View('').key)
+            Wait-TraceClosing { Get-TraceClosingState $pair.PeerWire closed }
+            # It still says that it is leaving, so the other side does not reconnect.
+            [Threading.Monitor]::Exit($pair.HubGate)
+            Wait-TraceClosing { $pair.Hub.View('').peers[0].status -eq 'Disconnected' }
+            $pair.Hub.View('').peers[0].approved | Should -BeFalse
+        } finally { Close-TraceClosingPair $pair }
+    }
+
+    It 'closes the connection of a removed peer when the hub stops' {
+        $pair = New-TraceClosingPair -CloseWait 60000
+        try {
+            [Threading.Monitor]::Enter($pair.HubGate)
+            $pair.Peer.Change($pair.PeerId,'disconnect','',$pair.Hub.View('').key)
+            Get-TraceClosingState $pair.PeerWire closed | Should -BeFalse
+            $pair.Peer.Dispose()
+            Get-TraceClosingState $pair.PeerWire closed | Should -BeTrue
+        } finally { Close-TraceClosingPair $pair }
     }
 
     It 'never downloads an issuer named by an unapproved peer certificate when the hub <Side> with <Policy>' -ForEach @(

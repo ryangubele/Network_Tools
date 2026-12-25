@@ -353,6 +353,8 @@ namespace NetworkTools.Traces
         readonly List<Peer> peers = new List<Peer>();
         readonly List<Capture> captures = new List<Capture>();
         readonly HashSet<Wire> handshakes = new HashSet<Wire>();
+        // Connections of removed peers, until the other side has read the last message.
+        readonly HashSet<Wire> leaving = new HashSet<Wire>();
         readonly string directory;
         X509Certificate2 identity;
         TcpListener listener;
@@ -698,7 +700,7 @@ namespace NetworkTools.Traces
         {
             if (peer == null || peer.Dialing != wire) return;
             peer.Dialing = null;
-            if (!peer.Held) return;
+            if (!peer.Held || peer.Wire?.Ending == true) return;
             peer.Held = false;
             if (disposed || peer.Closed || !peer.Approved || peer.Wire == null) return;
             Accept(peer);
@@ -819,15 +821,21 @@ namespace NetworkTools.Traces
                 await wire.Receive(m => {
                     lock (gate)
                     {
-                        if (peer.Wire != wire || peer.Closed) return;
-                        if (m.Kind != "disconnect" && !peer.Ready && (!pending.Take() ||
+                        if (peer.Wire != wire) return;
+                        bool leaves = m.Kind == "disconnect";
+                        // The limits still apply while a closed peer's connection ends.
+                        bool connected = peer.Approved && peer.Accepted && !peer.Held;
+                        if (!leaves && !connected && (!pending.Take() ||
                             (!WaitForOperator(peer) && DateTime.UtcNow - peer.Since >= TimeSpan.FromMinutes(2))))
                             throw new InvalidDataException();
-                        if (peer.Ready && m.Kind != "sample" && m.Kind != "disconnect" && !wire.Controls.Take())
+                        if (connected && m.Kind != "sample" && !leaves && !wire.Controls.Take())
                         {
                             peer.Error = "Disconnected because the peer exceeded the control message limit.";
                             throw new InvalidDataException(peer.Error);
                         }
+                        // Without a way to answer, finish what is open but start nothing new.
+                        if (!leaves && (peer.Closed || (wire.Ending && (!connected ||
+                            m.Kind == "request" || m.Kind == "watch" || m.Kind == "resume")))) return;
                         Receive(peer, m);
                     }
                 }).ConfigureAwait(false);
@@ -845,6 +853,7 @@ namespace NetworkTools.Traces
                 lock (gate)
                 {
                     handshakes.Remove(wire);
+                    leaving.Remove(wire);
                     accepting.RemoveAll(a => a.Wire == wire);
                     FinishDial(dial, wire);
                     // When both sides dial, one connection can close just before the other is ready.
@@ -1245,7 +1254,7 @@ namespace NetworkTools.Traces
                 // Validate the entire selection before starting a capture or sending any requests.
                 if (ids == null || ids.Length == 0 || ids.Length > 16 || ids.Distinct().Count() != ids.Length)
                     throw new ArgumentException("Select one or more distinct peers.");
-                var recipients = ids.Select(id => peers.Find(p => p.Id == id && p.Ready)).ToArray();
+                var recipients = ids.Select(id => peers.Find(p => p.Id == id && p.Ready && !p.Wire.Ending)).ToArray();
                 if (recipients.Any(p => p == null)) throw new InvalidOperationException("A selected peer is unavailable.");
                 probe = ProbeMode(probe);
                 if (rounds < 0 || rounds > 30 || hops < 1 || hops > 64 || timeout < 100 || timeout > 3000)
@@ -1301,7 +1310,10 @@ namespace NetworkTools.Traces
             ReleaseListener(p);
             peers.Remove(p);
             CancelUnusedLookups();
-            p.Wire?.Disconnect(discard: true);
+            if (p.Wire == null) return;
+            // Repeated connections must not pile up while they close.
+            p.Wire.Disconnect(discard: true, wait: leaving.Count < MaxPairings);
+            leaving.Add(p.Wire);
         }
 
         void DisableAutoAccept(Peer p)
@@ -1400,7 +1412,9 @@ namespace NetworkTools.Traces
                     FlushRecordings(true);
                     return;
                 }
-                if (p.Wire == null || key != p.Key) throw new InvalidOperationException("Peer connection changed.");
+                if (p.Wire == null || key != p.Key || (p.Wire.Ending &&
+                    (action == "approve" || action == "listenerApprove" || action == "allow" || action == "retryLink")))
+                    throw new InvalidOperationException("Peer connection changed.");
                 switch (action)
                 {
                     case "verify":
@@ -1546,7 +1560,7 @@ namespace NetworkTools.Traces
 
         void Terminate(Peer peer, Exchange x, Capture frozen = null)
         {
-            if (peer.Ready) peer.Wire.Send(new Message { Kind = "stop", Id = x.Id });
+            if (peer.Ready && !peer.Wire.Ending) peer.Wire.Send(new Message { Kind = "stop", Id = x.Id });
             else if (peer.Verified && peer.Approved && !peer.Closed) peer.PendingStops.Add(x.Id);
             FreezeExchange(x, frozen);
         }
@@ -1797,7 +1811,7 @@ namespace NetworkTools.Traces
                 FlushRecordings(true,true);
                 StopListening();
                 foreach (var p in peers) { ReleaseListener(p); p.Wire?.Dispose(); }
-                foreach (var wire in handshakes) wire.Dispose();
+                foreach (var wire in handshakes.Concat(leaving)) wire.Dispose();
                 foreach (var c in captures) c.Stop.Cancel();
                 identity?.Dispose();
             }
