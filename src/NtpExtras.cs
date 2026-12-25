@@ -461,6 +461,7 @@ namespace NetworkTools.Ntp
                 DateTime received;
                 try
                 {
+                    if (!NtpSocket.WaitReadable(socket)) continue;
                     length = socket.ReceiveFrom(buffer, ref from);
                     received = DateTime.UtcNow;
                 }

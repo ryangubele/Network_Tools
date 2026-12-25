@@ -15474,6 +15474,41 @@ Describe 'NTP' -Tag 'Ntp' {
         }
     }
 
+    It 'stops <Command> promptly while it waits for packets' -ForEach @(
+        @{ Command = 'Invoke-NtpServer'; Settings = @{} }
+        @{ Command = 'Invoke-NtpListener'; Settings = @{ ListenAddress = [Net.IPAddress]::Loopback } }
+    ) {
+        $stop = [Threading.CancellationTokenSource]::new()
+        $output = [Collections.Concurrent.ConcurrentQueue[object]]::new()
+        $wake = [Net.Sockets.UdpClient]::new()
+        $job = Start-ThreadJob -ArgumentList $ntpManifest, $Command, $Settings, $stop.Token, $output {
+            param ($manifest, $command, $settings, $token, $output)
+            Import-Module $manifest -ErrorAction Stop
+            & $command @settings -Port 0 -AsObject -StopToken $token | ForEach-Object { $output.Enqueue($_) }
+        }
+        $endpoint = $null
+        try {
+            $listening = $null
+            for ($i = 0; $i -lt 100 -and !$output.TryDequeue([ref]$listening); $i++) { Start-Sleep -Milliseconds 100 }
+            $listening.Summary | Should -Match '^Listening on (127\.0\.0\.1:\d+)'
+            $endpoint = [Net.IPEndPoint]::Parse(($listening.Summary -replace '^Listening on (127\.0\.0\.1:\d+).*', '$1'))
+            Start-Sleep -Milliseconds 300
+            $stop.Cancel()
+            $job.Finished.WaitOne(5000) | Should -BeTrue -Because 'stopping must not depend on another packet arriving'
+            $job.State | Should -Be 'Completed'
+        } finally {
+            $stop.Cancel()
+            # A packet releases a receive that is still blocked, so a failure here can't hang the suite.
+            if ($endpoint -and !$job.Finished.WaitOne(0)) {
+                [void]$wake.Send([byte[]]::new(48), 48, $endpoint)
+                [void]$job.Finished.WaitOne(5000)
+            }
+            Remove-Job $job -Force
+            $wake.Dispose()
+            $stop.Dispose()
+        }
+    }
+
     It 'explains broadcast and listener settings that can''t work' {
         { Invoke-NtpServer -Port 0 -Broadcast 127.0.0.1:1 -BroadcastFault 'delay 5ms' } | Should -Throw '*doesn''t apply to broadcasts*'
         { Invoke-NtpServer -Port 0 -Broadcast 127.0.0.1:1 -BroadcastKeyId 4 } | Should -Throw '*Add it with -Key or -KeyFile*'
