@@ -1741,6 +1741,39 @@ public sealed class TraceTestLookup {
         } finally { $env:PATH = $original }
     }
 
+    It 'gets a reply from this machine at <Address> when Linux picks the destination port as the source port' -Skip:(!$IsLinux) -ForEach @(
+        @{ Address = '127.0.0.10' }
+        @{ Address = '::1' }
+    ) {
+        if (!('TraceSourcePort' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+public sealed class TraceSourcePort {
+    public int Sockets;
+    readonly IPAddress address;
+    public TraceSourcePort(string address) { this.address = IPAddress.Parse(address); }
+    public Action<Socket> Handler => socket => {
+        if (Interlocked.Increment(ref Sockets) == 1) socket.Bind(new IPEndPoint(address, 33434));
+    };
+}
+'@
+        }
+        $type = & (Get-Module Network-Tools) { Initialize-NetworkTraceProbe LinuxTraceProbe }
+        $hook = $type.GetField('BeforeConnect',[Reflection.BindingFlags]'NonPublic,Static')
+        $original = $hook.GetValue($null)
+        $picked = [TraceSourcePort]::new($Address)
+        try {
+            $hook.SetValue($null,$picked.Handler)
+            $rows = @(Invoke-NetworkTraceroute $Address -Probe UDP -MaxHops 2 -Count 1 -AsObject)
+            $rows.Count | Should -Be 1
+            $rows[0].DestinationReached | Should -BeTrue
+            $picked.Sockets | Should -Be 2
+        } finally { $hook.SetValue($null,$original) }
+    }
+
     It 'counts ICMP and UDP rounds separately and keeps separate hop rows' -Skip:(!$IsWindows -and !$IsLinux) {
         if ($IsLinux) {
             try { Invoke-NetworkTraceroute 127.0.0.1 -Probe ICMP -Count 1 -MaxHops 1 -AsObject | Out-Null }

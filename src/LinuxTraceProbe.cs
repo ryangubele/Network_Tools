@@ -76,6 +76,8 @@ namespace NetworkTools
         public static Task<Reply> ProbeAsync(IPAddress target, bool udp, int hop, int timeout, CancellationToken stop) =>
             Task.Run(() => Probe(target, udp, hop, timeout, stop));
 
+        internal static Action<Socket> BeforeConnect = socket => { };
+
         // Each probe owns a connected socket. The kernel maps ICMP errors to it even
         // when a router quotes only the UDP header and none of the probe payload.
         // The ephemeral UDP source port also samples different load-balanced paths.
@@ -89,7 +91,11 @@ namespace NetworkTools
             if (setsockopt(fd, v6 ? Ipv6 : Ip, v6 ? Ipv6RecvErr : IpRecvErr, ref enable, 4) != 0)
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             socket.Ttl = (short)hop;
+            BeforeConnect(socket);
             socket.Connect(target, udp ? 33434 : 0);
+            // A probe to this machine can get its destination port as its source port and answer itself.
+            // This socket keeps that port while another one probes.
+            if (udp && socket.LocalEndPoint.Equals(socket.RemoteEndPoint)) return Probe(target, udp, hop, timeout, stop);
             socket.Blocking = false;
             var request = Request(udp, v6, raw);
             var reply = new Reply { Status = nameof(IPStatus.TimedOut), CaptureMethod = raw ? "Raw socket" : "Datagram socket" };
