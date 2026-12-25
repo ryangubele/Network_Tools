@@ -932,8 +932,8 @@ function Get-TlsCertificate {
 function Initialize-CertificateTools {
     if ($script:CertificateToolsType) { return $script:CertificateToolsType }
     $legacy = $PSVersionTable.PSVersion -lt [version]'7.1'
-    $names = if ($legacy) { 'CertificateTools', 'CertificateTools.Legacy' }
-        else { 'CertificateTools', 'CertificateRequests', 'CertificateRequestTemplates', 'CertificateRequestInspection', 'CertificateRequestProfiles', 'StrictNetworkInput' }
+    $names = if ($legacy) { 'CertificateTools', 'CertificateTools.Legacy', 'CertificatePassword' }
+        else { 'CertificateTools', 'CertificatePassword', 'CertificateRequests', 'CertificateRequestTemplates', 'CertificateRequestInspection', 'CertificateRequestProfiles', 'StrictNetworkInput' }
     $sources = foreach ($name in $names) {
         [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot "src/$name.cs"))
     }
@@ -961,6 +961,7 @@ function Initialize-CertificateTools {
             $body = $body -creplace '^namespace NetworkTools$', "namespace $namespace"
             $sourceLines = $imports + $body
             if ($legacy) { $sourceLines = @('#define NETWORK_TOOLS_PS70') + $sourceLines }
+            if ([Environment]::Version.Major -lt 6) { $sourceLines = @('#define NETWORK_TOOLS_LEGACY_PBKDF2') + $sourceLines }
             if ([Environment]::Version.Major -ge 9) { $sourceLines = @('#define MODERN_CERTIFICATE_LOADER') + $sourceLines }
             Add-Type -TypeDefinition ($sourceLines -join "`n") @compiler -ErrorAction Stop
         }
@@ -976,6 +977,56 @@ function Resolve-CertificateConversionPath {
     $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
     if ($provider.Name -ne 'FileSystem') { throw 'Choose a filesystem path.' }
     $fullPath
+}
+
+function Test-CertificatePassword {
+    <#
+    .SYNOPSIS
+    Checks a passphrase for a PFX file or private key.
+    .DESCRIPTION
+    Checks one passphrase in memory and reports whether it opens the selected file.
+    For PFX files, reports integrity, encrypted contents, and private keys separately.
+    .PARAMETER LiteralPath
+    Filesystem path to a PFX or private key, up to 4 MiB. Wildcards are treated literally.
+    .PARAMETER Password
+    Passphrase as a SecureString. Omit this parameter to enter it at a hidden prompt.
+    Supply an empty SecureString to test an empty passphrase.
+    .PARAMETER Quiet
+    Returns a Boolean that is true only when the result is Correct.
+    .EXAMPLE
+    Test-CertificatePassword -LiteralPath ./server.pfx
+    .EXAMPLE
+    Test-CertificatePassword -LiteralPath ./server.key -Password $passphrase -Quiet
+    .LINK
+    Convert-Certificate
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, Position = 0)]
+        [ValidateNotNullOrEmpty()]
+        [string]$LiteralPath,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNull()]
+        [securestring]$Password,
+
+        [switch]$Quiet
+    )
+
+    $path = Resolve-CertificateConversionPath $LiteralPath
+    $engine = Initialize-CertificateTools
+    try { $result = $engine::CheckPasswordFile($path, $Password) }
+    catch { throw $_.Exception.GetBaseException().Message }
+    if ($Quiet) { return $result.Result -eq 'Correct' }
+    [pscustomobject]@{
+        PSTypeName = 'NetworkTools.CertificatePasswordResult'
+        Result = $result.Result
+        Format = $result.Format
+        Contents = $result.Contents
+        Message = $result.Message
+        Parts = $result.Parts
+        Path = $path
+    }
 }
 
 function New-CertificateRequest {

@@ -42,6 +42,7 @@ Needs PowerShell 7.2 or later. See [Setup](docs/setup.md) for requirements and d
 | [TCP ports](docs/tools/test-tcpport.md) | `Test-TcpPort` |
 | [TLS certificate inspector](docs/tools/get-tlscertificate.md) | `Get-TlsCertificate` |
 | [Certificate conversion](docs/tools/convert-certificate.md) | `Convert-Certificate` |
+| [Certificate and private-key passwords](docs/tools/test-certificatepassword.md) | `Test-CertificatePassword` |
 | [Certificate signing requests](docs/tools/new-certificaterequest.md) | `New-CertificateRequest` |
 | [MAC lookup](docs/tools/resolve-macvendor.md) | `Resolve-MacVendor` |
 | [Subnet calculator](docs/tools/invoke-subnetcalculator.md) | `Invoke-SubnetCalculator` |

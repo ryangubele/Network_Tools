@@ -451,7 +451,7 @@ Describe 'Where files are saved' -Tag 'UserFiles' {
                 'Get-TlsCertificate -LiteralPath', 'Invoke-DhcpServer -BootFileName', 'Invoke-DnsServer -ZoneFile'
                 'Invoke-NtpControlQuery -KeyFile', 'Invoke-NtpListener -KeyFile', 'Invoke-NtpQuery -KeyFile', 'Invoke-NtpServer -KeyFile'
                 'Invoke-SnmpServer -Path', 'New-CertificateRequest -FromPath', 'Resolve-MacVendor -OuiMapPath'
-                'Invoke-TftpClient -Source'
+                'Invoke-TftpClient -Source', 'Test-CertificatePassword -LiteralPath'
                 # A filename's start, a size, and a value the module passes to itself.
                 'Invoke-BandwidthTest -OutputPrefix', 'Invoke-SyslogServer -MaxFileBytes', 'Start-TftpServer -OwnFolder'
             )
@@ -4905,6 +4905,147 @@ Describe 'New-CertificateRequest' -Tag 'CertificateRequests' -Skip:($PSVersionTa
         $zip = New-CertificateRequest @params -DnsName 'valid.example.test'
         $report = (Get-TlsCertificate -InputText (Read-CsrZip $zip)).File.Request
         ($report.Extensions | Where-Object Oid -eq '2.5.29.17').Value | Should -BeExactly 'dns: valid.example.test'
+    }
+}
+
+Describe 'Test-CertificatePassword' -Tag 'CertificatePassword' {
+    BeforeAll {
+        $fixturePassword = ConvertTo-SecureString 'test-pässphrase' -AsPlainText -Force
+        $otherPassword = ConvertTo-SecureString 'other-password' -AsPlainText -Force
+        $emptyPassword = [securestring]::new()
+        $hash = [Security.Cryptography.HashAlgorithmName]::SHA256
+        $pbe = [Security.Cryptography.PbeParameters]::new(
+            [Security.Cryptography.PbeEncryptionAlgorithm]::Aes256Cbc, $hash, 1000)
+        $rsa = [Security.Cryptography.RSA]::Create(2048)
+        $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
+            'CN=Password Check Fixture', $rsa, $hash, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $cert = $request.CreateSelfSigned([datetimeoffset]::UtcNow.AddMinutes(-5), [datetimeoffset]::UtcNow.AddDays(1))
+        $encrypted = $rsa.ExportEncryptedPkcs8PrivateKey('test-pässphrase', $pbe)
+        $keyFile = Join-Path $TestDrive 'encrypted [key].pem'
+        $keyText = "-----BEGIN ENCRYPTED PRIVATE KEY-----`n$([Convert]::ToBase64String($encrypted))`n-----END ENCRYPTED PRIVATE KEY-----`n"
+        $certText = "-----BEGIN CERTIFICATE-----`n$([Convert]::ToBase64String($cert.RawData))`n-----END CERTIFICATE-----`n"
+        [IO.File]::WriteAllText($keyFile, $certText + $keyText)
+
+        function New-PasswordTestPfx($Path, $CertificatePassword, $KeyPassword, $IntegrityPassword, $Encryption) {
+            $certificates = [Security.Cryptography.Pkcs.Pkcs12SafeContents]::new()
+            $null = $certificates.AddCertificate($cert)
+            $keys = [Security.Cryptography.Pkcs.Pkcs12SafeContents]::new()
+            if ($null -eq $KeyPassword) { $null = $keys.AddKeyUnencrypted($rsa) }
+            else { $null = $keys.AddShroudedKey($rsa, [string]$KeyPassword, $Encryption) }
+            $builder = [Security.Cryptography.Pkcs.Pkcs12Builder]::new()
+            if ($null -eq $CertificatePassword) { $builder.AddSafeContentsUnencrypted($certificates) }
+            else { $builder.AddSafeContentsEncrypted($certificates, [string]$CertificatePassword, $Encryption) }
+            $builder.AddSafeContentsUnencrypted($keys)
+            if ($null -eq $IntegrityPassword) { $builder.SealWithoutIntegrity() }
+            else { $builder.SealWithMac($IntegrityPassword, $hash, 1000) }
+            [IO.File]::WriteAllBytes($Path, $builder.Encode())
+        }
+    }
+
+    AfterAll {
+        foreach ($item in $cert, $rsa, $fixturePassword, $otherPassword, $emptyPassword) {
+            if ($item) { $item.Dispose() }
+        }
+    }
+
+    It 'checks one encrypted PKCS#8 key alongside a certificate and supports Boolean output' {
+        $result = Test-CertificatePassword $keyFile -Password $fixturePassword
+        $result.Result | Should -Be 'Correct'
+        $result.Contents | Should -Be 'RSA 2048'
+        $result.Path | Should -BeExactly $keyFile
+        (Test-CertificatePassword $keyFile -Password $fixturePassword -Quiet) | Should -BeTrue
+        (Test-CertificatePassword $keyFile -Password $otherPassword -Quiet) | Should -BeFalse
+        (Test-CertificatePassword $keyFile -Password $otherPassword).Result | Should -Be 'Incorrect'
+    }
+
+    It 'refuses a PEM bundle with a supported and an unsupported private key in either order' {
+        $file = Join-Path $TestDrive 'mixed-key-types.pem'
+        foreach ($label in 'DSA PRIVATE KEY', 'EXAMPLE-LONG-ALGORITHM-NAME PRIVATE KEY') {
+            $unsupported = "-----BEGIN $label-----`nMAA=`n-----END $label-----`n"
+            foreach ($text in ($keyText + $unsupported), ($unsupported + $keyText)) {
+                [IO.File]::WriteAllText($file, $text)
+                (Test-CertificatePassword $file -Password $fixturePassword).Result | Should -Be 'Unsupported'
+                (Test-CertificatePassword $file -Password $fixturePassword -Quiet) | Should -BeFalse
+            }
+        }
+    }
+
+    It 'distinguishes a plain RSA or EC key, a damaged file, and a certificate' {
+        $file = Join-Path $TestDrive 'plain.key'
+        [IO.File]::WriteAllBytes($file, $rsa.ExportRSAPrivateKey())
+        (Test-CertificatePassword $file -Password $otherPassword).Result | Should -Be 'NoPassword'
+        $ec = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+        try {
+            [IO.File]::WriteAllBytes($file, $ec.ExportECPrivateKey())
+            (Test-CertificatePassword $file -Password $otherPassword).Contents | Should -Be 'EC 256'
+        } finally { $ec.Dispose() }
+        [IO.File]::WriteAllBytes($file, $encrypted[0..40])
+        (Test-CertificatePassword $file -Password $fixturePassword).Result | Should -Be 'Damaged'
+        [IO.File]::WriteAllBytes($file, $cert.RawData)
+        (Test-CertificatePassword $file -Password $fixturePassword).Result | Should -Be 'Unsupported'
+        [IO.File]::WriteAllBytes($file, $rsa.ExportSubjectPublicKeyInfo())
+        (Test-CertificatePassword $file -Password $fixturePassword).Result | Should -Be 'Unsupported'
+    }
+
+    It 'reports PFX integrity, certificate contents, and key protection separately' {
+        $file = Join-Path $TestDrive 'mixed.pfx'
+        New-PasswordTestPfx $file 'test-pässphrase' 'other-password' 'test-pässphrase' $pbe
+        $result = Test-CertificatePassword $file -Password $fixturePassword
+        $result.Result | Should -Be 'MixedPasswords'
+        $result.Contents | Should -Match 'Password Check Fixture'
+        ($result.Parts | Where-Object Part -eq 'Integrity check').State | Should -Be 'Opened'
+        ($result.Parts | Where-Object Part -eq 'Certificate safe').State | Should -Be 'Opened'
+        ($result.Parts | Where-Object Part -eq 'Private key').State | Should -Be 'NotOpened'
+        ($result | Format-Table | Out-String -Width 160) | Should -Match 'Private key: NotOpened'
+        (Test-CertificatePassword $file -Password $otherPassword).Result | Should -Be 'MixedPasswords'
+    }
+
+    It 'distinguishes PFX null, empty, and unprotected passphrases' {
+        $file = Join-Path $TestDrive 'empty.pfx'
+        New-PasswordTestPfx $file $null $null $null $pbe
+        (Test-CertificatePassword $file -Password $otherPassword).Result | Should -Be 'NoPassword'
+        New-PasswordTestPfx $file $null $null '' $pbe
+        (Test-CertificatePassword $file -Password $emptyPassword).Result | Should -Be 'Correct'
+        (Test-CertificatePassword $file -Password $otherPassword).Result | Should -Be 'Incorrect'
+
+        $safe = [Security.Cryptography.Pkcs.Pkcs12SafeContents]::new()
+        $null = $safe.AddCertificate($cert)
+        $builder = [Security.Cryptography.Pkcs.Pkcs12Builder]::new()
+        $builder.AddSafeContentsUnencrypted($safe)
+        $builder.SealWithMac([NullString]::Value, $hash, 1000)
+        [IO.File]::WriteAllBytes($file, $builder.Encode())
+        (Test-CertificatePassword $file -Password $emptyPassword).Result | Should -Be 'NoPassword'
+    }
+
+    It 'opens a legacy 3DES PFX without importing its identity' {
+        $file = Join-Path $TestDrive 'legacy.pfx'
+        $legacy = [Security.Cryptography.PbeParameters]::new(
+            [Security.Cryptography.PbeEncryptionAlgorithm]::TripleDes3KeyPkcs12,
+            [Security.Cryptography.HashAlgorithmName]::SHA1, 256)
+        New-PasswordTestPfx $file 'test-pässphrase' 'test-pässphrase' 'test-pässphrase' $legacy
+        $result = Test-CertificatePassword $file -Password $fixturePassword
+        $result.Result | Should -Be 'Correct'
+        $result.Contents | Should -Match 'RSA 2048'
+    }
+
+    It 'refuses excessive derivation rounds before spending them' {
+        $file = Join-Path $TestDrive 'round-limit.key'
+        $modified = [byte[]]$encrypted.Clone()
+        # The ephemeral fixture has one PBKDF2 round count of 1000. Widen it
+        # to four bytes and repair the three enclosing length fields.
+        $find = [BitConverter]::ToString($modified).IndexOf('02-02-03-E8') / 3
+        $offset = [int]$find
+        $offset | Should -BeGreaterThan 15
+        $modified[3] += 2
+        $modified[5] += 2
+        $modified[18] += 2
+        $modified[20] += 2
+        $modified[33] += 2
+        [IO.File]::WriteAllBytes($file, [byte[]]($modified[0..($offset - 1)] +
+            @(2, 4, 0, 152, 150, 129) + $modified[($offset + 4)..($modified.Length - 1)]))
+        $result = Test-CertificatePassword $file -Password $fixturePassword
+        $result.Result | Should -Be 'Unsupported'
+        $result.Parts.Details | Should -Match '10 million'
     }
 }
 
@@ -21359,7 +21500,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $webCommands = @(Get-Command -Module Network-Tools -CommandType Function).Name.Where({
             # The Certificate tools panel uses its own upload and download endpoints.
             $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Update-SnmpMib', 'Get-NetworkHostInfo',
-                'Install-NetworkToolsXdp', 'Convert-Certificate', 'New-CertificateRequest', 'Start-NetworkToolsMcpBridge', 'Wait-NetworkToolsRun',
+                'Install-NetworkToolsXdp', 'Convert-Certificate', 'Test-CertificatePassword', 'New-CertificateRequest', 'Start-NetworkToolsMcpBridge', 'Wait-NetworkToolsRun',
                 'Watch-NetworkToolsEvent', 'Invoke-NetworkToolsMcpClient', 'Get-NetworkToolsPeer', 'Set-NetworkToolsPeer', 'Remove-NetworkToolsPeer'
         })
         $catalogCommands = @($catalog.tools | Where-Object command | ForEach-Object command)

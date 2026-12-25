@@ -30,7 +30,7 @@ Describe 'Certificate tools' -Tag 'CertificateTools', 'WebUI' -Skip:($PSVersionT
                 $request.Headers.Add('Origin', $base)
                 $request.Headers.Add('X-Network-Tools', '1')
                 $request.Headers.Add('X-Certificate-Operation', $Operation)
-                $request.Headers.Add('X-Certificate-Output', $Format)
+                if ($Format) { $request.Headers.Add('X-Certificate-Output', $Format) }
                 if ($Protection) { $request.Headers.Add('X-Certificate-Protection', $Protection) }
                 foreach ($name in $Headers.Keys) { $request.Headers.Add($name, [string]$Headers[$name]) }
                 $response = $http.SendAsync($request).GetAwaiter().GetResult()
@@ -196,6 +196,26 @@ tls_www_server
         foreach ($item in @($identity,$alternate,$leaf,$publicRoot,$root,$leafKey,$rootKey)) {
             if ($item) { $item.Dispose() }
         }
+    }
+
+    It 'returns a no-store password result without an attachment or echoed passphrase' -Tag 'CertificatePassword' {
+        $reply = Invoke-CertificateFile -Operation check-password -Source $inputPfx -InputPassword $fixturePassword
+        $reply.Status | Should -Be 200 -Because $reply.Text
+        $reply.NoStore | Should -BeTrue
+        $reply.Filename | Should -BeNullOrEmpty
+        $json = [Text.Encoding]::UTF8.GetString($reply.Bytes)
+        $json | Should -Not -Match ([regex]::Escape($fixturePassword))
+        $result = $json | ConvertFrom-Json
+        $result.Result | Should -Be 'Correct'
+        $result.Contents | Should -Match 'Test Leaf'
+
+        $reply = Invoke-CertificateFile -Operation check-password -Source $inputPfx -InputPassword 'wrong'
+        $reply.Status | Should -Be 200 -Because $reply.Text
+        ([Text.Encoding]::UTF8.GetString($reply.Bytes) | ConvertFrom-Json).Result | Should -Be 'Incorrect'
+
+        $reply = Invoke-CertificateFile -Operation check-password -Source $inputPfx -OutputPassword 'unused'
+        $reply.Status | Should -Be 400
+        $reply.Text | Should -Not -Match 'unused'
     }
 
     It 'converts <Kind> to <Format> and preserves the expected certificates' -ForEach @(

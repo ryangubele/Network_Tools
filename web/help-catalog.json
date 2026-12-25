@@ -957,6 +957,86 @@
       "document": "tools/convert-certificate"
     },
     {
+      "name": "Test-CertificatePassword",
+      "group": "Toolkit and automation",
+      "synopsis": "Checks a passphrase for a PFX file or private key.",
+      "aliases": [],
+      "description": "Checks one passphrase in memory and reports whether it opens the selected file.\nFor PFX files, reports integrity, encrypted contents, and private keys separately.",
+      "examples": [
+        "Test-CertificatePassword -LiteralPath ./server.pfx",
+        "Test-CertificatePassword -LiteralPath ./server.key -Password $passphrase -Quiet"
+      ],
+      "parameters": [
+        {
+          "name": "LiteralPath",
+          "type": "String",
+          "kind": "text",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "Filesystem path to a PFX or private key, up to 4 MiB. Wildcards are treated literally.",
+          "choices": [],
+          "validation": [
+            "[ValidateNotNullOrEmpty()]"
+          ],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [
+            "__AllParameterSets"
+          ],
+          "advanced": false
+        },
+        {
+          "name": "Password",
+          "type": "SecureString",
+          "kind": "secret",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "Passphrase as a SecureString. Omit this parameter to enter it at a hidden prompt.\nSupply an empty SecureString to test an empty passphrase.",
+          "choices": [],
+          "validation": [
+            "[ValidateNotNull()]"
+          ],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [
+            "__AllParameterSets"
+          ],
+          "advanced": false
+        },
+        {
+          "name": "Quiet",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "Returns a Boolean that is true only when the result is Correct.",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": false
+        }
+      ],
+      "sets": [
+        "__AllParameterSets"
+      ],
+      "defaultSet": null,
+      "document": "tools/test-certificatepassword"
+    },
+    {
       "name": "Get-NetworkHostInfo",
       "group": "Toolkit and automation",
       "synopsis": "Reports the local host's network configuration and system capacity.",
@@ -8955,7 +9035,7 @@
       "command": "Convert-Certificate",
       "synopsis": "Convert certificate and key files or generate certificate signing requests.",
       "options": [
-        "Convert certificates, bundles or keys, or open Generate CSR to build a signing request and download it with a generated key."
+        "Convert certificates, bundles or keys, check a passphrase for a PFX or private key, or generate a certificate signing request."
       ],
       "requirements": [
         "Certificate tools require PowerShell 7.1 or later. Files are processed on the local dashboard host."
@@ -9166,6 +9246,7 @@
     "tools/ntp",
     "tools/resolve-macvendor",
     "tools/send-stimulus",
+    "tools/test-certificatepassword",
     "tools/test-tcpport",
     "tools/tftp"
   ]

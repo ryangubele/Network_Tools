@@ -44,6 +44,7 @@ Export-ModuleMember -Function @(
     'Get-TlsCertificate',
     'New-CertificateRequest',
     'Convert-Certificate',
+    'Test-CertificatePassword',
     'Get-NetworkHostInfo',
     'Send-Stimulus',
     'Test-TcpPort',
