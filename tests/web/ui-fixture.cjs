@@ -1671,6 +1671,15 @@ async function exerciseUi(fixture, catalogSnapshot) {
             catalog.discoveryAccess = {windows:false,raw:false,canElevate:true,npcap:{},captureProtocols:['ARP','LLDP','CDP']};
             catalog.tools.find(t => t.id === 'dhcpserver').overrides.InterfaceName.options = ['Test adapter'];
         }
+        if (fixture === 'more-options') {
+            const windows = process.argv[3] === 'windows';
+            const npcap = {available:false,reason:'Npcap is not installed.'};
+            catalog.dhcpAccess = {available:true,windows,xdp:{available:false,reason:'XDP is not installed.'}};
+            catalog.discoveryAccess = {windows,raw:true,pktmon:windows,npcap};
+            for (const field of [catalog.fields.UseNpcap,catalog.tools.find(t => t.id === 'bandwidth').overrides.UseNpcap]) {
+                Object.assign(field,{disabled:true,disabledReason:npcap.reason});
+            }
+        }
         let events, dhcpSlot, copied, clipboardAvailable = true;
         const prefillAcks = [];
         let closedDhcpSlot, finishDhcpClose;
@@ -2132,6 +2141,27 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 rows:[{Server:'192.0.2.6',Source:'DHCP on eth0',Status:'No reply',Round:1,Findings:[]}]}]);
             await flush();
             assert.match(find('main').textContent,/From DHCP on eth0/);
+            return;
+        }
+        if (fixture === 'more-options') {
+            const platform = process.argv[3];
+            await navigate('dhcp');
+            const {UseEthernet,UseNpcap} = find('#settings').elements;
+            assert.ok(UseEthernet.disabled && UseNpcap.disabled);
+            assert.equal(UseNpcap.closest('details').hidden,platform === 'linux');
+            if (platform === 'windows') {
+                assert.equal(UseNpcap.closest('[hidden]'),null,'A disabled option stays visible with its reason');
+                assert.match(UseNpcap.closest('details').textContent,/XDP is not installed.*Npcap is not installed/);
+            }
+
+            await navigate('tls');
+            const {TlsSource,TimeoutMs} = find('#settings').elements;
+            for (const [source,hidden] of [['Local file',true],['Server',false],['Pasted text',true]]) {
+                TlsSource.value = source;
+                TlsSource.dispatchEvent(new window.Event('change',{bubbles:true}));
+                await flush();
+                assert.equal(TimeoutMs.closest('details').hidden,hidden,source);
+            }
             return;
         }
         if (fixture === 'result-numbers') {

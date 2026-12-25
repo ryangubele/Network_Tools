@@ -1320,6 +1320,21 @@ function addAgentReview(form,protocolPickers) {
     form.append(review);
     form.protocolPickers = protocolPickers;
 }
+// Shows a section only while it holds an option that isn't hidden. A disabled option still counts,
+// because the reason beside it says how to enable it. Returns the update for code that can't wait for the observer.
+function hideWhenEmpty(section) {
+    const update = () => {
+        const empty = ![...section.querySelectorAll('input,select,textarea')].some(input => {
+            const hidden = input.closest('[hidden]');
+            return !hidden || hidden.contains(section);
+        });
+        // The observer also sees this section's own attribute, so write it only when it changes.
+        if (section.hidden !== empty) section.hidden = empty;
+    };
+    new MutationObserver(update).observe(section,{subtree:true,childList:true,attributeFilter:['hidden']});
+    update();
+    return update;
+}
 function buildForm(t,slot) {
     const form = el('form');
     form.id = 'settings';
@@ -1471,6 +1486,7 @@ function buildForm(t,slot) {
     }
     const checkAddresses = () => { for (const check of addressChecks) check(); };
     if (advanced.children.length > 1) form.append(advanced);
+    const updateAdvanced = hideWhenEmpty(advanced);
     if (t.id === 'snmp') {
         const syncVersion = () => {
             const v3 = form.elements.Version.value === '3';
@@ -1488,7 +1504,7 @@ function buildForm(t,slot) {
         syncVersion();
     }
     if (t.id === 'tls') {
-        const {TlsSource,ComputerName,CertificateData,CertificateText,Password} = form.elements;
+        const {TlsSource,ComputerName,External,ServerName,FetchIssuers,TimeoutMs,CertificateData,CertificateText,Password} = form.elements;
         const fileProblem = el('p',undefined,'field-note');
         fileProblem.id = 'tls-file-problem';
         fileProblem.setAttribute('role','status');
@@ -1500,13 +1516,13 @@ function buildForm(t,slot) {
             const pasted = TlsSource.value === 'Pasted text';
             const server = !fromFile && !pasted;
             (pasted ? CertificateText : CertificateData).after(fileProblem);
-            for (const [input,visible] of [[ComputerName,server],[form.elements.External,server],
+            for (const [input,visible] of [...[ComputerName,External,ServerName,FetchIssuers,TimeoutMs].map(input => [input,server]),
                 [CertificateData,fromFile],[Password,fromFile],[CertificateText,pasted]]) {
                 input.disabled = !visible;
                 input.closest('.field,.switch-option').hidden = input.disabled;
             }
+            updateAdvanced();
             fileProblem.hidden = server;
-            advanced.hidden = !server;
             CertificateData.required = fromFile;
             CertificateText.required = pasted;
             ComputerName.required = server;

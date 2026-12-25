@@ -160,6 +160,12 @@ async function exercisePrefill() {
         await ui.send({agent});
         const tlsAck = ui.requests.find(request => request.path === '/agent/prefill/' + tlsTicket);
         assert.deepEqual(tlsAck.body.hidden,['ComputerName']);
+        // Switching back shows More options again before the hidden fields are reported.
+        const serverTicket = 't' + '7'.repeat(32);
+        await ui.send({agent:{...agent,prefills:[{ticket:serverTicket,tool:'tls',tab:null,values:{TlsSource:'Server',TimeoutMs:4000}}]}});
+        await ui.send({agent});
+        const serverAck = ui.requests.find(request => request.path === '/agent/prefill/' + serverTicket);
+        assert.deepEqual(serverAck.body.hidden,[]);
 
         // Blocking reaches the server and shows on the light.
         const block = ui.find('#agent-block');
