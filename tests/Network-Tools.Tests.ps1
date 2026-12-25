@@ -16310,6 +16310,44 @@ Describe 'NTP clock algorithms' -Tag 'Ntp' {
         $clock.PollExponent | Should -Be 6
         $clock.Observe(1900, 1200) | Should -Be 'Panic threshold exceeded'
     }
+
+    It 'advances poll deadlines, shifts reach and loses a peer that stops responding' {
+        $association = ("$namespace.NtpAssociation" -as [type])::new(0, 0)
+        $packet = ("$namespace.NtpPacket" -as [type])::new()
+        $packet.Stratum = 2
+        $packet.Precision = -20
+        $resultType = "$namespace.NtpQueryResult" -as [type]
+        $reply = $resultType::new()
+        $reply.Responded = $reply.Usable = $true
+        $reply.Status = 'OK'
+        $fields = [Reflection.BindingFlags]'Instance, NonPublic'
+        $resultType.GetField('Genuine', $fields).SetValue($reply, $true)
+        $resultType.GetField('ReplyPacket', $fields).SetValue($reply, $packet)
+        $resultType.GetField('DelaySeconds', $fields).SetValue($reply, [double]0.02)
+
+        foreach ($epoch in 0, 2, 4, 6) {
+            $association.NextPoll | Should -Be $epoch
+            $association.BeginPoll($epoch)
+            $association.Record($reply, $epoch + 0.01)
+        }
+        $association.Reach | Should -Be 15
+        $reason = $null
+        $association.Candidate(6.01, [ref]$reason) | Should -Not -BeNullOrEmpty
+        $association.FinishStartup()
+        $association.NextPoll | Should -Be 70
+        $association.UpdatePoll(7)
+        $association.NextPoll | Should -Be 134
+        $silent = $resultType::new()
+        $silent.Status = 'No reply'
+        foreach ($poll in 1..8) {
+            $now = $association.NextPoll
+            $association.BeginPoll($now)
+            $association.Record($silent, $now + 1)
+        }
+        $association.Reach | Should -Be 0
+        $association.Candidate($association.NextPoll, [ref]$reason) | Should -BeNullOrEmpty
+        $reason | Should -Be 'No reply'
+    }
 }
 
 Describe 'NTP' -Tag 'Ntp' {
@@ -16664,6 +16702,9 @@ public static class NtpDhcpTestRequest$PID {
             $result.SelectionReason | Should -Match 'slow down'
             $result.PollIntervalSeconds | Should -BeGreaterOrEqual 128
             $result.Samples.Count | Should -Be 1
+            $fixed = Invoke-NtpQuery $server.Endpoint -IntervalSeconds 1 -AsObject
+            $fixed.PollIntervalSeconds | Should -BeGreaterOrEqual 4
+            $fixed.Samples.Count | Should -Be 1
         } finally { Stop-NtpTestServer $server }
     }
 
@@ -21596,6 +21637,48 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             $watcher = [NetworkTools.WebNetworkWatch]::new($wakeup.Notify)
             try { $watcher.Revision | Should -BeGreaterOrEqual 0 }
             finally { $watcher.Dispose() }
+        }
+    }
+
+    It 'pushes NTP samples and an association report and supports a single SNTP exchange' -Tag 'Ntp' {
+        $slot = (Send-WebToolRequest 'ntpserver/add' @{}).slot
+        try {
+            Send-WebToolRequest "ntpserver/$slot/start" @{ Port = 0 }
+            $server = Wait-WebTool $slot { param($r) $r.listening -or $r.status -eq 'Failed' }
+            $server.status | Should -Be 'Running' -Because $server.message
+            $settings = @{ Server = @($server.listening.Endpoint); TimeoutMs = 500 }
+            $previousId = $observed['ntp'].id
+            Send-WebToolRequest 'ntp/start' $settings
+            $started = Wait-WebTool ntp { param($r) $r.id -ne $previousId -and
+                ($r.rows.ResultKind -contains 'Sample' -or $r.status -eq 'Failed') }
+            $started.status | Should -Be 'Running' -Because $started.message
+            $started.rows.ResultKind | Should -Contain 'Sample'
+            $final = Wait-WebTool ntp { param($r) $r.status -in 'Completed', 'Failed' }
+            $final.status | Should -Be 'Completed' -Because $final.message
+            $report = $final.rows | Where-Object ResultKind -eq 'Association'
+            $report.Selection | Should -Be 'system peer'
+            $report.System.Peer | Should -Be $server.listening.Endpoint
+            $report.System.CrossChecked | Should -BeFalse
+            $report.Samples.Count | Should -BeGreaterOrEqual 4
+
+            $settings.Sntp = $true
+            Send-WebToolRequest 'ntp/start' $settings
+            $single = Wait-WebTool ntp { param($r) $r.id -ne $final.id -and $r.status -in 'Completed', 'Failed' }
+            $single.status | Should -Be 'Completed' -Because $single.message
+            $single.rows.Count | Should -Be 1
+            $single.rows[0].ResultKind | Should -BeNullOrEmpty
+
+            $settings.Sntp = $false
+            $settings.Count = 0
+            Send-WebToolRequest 'ntp/start' $settings
+            $monitor = Wait-WebTool ntp { param($r) $r.id -ne $single.id -and $r.rows.ResultKind -contains 'Sample' }
+            Send-WebToolRequest 'ntp/stop' @{}
+            $null = Wait-WebTool ntp { param($r) $r.id -eq $monitor.id -and $r.status -eq 'Stopped' }
+        } finally {
+            Send-WebToolRequest 'ntp/stop' @{}
+            Send-WebToolRequest "ntpserver/$slot/stop" @{}
+            $null = Wait-WebTool $slot { param($r) $r.status -ne 'Running' }
+            Send-WebToolRequest "ntpserver/$slot/close" @{}
         }
     }
 

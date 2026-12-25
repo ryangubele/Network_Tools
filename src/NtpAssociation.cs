@@ -384,7 +384,8 @@ namespace NetworkTools.Ntp
                         return;
                     }
                     rateInterval = Math.Min(MaximumBackoff,
-                        Math.Max(2 * PollSeconds, Math.Pow(2, Math.Min(MaximumServerPollHint, reply.ReplyPacket.Poll))));
+                        Math.Max(2 * Math.Max(PollSeconds, BurstSpacing),
+                            Math.Pow(2, Math.Min(MaximumServerPollHint, reply.ReplyPacket.Poll))));
                     PollSeconds = Math.Max(PollSeconds, rateInterval);
                     NextPoll = lastPolled + PollSeconds;
                     return;

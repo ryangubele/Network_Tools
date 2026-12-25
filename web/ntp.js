@@ -23,7 +23,7 @@ function setupNtpClientForm(form) {
     continuous.append(keepRunning,el('span','Keep running'));
     const sntpField = form.elements.Sntp.closest('.switch-option') || form.elements.Sntp.closest('.check');
     sntpField.after(continuous);
-    keepRunning.addEventListener('change',() => {
+    keepRunning.addEventListener('input',() => {
         count.value = keepRunning.checked ? '0' : '1';
         count.dispatchEvent(new Event('input',{bubbles:true}));
     });
