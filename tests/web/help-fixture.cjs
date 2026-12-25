@@ -358,7 +358,9 @@ async function run() {
         await new Promise(resolve => setTimeout(resolve,1350));
         assert.equal(copyLabel(toolCopy),'Copy as command');
         assert.equal(copyLabel(certificateCopy),'Copy as command');
-        process.stdout.write(JSON.stringify({quoted,pathValue,arrayCommand}));
+        // Escape the quotes, because PowerShell may read this output in a legacy console code page.
+        const json = JSON.stringify({quoted,pathValue,arrayCommand});
+        process.stdout.write(json.replace(/[^\x00-\x7f]/g,c => '\\u' + c.charCodeAt(0).toString(16).padStart(4,'0')));
     } finally {
         window.close();
     }

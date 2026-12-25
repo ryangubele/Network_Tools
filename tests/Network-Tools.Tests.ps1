@@ -3564,8 +3564,12 @@ Describe 'Test-TcpPort' {
 
 Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
     BeforeAll {
-
-        Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/TlsInspectorPeer.cs')
+        # Earlier versions can't check trust without possible issuer downloads, so the report leaves trust out.
+        $offlineTrust = $PSVersionTable.PSVersion -ge [version]'7.1'
+        # .NET Core 3.1 has no way to give the test peer its issuer certificates, so it sends only the leaf.
+        $minimumSent = if ([Environment]::Version.Major -lt 5) { 1 } else { 2 }
+        $peerOptions = if ([Environment]::Version.Major -lt 5) { @{ CompilerOptions = '-define:NETCOREAPP3_1' } } else { @{} }
+        Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/TlsInspectorPeer.cs') @peerOptions
         $http = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
         $http.Start()
         $issuerPort = $http.LocalEndpoint.Port
@@ -3664,8 +3668,13 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         $report.LocalError | Should -BeNullOrEmpty
         $report.Local.NameMatches | Should -BeTrue
         $report.Local.PresentedCount | Should -Be 1
-        $report.Local.ChainStatus | Should -Contain 'PartialChain'
-        $report.Local.Findings.Message -join ' ' | Should -Match 'Could not find the issuer'
+        if ($offlineTrust) {
+            $report.Local.ChainStatus | Should -Contain 'PartialChain'
+            $report.Local.Findings.Message -join ' ' | Should -Match 'Could not find the issuer'
+        } else {
+            $report.Local.Trusted | Should -BeNullOrEmpty
+            $report.Local.Findings.Message -join ' ' | Should -Match 'Offline trust validation requires PowerShell 7\.1'
+        }
         $http.Pending() | Should -BeFalse
     }
 
@@ -3679,17 +3688,20 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         ($report.Local.Certificates.Fingerprint -join ',') | Should -Be ($expected -join ',')
         $report.Local.Certificates[1].Role | Should -Be 'Extra certificate'
         $report.Local.Certificates[4].Role | Should -Be 'Extra certificate'
-        ($report.Local.Certificates.PathPosition -join ',') | Should -Be '1,,3,2,'
-        $report.Local.ChainStatus | Should -Contain 'UntrustedRoot'
+        if ($offlineTrust) {
+            ($report.Local.Certificates.PathPosition -join ',') | Should -Be '1,,3,2,'
+            $report.Local.ChainStatus | Should -Contain 'UntrustedRoot'
+        }
     }
 
-    It 'negotiates ordinary TLS 1.3 and reports the same cipher and SNI as the server' {
+    # .NET Core 3.1 can't serve TLS 1.3 on Windows, so the test peer can't run there.
+    It 'negotiates ordinary TLS 1.3 and reports the same cipher and SNI as the server' -Skip:($IsWindows -and [Environment]::Version.Major -lt 5) {
         $report = Get-TlsCertificate 127.0.0.1 -Port $tls13Peer.Port -ServerName tls-fixture.test
         $report.LocalError | Should -BeNullOrEmpty
         $report.Local.Protocol | Should -Be 'TLSv1.3'
         $report.Local.HandshakeSucceeded | Should -BeTrue
         $report.Local.NameMatches | Should -BeTrue
-        $report.Local.PresentedCount | Should -BeGreaterOrEqual 2
+        $report.Local.PresentedCount | Should -BeGreaterOrEqual $minimumSent
         $tls13Peer.ServerName | Should -Be 'tls-fixture.test'
         $tls13Peer.CipherSuite | Should -Be $report.Local.CipherSuite
     }
@@ -3812,9 +3824,11 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         $report.LocalError | Should -BeNullOrEmpty
         $report.Local.NameMatches | Should -BeTrue
         $report.Local.Protocol | Should -Match '^TLSv1\.[23]$'
-        $report.Local.PresentedCount | Should -BeGreaterOrEqual 2
-        $report.Local.Trusted | Should -BeFalse
-        $report.Local.ChainStatus.Count | Should -BeGreaterThan 0
+        $report.Local.PresentedCount | Should -BeGreaterOrEqual $minimumSent
+        if ($offlineTrust) {
+            $report.Local.Trusted | Should -BeFalse
+            $report.Local.ChainStatus.Count | Should -BeGreaterThan 0
+        } else { $report.Local.Trusted | Should -BeNullOrEmpty }
         $sent = @($report.Local.Certificates | Where-Object Source -eq 'Presented')
         ($sent.PresentedPosition -join ',') | Should -Be ((1..$report.Local.PresentedCount) -join ',')
         $report.Local.Leaf.SubjectAltNames | Should -Match 'tls-fixture\.test'
@@ -3893,7 +3907,11 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
     It 'inspects a protected PKCS#12 file and keeps its key out of the report and downloads' {
         $inputFile = Join-Path $TestDrive 'protected.p12'
         $bundle = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
-        $bundle.AddRange([Security.Cryptography.X509Certificates.X509Certificate2[]]@($leafWithKey, $issuerPublic, $root))
+        # The leaf and root both have private keys, but .NET Core 3.1 on Linux exports only one per file.
+        $bundleRoot = if ($IsLinux -and [Environment]::Version.Major -lt 5) {
+            [Security.Cryptography.X509Certificates.X509Certificate2]::new($root.RawData)
+        } else { $root }
+        $bundle.AddRange([Security.Cryptography.X509Certificates.X509Certificate2[]]@($leafWithKey, $issuerPublic, $bundleRoot))
         [IO.File]::WriteAllBytes($inputFile, $bundle.Export('Pfx', 'local test password'))
         $password = ConvertTo-SecureString 'local test password' -AsPlainText -Force
         $report = Get-TlsCertificate -LiteralPath $inputFile -Password $password
@@ -3913,7 +3931,8 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         }
     }
 
-    It 'accepts piped file objects and displays the file name, format, and certificates' {
+    # PowerShell 7.0 on Linux fails to read the Target property of a file, so it can't bind a piped one.
+    It 'accepts piped file objects and displays the file name, format, and certificates' -Skip:($IsLinux -and [Environment]::Version.Major -lt 5) {
         $path = Join-Path $TestDrive '[chain].pem'
         Copy-Item -LiteralPath $chain -Destination $path
         $files = Get-Item -LiteralPath $path, $chain
@@ -4002,7 +4021,7 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         }
     }
 
-    It 'adds a post-quantum readiness summary to the server report' {
+    It 'adds a post-quantum readiness summary to the server report' -Skip:($IsWindows -and [Environment]::Version.Major -lt 5) {
         $report = Get-TlsCertificate 127.0.0.1 -Port $tls13Peer.Port -ServerName tls-fixture.test
         # The fixture uses the platform TLS stack, so its hybrid support depends on the runtime and OS.
         $report.PostQuantum.KeyExchange.Status | Should -BeIn 'Preferred', 'NotPreferred', 'NotSupported', 'Supported'
@@ -10320,7 +10339,7 @@ Describe 'Bandwidth test plots and CSV' {
             if ($IsLinux) {
                 $target = Join-Path $folder 'absent'
                 $link = Join-Path $folder 'symbolic.csv'
-                $null = [IO.File]::CreateSymbolicLink($link, $target)
+                $null = New-Item -ItemType SymbolicLink -Path $link -Value $target
                 { Open-BandwidthTestCsv $link } | Should -Throw
                 [IO.File]::Exists($target) | Should -BeFalse
             }
@@ -14554,7 +14573,7 @@ ns.child IN A 192.0.2.30
             $soa.Retry | Should -Be ([uint32]3000000000)
             $soa.Expire | Should -Be ([uint32]4294967294)
             $soa.Minimum | Should -Be ([uint32]2147483649)
-            [Convert]::ToHexString([Convert]::FromBase64String($reply.WireBase64)) | Should -Be ([Convert]::ToHexString([byte[]](New-SoaPacket 0)))
+            [Convert]::FromBase64String($reply.WireBase64) | Should -Be ([byte[]](New-SoaPacket 0))
         }
 
         It 'keeps the SOA fields in the JSON the web page receives, in the same nesting the web server sends' {
@@ -14599,8 +14618,8 @@ ns.child IN A 192.0.2.30
             $names = [byte[]]@(3) + [Text.Encoding]::ASCII.GetBytes('ns1') + [byte[]]@(7) + [Text.Encoding]::ASCII.GetBytes('example') + [byte[]]@(4) + [Text.Encoding]::ASCII.GetBytes('test') + [byte[]]@(0) +
                 [byte[]]@(8) + [Text.Encoding]::ASCII.GetBytes('john.doe') + [byte[]]@(7) + [Text.Encoding]::ASCII.GetBytes('example') + [byte[]]@(4) + [Text.Encoding]::ASCII.GetBytes('test') + [byte[]]@(0)
             $wire.Length | Should -Be ($names.Length + 20)
-            [Convert]::ToHexString($wire[0..($names.Length - 1)]) | Should -Be ([Convert]::ToHexString($names))
-            [Convert]::ToHexString($wire[$names.Length..($wire.Length - 1)]) | Should -Be 'FFFFFFFF80000000B2D05E00FFFFFFFE80000001'
+            $wire[0..($names.Length - 1)] | Should -Be $names
+            [BitConverter]::ToString($wire, $names.Length) | Should -Be 'FF-FF-FF-FF-80-00-00-00-B2-D0-5E-00-FF-FF-FF-FE-80-00-00-01'
         }
 
         It 'serves a zone SOA whose mailbox has an escaped dot in its local part' {

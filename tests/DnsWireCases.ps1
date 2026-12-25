@@ -36,7 +36,7 @@ function ConvertTo-DnsWirePacket {
         param([string]$Text, [bool]$Compress = $true)
         $labels = Split-DnsPresentationName $Text
         for ($i = 0; $i -lt $labels.Count; $i++) {
-            $key = (($labels[$i..($labels.Count - 1)] | ForEach-Object { [Convert]::ToHexString($_).ToLowerInvariant() }) -join '.')
+            $key = (($labels[$i..($labels.Count - 1)] | ForEach-Object { [BitConverter]::ToString($_) }) -join '.')
             if ($Compress -and $offsets.ContainsKey($key)) { & $u16 (0xc000 -bor $offsets[$key]); return }
             if ($bytes.Count -lt 0x3fff) { $offsets[$key] = $bytes.Count }
             $bytes.Add([byte]$labels[$i].Length); $bytes.AddRange([byte[]]$labels[$i])
