@@ -2328,7 +2328,7 @@ function Start-NetworkToolsWebUI {
                                 throw 'Enter an expiry warning in whole days, from 0 to 365.'
                             }
                             if ($tlsFile) {
-                                if ($argsMap.Keys.Where({ $_ -notin 'TlsSource','CertificateData','FileName','Password','ExpiryWarningDays' }).Count -or
+                                if ($argsMap.Keys.Where({ $_ -notin 'TlsSource','CertificateData','FileName','Password','ExpiryWarningDays','CheckRevocation' }).Count -or
                                     !$argsMap.CertificateData -or $argsMap.CertificateData.Length -gt 2796204 -or
                                     !$argsMap.FileName -or $argsMap.FileName.Length -gt 255 -or $argsMap.Password.Length -gt 1024) {
                                     throw 'Choose a certificate file up to 2 MiB and enter its password if needed.'
@@ -2339,7 +2339,8 @@ function Start-NetworkToolsWebUI {
                                 if ($argsMap.Password) { $argsMap.Password = ConvertTo-SecureString -String $argsMap.Password -AsPlainText -Force }
                                 else { [void]$argsMap.Remove('Password') }
                             } elseif (($argsMap.TlsSource -and $argsMap.TlsSource -cne 'Server') -or !$argsMap.ComputerName -or
-                                $argsMap.Contains('CertificateData') -or $argsMap.Contains('FileName') -or $argsMap.Contains('Password')) {
+                                $argsMap.Contains('CertificateData') -or $argsMap.Contains('FileName') -or $argsMap.Contains('Password') -or
+                                $argsMap.Contains('CheckRevocation')) {
                                 throw 'Enter a server address or choose a local certificate file.'
                             }
                             [void]$argsMap.Remove('TlsSource')
@@ -2493,6 +2494,7 @@ function Start-NetworkToolsWebUI {
                         } elseif ($tlsFile) {
                             $settings.TlsSource = $requestSettings.TlsSource
                             if ($argsMap.Contains('ExpiryWarningDays')) { $settings.ExpiryWarningDays = $argsMap.ExpiryWarningDays }
+                            if ($argsMap.Contains('CheckRevocation')) { $settings.CheckRevocation = $argsMap.CheckRevocation }
                         }
                         elseif ($null -ne $tabs -or $owner -or $id -in 'discovery','discovery-sender','tls','syslog') {
                             foreach ($key in $argsMap.Keys) {

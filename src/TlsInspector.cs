@@ -27,6 +27,7 @@ namespace __NAMESPACE__
         }
 
         public byte[][] Presented { get; internal set; }
+        public byte[][] StapledOcsp { get; internal set; }
         public byte[] Leaf { get; internal set; }
         public byte[][] IssuerCandidates { get; internal set; }
         public string Address { get; internal set; }
@@ -37,25 +38,25 @@ namespace __NAMESPACE__
         public string CaptureError { get; internal set; }
         public bool HandshakeMayFetchIssuers { get; internal set; }
 
-        public static Handshake Inspect(string host, string serverName, int port, int timeoutMs, CancellationToken stop)
+        public static Handshake Inspect(string host, string serverName, int port, int timeoutMs, CancellationToken stop, bool requestStaple = false)
         {
             StrictNetworkInput.Parse(serverName, "-ServerName", allowHostname: true, allowScope: false);
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
             {
                 deadline.CancelAfter(timeoutMs);
-                try { return InspectAsync(host, serverName, port, deadline.Token).GetAwaiter().GetResult(); }
+                try { return InspectAsync(host, serverName, port, deadline.Token, requestStaple).GetAwaiter().GetResult(); }
                 catch (OperationCanceledException) when (!stop.IsCancellationRequested)
                 { throw new TimeoutException($"TLS handshake timed out after {timeoutMs} ms."); }
             }
         }
 
-        private static async Task<Handshake> InspectAsync(string host, string name, int port, CancellationToken stop)
+        private static async Task<Handshake> InspectAsync(string host, string name, int port, CancellationToken stop, bool requestStaple)
         {
             string probeError = null;
 #if WINDOWS_PROBE
             if (Tls13.Available)
             {
-                try { return await Tls13.Probe(host, name, port, stop).ConfigureAwait(false); }
+                try { return await Tls13.Probe(host, name, port, stop, requestStaple).ConfigureAwait(false); }
                 catch (Exception ex) when (ex is IOException || ex is AuthenticationException || ex is CryptographicException || ex is SocketException || ex is NotSupportedException)
                 { probeError = ex.Message; }
             }
@@ -186,6 +187,7 @@ namespace __NAMESPACE__
             using (var handshake = new MemoryStream())
             {
                 int offset = 0;
+                bool stapling = false;
                 while (data.Remaining >= 5)
                 {
                     int type = data.Number(1);
@@ -207,10 +209,16 @@ namespace __NAMESPACE__
                         {
                             var hello = new ServerHello(message);
                             result.SetNegotiated(hello.Version, hello.Cipher);
+                            stapling = hello.Extensions.TryGetValue(5, out var extension) && extension.Length == 0;
                         }
-                        if (messageType == 11 && result.Protocol != "TLSv1.3")
+                        else if (messageType == 11 && result.Protocol != "TLSv1.3")
                         {
                             result.Presented = TlsVector.Certificates(message, false);
+                            if (!stapling) return;
+                        }
+                        else if (result.Presented != null)
+                        {
+                            if (messageType == 22) result.StapledOcsp = new[] { TlsVector.OcspStatus(message) };
                             return;
                         }
                     }
@@ -285,21 +293,51 @@ namespace __NAMESPACE__
         internal void RequireEnd() { if (Remaining != 0) throw new InvalidDataException("Unexpected bytes in TLS handshake message."); }
         private void Require(int length) { if (length < 0 || length > Remaining) throw new InvalidDataException("Truncated TLS handshake message."); }
 
-        internal static byte[][] Certificates(byte[] message, bool tls13)
+        internal static byte[][] Certificates(byte[] message, bool tls13) =>
+            Certificates(message, tls13, out _);
+
+        internal static byte[] OcspStatus(byte[] message)
+        {
+            var status = new TlsVector(message);
+            if (status.Remaining < 4 || status.Number(1) != 1) return null;
+            int length = status.Number(3);
+            return length > 0 && length <= 256 * 1024 && length == status.Remaining ? status.Take(length) : null;
+        }
+
+        internal static byte[][] Certificates(byte[] message, bool tls13, out byte[][] staples)
         {
             var body = new TlsVector(message);
             if (tls13 && body.Number(1) != 0) throw new InvalidDataException("Unexpected TLS server certificate request context.");
             var list = new TlsVector(body.Vector(3));
             body.RequireEnd();
             var certificates = new List<byte[]>();
+            var statuses = new List<byte[]>();
             while (list.Remaining > 0)
             {
                 var certificate = list.Vector(3);
                 if (certificate.Length == 0) throw new InvalidDataException("Empty TLS certificate entry.");
                 certificates.Add(certificate);
-                if (tls13) list.Vector(2);
+                if (tls13)
+                {
+                    var extensions = new TlsVector(list.Vector(2));
+                    byte[] staple = null;
+                    bool seen = false;
+                    while (extensions.Remaining >= 4)
+                    {
+                        int type = extensions.Number(2);
+                        int length = extensions.Number(2);
+                        if (length > extensions.Remaining) { staple = null; break; }
+                        var extension = extensions.Take(length);
+                        if (type != 5) continue;
+                        if (seen) { staple = null; break; }
+                        staple = OcspStatus(extension);
+                        seen = true;
+                    }
+                    statuses.Add(staple);
+                }
             }
             if (certificates.Count == 0) throw new InvalidDataException("The peer sent an empty TLS certificate list.");
+            staples = tls13 ? statuses.ToArray() : null;
             return certificates.ToArray();
         }
     }

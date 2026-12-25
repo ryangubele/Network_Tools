@@ -238,21 +238,31 @@ namespace __NAMESPACE__
             }
         }
 
-        public static byte[] ClientHello(string name, int[] groups, bool shares)
+        public static byte[] ClientHello(string name, int[] groups, bool shares, bool tls12Status = false)
         {
             var extensions = new List<byte[]>();
             if (StrictNetworkInput.Parse(name, "-ServerName", allowHostname: true, allowScope: false) == null)
                 extensions.Add(Extension(0, Vector(2, Join(new byte[] { 0 }, Vector(2, Encoding.ASCII.GetBytes(name))))));
             extensions.Add(Extension(10, Vector(2, U16(groups))));
             extensions.Add(Extension(13, Vector(2, U16(SignatureSchemes))));
-            extensions.Add(Extension(43, new byte[] { 2, 3, 4 }));
-            extensions.Add(Extension(45, new byte[] { 1, 1 }));
-            extensions.Add(Extension(51, Vector(2, shares ? KeyShares() : Array.Empty<byte>())));
+            int[] ciphers = Ciphers;
+            if (tls12Status)
+            {
+                extensions.Add(Extension(5, new byte[] { 1, 0, 0, 0, 0 }));
+                extensions.Add(Extension(11, new byte[] { 1, 0 }));
+                ciphers = new[] { 0xc02b, 0xc02c, 0xc02f, 0xc030, 0x009c, 0x009d, 0xc013, 0xc014 };
+            }
+            else
+            {
+                extensions.Add(Extension(43, new byte[] { 2, 3, 4 }));
+                extensions.Add(Extension(45, new byte[] { 1, 1 }));
+                extensions.Add(Extension(51, Vector(2, shares ? KeyShares() : Array.Empty<byte>())));
+            }
             var random = new byte[32];
             var session = new byte[32];
             RandomNumberGenerator.Fill(random);
             RandomNumberGenerator.Fill(session);
-            byte[] Body() => Join(U16(0x0303), random, Vector(1, session), Vector(2, U16(Ciphers)), new byte[] { 1, 0 },
+            byte[] Body() => Join(U16(0x0303), random, Vector(1, session), Vector(2, U16(ciphers)), new byte[] { 1, 0 },
                 Vector(2, Join(extensions.ToArray())));
             var body = Body();
             // Some servers mishandle a ClientHello of 256 to 511 bytes, so pad it to 512 (RFC 7685).

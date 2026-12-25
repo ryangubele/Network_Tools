@@ -166,12 +166,13 @@ namespace __NAMESPACE__
                 text.AppendLine("    " + BitConverter.ToString(bytes, i, Math.Min(24, bytes.Length - i)).Replace('-', ':'));
         }
 
-        private sealed class DerValue
+        internal sealed class DerValue
         {
             private readonly byte[] data;
             private readonly int end;
             private int offset;
             internal int Remaining => end - offset;
+            internal int Tag => Remaining == 0 ? -1 : data[offset];
             internal DerValue(byte[] data) : this(data, 0, data.Length) { }
             private DerValue(byte[] data, int offset, int length) { this.data = data; this.offset = offset; end = offset + length; }
 
@@ -203,6 +204,18 @@ namespace __NAMESPACE__
                 var child = new DerValue(data, offset, length);
                 offset += length;
                 return child;
+            }
+
+            internal byte[] ReadEncoded(int tag)
+            {
+                int start = offset;
+                Read(tag);
+                return data.AsSpan(start, offset - start).ToArray();
+            }
+
+            internal void RequireEnd()
+            {
+                if (Remaining != 0) throw new InvalidDataException("Unexpected data in DER value.");
             }
 
             internal byte[] Rest() => data.AsSpan(offset, end - offset).ToArray();

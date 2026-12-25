@@ -5,7 +5,7 @@
       "group": "Discover",
       "synopsis": "Inspects TLS certificates and PKCS#10 certificate signing requests.",
       "aliases": [],
-      "description": "For a server, checks the name, records the peer's certificate list, and builds a path against\nthis machine's trust store. Revocation is not checked. The report also checks post-quantum\nreadiness: whether the server negotiates hybrid ML-KEM key exchange, and how each certificate's\nalgorithms fare under the NIST transition timeline. For a file, lists the certificates\nand their validity. Use -As to return certificate objects, PEM, or readable X.509 text.",
+      "description": "For a server, checks the name, records the peer's certificate list, and builds a path against\nthis machine's trust store. The inspector checks revocation for certificates on a trusted\nserver path using stapled OCSP, OCSP responders, or CRLs. The report also checks post-quantum\nreadiness: whether the server negotiates hybrid ML-KEM key exchange, and how each certificate's\nalgorithms fare under the NIST transition timeline. For a file, lists the certificates\nand their validity. Use -As to return certificate objects, PEM, or readable X.509 text.",
       "examples": [
         "Get-TlsCertificate example.org",
         "Get-TlsCertificate 192.0.2.5 8443 -Sni app.example.org -As Pem",
@@ -374,6 +374,43 @@
           "validation": [],
           "sets": [
             "Server"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
+          "name": "SkipRevocationCheck",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "Skip revocation checking for a server. A check can contact OCSP and CRL URLs listed by the certificate issuer.",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "Server"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
+          "name": "CheckRevocation",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "Check revocation for a file or pasted certificates. A check can contact OCSP and CRL URLs listed by the certificate issuer.",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "File",
+            "Text"
           ],
           "required": [],
           "advanced": false

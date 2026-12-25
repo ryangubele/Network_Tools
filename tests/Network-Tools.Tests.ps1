@@ -4621,11 +4621,14 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             $file = Complete-TlsReport @{ TlsSource = 'Local file'; FileName = 'chain.pem'
                 CertificateData = [Convert]::ToBase64String([IO.File]::ReadAllBytes($chain)) }
             $file.tls.File.Certificates.Count | Should -Be 2
+            $file.tls.Revocation.Status | Should -Be 'Skipped'
             $file.tls.File.Certificates[0].ExpiryWarning | Should -Be '6.8 days before expiry (a third of its lifetime)'
             $oldId = $file.id
-            $file = Complete-TlsReport @{ TlsSource = 'Local file'; FileName = 'chain.pem'; ExpiryWarningDays = 90
+            $file = Complete-TlsReport @{ TlsSource = 'Local file'; FileName = 'chain.pem'; ExpiryWarningDays = 90; CheckRevocation = $true
                 CertificateData = [Convert]::ToBase64String([IO.File]::ReadAllBytes($chain)) }
             $file.settings.ExpiryWarningDays | Should -Be 90
+            $file.settings.CheckRevocation | Should -BeTrue
+            $file.tls.Revocation.Status | Should -Be 'Unknown'
             @($file.tls.File.Certificates.ValidityStatus) | Should -Be @('ExpiresSoon', 'ExpiresSoon')
             $fileJson = $client.GetStringAsync("$base/tools/tls/report/$($file.id)/json?details=1&pem=1").GetAwaiter().GetResult() | ConvertFrom-Json
             $fileJson.Title | Should -BeExactly 'TLS certificate report: chain.pem'
@@ -4998,6 +5001,149 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         $skipped = Get-TlsCertificate 127.0.0.1 -Port $tls13Peer.Port -ServerName tls-fixture.test -SkipKeyExchangeProbe
         $skipped.PostQuantum.KeyExchange | Should -BeNullOrEmpty
         $skipped.PostQuantum.Summary | Should -Be 'Certificate chain: classical only (deprecated after 2030, disallowed after 2035)'
+    }
+}
+
+Describe 'TLS revocation' -Tag 'TlsCertificate', 'TlsRevocation' {
+    BeforeAll {
+        Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/TlsRevocationResponder.cs')
+        if (!('TlsInspectorPeer' -as [type])) {
+            $peerOptions = if ([Environment]::Version.Major -lt 5) { @{ CompilerOptions = '-define:NETCOREAPP3_1' } } else { @{} }
+            Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/TlsInspectorPeer.cs') @peerOptions
+        }
+        $namespace = & (Get-Module Network-Tools) { Initialize-TlsInspector }
+        $revocation = "$namespace.CertificateRevocation" -as [type]
+        $handshakeType = "$namespace.Handshake" -as [type]
+
+        function Invoke-RevocationFixture($Fixture, [switch]$Stapled, [int]$Tls12Port, [int]$TimeoutMs = 3000) {
+            $path = [byte[][]]::new(2)
+            $path[0] = $Fixture.Leaf.RawData
+            $path[1] = $Fixture.Root.RawData
+            $handshake = $handshakeType::new()
+            $handshakeType.GetProperty('Address').SetValue($handshake, '127.0.0.1')
+            if ($Tls12Port) {
+                $handshakeType.GetProperty('Leaf').SetValue($handshake, $path[0])
+                $handshakeType.GetProperty('Protocol').SetValue($handshake, 'TLSv1.2')
+            }
+            if ($Stapled) {
+                $staples = [byte[][]]::new(1)
+                $staples[0] = $Fixture.Staple
+                $handshakeType.GetProperty('Presented').SetValue($handshake, $path)
+                $handshakeType.GetProperty('StapledOcsp').SetValue($handshake, $staples)
+            }
+            $revocation::Check($path, $handshake, 'localhost', ($Tls12Port ? $Tls12Port : 443), $TimeoutMs, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+        }
+    }
+
+    It 'collects a fragmented TLS 1.2 staple for the inspected leaf' {
+        $fixture = [TlsRevocationResponder]::new('OCSP', $false, $false, $false)
+        try {
+            $peer = [TlsInspectorPeer]::new([Security.Cryptography.X509Certificates.X509Certificate2[]]@($fixture.Leaf, $fixture.Root), $fixture.Staple)
+            try {
+                $result = Invoke-RevocationFixture $fixture -Tls12Port $peer.Port
+                $result.Status | Should -Be 'Good'
+                $result.Method | Should -Be 'Stapled OCSP'
+                $fixture.Requests | Should -Be 0
+            } finally { $peer.Dispose() }
+        } finally { $fixture.Dispose() }
+    }
+
+    It 'verifies <Source> and reports <Status>' -ForEach @(
+        @{ Mode = 'OCSP'; Source = 'Stapled OCSP'; Status = 'Good'; Stapled = $true; Revoked = $false; Requests = 0 }
+        @{ Mode = 'OCSP'; Source = 'OCSP'; Status = 'Revoked'; Stapled = $false; Revoked = $true; Requests = 1 }
+        @{ Mode = 'CRL'; Source = 'CRL'; Status = 'Good'; Stapled = $false; Revoked = $false; Requests = 1 }
+        @{ Mode = 'Fallback'; Source = 'CRL'; Status = 'Revoked'; Stapled = $false; Revoked = $true; Requests = 2 }
+        @{ Mode = 'InvalidEndpoint'; Source = 'CRL'; Status = 'Good'; Stapled = $false; Revoked = $false; Requests = 1 }
+        @{ Mode = 'Delegated'; Source = 'OCSP'; Status = 'Good'; Stapled = $false; Revoked = $false; Requests = 1 }
+    ) {
+        $fixture = [TlsRevocationResponder]::new($Mode, $Revoked, $false, $false)
+        try {
+            $result = Invoke-RevocationFixture $fixture -Stapled:$Stapled
+            $result.Status | Should -Be $Status
+            $result.Method | Should -Be $Source
+            $result.ThisUpdate | Should -BeLessThan ([datetimeoffset]::UtcNow)
+            if ($Revoked) { $result.RevokedAt | Should -BeLessThan ([datetimeoffset]::UtcNow) }
+            $fixture.Requests | Should -Be $Requests
+        } finally { $fixture.Dispose() }
+    }
+
+    It 'treats <Case> as unverified' -ForEach @(
+        @{ Case = 'a stale OCSP response'; Mode = 'OCSP'; Stale = $true; WrongSigner = $false; Detail = 'stale' }
+        @{ Case = 'an OCSP response signed by another key'; Mode = 'OCSP'; Stale = $false; WrongSigner = $true; Detail = 'not signed' }
+        @{ Case = 'a delegated signer with an unknown critical extension'; Mode = 'DelegatedCritical'; Stale = $false; WrongSigner = $false; Detail = 'not signed' }
+    ) {
+        $fixture = [TlsRevocationResponder]::new($Mode, $false, $Stale, $WrongSigner)
+        try {
+            $result = Invoke-RevocationFixture $fixture
+            $result.Status | Should -Be 'Unknown'
+            $result.Detail | Should -Match $Detail
+        } finally { $fixture.Dispose() }
+    }
+
+    It 'limits OCSP redirects' {
+        $fixture = [TlsRevocationResponder]::new('Redirect', $false, $false, $false)
+        try {
+            $result = Invoke-RevocationFixture $fixture
+            $result.Status | Should -Be 'Unknown'
+            $result.Detail | Should -Match 'too many times'
+            $fixture.Requests | Should -Be 4
+        } finally { $fixture.Dispose() }
+    }
+
+    It 'tries another allowed address when the first loopback address cannot connect' {
+        $families = [Net.Dns]::GetHostAddresses('localhost') | Where-Object { [Net.IPAddress]::IsLoopback($_) } |
+            Select-Object -ExpandProperty AddressFamily -Unique
+        if (@($families).Count -lt 2) {
+            Set-ItResult -Skipped -Because 'localhost resolves to only one address family.'
+            return
+        }
+        $fixture = [TlsRevocationResponder]::new('DualStack', $false, $false, $false)
+        try {
+            $result = Invoke-RevocationFixture $fixture
+            $result.Status | Should -Be 'Good'
+            $result.Method | Should -Be 'OCSP'
+            $fixture.Requests | Should -Be 1
+        } finally { $fixture.Dispose() }
+    }
+
+    It 'reports an unavailable result when a CRL endpoint exceeds the shared deadline' {
+        $fixture = [TlsRevocationResponder]::new('SlowCrl', $false, $false, $false)
+        try {
+            $result = Invoke-RevocationFixture $fixture -TimeoutMs 100
+            $result.Status | Should -Be 'Unknown'
+            $result.Detail | Should -Match 'reached its timeout'
+        } finally { $fixture.Dispose() }
+    }
+
+    It 'keeps a verified result when a later leaf shares an intermediate' {
+        InModuleScope Network-Tools {
+            $results = [ordered]@{}
+            $firstPath = [pscustomobject]@{ Fingerprint = 'first leaf'; Status = 'Good' },
+                [pscustomobject]@{ Fingerprint = 'intermediate'; Status = 'Revoked'; Detail = 'Verified response' },
+                [pscustomobject]@{ Fingerprint = 'issuing CA'; Status = 'Good' }
+            $secondPath = [pscustomobject]@{ Fingerprint = 'second leaf'; Status = 'Unknown' },
+                [pscustomobject]@{ Fingerprint = 'intermediate'; Status = 'Good' },
+                [pscustomobject]@{ Fingerprint = 'intermediate'; Status = 'Unknown' },
+                [pscustomobject]@{ Fingerprint = 'issuing CA'; Status = 'Unknown' }
+            Add-TlsInspectorRevocationResults $results $firstPath
+            Add-TlsInspectorRevocationResults $results $secondPath
+            $results['intermediate'].Status | Should -Be 'Revoked'
+            $results['intermediate'].Detail | Should -Be 'Verified response'
+            $results['issuing CA'].Status | Should -Be 'Good'
+            $results['second leaf'].Status | Should -Be 'Unknown'
+        }
+    }
+
+    It 'skips checking local input unless the user asks' {
+        $fixture = [TlsRevocationResponder]::new('OCSP', $false, $false, $false)
+        try {
+            $der = [Convert]::ToBase64String($fixture.Leaf.RawData)
+            (Get-TlsCertificate -InputText $der).Revocation.Status | Should -Be 'Skipped'
+            $checked = Get-TlsCertificate -InputText $der -CheckRevocation
+            $checked.Revocation.Status | Should -Be 'Unknown'
+            $checked.Revocation.Detail | Should -Match 'could not be checked|Offline trust validation'
+            $fixture.Requests | Should -Be 0
+        } finally { $fixture.Dispose() }
     }
 }
 

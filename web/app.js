@@ -1511,7 +1511,7 @@ function buildForm(t,slot) {
         syncVersion();
     }
     if (t.id === 'tls') {
-        const {TlsSource,ComputerName,External,ServerName,FetchIssuers,TimeoutMs,SkipKeyExchangeProbe,CertificateData,CertificateText,Password} = form.elements;
+        const {TlsSource,ComputerName,External,ServerName,FetchIssuers,TimeoutMs,SkipKeyExchangeProbe,SkipRevocationCheck,CheckRevocation,CertificateData,CertificateText,Password} = form.elements;
         const fileProblem = el('p',undefined,'field-note');
         fileProblem.id = 'tls-file-problem';
         fileProblem.setAttribute('role','status');
@@ -1523,8 +1523,8 @@ function buildForm(t,slot) {
             const pasted = TlsSource.value === 'Pasted text';
             const server = !fromFile && !pasted;
             (pasted ? CertificateText : CertificateData).after(fileProblem);
-            for (const [input,visible] of [...[ComputerName,External,ServerName,FetchIssuers,TimeoutMs,SkipKeyExchangeProbe].map(input => [input,server]),
-                [CertificateData,fromFile],[Password,fromFile],[CertificateText,pasted]]) {
+            for (const [input,visible] of [...[ComputerName,External,ServerName,FetchIssuers,TimeoutMs,SkipKeyExchangeProbe,SkipRevocationCheck].map(input => [input,server]),
+                [CertificateData,fromFile],[Password,fromFile],[CertificateText,pasted],[CheckRevocation,!server]]) {
                 input.disabled = !visible;
                 input.closest('.field,.switch-option').hidden = input.disabled;
             }
@@ -1965,6 +1965,7 @@ async function submitTlsFile(t,slot,form) {
     const args = {TlsSource:source,FileName:pasted ? 'Pasted text' : file.name,Password:password.value};
     const warningDays = form.elements.ExpiryWarningDays.value;
     if (warningDays) args.ExpiryWarningDays = Number(warningDays);
+    if (form.elements.CheckRevocation.checked) args.CheckRevocation = true;
     password.value = '';
     password.dispatchEvent(new Event('input',{bubbles:true}));
     pending = true;
@@ -3392,6 +3393,18 @@ function tlsBadge(text,tone) {
     return badge;
 }
 
+const tlsRevocationStatus = {
+    Good:['Good','Good'], Revoked:['Revoked','Error'], Unknown:['Could not check','Warning'],
+    NotApplicable:['Not applicable','Neutral'], Skipped:['Not checked','Neutral']
+};
+
+function tlsRevocationSummary(result) {
+    const section = el('section',undefined,'tls-view');
+    const [label,tone] = tlsRevocationStatus[result.Status];
+    section.append(el('h3','Revocation'),tlsBadge(label,tone),el('p',result.Detail,'tls-endpoint'));
+    return section;
+}
+
 function appendTlsAltNames(view,names,source) {
     if (!names) return;
     const details = el('details',undefined,'tls-raw tls-alt-names');
@@ -3436,6 +3449,10 @@ function tlsCertificate(cert,open,runId,index,view='') {
     title.append(heading);
     if (cert.Source !== 'File') title.append(tlsBadge(cert.Source,tone));
     appendTlsValidity(title,cert);
+    if (cert.Revocation) {
+        const [label,tone] = tlsRevocationStatus[cert.Revocation.Status];
+        title.append(tlsBadge('Revocation: ' + label,tone));
+    }
     const otherIssues = cert.Issues?.filter(issue => !issue.Validity);
     if (otherIssues?.length || cert.ChainStatus?.length) {
         const error = cert.ChainStatus?.length || otherIssues.some(issue => issue.Severity === 'Error');
@@ -3453,7 +3470,10 @@ function tlsCertificate(cert,open,runId,index,view='') {
         ['Signature',cert.SignatureAlgorithm], ['Basic constraints',cert.BasicConstraints], ['Key usage',cert.KeyUsage],
         ['Extended key usage',cert.ExtendedKeyUsage], ['Issuer and OCSP URLs',cert.AuthorityInformationAccess],
         ['Serial number',cert.SerialNumber], ['SHA-256 fingerprint',tlsFingerprint(cert.Fingerprint)],
-        ['Path checks',cert.ChainStatus?.join(', ')]
+        ['Path checks',cert.ChainStatus?.join(', ')],
+        ['Revocation source',cert.Revocation?.Method], ['Revocation details',cert.Revocation?.Detail],
+        ['Revocation last update',tlsDate(cert.Revocation?.ThisUpdate)], ['Revocation next update',tlsDate(cert.Revocation?.NextUpdate)],
+        ['Revoked at',tlsDate(cert.Revocation?.RevokedAt)], ['Revocation reason',cert.Revocation?.Reason]
     ]));
     details.append(tlsDownloads(runId,index,false));
     for (const [key,label,value] of [
@@ -3521,6 +3541,7 @@ function renderTls(box,run) {
     const panel = el('div',undefined,'tls-results');
     panel.dataset.run = run.id;
     panel.append((priorDetails && previous.querySelector('.tls-report-actions')) || tlsReportActions(run.id));
+    if (report.Revocation) panel.append(tlsRevocationSummary(report.Revocation));
     if (report.File?.Request) {
         const {Name,Format,Request} = report.File;
         const card = el('section',undefined,'tls-chain');
@@ -3642,7 +3663,7 @@ function appendTlsHandshakeReport(panel,report,runId) {
             trust.dataset.detail = 'local-trust-path';
             trust.open = !hasPresentedList && path.length > 1;
             trust.append(el('summary','Trust path'),
-                el('p','Trust uses this machine’s certificate store. Revocation checks are off.','tls-endpoint'),
+                el('p','Trust uses this machine’s certificate store.','tls-endpoint'),
                 tlsDownloads(runId,'path',true));
             path.sort((a,b) => a.cert.PathPosition - b.cert.PathPosition);
             for (const {index,cert} of path) trust.append(tlsCertificate(cert,false,runId,index,'path-'));

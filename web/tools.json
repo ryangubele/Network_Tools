@@ -661,7 +661,7 @@
       "description": "Inspect TLS certificates, certificate signing requests, and server trust paths.",
       "group": "Discover",
       "action": "Inspect",
-      "fields": ["TlsSource", "ComputerName", "External", "CertificateData", "CertificateText", "Password", "ServerName", "FetchIssuers", "TimeoutMs", "ExpiryWarningDays", "SkipKeyExchangeProbe"],
+      "fields": ["TlsSource", "ComputerName", "External", "CertificateData", "CertificateText", "Password", "ServerName", "FetchIssuers", "TimeoutMs", "ExpiryWarningDays", "SkipKeyExchangeProbe", "SkipRevocationCheck", "CheckRevocation"],
       "required": [],
       "advanced": 6,
       "overrides": {
@@ -675,7 +675,9 @@
         "FetchIssuers": {"label": "Download missing issuer certificates", "type": "switch", "help": "Lets the operating system contact issuer URLs listed in the certificates."},
         "TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 100, "max": 60000, "placeholder": "10000"},
         "ExpiryWarningDays": {"label": "Expiry warning (days)", "type": "number", "min": 0, "max": 365, "placeholder": "Automatic", "help": "Automatic warns when a third of the certificate’s lifetime remains, or half for a lifetime under 10 days, and never more than 30 days before expiry. Use 0 to turn the warning off."},
-        "SkipKeyExchangeProbe": {"label": "Skip the post-quantum key exchange probe", "type": "switch", "help": "The probe opens six more TLS connections to the server to check for hybrid post-quantum key exchange."}
+        "SkipKeyExchangeProbe": {"label": "Skip the post-quantum key exchange probe", "type": "switch", "help": "The probe opens six more TLS connections to the server to check for hybrid post-quantum key exchange."},
+        "SkipRevocationCheck": {"label": "Skip revocation check", "type": "switch", "help": "By default the inspector checks certificates on the trusted server path. It can reconnect to request a staple and contact OCSP and CRL URLs listed by certificate issuers."},
+        "CheckRevocation": {"label": "Check revocation", "type": "switch", "help": "Checks certificates from the file or pasted text. It can contact OCSP and CRL URLs listed by certificate issuers."}
       }
     },
     {
