@@ -83,7 +83,7 @@ function Get-NetworkToolsWebHelp {
     $module = $ExecutionContext.SessionState.Module
     $manifest = Import-PowerShellDataFile (Join-Path $script:NetworkToolsRoot 'Network-Tools.psd1')
     $documents = Get-NetworkToolsAgentDocuments
-    # All public functions are in one script. Share the token cache so PowerShell reads its help comments in one pass.
+    # Share the token cache so PowerShell reads each file's help comments in one pass.
     $tokenCache = [Collections.Generic.Dictionary[Management.Automation.Language.Ast,Management.Automation.Language.Token[]]]::new()
     $cachedHelp = [Management.Automation.Language.FunctionDefinitionAst].GetMethod('GetHelpContent', [type[]]@($tokenCache.GetType()))
     $tools = @(

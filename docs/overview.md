@@ -49,7 +49,8 @@ The groups match the sections of the web UI's tool menu.
 | Path | Contents |
 |---|---|
 | `Network-Tools.psd1` | Module manifest: version, exported functions and aliases, PowerShell 7.0 minimum. |
-| `Network-Tools.psm1` | All module code, including the SNMP client, the bandwidth test engine, and the web UI server. |
+| `Network-Tools.psm1` | Loads the files in `features/` and exports the public commands and aliases. |
+| `features/` | The module's PowerShell code, one file for each feature. See [Feature files](#feature-files). |
 | `Network-Tools.Format.ps1xml` | Default table formatting for the module's output objects. |
 | `data/oui-map.csv` | Local OUI-to-vendor map used by `Resolve-MacVendor` and `Invoke-NetworkScan -ResolveMacVendor`. |
 | `data/txt-verification-providers.v1.json` | Domain verification vendor list for `Invoke-DnsQuery`, shipped as an initial cache and refreshed from `main`. |
@@ -57,6 +58,21 @@ The groups match the sections of the web UI's tool menu.
 | `scripts/` | Maintenance scripts: OUI map refresh and PowerShell Gallery publishing. See [Contributing](contributing.md#maintenance-scripts). |
 | `tests/` | Pester suite, loopback SNMP test agent, and bandwidth link and smoke tests. See [CI and testing](ci-and-testing.md). |
 | `.github/workflows/` | GitHub Actions workflows `ci.yml` and `bandwidth-smoke.yml`. |
+
+### Feature files
+
+| Files in `features/` | Contents |
+|---|---|
+| `Common.ps1`, `Terminal.ps1`, `Elevation.ps1` | Helpers that several features share: address parsing and the cache folder, terminal drawing and keys, and administrator or Linux authorization. |
+| `NeighborCache.ps1`, `Connectivity.ps1`, `Subnet.ps1`, `NetworkScan.ps1` | Neighbor cache and MAC vendors, TCP port tests and UDP stimulus, the subnet calculator, and the network scan. |
+| `HostInfo.ps1`, `LocalSocket.ps1` | Local host details and open sockets. |
+| `SnmpClient.ps1`, `SnmpInterface.ps1`, `SnmpBrowser.ps1`, `SnmpServer.ps1`, `BandwidthMonitor.ps1` | The SNMP client and the tools built on it. |
+| `BandwidthTest.ps1`, `BandwidthTestEngine.ps1` | `Invoke-BandwidthTest` and its embedded C# engine. |
+| `Dns.ps1`, `Dhcp.ps1`, `Ntp.ps1`, `Syslog.ps1`, `Tftp.ps1` | DNS, DHCP, NTP and TFTP clients and servers, plus the UDP syslog receiver. |
+| `Discovery.ps1`, `Xdp.ps1` | The Discovery listener and sender, Windows XDP setup, and the shared Ethernet transmitter for Windows and Linux. |
+| `Certificates.ps1` | The TLS inspector, certificate conversion, and certificate requests. |
+| `Traceroute.ps1`, `Peers.ps1` | Traceroute, and the identity and trust used to compare paths with other machines. |
+| `WebUI.ps1`, `AgentAccess.ps1` | The web UI server, and agent access through MCP. |
 
 ## How it fits together
 
