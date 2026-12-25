@@ -2045,6 +2045,226 @@ public sealed class TraceAcceptFixture {
         }
     }
 
+    It 'waits for its own dial before accepting the other connection when both peers dial at once and one <Next>' -ForEach @(
+        @{ Next = 'finishes'; Drops = 0; Leaves = $false }
+        @{ Next = 'leaves'; Drops = 0; Leaves = $true }
+        @{ Next = 'loses its connection twice'; Drops = 2; Leaves = $false }
+    ) {
+        if (!('TraceHeldAccept' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Net.Sockets;
+using System.Threading.Tasks;
+public sealed class TraceHeldAccept {
+    public volatile bool Holding;
+    readonly TaskCompletionSource<bool> gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    public void Release() => gate.TrySetResult(true);
+    public Func<TcpListener, Task<TcpClient>> Handler => async listener => {
+        var client = await listener.AcceptTcpClientAsync();
+        Holding = true;
+        await gate.Task;
+        return client;
+    };
+}
+'@
+        }
+        $port = Get-TracePairTestPort
+        InModuleScope Network-Tools -Parameters @{ Port=$port; Drops=$Drops; Leaves=$Leaves } {
+            param($Port,$Drops,$Leaves)
+            $first = New-NetworkTraceHub -Temporary
+            $second = New-NetworkTraceHub -Temporary
+            $held = [TraceHeldAccept]::new()
+            function Wait-Peer([scriptblock]$Ready) {
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                while (!(& $Ready)) {
+                    if ([datetime]::UtcNow -gt $limit) { throw "Timed out waiting for $Ready." }
+                    Start-Sleep -Milliseconds 20
+                }
+            }
+            try {
+                # The first peer retries its dial while the second peer's dial is still in its handshake.
+                $first.GetType().GetField('AcceptClient','NonPublic,Instance').SetValue($first,$held.Handler)
+                # A general listener stays open when the pairing ends.
+                if ($Drops) { $first.Listen('127.0.0.1',$Port) }
+                $a = $first.Pair('127.0.0.2',$Port,'127.0.0.1')
+                Wait-Peer { $first.View('').peers[0].status -eq 'Waiting for peer' }
+                $b = $second.Pair('127.0.0.1',$Port,'127.0.0.2')
+                Wait-Peer { $held.Holding -and $first.View('').peers[0].key -and $second.View('').peers[0].key }
+                $first.Change($a,'approve','',$second.View('').key)
+                $second.Change($b,'approve','',$first.View('').key)
+                Start-Sleep -Milliseconds 300
+                $first.View('').peers[0].ready | Should -BeFalse
+                $second.View('').peers[0].ready | Should -BeFalse
+                if ($Leaves) {
+                    $first.Change($a,'disconnect','',$second.View('').key)
+                    # The approval ends at once, not when the second peer's own dial times out.
+                    Wait-Peer { $second.View('').peers[0].status -ne 'Awaiting approval' }
+                    $second.View('').peers[0].status | Should -Be 'Disconnected'
+                    $second.View('').peers[0].approved | Should -BeFalse
+                    return
+                }
+                if ($Drops) {
+                    $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+                    foreach ($n in 1..$Drops) {
+                        Wait-Peer { $second.View('').peers[0].connection -eq $n }
+                        $item = $second.GetType().GetField('peers',$flags).GetValue($second)[0]
+                        $item.GetType().GetField('Wire',$flags).GetValue($item).Dispose()
+                        Wait-Peer { $second.View('').peers[0].status -ne 'Awaiting approval' }
+                    }
+                    $second.View('').peers[0].status | Should -Be 'Disconnected'
+                    # Its own dial can no longer finish and accept the first peer.
+                    $held.Release()
+                    Start-Sleep -Milliseconds 500
+                    $second.View('').peers[0].status | Should -Be 'Disconnected'
+                    $second.View('').peers[0].approved | Should -BeFalse
+                    $second.View('').peers[0].connection | Should -Be $Drops
+                    return
+                }
+                $held.Release()
+                Wait-Peer { $first.View('').peers[0].ready -and $second.View('').peers[0].ready }
+                $first.View('').peers.Count | Should -Be 1
+                $second.View('').peers.Count | Should -Be 1
+            } finally { $held.Release(); $first.Dispose(); $second.Dispose() }
+        }
+    }
+
+    It 'ends an unfinished pairing when the peer that <Side> leaves and another connection from its address stays silent' -ForEach @(
+        @{ Side = 'dialed'; PeerDials = $true }
+        @{ Side = 'answered'; PeerDials = $false }
+    ) {
+        $port = Get-TracePairTestPort
+        InModuleScope Network-Tools -Parameters @{ Port=$port; PeerDials=$PeerDials } {
+            param($Port,$PeerDials)
+            $hub = New-NetworkTraceHub -Temporary
+            $peer = New-NetworkTraceHub -Temporary
+            $silent = [Net.Sockets.TcpClient]::new([Net.IPEndPoint]::new([ipaddress]'127.0.0.2',0))
+            function Wait-Peer([scriptblock]$Ready) {
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                while (!(& $Ready $hub.View('').peers[0])) {
+                    if ([datetime]::UtcNow -gt $limit) { throw "Timed out waiting for $Ready. $($hub.View('').peers[0] | ConvertTo-Json -Depth 2 -Compress)" }
+                    Start-Sleep -Milliseconds 20
+                }
+            }
+            try {
+                if (!$PeerDials) { $peer.Listen('127.0.0.2',$Port) }
+                $id = $hub.Pair('127.0.0.2',$Port,'127.0.0.1')
+                if ($PeerDials) {
+                    Wait-Peer { param($view) $view.status -eq 'Waiting for peer' }
+                    $null = $peer.Pair('127.0.0.1',$Port,'127.0.0.2')
+                }
+                Wait-Peer { param($view) $view.key }
+                $hub.Change($id,'approve','',$peer.View('').key)
+                # The hub's own dial stops retrying once this connection is up.
+                if ($PeerDials) { Start-Sleep -Milliseconds 3500 }
+                $silent.Connect('127.0.0.1',$Port)
+                Start-Sleep -Milliseconds 200
+                $peer.Dispose()
+                Wait-Peer { param($view) $view.status -eq 'Disconnected' }
+                $hub.View('').peers[0].approved | Should -BeFalse
+                $free = [Net.Sockets.TcpListener]::new([ipaddress]'127.0.0.1',$Port)
+                try { { $free.Start() } | Should -Not -Throw } finally { $free.Stop() }
+            } finally { $silent.Dispose(); $peer.Dispose(); $hub.Dispose() }
+        }
+    }
+
+    It 'retries a pairing once when its connection drops, and ends the approval when the peer <Next>' -ForEach @(
+        @{ Next = 'drops again'; Leaves = $false }
+        @{ Next = 'leaves'; Leaves = $true }
+    ) {
+        $port = Get-TracePairTestPort
+        InModuleScope Network-Tools -Parameters @{ Port=$port; Leaves=$Leaves } {
+            param($Port,$Leaves)
+            $hub = New-NetworkTraceHub -Temporary
+            $peer = New-NetworkTraceHub -Temporary
+            function Wait-Peer([scriptblock]$Ready) {
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                while (!(& $Ready $hub.View('').peers[0])) {
+                    if ([datetime]::UtcNow -gt $limit) { throw "Timed out waiting for $Ready." }
+                    Start-Sleep -Milliseconds 20
+                }
+            }
+            function Close-PeerConnection {
+                $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+                foreach ($item in $peer.GetType().GetField('peers',$flags).GetValue($peer).ToArray()) {
+                    $wire = $item.GetType().GetField('Wire',$flags).GetValue($item)
+                    if ($wire) { $wire.Dispose() }
+                }
+            }
+            try {
+                $peer.Listen('127.0.0.2',$Port)
+                $id = $hub.Pair('127.0.0.2',$Port,'127.0.0.1')
+                Wait-Peer { param($view) $view.key }
+                $key = $peer.View('').key
+                if ($Leaves) { $hub.Change($id,'verify','',$key) }
+                $hub.Change($id,'approve','',$key)
+                if (!$Leaves) {
+                    Close-PeerConnection
+                    Wait-Peer { param($view) $view.connection -eq 2 }
+                    $hub.View('').peers[0].approved | Should -BeTrue
+                    Close-PeerConnection
+                } else {
+                    Wait-Peer { $peer.View('').peers.Count }
+                    $request = $peer.View('').peers[0]
+                    $peer.Change($request.id,'disconnect','',$request.key)
+                }
+                Wait-Peer { param($view) $view.status -ne 'Awaiting approval' }
+                $hub.View('').peers[0].status | Should -Be 'Disconnected'
+                $hub.View('').peers[0].approved | Should -BeFalse
+            } finally { $peer.Dispose(); $hub.Dispose() }
+        }
+    }
+
+    It 'approves a known peer only while it is connected' {
+        InModuleScope Network-Tools {
+            $key = 'A' * 64
+            $hub = [pscustomobject]@{ Approved = 0 }
+            $hub | Add-Member ScriptMethod Change { $this.Approved++ }
+            $contact = @{ Id='peer'; Pin=$key; Endpoint=@{ Spec='198.51.100.2' } }
+            $remote = @{ id='peer'; key=$key; expected=$null; verified=$false; approved=$false; ready=$false; status='Connecting' }
+            $view = @{ peers = @($remote) }
+            Update-NetworkTracePairing $hub $view @($contact) @{} @{} $false $null | Should -BeFalse
+            $hub.Approved | Should -Be 0
+            $remote.status = 'Awaiting approval'
+            Update-NetworkTracePairing $hub $view @($contact) @{} @{} $false $null | Should -BeFalse
+            $hub.Approved | Should -Be 1
+            # It can also drop after the view was read. Other failures still end the command.
+            $hub | Add-Member ScriptMethod Change { throw [InvalidOperationException]::new('Peer connection changed.') } -Force
+            Update-NetworkTracePairing $hub $view @($contact) @{} @{} $false $null | Should -BeFalse
+            $hub | Add-Member ScriptMethod Change { throw [InvalidOperationException]::new('Peer limit reached.') } -Force
+            { Update-NetworkTracePairing $hub $view @($contact) @{} @{} $false $null } | Should -Throw '*Peer limit reached*'
+        }
+    }
+
+    It 'does not dial an unverified peer again after its connection to this side has ended' {
+        $port = Get-TracePairTestPort
+        InModuleScope Network-Tools -Parameters @{ Port=$port } {
+            param($Port)
+            $hub = New-NetworkTraceHub -Temporary
+            $peer = New-NetworkTraceHub -Temporary
+            function Wait-Peer([scriptblock]$Ready) {
+                $limit = [datetime]::UtcNow.AddSeconds(30)
+                while (!(& $Ready $hub.View('').peers[0])) {
+                    if ([datetime]::UtcNow -gt $limit) { throw "Timed out waiting for $Ready." }
+                    Start-Sleep -Milliseconds 20
+                }
+            }
+            try {
+                # The first dial fails and the next is due three seconds later.
+                $null = $hub.Pair('127.0.0.2',$Port,'127.0.0.1')
+                Wait-Peer { param($view) $view.status -eq 'Waiting for peer' }
+                $null = $peer.Pair('127.0.0.1',$Port,'127.0.0.2')
+                Wait-Peer { param($view) $view.key }
+                $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+                $item = $hub.GetType().GetField('peers',$flags).GetValue($hub)[0]
+                $item.GetType().GetField('Wire',$flags).GetValue($item).Dispose()
+                Wait-Peer { param($view) $view.status -eq 'Disconnected' }
+                Start-Sleep -Milliseconds 3500
+                $hub.View('').peers[0].status | Should -Be 'Disconnected'
+                $hub.View('').peers[0].connection | Should -Be 1
+            } finally { $peer.Dispose(); $hub.Dispose() }
+        }
+    }
+
     It 'never downloads an issuer named by an unapproved peer certificate when the hub <Side> with <Policy>' -ForEach @(
         @{ Side = 'listens'; HubListens = $true; Policy = 'runtime defaults'; Legacy = $false }
         @{ Side = 'connects'; HubListens = $false; Policy = 'runtime defaults'; Legacy = $false }

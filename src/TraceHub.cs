@@ -254,17 +254,17 @@ namespace NetworkTools.Traces
     internal sealed class Peer
     {
         internal string Id = Guid.NewGuid().ToString("N");
-        internal Wire Wire;
+        internal Wire Wire, Dialing;
         internal TcpListener PairListener;
         internal bool Paired, WireInbound, Command;
         internal string Address, LocalAddress, Key, Expected, Endpoint, Name;
-        internal bool Inbound, Approved, Accepted, Auto, Closed;
+        internal bool Inbound, Approved, Accepted, Held, Retry, Retried, Auto, Closed;
         internal long Connection;
         internal int Port, AcceptedPort;
         internal string Host, Error;
         internal DateTime Since = DateTime.UtcNow;
         internal bool Verified => Key != null && Key == Expected;
-        internal bool Ready => !Closed && Approved && Accepted && Wire != null;
+        internal bool Ready => !Closed && Approved && Accepted && !Held && Wire != null;
         internal string Status = "Connecting";
         internal readonly List<Exchange> Exchanges = new List<Exchange>();
         // Survive closing a stopped tab while the verified connection is down.
@@ -653,8 +653,10 @@ namespace NetworkTools.Traces
                     var wire = new Wire(socket);
                     lock (gate)
                     {
-                        if (peer.Closed || disposed) { wire.Dispose(); return; }
+                        // Drop this connection if the peer reached us first.
+                        if (peer.Closed || disposed || peer.Wire != null) { wire.Dispose(); return; }
                         handshakes.Add(wire);
+                        peer.Dialing = wire;
                     }
                     await Run(wire, peer).ConfigureAwait(false);
                 }
@@ -668,20 +670,39 @@ namespace NetworkTools.Traces
                 {
                     if (disposed || peer.Closed || peer.Wire != null) return;
                     Changed();
-                    if (peer.Paired && peer.Key == null && peer.PairListener != null)
+                    bool retry = peer.Retry;
+                    peer.Retry = false;
+                    if (peer.Paired && peer.PairListener != null && (peer.Key == null || retry))
                     {
                         peer.Status = "Waiting for peer";
                     }
                     else if (!peer.Verified || !peer.Approved)
                     {
                         peer.Status = "Disconnected";
+                        if (!peer.Verified)
+                        {
+                            peer.Approved = false;
+                            ReleaseListener(peer);
+                        }
                         return;
                     }
                     else peer.Status = "Reconnecting";
                 }
                 await Task.Delay(3000).ConfigureAwait(false);
-                lock (gate) { if (disposed || peer.Closed || peer.Wire != null) return; }
+                lock (gate)
+                    if (disposed || peer.Closed || peer.Wire != null || (peer.Status == "Disconnected" && !peer.Verified)) return;
             }
+        }
+
+        void FinishDial(Peer peer, Wire wire)
+        {
+            if (peer == null || peer.Dialing != wire) return;
+            peer.Dialing = null;
+            if (!peer.Held) return;
+            peer.Held = false;
+            if (disposed || peer.Closed || !peer.Approved || peer.Wire == null) return;
+            Accept(peer);
+            Changed();
         }
 
         bool MakePairingRoom(string address, string key)
@@ -701,6 +722,8 @@ namespace NetworkTools.Traces
                 .SelectMany(g => g.OrderBy(p => p.Since))
                 .FirstOrDefault(p => !p.Verified && !Saved(p.Key, ".verified"));
             if (replace == null) return false;
+            // Making room isn't a refusal. The other operator may already have approved this session.
+            replace.Wire.Dispose();
             RemovePeer(replace);
             return true;
         }
@@ -734,7 +757,7 @@ namespace NetworkTools.Traces
             }
             if (session == null)
             {
-                session = dial ?? peers.FirstOrDefault(p => p.Key == null && !p.Closed &&
+                session = dial ?? peers.FirstOrDefault(p => (p.Key == null || p.Key == wire.Key) && !p.Closed &&
                     p.PairListener == server && p.Address == wire.Address);
             }
             if (session == null)
@@ -770,6 +793,7 @@ namespace NetworkTools.Traces
             session.Error = null;
             session.Auto = false;
             session.Accepted = false;
+            session.Retry = false;
             if (session.Approved) Approve(session);
             return session;
         }
@@ -786,6 +810,7 @@ namespace NetworkTools.Traces
                     accepting.RemoveAll(a => a.Wire == wire);
                     RefreshTrust();
                     peer = AttachConnection(wire, dial, server);
+                    FinishDial(dial, wire);
                     if (peer == null) return;
                     Changed();
                 }
@@ -795,10 +820,10 @@ namespace NetworkTools.Traces
                     lock (gate)
                     {
                         if (peer.Wire != wire || peer.Closed) return;
-                        if (!peer.Ready && (!pending.Take() ||
+                        if (m.Kind != "disconnect" && !peer.Ready && (!pending.Take() ||
                             (!WaitForOperator(peer) && DateTime.UtcNow - peer.Since >= TimeSpan.FromMinutes(2))))
                             throw new InvalidDataException();
-                        if (peer.Ready && m.Kind != "sample" && !wire.Controls.Take())
+                        if (peer.Ready && m.Kind != "sample" && m.Kind != "disconnect" && !wire.Controls.Take())
                         {
                             peer.Error = "Disconnected because the peer exceeded the control message limit.";
                             throw new InvalidDataException(peer.Error);
@@ -821,7 +846,19 @@ namespace NetworkTools.Traces
                 {
                     handshakes.Remove(wire);
                     accepting.RemoveAll(a => a.Wire == wire);
-                    if (peer != null && peer.Wire == wire)
+                    FinishDial(dial, wire);
+                    // When both sides dial, one connection can close just before the other is ready.
+                    // The running dial tries once more for each pairing, then settles the state.
+                    if (peer != null && peer.Wire == wire && peer.Paired && !peer.Closed && !peer.Ready && !peer.Retried && !disposed &&
+                        (dial != null || peer.Dialing != null) && DateTime.UtcNow - peer.Since < TimeSpan.FromSeconds(10))
+                    {
+                        Changed();
+                        peer.Retry = peer.Retried = true;
+                        peer.Wire = null;
+                        peer.Status = "Connecting";
+                        peer.Accepted = false;
+                    }
+                    else if (peer != null && peer.Wire == wire)
                     {
                         Changed();
                         peer.Wire = null;
@@ -830,7 +867,10 @@ namespace NetworkTools.Traces
                         peer.Accepted = false;
                         if (peer.Closed || !peer.Verified)
                         {
-                            peer.Approved = false;
+                            // A dial that is still in progress ends with the pairing.
+                            handshakes.Remove(peer.Dialing);
+                            peer.Dialing?.Dispose();
+                            peer.Approved = peer.Held = false;
                             ReleaseListener(peer);
                         }
                         peer.Since = DateTime.UtcNow;
@@ -866,6 +906,14 @@ namespace NetworkTools.Traces
             peer.Approved = true;
             // Never grant session permission before pairing or reapply it on a maintenance tick.
             if (ListenerAutoAccept && !withdrawn.Contains(peer.Key) && !AlwaysAccept(peer)) peer.Auto = true;
+            // Our own dial can still replace this connection. Accept only the one that is kept,
+            // or each side could settle on a different connection and close the other.
+            peer.Held = peer.Dialing != null && peer.Dialing != peer.Wire;
+            if (!peer.Held) Accept(peer);
+        }
+
+        void Accept(Peer peer)
+        {
             peer.Wire.Send(new Message { Kind = "accept", Command = CommandSession });
             if (peer.Accepted) StartLink(peer);
         }
@@ -873,6 +921,7 @@ namespace NetworkTools.Traces
         void StartLink(Peer peer)
         {
             peer.Status = "Connected";
+            peer.Retried = false;
             peer.Wire.Send(new Message { Kind = "name", Name = displayName });
             if (peer.Exchanges.RemoveAll(x => x.Id == "link") > 0) StopUnused();
             CancelUnusedLookups();
@@ -1015,7 +1064,8 @@ namespace NetworkTools.Traces
             if (msg.Kind == "keepalive") return;
             if (msg.Kind == "disconnect")
             {
-                if (p.Ready) p.Closed = true;
+                // Leaving on purpose ends the session, even before both sides approve it.
+                p.Closed = true;
                 p.Wire.Dispose();
                 return;
             }
@@ -1024,7 +1074,7 @@ namespace NetworkTools.Traces
 
                 p.Command = msg.Command;
                 p.Accepted = true;
-                if (p.Approved) StartLink(p);
+                if (p.Approved && !p.Held) StartLink(p);
                 Changed();
                 return;
             }

@@ -36724,6 +36724,8 @@ function Start-NetworkTraceListener {
 function Update-NetworkTracePairing {
     param ($Hub, $View, $Contacts, $Pairing, $Terminal, $Live, $Key)
     $waiting = $ask = $null
+    # The connection can drop between the view and the decision. The next view shows what happened.
+    $dropped = { param ($Failure) (Get-NetworkTraceError $Failure.Exception) -eq 'Peer connection changed.' }
     foreach ($contact in $contacts) {
         $remote = $contact.Remote = $view.peers.Where({ $_.id -eq $contact.Id })[0]
         $name = $contact.Endpoint.Spec
@@ -36732,11 +36734,13 @@ function Update-NetworkTracePairing {
         }
         if ($remote.ready) { continue }
         if (!$waiting) { $waiting = $contact }
-        if (!$remote.key -or $remote.approved) { continue }
+        # The key can outlast a connection that is being retried.
+        if ($remote.status -ne 'Awaiting approval' -or $remote.approved) { continue }
         if ($contact.Pin -and $contact.Pin -ne $remote.key) { throw "The SHA-256 fingerprint presented by $name does not match -PeerFingerprint." }
         $changed = $remote.expected -and !$remote.verified
         if ($remote.verified -or ($contact.Pin -and !$changed)) {
-            $hub.Change($contact.Id,'approve','',$remote.key)
+            try { $hub.Change($contact.Id,'approve','',$remote.key) }
+            catch { if (!(& $dropped $_)) { throw } }
         } elseif (!$Live) {
             if ($changed) { throw "The saved fingerprint for $name changed. Verify the new key interactively before retrying." }
             throw "Unverified peer $name. Verify it interactively or supply its independently confirmed -PeerFingerprint."
@@ -36746,7 +36750,8 @@ function Update-NetworkTracePairing {
     if ($ask) {
         $remote = $ask.Remote
         $Pairing.Name = $ask.Endpoint.Spec
-        Confirm-NetworkTracePeer $hub $view $remote $Pairing $terminal $key
+        try { Confirm-NetworkTracePeer $hub $view $remote $Pairing $terminal $key }
+        catch { if (!(& $dropped $_)) { throw } }
     } elseif ($Pairing.Prompt -or $Pairing.Name -ne $waiting.Endpoint.Spec) {
         $Pairing.Prompt = $Pairing.Notice = $null
         $Pairing.Name = $waiting.Endpoint.Spec
