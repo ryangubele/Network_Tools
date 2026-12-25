@@ -15941,6 +15941,211 @@ Describe 'NTP' -Tag 'Ntp' {
         }
     }
 
+    It 'finds NTP servers from DHCP with the default route first and no pool names' {
+        InModuleScope Network-Tools {
+            Mock Get-NtpDhcpAdapters { @{ InterfaceName = 'lan' }, @{ InterfaceName = 'lab' }, @{ InterfaceName = 'quiet' } }
+            Mock Get-NtpDhcpAnswers {
+                @{ InterfaceName = 'lan'; Problem = $null; Servers = @('192.0.2.3', '0.pool.ntp.org', '0.0.0.0', '224.0.1.1', '127.0.0.1', 'bad name', '999.1.1.1') }
+                @{ InterfaceName = 'lab'; Problem = $null; Servers = @('198.51.100.3', '192.0.2.3', '192.0.2.3', 'ntp.lab.example', '2001:db8::3', 'ff02::101') }
+                @{ InterfaceName = 'quiet'; Problem = "The DHCP server on quiet didn't answer."; Servers = @() }
+            }
+            $found = Get-NtpDhcpServers
+            $found.Servers.Server | Should -Be '192.0.2.3', '198.51.100.3', 'ntp.lab.example', '2001:db8::3'
+            $found.Servers.Source | Should -Be 'DHCP on lan, lab', 'DHCP on lab', 'DHCP on lab', 'DHCP on lab'
+            $found.Problem | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'says why DHCP gave no NTP server' {
+        InModuleScope Network-Tools {
+            Mock Get-NtpDhcpAdapters { }
+            Mock Get-NtpDhcpAnswers { $script:ntpTestAnswers }
+            try {
+                foreach ($case in @(
+                    @{ Answer = $null; Problem = "DHCP didn't supply an NTP server." }
+                    @{ Answer = @{ InterfaceName = 'lan'; Servers = @(); Problem = $null }; Problem = "DHCP didn't supply an NTP server." }
+                    @{ Answer = @{ InterfaceName = 'lan'; Servers = @('2.pool.ntp.org.'); Problem = $null }; Problem = '*public NTP pool*only when you enter them.' }
+                    @{ Answer = @{ InterfaceName = 'lan'; Servers = @(); Problem = "The DHCP server on lan didn't answer." }; Problem = "The DHCP server on lan didn't answer." }
+                )) {
+                    $script:ntpTestAnswers = $case.Answer
+                    $found = Get-NtpDhcpServers
+                    $found.Servers.Count | Should -Be 0
+                    $found.Problem | Should -BeLike $case.Problem
+                    { Invoke-NtpQuery } | Should -Throw "No NTP server was given. $($case.Problem) Enter a server such as 192.0.2.123, or local*"
+                }
+                Should -Invoke Get-NtpDhcpAnswers -Times 8 -Exactly
+                { Invoke-NtpQuery -UseDhcp:$false } | Should -Throw 'No NTP server was given, and using DHCP is turned off.*'
+                { Invoke-NtpQuery ' , ' -UseDhcp:$false } | Should -Throw 'No NTP server was given*'
+                Should -Invoke Get-NtpDhcpAnswers -Times 8 -Exactly
+            } finally { Remove-Variable ntpTestAnswers -Scope Script -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It 'queries every server from DHCP and reports where each came from' {
+        $first = Start-NtpTestServer @{}
+        $second = Start-NtpTestServer @{}
+        try {
+            InModuleScope Network-Tools -Parameters @{ First = $first.Endpoint; Second = $second.Endpoint } {
+                param ($First, $Second)
+                Mock Get-NtpDhcpServers {
+                    [pscustomobject]@{ Problem = $null; Servers = @(
+                        [pscustomobject]@{ Server = $First; Source = 'DHCP on lan' }
+                        [pscustomobject]@{ Server = $Second; Source = 'DHCP on lab' }) }
+                }
+                Mock Get-NtpLocalServers { throw 'The time service is used only when local is entered.' }
+                $results = @(Invoke-NtpQuery -Count 2 -IntervalSeconds 1 -AsObject)
+                $results.Status | Should -Be 'OK', 'OK', 'OK', 'OK'
+                $results.Server | Should -Be $First, $Second, $First, $Second
+                $results.Source | Should -Be 'DHCP on lan', 'DHCP on lab', 'DHCP on lan', 'DHCP on lab'
+                ($results | Format-Table | Out-String -Width 300) | Should -Match "$([regex]::Escape($First)) \(DHCP on lan\)"
+                Should -Invoke Get-NtpDhcpServers -Times 1 -Exactly
+
+                $typed = Invoke-NtpQuery $First -AsObject
+                $typed.Source | Should -BeNullOrEmpty
+                Should -Invoke Get-NtpDhcpServers -Times 1 -Exactly
+            }
+        } finally { Stop-NtpTestServer $first; Stop-NtpTestServer $second }
+    }
+
+    It 'uses the time service servers only for local and leaves out pool names' {
+        InModuleScope Network-Tools {
+            Mock Get-NtpDhcpServers { throw 'DHCP is used only when no server is given.' }
+            Mock Get-NtpLocalServers { '192.0.2.3', '0.pool.ntp.org', '1.debian.pool.ntp.org', 'pool.ntp.org.example' }
+            $servers = @(Resolve-NtpServerList @('local, 192.0.2.4', '192.0.2.3') $true)
+            $servers.Server | Should -Be '192.0.2.3', 'pool.ntp.org.example', '192.0.2.4'
+            $servers.Source | Should -Be 'time service, skipped 2 pool names', 'time service, skipped 2 pool names', $null
+
+            (Resolve-NtpServerList 'pool.ntp.org' $true).Server | Should -Be 'pool.ntp.org' -Because 'a typed pool name is the user''s choice'
+
+            Mock Get-NtpLocalServers { '192.0.2.3', '0.pool.ntp.org' }
+            (Resolve-NtpServerList 'local' $true).Source | Should -Be 'time service, skipped 1 pool name'
+            Mock Get-NtpLocalServers { '192.0.2.3' }
+            (Resolve-NtpServerList 'local' $true).Source | Should -Be 'time service'
+            Mock Get-NtpLocalServers { '0.pool.ntp.org', 'POOL.NTP.ORG' }
+            { Invoke-NtpQuery local } | Should -Throw '*uses only the public NTP pool (0.pool.ntp.org, POOL.NTP.ORG)*'
+            Mock Get-NtpLocalServers { }
+            { Invoke-NtpQuery local } | Should -Throw '*has no NTP servers configured. Enter a server such as 192.0.2.123.'
+        }
+    }
+
+    It 'reads NTP servers from the newest dhclient lease for the current address' {
+        $leases = Join-Path $TestDrive 'dhclient.leases'
+        [IO.File]::WriteAllText($leases, @'
+lease {
+  interface "eth2";
+  fixed-address 203.0.113.9;
+  option ntp-servers 203.0.113.1;
+  expire 5 2036/01/01 00:00:00;
+}
+lease {
+  interface "eth2";
+  fixed-address 203.0.113.5;
+  option ntp-servers 203.0.113.3,203.0.113.4;
+  expire 5 2036/01/01 00:00:00;
+}
+'@)
+        InModuleScope Network-Tools -Parameters @{ Leases = $leases } {
+            param ($Leases)
+            $adapter = [pscustomobject]@{ InterfaceName = 'eth2'; Addresses = @('203.0.113.5') }
+            $servers = Read-NtpDhclientLeases $adapter -Path $Leases
+            $servers.Count | Should -Be 1
+            $servers.eth2 | Should -Be '203.0.113.3', '203.0.113.4'
+            foreach ($address in '203.0.113.9', '203.0.113.77') {
+                $adapter.Addresses = @($address)
+                (Read-NtpDhclientLeases $adapter -Path $Leases).Count | Should -Be 0 -Because 'the newest lease is for another address'
+            }
+        }
+    }
+
+    It 'reads NTP servers from NetworkManager, systemd-networkd, and dhclient' -Skip:(!$IsLinux) {
+        InModuleScope Network-Tools {
+            Mock Read-NtpDhclientLeases { @{ eth2 = @('203.0.113.3', '203.0.113.4') } }
+            Mock Invoke-NetworkHostProgram {
+                @'
+GENERAL.DEVICE:eth0
+DHCP4.OPTION[1]:dhcp_server_identifier = 192.0.2.1
+DHCP4.OPTION[2]:ntp_servers = 192.0.2.3 192.0.2.4
+DHCP6.OPTION[1]:dhcp6_ntp_servers = 2001:db8::3
+GENERAL.DEVICE:eth9
+DHCP4.OPTION[1]:ntp_servers = 192.0.2.99
+'@
+            } -ParameterFilter { $Name -eq 'nmcli' }
+            Mock Get-NetworkdDhcpLease { [pscustomobject]@{ Address = '198.51.100.5'; NtpServers = @('198.51.100.3') } } -ParameterFilter { $InterfaceIndex -in 3, 5 }
+            Mock Get-NetworkdDhcpLease { } -ParameterFilter { $InterfaceIndex -notin 3, 5 }
+            $adapters = @(
+                [pscustomobject]@{ Id = 'eth0'; InterfaceName = 'eth0'; IPv4Index = 2; Addresses = @('192.0.2.5') }
+                [pscustomobject]@{ Id = 'eth1'; InterfaceName = 'eth1'; IPv4Index = 3; Addresses = @('198.51.100.5') }
+                [pscustomobject]@{ Id = 'eth2'; InterfaceName = 'eth2'; IPv4Index = 4; Addresses = @('203.0.113.5') }
+                [pscustomobject]@{ Id = 'eth3'; InterfaceName = 'eth3'; IPv4Index = 5; Addresses = @('192.0.2.77') }
+            )
+            $answers = @(Get-NtpDhcpAnswers $adapters 1000)
+            $answers.InterfaceName | Should -Be 'eth0', 'eth1', 'eth2', 'eth3'
+            $answers[0].Servers | Should -Be '192.0.2.3', '192.0.2.4', '2001:db8::3'
+            $answers[1].Servers | Should -Be '198.51.100.3'
+            $answers[2].Servers | Should -Be '203.0.113.3', '203.0.113.4'
+            $answers[3].Servers.Count | Should -Be 0 -Because 'the lease is for an address the adapter no longer has'
+        }
+    }
+
+    It 'asks the DHCP server on each Windows adapter with a lease' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            Get-NtpDhcpAnswers @([pscustomobject]@{ Id = '{00000000-0000-0000-0000-000000000000}'; InterfaceName = 'static'; HasLease = $false }) 1000 |
+                Should -BeNullOrEmpty
+            # Windows knows no adapter with this ID, so no packet leaves this computer.
+            $answer = Get-NtpDhcpAnswers @([pscustomobject]@{ Id = '{00000000-0000-0000-0000-000000000000}'; InterfaceName = 'gone'; HasLease = $true }) 5000
+            $answer.InterfaceName | Should -Be 'gone'
+            $answer.Servers.Count | Should -Be 0
+            $answer.Problem | Should -BeLike "Windows couldn't ask the DHCP server on gone: *."
+        }
+    }
+
+    It 'stops waiting for a silent DHCP server and shares a request that is still running' {
+        $typeName = InModuleScope Network-Tools { Initialize-Ntp }
+        $dhcpType = "$typeName.NtpDhcp" -as [type]
+        $dhcpType::ParseServers([byte[]](192, 0, 2, 3, 198, 51, 100, 3, 9, 9)) | Should -Be '192.0.2.3', '198.51.100.3'
+        $dhcpType::ParseServers([byte[]](1, 2, 3)).Count | Should -Be 0
+        Add-Type -TypeDefinition @"
+using System;
+using System.Threading;
+public static class NtpDhcpTestRequest$PID {
+    public static int Calls;
+    public static readonly ManualResetEventSlim Release = new ManualResetEventSlim();
+    public static T Answer<T>(string id) where T : new() { Interlocked.Increment(ref Calls); Release.Wait(20000); return new T(); }
+}
+"@
+        $fake = "NtpDhcpTestRequest$PID" -as [type]
+        $answerType = "$typeName.NtpDhcpAnswer" -as [type]
+        $ask = $dhcpType.GetMethod('Ask', [Reflection.BindingFlags]'NonPublic, Static')
+        $request = [Delegate]::CreateDelegate([Func`2].MakeGenericType([string], $answerType), $fake.GetMethod('Answer').MakeGenericMethod($answerType))
+        try {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $first = $ask.Invoke($null, [object[]]('silent', 200, $request))
+            $first.Wait(5000) | Should -BeTrue
+            $first.Result.TimedOut | Should -BeTrue
+            $first.Result.Servers.Count | Should -Be 0
+            $clock.ElapsedMilliseconds | Should -BeLessThan 5000
+            $second = $ask.Invoke($null, [object[]]('SILENT', 20000, $request))
+            $fake::Release.Set()
+            $second.Wait(5000) | Should -BeTrue
+            $second.Result.TimedOut | Should -BeFalse
+            $fake::Calls | Should -Be 1
+            $third = $ask.Invoke($null, [object[]]('silent', 20000, $request))
+            $third.Wait(5000) | Should -BeTrue
+            $fake::Calls | Should -Be 2
+        } finally { $fake::Release.Set() }
+    }
+
+    It 'orders adapters by default route and leaves out loopback' {
+        InModuleScope Network-Tools {
+            $adapters = @(Get-NtpDhcpAdapters)
+            $names = @($adapters.InterfaceName)
+            $names.Count | Should -Be @($names | Select-Object -Unique).Count
+            $adapters.Addresses | Should -Not -Contain '127.0.0.1'
+            $primary = (Get-NetworkHostInfo).Primary
+            if ($primary) { $names[0] | Should -Be $primary.InterfaceName }
+        }
+    }
+
     It 'encodes timestamps across the 2036 era boundary' {
         InModuleScope Network-Tools {
             $time = "$(Initialize-Ntp).NtpTime" -as [type]
@@ -20826,6 +21031,31 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             Send-WebToolRequest 'syslog/reset' @{}
             $null = Wait-WebTool syslog { param($r) !$r.rows.Count }
         }
+    }
+
+    It 'looks up NTP servers from DHCP for the web UI' -Tag 'Ntp' {
+        ($catalog.tools | Where-Object id -eq ntp).overrides.UseDhcp.defaultValue | Should -BeTrue
+        $headers = @{ 'X-Network-Tools' = '1'; Origin = $base }
+        (Invoke-WebRequest "$base/ntp/dhcp-servers" -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode | Should -Be 403
+        $otherOrigin = @{ 'X-Network-Tools' = '1'; Origin = 'http://other.invalid' }
+        (Invoke-WebRequest "$base/ntp/dhcp-servers" -Headers $otherOrigin -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode | Should -Be 403
+        (Invoke-WebRequest "$base/ntp/dhcp-servers" -Headers $headers -Method Post -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode | Should -Be 404
+        $waiting = @(1..3 | ForEach-Object {
+            $message = [Net.Http.HttpRequestMessage]::new('Get', "$base/ntp/dhcp-servers")
+            $message.Headers.Add('X-Network-Tools', '1')
+            $http.SendAsync($message)
+        })
+        foreach ($request in $waiting) {
+            $request.Wait(30000) | Should -BeTrue
+            [int]$request.Result.StatusCode | Should -Be 200
+            $view = $request.Result.Content.ReadAsStringAsync().Result | ConvertFrom-Json
+            if ($view.servers.Count) {
+                $view.servers[0].Server | Should -Not -BeNullOrEmpty
+                $view.servers[0].Source | Should -BeLike 'DHCP on *'
+            } else { $view.problem | Should -Not -BeNullOrEmpty }
+        }
+        Send-WebToolRequest 'ntp/start' @{ UseDhcp = $false }
+        (Wait-WebTool ntp { param($r) $r.status -eq 'Failed' }).message | Should -Match 'using DHCP is turned off'
     }
 
     It 'lists the NTP control query and broadcast listener after the NTP client' -Tag 'Ntp' {

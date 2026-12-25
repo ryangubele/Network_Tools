@@ -3,7 +3,7 @@
 $script:NtpSource = & {
     # Merge the NTP sources into one compilation unit, with every using directive at the top.
     $usings = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
-    $bodies = foreach ($file in 'Ntp.cs', 'NtpSecurity.cs', 'Nts.cs', 'NtpExtras.cs') {
+    $bodies = foreach ($file in 'Ntp.cs', 'NtpSecurity.cs', 'Nts.cs', 'NtpExtras.cs', 'NtpDhcp.cs') {
         $text = [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot "src/$file"))
         $start = $text.IndexOf('namespace NetworkTools.Ntp')
         foreach ($line in $text.Substring(0, $start) -split "`r?`n") { if ($line.Trim()) { [void]$usings.Add($line.Trim()) } }
@@ -125,6 +125,155 @@ function Get-NtpLocalServers {
     @($names | Select-Object -Unique)
 }
 
+function Test-NtpPoolName {
+    param ([string]$Name)
+    $Name.TrimEnd('.') -match '(^|\.)pool\.ntp\.org$'
+}
+
+function Get-NtpDhcpAdapters {
+    # Active adapters in the order of their default routes. Adapters without a default route come last.
+    $adapters = @(foreach ($adapter in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if (!(Test-NetworkAdapterUp $adapter) -or $adapter.NetworkInterfaceType -eq 'Loopback') { continue }
+        $properties = try { $adapter.GetIPProperties() } catch { $null }
+        if (!$properties) { continue }
+        $ipv4 = try { $properties.GetIPv4Properties() } catch { $null }
+        $ipv6Index = try { $properties.GetIPv6Properties().Index } catch { $null }
+        [pscustomobject]@{
+            Id = $adapter.Id; InterfaceName = $adapter.Name; IPv4Index = $ipv4.Index; IPv6Index = $ipv6Index
+            Addresses = @($properties.UnicastAddresses | ForEach-Object { $_.Address.ToString() })
+            # Without a DHCP server address, Windows has no lease and nobody to ask.
+            HasLease = $IsWindows -and $ipv4 -and $ipv4.IsDhcpEnabled -and $properties.DhcpServerAddresses.Count -gt 0
+        }
+    })
+    $defaults = @(Get-NetworkHostRoutes $adapters @('IPv4', 'IPv6') | Where-Object {
+        $_.Destination -in '0.0.0.0/0', '::/0' -and !$_.Unusable -and $null -ne $_.EffectiveMetric -and $_.Table -in $null, 'main', '254', 'Active'
+    } | Sort-Object EffectiveMetric | ForEach-Object InterfaceName)
+    $rank = { $index = [array]::IndexOf($defaults, $_.InterfaceName); if ($index -lt 0) { [int]::MaxValue } else { $index } }
+    $adapters | Sort-Object $rank, InterfaceName
+}
+
+function Read-NtpDhclientLeases {
+    # The NTP servers in each interface's newest dhclient lease, if this computer still has the leased address.
+    param ([object[]]$Adapters, [string[]]$Path = @('/var/lib/dhcp/*.leases', '/var/lib/dhclient/*.leases'))
+    $servers = @{}
+    foreach ($file in Get-ChildItem -Path $Path -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc) {
+        # dhclient appends each renewal, so a later lease replaces an earlier one.
+        foreach ($lease in [regex]::Matches([string](Read-NetworkHostFile $file.FullName), '(?ms)^lease\s*\{(.*?)^\}')) {
+            $text = $lease.Groups[1].Value
+            if ($text -notmatch '(?m)^\s*interface\s+"([^"]+)";') { continue }
+            $name = $Matches[1]
+            $servers.Remove($name)
+            $address = if ($text -match '(?m)^\s*fixed-address\s+(\S+);') { $Matches[1] }
+            $adapter = $Adapters.Where({ $_.InterfaceName -ceq $name }, 'First')[0]
+            if (!$address -or $address -notin $adapter.Addresses) { continue }
+            if ($text -match '(?m)^\s*option\s+ntp-servers\s+([^;]+);') { $servers[$name] = @($Matches[1] -split '[,\s]+' | Where-Object { $_ }) }
+        }
+    }
+    $servers
+}
+
+function Get-NtpDhcpAnswers {
+    # What DHCP said about NTP servers on each adapter. Windows doesn't keep the answer, so ask its DHCP client.
+    param ([object[]]$Adapters, [int]$TimeoutMs)
+    if ($IsWindows) {
+        $leased = @($Adapters.Where({ $_.HasLease }))
+        if (!$leased.Count) { return }
+        $dhcpType = "$(Initialize-Ntp).NtpDhcp" -as [type]
+        $task = $dhcpType::Ask([string[]]$leased.Id, $TimeoutMs)
+        while (!$task.Wait(100)) {}
+        foreach ($answer in $task.Result) {
+            $name = $leased.Where({ $_.Id -eq $answer.AdapterId }, 'First')[0].InterfaceName
+            $problem = if ($answer.TimedOut) { "The DHCP server on $name didn't answer." }
+                elseif ($answer.Error) { "Windows couldn't ask the DHCP server on ${name}: $([ComponentModel.Win32Exception]::new($answer.Error).Message.TrimEnd('.'))." }
+            @{ InterfaceName = $name; Servers = $answer.Servers; Problem = $problem }
+        }
+        return
+    }
+    if (!$IsLinux) { return }
+    $managed = @{}
+    $device = $null
+    foreach ($line in (Invoke-NetworkHostProgram nmcli @('--terse', '--escape', 'no', '--fields', 'GENERAL.DEVICE,DHCP4.OPTION,DHCP6.OPTION', 'device', 'show')) -split '\r?\n') {
+        if ($line -match '^GENERAL\.DEVICE:(.+)$') { $device = $Matches[1] }
+        elseif ($device -and $line -match '^DHCP[46]\.OPTION\[\d+\]:\s*(?:ntp_servers|dhcp6_ntp_servers|dhcp6_sntp_servers)\s*=\s*(.+)$') {
+            $managed[$device] = @($managed[$device]) + @($Matches[1].Trim() -split '\s+')
+        }
+    }
+    $dhclient = Read-NtpDhclientLeases $Adapters
+    foreach ($adapter in $Adapters) {
+        $networkd = if ($adapter.IPv4Index) { Get-NetworkdDhcpLease -InterfaceIndex $adapter.IPv4Index }
+        $networkdServers = if ($networkd.Address -in $adapter.Addresses) { $networkd.NtpServers }
+        @{ InterfaceName = $adapter.InterfaceName; Problem = $null
+            Servers = @(@($managed[$adapter.InterfaceName]) + @($networkdServers) + @($dhclient[$adapter.InterfaceName]) | Where-Object { $_ }) }
+    }
+}
+
+function Test-NtpDhcpServer {
+    # Values come from whoever runs DHCP on the network. Keep only a usable unicast address or a plain host name.
+    param ([string]$Value)
+    if ($Value -notmatch '^[A-Za-z0-9:.-]{1,253}$') { return $false }
+    $address = $null
+    if (![Net.IPAddress]::TryParse($Value, [ref]$address)) { return $Value -notmatch ':|^[0-9.]+$' }
+    if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
+    if ([Net.IPAddress]::IsLoopback($address) -or $address.IsIPv6Multicast) { return $false }
+    if ($address.AddressFamily -eq 'InterNetworkV6') { return !$address.Equals([Net.IPAddress]::IPv6Any) }
+    $first = $address.GetAddressBytes()[0]
+    $first -ne 0 -and $first -lt 224
+}
+
+function Get-NtpDhcpServers {
+    # Every NTP server DHCP supplied, the default route's first. Problem says why there are none.
+    param ([int]$TimeoutMs = 5000)
+    $sources = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::OrdinalIgnoreCase)
+    $problems = [Collections.Generic.List[string]]::new()
+    $pool = $false
+    foreach ($answer in Get-NtpDhcpAnswers @(Get-NtpDhcpAdapters) $TimeoutMs) {
+        if ($answer.Problem) { $problems.Add($answer.Problem) }
+        foreach ($server in $answer.Servers) {
+            if (!(Test-NtpDhcpServer $server)) { continue }
+            if (Test-NtpPoolName $server) { $pool = $true; continue }
+            if (!$sources.Contains($server)) { $sources[$server] = [Collections.Generic.List[string]]::new() }
+            if (!$sources[$server].Contains($answer.InterfaceName)) { $sources[$server].Add($answer.InterfaceName) }
+        }
+    }
+    [pscustomobject]@{
+        Servers = @(foreach ($server in $sources.Keys) { [pscustomobject]@{ Server = $server; Source = "DHCP on $($sources[$server] -join ', ')" } })
+        Problem = if (!$sources.Count) {
+            if ($problems.Count) { $problems -join ' ' }
+            elseif ($pool) { 'DHCP supplied only names in the public NTP pool, which are queried only when you enter them.' }
+            else { "DHCP didn't supply an NTP server." }
+        }
+    }
+}
+
+function Resolve-NtpServerList {
+    # The servers to query, with the source of each one that nobody typed.
+    param ([string[]]$Server, [bool]$UseDhcp)
+    $names = @(foreach ($entry in $Server) { foreach ($name in $entry -split ',') { if ($name.Trim()) { $name.Trim() } } })
+    $advice = "Enter a server such as 192.0.2.123, or local for the servers this computer's time service uses."
+    if (!$names.Count) {
+        if (!$UseDhcp) { throw "No NTP server was given, and using DHCP is turned off. $advice" }
+        $dhcp = Get-NtpDhcpServers
+        if (!$dhcp.Servers.Count) { throw "No NTP server was given. $($dhcp.Problem) $advice" }
+        return $dhcp.Servers
+    }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $names) {
+        if ($name -ne 'local') {
+            if ($seen.Add($name)) { [pscustomobject]@{ Server = $name; Source = $null } }
+            continue
+        }
+        $configured = @(Get-NtpLocalServers)
+        if (!$configured.Count) { throw "This computer's time service has no NTP servers configured. Enter a server such as 192.0.2.123." }
+        $usable = @($configured.Where({ !(Test-NtpPoolName $_) }))
+        $skipped = $configured.Count - $usable.Count
+        if (!$usable.Count) {
+            throw "This computer's time service uses only the public NTP pool ($($configured -join ', ')). Pool servers are queried only when you enter their names. Enter a server such as 192.0.2.123."
+        }
+        $source = 'time service' + $(if ($skipped) { ", skipped $skipped pool $(if ($skipped -eq 1) { 'name' } else { 'names' })" })
+        foreach ($item in $usable) { if ($seen.Add($item)) { [pscustomobject]@{ Server = $item; Source = $source } } }
+    }
+}
+
 function Get-NtpPortOwnerMessage {
     param ([int]$Port)
     $owners = try { @(Get-LocalSocket -Protocol UDP -LocalPort $Port -ErrorAction Stop | Where-Object ProcessId) } catch { @() }
@@ -213,7 +362,11 @@ function Invoke-NtpQuery {
     The local clock is never changed.
     .PARAMETER Server
     NTP server names or IP addresses, with an optional port such as 192.0.2.123:1123 or [2001:db8::123]:123.
-    Use local for the servers this computer's time service uses. Defaults to local, falling back to pool.ntp.org.
+    Use local for the servers this computer's time service uses. Names in the public NTP pool are skipped there, and queried only if you enter them.
+    With no server, the command queries every server that DHCP supplied, starting with the default route's adapter.
+    .PARAMETER UseDhcp
+    With no server given, use the NTP servers from DHCP. On by default. Windows doesn't keep them, so the command asks the DHCP server with a
+    DHCPINFORM message, which doesn't change the lease. Use -UseDhcp:$false to turn this off.
     .PARAMETER Port
     Default UDP port for servers without one. Defaults to 123.
     .PARAMETER Version
@@ -246,7 +399,9 @@ function Invoke-NtpQuery {
     .PARAMETER AsObject
     Return the results without writing warnings.
     .EXAMPLE
-    Invoke-NtpQuery time.cloudflare.com, pool.ntp.org
+    Invoke-NtpQuery
+    .EXAMPLE
+    Invoke-NtpQuery 192.0.2.123, 198.51.100.123
     .EXAMPLE
     Invoke-NtpQuery 192.0.2.123 -Count 0 -IntervalSeconds 2
     .EXAMPLE
@@ -258,7 +413,8 @@ function Invoke-NtpQuery {
     #>
     [CmdletBinding()]
     param (
-        [Parameter(Position = 0)][string[]]$Server = @('local'),
+        [Parameter(Position = 0)][string[]]$Server,
+        [bool]$UseDhcp = $true,
         [ValidateRange(1, 65535)][int]$Port = 123,
         [ValidateRange(1, 4)][int]$Version = 4,
         [ValidateRange(100, 60000)][int]$TimeoutMs = 2000,
@@ -301,22 +457,8 @@ function Invoke-NtpQuery {
         if ($macRules.Count -and !$options.Key) { throw "'$($macRules[0].Text)' changes the MAC. Add -Key or -KeyFile." }
     }
     if ($plan -and !$AsObject) { foreach ($warning in $plan.Warnings) { Write-Warning $warning } }
-    $names = [Collections.Generic.List[string]]::new()
-    foreach ($entry in $Server) {
-        foreach ($name in ($entry -split ',')) {
-            $name = $name.Trim()
-            if (!$name) { continue }
-            if ($name -eq 'local') {
-                $local = @(Get-NtpLocalServers)
-                if (!$local.Count) {
-                    if (!$AsObject) { Write-Warning 'No NTP servers are configured on this computer. Querying pool.ntp.org.' }
-                    $local = @('pool.ntp.org')
-                }
-                foreach ($item in $local) { $names.Add($item) }
-            } else { $names.Add($name) }
-        }
-    }
-    $unique = @($names | Select-Object -Unique)
+    $sources = @{}
+    $unique = @(foreach ($item in Resolve-NtpServerList $Server $UseDhcp) { $sources[$item.Server] = $item.Source; $item.Server })
     $failed = @{}
     $targets = [Collections.Generic.List[object]]::new()
     foreach ($name in $unique) {
@@ -367,6 +509,7 @@ function Invoke-NtpQuery {
             if ($Nts -and $result.Status -eq 'No reply' -and $result.Port -eq 123) {
                 $result.Error += ' Key exchange succeeded, so the server is reachable. Some networks drop NTP packets larger than 48 bytes on UDP port 123, which blocks NTS but not plain NTP. Try another network, or a server that negotiates a different port.'
             }
+            $result.Source = $sources[$name]
             $output = [psobject]::AsPSObject($result)
             $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpQueryResult')
             if (!$AsObject) {
@@ -425,7 +568,7 @@ function New-NtpServerSettings {
         $TimeSource = if ($Upstream) { 'Upstream' } elseif ($custom.Count) { 'Custom' } else { 'System' }
     }
     if ($TimeSource -eq 'Upstream') {
-        if (!$Upstream) { throw 'Upstream mode needs servers to follow. Add -Upstream, for example -Upstream pool.ntp.org.' }
+        if (!$Upstream) { throw 'Upstream mode needs servers to follow. Add -Upstream, for example -Upstream 192.0.2.123.' }
         if ($custom.Count) { throw "-$($custom[0]) sets a custom clock. Remove it, or use -TimeSource Custom without -Upstream." }
         if ($identity.Count) { throw "Upstream mode takes the stratum and reference ID from the upstream server. Remove -$($identity[0])." }
     } else {
@@ -637,7 +780,7 @@ function Invoke-NtpServer {
     .EXAMPLE
     Invoke-NtpServer -ListenAddress 192.0.2.1 -KeyFile ./ntp.keys -RequireAuthentication
     .EXAMPLE
-    Invoke-NtpServer -ListenAddress 192.0.2.1 -Upstream time.cloudflare.com, pool.ntp.org
+    Invoke-NtpServer -ListenAddress 192.0.2.1 -Upstream 192.0.2.123, 198.51.100.123
     .EXAMPLE
     Invoke-NtpServer -ListenAddress 192.0.2.1 -StartTime 2036-02-07T06:27:00Z
     .EXAMPLE

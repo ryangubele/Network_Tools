@@ -94,7 +94,7 @@
         <TableRowEntries>
           <TableRowEntry>
             <TableColumnItems>
-              <TableColumnItem><PropertyName>Server</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($_.Source) { "$($_.Server) ($($_.Source))" } else { $_.Server }</ScriptBlock></TableColumnItem>
               <TableColumnItem><ScriptBlock>if ($_.Address) { if ($_.Port -ne 123) { "$($_.Address):$($_.Port)" } else { $_.Address } }</ScriptBlock></TableColumnItem>
               <TableColumnItem><PropertyName>Status</PropertyName></TableColumnItem>
               <TableColumnItem><PropertyName>Stratum</PropertyName></TableColumnItem>

@@ -6,11 +6,11 @@
 
 ```powershell
 Invoke-NtpQuery
-Invoke-NtpQuery time.cloudflare.com, pool.ntp.org
+Invoke-NtpQuery 192.0.2.123, 198.51.100.123
 Invoke-NtpQuery 192.0.2.123, '[2001:db8::123]:1123' -TimeoutMs 500
 ```
 
-With no server, the command queries the servers this computer's time service uses: W32Time on Windows, or chrony, systemd-timesyncd, or ntpd on Linux. If none are configured, it queries `pool.ntp.org`. Each server receives one client request. The results show the offset of this computer's clock from the server, the round-trip delay, the stratum, and the reference ID.
+With no server, the command queries the servers that DHCP supplied. See [Servers from DHCP](#servers-from-dhcp). Each server receives one client request. The results show the offset of this computer's clock from the server, the round-trip delay, the stratum, and the reference ID.
 
 Each reply is checked the way an [RFC 5905](https://www.rfc-editor.org/rfc/rfc5905.html) client checks it. The results flag a reply that a client would discard: an origin timestamp that doesn't echo the request, a zero transmit timestamp, a kiss-o'-death, the unsynchronized leap indicator, or a root distance over 1.5 seconds. The command still reports the offset and delay so you can see what the server sent. The status column shows values such as `OK`, `OK with warnings`, `Rejected`, `Unsynchronized`, `Kiss RATE`, or `No reply`. Warnings go to the warning stream. Use `-AsObject` to keep them in the result only, and `Format-List *` to see the decoded request and reply.
 
@@ -18,10 +18,31 @@ Timestamps are placed in the NTP era closest to this computer's clock. A reply f
 
 `-LocalAddress` sends from a specific local address, such as a lab interface.
 
+### Servers from DHCP
+
+With no server, `Invoke-NtpQuery` queries every NTP server that DHCP supplied (option 42). If several adapters have a lease, the servers from the adapter with the default route come first. The `Source` property shows which adapter each server came from. If DHCP didn't supply a server, the command stops with an error and never falls back to a public server.
+
+- On Windows, the command asks the DHCP server, because Windows doesn't keep the NTP servers with the lease. The Windows DHCP client sends a DHCPINFORM message on each adapter that has a lease. This doesn't take or change a lease, and it doesn't need administrator rights. A DHCP server that doesn't answer within 5 seconds is skipped.
+- On Linux, the command reads the lease from NetworkManager, systemd-networkd, or dhclient and sends nothing to the DHCP server. DHCPv6 servers are read from NetworkManager only. On some distributions, only root can read dhclient's leases.
+- On other systems, enter a server.
+
+In the web UI, the NTP client looks up the servers when you open it, when this computer's network addresses change, and when you run a query with no server entered. It lists the servers under the empty **NTP servers** field.
+
+To turn this off, use `-UseDhcp:$false` or clear **Use the NTP servers from DHCP**. The command then needs a server.
+
+### Servers from the time service
+
+```powershell
+Invoke-NtpQuery local
+Invoke-NtpQuery local, 192.0.2.123
+```
+
+`local` stands for the servers this computer's time service uses: W32Time on Windows, or chrony, systemd-timesyncd, or ntpd on Linux. Names in the public NTP pool are left out, and the `Source` property says how many were skipped. If that leaves no servers, the command stops with an error. Pool servers are queried only when you enter their names.
+
 ### Monitor over time
 
 ```powershell
-Invoke-NtpQuery 192.0.2.123, time.cloudflare.com -Count 30 -IntervalSeconds 2
+Invoke-NtpQuery 192.0.2.123, 198.51.100.123 -Count 30 -IntervalSeconds 2
 Invoke-NtpQuery 192.0.2.123 -Count 0
 ```
 
@@ -64,7 +85,7 @@ Listen on the address of the network that should receive the broadcasts. With `0
 
 ```powershell
 Invoke-NtpServer -ListenAddress 192.0.2.1
-Invoke-NtpServer -ListenAddress 192.0.2.1 -Upstream time.cloudflare.com, pool.ntp.org
+Invoke-NtpServer -ListenAddress 192.0.2.1 -Upstream 192.0.2.123, 198.51.100.123
 Invoke-NtpServer -ListenAddress 192.0.2.1 -StartTime 2036-02-07T06:27:00Z
 ```
 

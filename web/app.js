@@ -264,6 +264,7 @@ function refreshToolCapabilities(fresh = false) {
     capabilityLoad = request.catch(() => {});
     return request;
 }
+let networkRevision;
 const rowFilters = new Map();
 const navLinks = new Map();
 const toolScroll = new Map();
@@ -1846,7 +1847,7 @@ function buildForm(t,slot) {
         e.preventDefault();
         checkAddresses();
         form.validateSnmpRecords?.();
-        if (networkInputBlocked(form) || form.snmpRecordsBlocked?.() || dhcpLocked(t.id) || dhcpCapacityReached(t.id,slot)) return;
+        if (networkInputBlocked(form) || form.snmpRecordsBlocked?.() || form.ntpServerMissing?.() || dhcpLocked(t.id) || dhcpCapacityReached(t.id,slot)) return;
         const elevate = e.submitter?.name === 'LinuxElevate';
         const access = linuxElevation(t.id,form);
         if (elevate ? !access?.canElevate || e.submitter.disabled : access?.required) return;
@@ -2086,6 +2087,7 @@ function controls() {
         }
         start.disabled ||= networkInputBlocked(form);
         if (form.discoveryProtocols) start.disabled ||= form.discoveryProtocols.read()?.length === 0;
+        if (form.ntpServerMissing) start.disabled ||= form.ntpServerMissing();
         if (tool.id === 'discovery-sender') {
             start.disabled ||= !form.discoverySenderReady;
             form.syncDiscoverySender();
@@ -2228,6 +2230,7 @@ function showForm() {
         form.validateSnmpRecords();
     }
     form.refreshTftpOverwrite?.();
+    form.refreshNtpDhcp?.();
     if (!form.discoverySenderReady && !running(runs[slot])) form.refreshDiscoverySender?.();
 }
 function fillForm(form,settings,monitor = false) {
@@ -4218,6 +4221,7 @@ async function init() {
         controls();
         renderAgent();
         loadStartupDetails();
+        byId('settings').refreshNtpDhcp?.(true);
     };
     events.onerror = () => {
         online = false;
@@ -4236,6 +4240,11 @@ async function init() {
         }
         if (change.traceOnly) { renderNav(); return; }
         dhcpSlotsAvailable = change.dhcpSlotsAvailable;
+        if (change.networkRevision !== networkRevision) {
+            const known = networkRevision !== undefined;
+            networkRevision = change.networkRevision;
+            if (known) byId('settings').refreshNtpDhcp?.(true);
+        }
         const previousDiscovery = runs.discovery;
         if (change.reset) runs = {};
         const oldTftp = activeTftpTransfer();

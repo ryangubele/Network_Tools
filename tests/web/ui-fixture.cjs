@@ -1680,6 +1680,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
         const snmpActions = [];
         const secondSlot = 'b'.repeat(32);
         const tabRequests = [];
+        const ntpLookups = [], ntpStarts = [];
         window.fetch = async (path,options) => {
             if (path.startsWith('/tools/snmp/')) {
                 tabRequests.push(path);
@@ -1715,6 +1716,18 @@ async function exerciseUi(fixture, catalogSnapshot) {
                         NetworkToolsVersion:'1.5.0',PowerShellVersion:'7.6.0',DotNetVersion:'10.0.1',Disks:[]}
                 })};
             }
+            if (fixture === 'ntp-dhcp') {
+                if (path === '/ntp/dhcp-servers') {
+                    assert.equal(options.headers['X-Network-Tools'],'1');
+                    const reply = Promise.withResolvers();
+                    ntpLookups.push(found => reply.resolve(found ? {ok:true,json:async () => found} : {ok:false,status:503}));
+                    return reply.promise;
+                }
+                if (path === '/tools/ntp/start') {
+                    ntpStarts.push(JSON.parse(options.body));
+                    return {ok:true};
+                }
+            }
             if (path === '/certificate-tools/convert') return {ok:false,status:400,text:async () => truncationError};
             if (linux && path === '/tools/validate') return {ok:true,json:async () => ({ok:true})};
             if (linux && path.endsWith('/elevate')) {
@@ -1742,7 +1755,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
             constructor() { events = this; }
             close() {}
         };
-        window.eval(['host-info.js','discovery.js','snmp.js','certificate-tools.js','certificate-requests.js','traceroute.js','trace-peers.js','help.js','app.js'].map(readAsset).join('\n') +
+        window.eval(['host-info.js','discovery.js','snmp.js','certificate-tools.js','certificate-requests.js','traceroute.js','trace-peers.js','ntp.js','help.js','app.js'].map(readAsset).join('\n') +
             '\nwindow.refreshTrace = () => setTraceWorkspace(true);\nwindow.traceLayout = {traceComparisonGraph,traceSourceStyle,trimSilentHops,createTraceHopTable};\nwindow.timestampedName = timestampedName;');
         await flush();
         const find = selector => window.document.querySelector(selector);
@@ -2013,6 +2026,93 @@ async function exerciseUi(fixture, catalogSnapshot) {
             ]})});
             assert.equal(find('#state').textContent,'Waiting for approval');
             catalog.udpBind.available = true;
+            return;
+        }
+        if (fixture === 'ntp-dhcp') {
+            const update = (networkRevision,runs = []) => events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs,networkRevision})});
+            const input = (field,value) => {
+                if (typeof value === 'boolean') field.checked = value; else field.value = value;
+                field.dispatchEvent(new window.Event('input',{bubbles:true}));
+            };
+            const found = (...addresses) => ({servers:addresses.map(Server => ({Server,Source:'DHCP on eth0'})),problem:null});
+            const missing = {servers:[],problem:"DHCP didn't supply an NTP server."};
+            update(0);
+            assert.equal(ntpLookups.length,0,'Other tools do not ask DHCP');
+            await navigate('ntp');
+            const form = find('#settings');
+            const {Server,UseDhcp} = form.elements;
+            const note = find('#' + Server.id + '-dhcp');
+            const start = form.querySelector('button.primary');
+            assert.equal(UseDhcp.checked,true);
+            assert.ok(Server.getAttribute('aria-describedby').split(' ').includes(note.id));
+            assert.equal(ntpLookups.length,1);
+            assert.equal(note.textContent,'Checking DHCP for NTP servers…');
+            assert.equal(start.disabled,false,'A query can start before the check finishes');
+            ntpLookups[0]({servers:[{Server:'192.0.2.3',Source:'DHCP on eth0'},{Server:'198.51.100.3',Source:'DHCP on eth1'}],problem:null});
+            await flush();
+            assert.equal(note.textContent,'Will query 192.0.2.3 (DHCP on eth0), 198.51.100.3 (DHCP on eth1).');
+            assert.equal(start.disabled,false);
+
+            input(Server,'192.0.2.50');
+            assert.equal(note.hidden,true);
+            assert.equal(UseDhcp.disabled,true);
+            update(1);
+            await flush();
+            assert.equal(ntpLookups.length,1,'A typed server needs no DHCP check');
+            input(Server,'');
+            assert.equal(UseDhcp.disabled,false);
+            assert.equal(note.hidden,false);
+            assert.equal(ntpLookups.length,2,'The answer from before the network change is not reused');
+            ntpLookups[1](missing);
+            await flush();
+            assert.match(note.textContent,/^DHCP didn't supply an NTP server\. Enter a server, or local/);
+            assert.equal(start.disabled,true);
+            form.dispatchEvent(new window.Event('submit',{cancelable:true}));
+            await flush();
+            assert.equal(ntpStarts.length,0);
+
+            note.querySelector('button').click();
+            assert.equal(ntpLookups.length,3);
+            update(2);
+            await flush();
+            assert.equal(ntpLookups.length,3,'Only one check runs at a time');
+            ntpLookups[2](found('192.0.2.4'));
+            await flush();
+            assert.equal(ntpLookups.length,4,'A network change during a check starts another');
+            assert.equal(note.textContent,'Checking DHCP for NTP servers…');
+            ntpLookups[3](found('192.0.2.5'));
+            await flush();
+            assert.equal(note.textContent,'Will query 192.0.2.5 (DHCP on eth0).');
+            update(2);
+            await flush();
+            assert.equal(ntpLookups.length,4);
+
+            input(UseDhcp,false);
+            assert.match(note.textContent,/^Enter a server, or local/);
+            assert.equal(start.disabled,true);
+            update(3);
+            await flush();
+            assert.equal(ntpLookups.length,4,'Turning DHCP off stops the checks');
+            input(Server,'local');
+            assert.equal(start.disabled,false);
+            input(Server,'');
+            input(UseDhcp,true);
+            assert.equal(ntpLookups.length,5);
+            ntpLookups[4](null);
+            await flush();
+            assert.match(note.textContent,/^Could not check DHCP for NTP servers\./);
+            note.querySelector('button').click();
+            ntpLookups[5](found('192.0.2.6'));
+            await flush();
+            form.dispatchEvent(new window.Event('submit',{cancelable:true}));
+            await flush();
+            assert.equal(ntpStarts.length,1);
+            assert.equal(ntpStarts[0].UseDhcp,true);
+
+            update(3,[{id:'a'.repeat(32),slot:'ntp',tool:'ntp',status:'Completed',omitted:0,
+                rows:[{Server:'192.0.2.6',Source:'DHCP on eth0',Status:'No reply',Round:1,Findings:[]}]}]);
+            await flush();
+            assert.match(find('main').textContent,/From DHCP on eth0/);
             return;
         }
         if (fixture === 'result-numbers') {
