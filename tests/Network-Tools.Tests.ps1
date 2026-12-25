@@ -4116,7 +4116,7 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         ($report.Local.Certificates.Fingerprint -join ',') | Should -Be ($expected -join ',')
         $report.Local.Certificates[1].Role | Should -Be 'Extra certificate'
         $report.Local.Certificates[4].Role | Should -Be 'Extra certificate'
-        if ($offlineTrust) {
+        if ($offlineTrust -and !$report.Local.HandshakeMayFetchIssuers) {
             ($report.Local.Certificates.PathPosition -join ',') | Should -Be '1,,3,2,'
             $report.Local.ChainStatus | Should -Contain 'UntrustedRoot'
         }
@@ -4251,7 +4251,7 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         $report.Local.NameMatches | Should -BeTrue
         $report.Local.Protocol | Should -Match '^TLSv1\.[23]$'
         $report.Local.PresentedCount | Should -BeGreaterOrEqual $minimumSent
-        if ($offlineTrust) {
+        if ($offlineTrust -and !$report.Local.HandshakeMayFetchIssuers) {
             $report.Local.Trusted | Should -BeFalse
             $report.Local.ChainStatus.Count | Should -BeGreaterThan 0
         } else { $report.Local.Trusted | Should -BeNullOrEmpty }
@@ -17574,6 +17574,12 @@ public static class NtpDhcpTestRequest$PID {
         $rootRequest = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=AIA test root', $rootKey, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
         $rootRequest.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true, $false, 0, $true))
         $root = $rootRequest.CreateSelfSigned([datetimeoffset]::UtcNow.AddDays(-1), [datetimeoffset]::UtcNow.AddDays(2))
+        if ([Security.Cryptography.X509Certificates.X509ChainPolicy].GetProperty('DisableCertificateDownloads')) {
+            $selfSigned = [Activator]::CreateInstance($reportType)
+            $null = $certificates::Validate([Security.Cryptography.X509Certificates.X509Certificate2[]]@($root), 'aia-fixture.test', '', $false, $true, 1000, $selfSigned, [Collections.Generic.List[string]]::new())
+            $selfSigned.OfflineChainStatus | Should -Match 'UntrustedRoot'
+            $selfSigned.FetchedChainStatus | Should -BeNullOrEmpty
+        }
         $issuer = [AiaIssuerPeer]::new($root.RawData)
         try {
             $url = "http://127.0.0.1:$($issuer.Port)/issuer.cer"

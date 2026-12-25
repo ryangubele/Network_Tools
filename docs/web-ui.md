@@ -203,7 +203,7 @@ Open **Servers → DNS server**. Use **+** to create a listener tab with its own
 
 ### NTP
 
-For NTS checks, **Download missing issuer certificates** lets the operating system retrieve issuers only when selected. The result keeps the certificates sent by the server and the initial chain status separate from the result after any download.
+For NTS checks, **Download missing issuer certificates** lets the operating system retrieve issuers only when selected. The result keeps the certificates sent by the server and the initial chain status separate from validation with issuer downloads enabled. The checkbox clears after each submitted query.
 
 Open **Discover → NTP client** to monitor servers until you press **Stop**. The result shows the combined offset and why each server was selected or rejected. Expand a server to see individual samples. Enter a number in **Reports** to finish after that many reports, or select **SNTP** for a single exchange per server. An empty server list uses the servers from DHCP. [NTP servers from DHCP](tools/ntp.md#servers-from-dhcp)
 

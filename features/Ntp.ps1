@@ -556,7 +556,7 @@ function Invoke-NtpQuery {
         if (!$AsObject) {
             if ($item.Error) { Write-Warning "$($item.Server): $($item.Error)" }
             if ($item.Nts -and $item.Nts.FetchedChainStatus -and $item.Nts.OfflineChainStatus -match 'PartialChain') {
-                Write-Warning "$($item.Server): the server omitted issuer $($item.Nts.MissingIssuer). $($item.Nts.OfflineChainStatus). $($item.Nts.FetchedChainStatus). CA Issuers: $($item.Nts.CaIssuerUris -join ', ')"
+                Write-Warning "$($item.Server): the offline chain could not locate issuer $($item.Nts.MissingIssuer). $($item.Nts.OfflineChainStatus). $($item.Nts.FetchedChainStatus). CA Issuers: $($item.Nts.CaIssuerUris -join ', ')"
             }
             foreach ($warning in $item.Warnings) { Write-Warning "$($item.Server): $warning" }
         }

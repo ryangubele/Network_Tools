@@ -1905,7 +1905,11 @@ function buildForm(t,slot) {
             }
             return;
         }
-        send(t,slot,elevate ? 'elevate' : 'start',args);
+        const submitted = await send(t,slot,elevate ? 'elevate' : 'start',args);
+        if (submitted && t.id === 'ntp' && form.elements.FetchIssuers.checked) {
+            form.elements.FetchIssuers.checked = false;
+            form.elements.FetchIssuers.dispatchEvent(new Event('change',{bubbles:true}));
+        }
     };
     return form;
 }

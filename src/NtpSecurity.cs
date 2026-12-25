@@ -1434,16 +1434,17 @@ namespace NetworkTools.Ntp
                     bool offline = downloadSwitch != null && builder.Build(leaf);
                     report.OfflineChainStatus = downloadSwitch == null ? "Unverified on this PowerShell runtime" :
                         offline ? "Trusted without issuer downloads" : "Not trusted without issuer downloads: " + ChainErrors(builder);
-                    if (downloadSwitch != null && builder.ChainStatus.Any(status => (status.Status & X509ChainStatusFlags.PartialChain) != 0))
+                    bool partialChain = downloadSwitch != null && builder.ChainStatus.Any(status => (status.Status & X509ChainStatusFlags.PartialChain) != 0);
+                    if (partialChain)
                         report.MissingIssuer = builder.ChainElements.Count > 0 ? builder.ChainElements[builder.ChainElements.Count - 1].Certificate.Issuer : leaf.Issuer;
                     bool trusted = offline;
-                    if (fetchIssuers && !offline)
+                    if (fetchIssuers && (partialChain || downloadSwitch == null))
                     {
                         if (downloadSwitch != null) downloadSwitch.SetValue(builder.ChainPolicy, false);
                         trusted = builder.Build(leaf);
-                        report.FetchedChainStatus = trusted ? "Trusted after issuer retrieval" : "Not trusted after issuer retrieval: " + ChainErrors(builder);
+                        report.FetchedChainStatus = trusted ? "Trusted with issuer downloads enabled" : "Not trusted with issuer downloads enabled: " + ChainErrors(builder);
                     }
-                    if (!trusted) problems.Add("The certificate isn't trusted: " + (fetchIssuers ? report.FetchedChainStatus : report.OfflineChainStatus));
+                    if (!trusted) problems.Add("The certificate isn't trusted: " + (report.FetchedChainStatus ?? report.OfflineChainStatus));
                 }
             }
             if (problems.Count == 0) return null;
