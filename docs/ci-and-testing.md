@@ -1,30 +1,45 @@
 # CI and testing
 
-## Running the Pester suite locally
+## Running CI locally
 
-The tests require Pester 5.9.1 on Windows and Linux. Install it, then load it explicitly so the Pester 3.4 that ships with Windows isn't used instead:
+From the root of a Git checkout, run the same entry point as GitHub Actions.
+
+```powershell
+pwsh -NoProfile -File ./tests/Invoke-CI.ps1
+```
+
+The default runs every job assigned to the host, serially. Windows runs the two Windows Pester jobs. Ubuntu runs the two Ubuntu Pester jobs and the ten bandwidth smoke jobs. `HOST PASS` identifies the jobs still outstanding. `-Job <id>` runs one named CI job when a supervisor assigns work across several machines. `-ListJobs All` lists the job plan as JSON.
+
+Use a current PowerShell as `pwsh`. Set `NETWORK_TOOLS_CI_PWSH_70` to the extracted PowerShell 7.0.0 executable on each host. When starting the default runner under 7.0.0, set `NETWORK_TOOLS_CI_PWSH_CURRENT` to the current executable instead. On Ubuntu, provision OpenSSL 1.1 and ICU 66 for 7.0.0 using the verified packages in the workflow.
+
+Install Pester 5.9.1, Node.js 24 and headless Chrome. Set `NETWORK_TOOLS_TEST_BROWSER` if Chrome lives outside its usual installation location.
 
 ```powershell
 Install-Module Pester -RequiredVersion 5.9.1 -Scope CurrentUser -SkipPublisherCheck
+npm ci --prefix tests/web --ignore-scripts
 ```
 
+Use Ubuntu 24.04 for reference interoperability. Provision Git, Bash, `ethtool`, `iproute2`, `iptables`, passwordless `sudo` for the network fixtures, and build tools and Cargo for the reference installer. If a Boat firewall filters local multicast, temporarily allow local UDP to `239.255.77.77/32` while running the Pester job.
+
+## Verifying results before push
+
+The runner prints its result directory. Use `-ResultDirectory <path>` to select a fresh directory outside the checkout. Collect the JSON receipts for the four Pester jobs and ten smoke jobs into one directory. From a clean checkout of the exact commit to publish, run:
+
 ```powershell
-Import-Module Pester -RequiredVersion 5.9.1
-Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/Trace*.Tests.ps1, ./tests/StartupSpeed.Tests.ps1
+pwsh -NoProfile -File ./tests/Invoke-CI.ps1 -VerifyResults <directory>
 ```
+
+Require a successful exit and `FULL CI PASS` with the commit and tree you intend to push. A dirty checkout can run tests for development. Only successful jobs on a clean committed checkout issue receipts. Use a fresh directory for retries. Any change to the commit requires new receipts.
+
+For a focused edit-time check, use `pwsh -NoProfile -File ./tests/Invoke-CI.ps1 -Partial -Tag Dns`. The result shows the selected count against full discovery and issues no receipt.
+
+## Pester suites
 
 `tests/Network-Tools.Tests.ps1` imports `Network-Tools.psd1` and covers command behavior, including subnet calculation, stimulus frames, network scans (with stubbed probes), TCP ports, MAC vendor lookup, SNMP BER encoding and SNMPv3 USM keys, SNMP security handling, the bandwidth monitor's rendering and state, and the bandwidth test's settings, buckets, and stream control.
 
 `tests/StartupSpeed.Tests.ps1` checks that the web UI serves its first page and local tools return their first result within 5 seconds after module import. Each check uses a fresh PowerShell process.
 
-Point `Invoke-Pester` at these files rather than at the whole `tests/` folder. CI also runs the web tests in `tests/web`. The other scripts in `tests/` are helpers and link tests, not Pester test files.
-
-On Linux, set `NETWORK_TOOLS_TEST_LINUX_ETHERNET=1` to run the Discovery and DHCP cases over virtual Ethernet links in temporary network namespaces. The cases require `ip` and passwordless `sudo`. CI enables them in its existing Ubuntu Pester job. To run just these cases locally:
-
-```powershell
-$env:NETWORK_TOOLS_TEST_LINUX_ETHERNET = '1'
-Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1 -Tag LinuxEthernet
-```
+The runner also includes the traceroute suites and the web tests. It checks that each `*.Tests.ps1` file belongs to one job family. On Linux it enables Discovery and DHCP tests over virtual Ethernet links in temporary network namespaces. To focus on those cases during development, set `NETWORK_TOOLS_TEST_LINUX_ETHERNET=1` and use `-Partial -Tag LinuxEthernet`.
 
 ## Loopback SNMP test agent
 
@@ -46,11 +61,11 @@ Stop-SnmpTestAgent $agent
 | `tests/Test-BandwidthLinks.ps1` | Runs two bandwidth test peers over a controlled emulated link for a named scenario (`accounting`, `per-flow`, `payload`, `asymmetric`, `reverse-demand`, `aggregate`, `one-way`, `delay`, `jitter`, `loss`, `reorder`, or `all`), or for a rate and loss matrix cell. |
 | `tests/bandwidth/Invoke-BandwidthMatrix.ps1` | Runs the bandwidth smoke matrix from `Get-BandwidthMatrix.ps1` (`-Profile CI` or `Development`; `-Include10Gigabit` with the Development profile) and checks each case. |
 
-The link and matrix scripts shape traffic with `tc` and need Linux, root, and the `ethtool`, `iproute2`, and (for link scenarios) `iptables` packages. Run them the way CI does:
+The link and matrix scripts shape traffic with `tc` on Linux. Use the runner to reproduce individual smoke jobs.
 
-```bash
-sudo env "PATH=$PATH" pwsh -NoProfile -File tests/Test-BandwidthLinks.ps1 -Scenario per-flow
-sudo env "PATH=$PATH" pwsh -NoProfile -File tests/bandwidth/Invoke-BandwidthMatrix.ps1 -OutputDirectory /tmp/bwtest-ci
+```powershell
+pwsh -NoProfile -File ./tests/Invoke-CI.ps1 -Job link-per-flow
+pwsh -NoProfile -File ./tests/Invoke-CI.ps1 -Job bandwidth
 ```
 
 ## GitHub Actions workflows
@@ -59,12 +74,7 @@ Both workflows run on pull requests targeting `main` and can also be started man
 
 ### CI (`.github/workflows/ci.yml`)
 
-Job `test` runs on `ubuntu-latest` and `windows-latest`, each with the runner's own PowerShell and with PowerShell 7.0.0 (`fail-fast: false`). The four jobs run at the same time. Each installs Pester 5.9.1 and runs:
-
-```powershell
-Import-Module Pester -RequiredVersion 5.9.1
-Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/Trace*.Tests.ps1, ./tests/web, ./tests/StartupSpeed.Tests.ps1 -CI
-```
+Job `test` runs on `ubuntu-latest` and `windows-latest`, each with the runner's own PowerShell and with PowerShell 7.0.0. All four jobs call `tests/Invoke-CI.ps1` using the Pester matrix generated by the runner.
 
 PowerShell 7.0.0 is the oldest version the module loads on, and it runs on .NET Core 3.1. Tests for features that need a newer version are skipped there. On Ubuntu, those jobs also install OpenSSL 1.1 and ICU 66, which PowerShell 7.0.0 needs and current Ubuntu releases don't include.
 
@@ -72,11 +82,11 @@ To run the suite on PowerShell 7.0.0 locally, extract a [7.0.0 release archive](
 
 ### Bandwidth smoke tests (`.github/workflows/bandwidth-smoke.yml`)
 
-All jobs run on `ubuntu-latest`.
+The link and reference matrices come from the same runner. Reference jobs use `ubuntu-24.04`. The other smoke jobs use `ubuntu-latest`.
 
 | Job | What it runs |
 |---|---|
 | `controller` | `Test-StreamControllerEstimate.ps1`, then `Compare-StreamController.ps1` against the baseline. |
-| `link-behavior` | `Test-BandwidthLinks.ps1` for the `accounting`, `per-flow`, and `reverse-demand` scenarios (matrix, `fail-fast: false`, 8-minute timeout). |
+| `link-behavior` | `Test-BandwidthLinks.ps1` for the `accounting`, `per-flow`, and `reverse-demand` scenarios (matrix, `fail-fast: false`, 8-minute timeout). On failure, the measurements are uploaded as `bandwidth-link-<scenario>` for 3 days. |
 | `interoperability` | Runs reference interoperability tests for iperf2, iperf3, and btest (matrix, `fail-fast: false`, 12-minute timeout). See [Bandwidth test interoperability](bandwidth-test-interoperability.md#interoperability-tests). |
 | `bandwidth` | `Invoke-BandwidthMatrix.ps1` with output in the runner's temp directory (8-minute timeout). On failure, the measurements are uploaded as the `bandwidth-smoke` artifact for 3 days. |

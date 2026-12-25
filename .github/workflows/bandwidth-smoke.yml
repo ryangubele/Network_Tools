@@ -6,34 +6,50 @@ on:
   workflow_dispatch:
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      scenarios: ${{ steps.jobs.outputs.scenarios }}
+      references: ${{ steps.jobs.outputs.references }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: List smoke jobs
+        id: jobs
+        shell: pwsh
+        run: |
+          $scenarios = ./tests/Invoke-CI.ps1 -ListJobs Link
+          $references = ./tests/Invoke-CI.ps1 -ListJobs Interop
+          "scenarios=$scenarios" >> $env:GITHUB_OUTPUT
+          "references=$references" >> $env:GITHUB_OUTPUT
+
   controller:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Run deterministic controller scenarios
+      - name: Run controller tests
         shell: pwsh
-        run: ./tests/development/Test-StreamControllerEstimate.ps1
-      - name: Compare simulated throughput and stream counts with the baseline
-        shell: pwsh
-        run: ./tests/bandwidth/Compare-StreamController.ps1
+        run: ./tests/Invoke-CI.ps1 -Job controller
 
   link-behavior:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
-        scenario: [accounting, per-flow, reverse-demand]
+        scenario: ${{ fromJSON(needs.plan.outputs.scenarios) }}
     steps:
       - uses: actions/checkout@v7
-      - name: Run controlled link scenario
-        env:
-          BW_SCENARIO: ${{ matrix.scenario }}
+      - name: Install traffic control tools
         run: |
           if ! command -v ethtool || ! command -v tc || ! command -v iptables-save; then
             sudo apt-get update -qq && sudo apt-get install -y ethtool iproute2 iptables
           fi
-          sudo env "PATH=$PATH" pwsh -NoProfile -File tests/Test-BandwidthLinks.ps1 -Scenario "$BW_SCENARIO" -FailureDirectory "$RUNNER_TEMP/bwtest-links"
+      - name: Run controlled link scenario
+        shell: pwsh
+        env:
+          BW_SCENARIO: ${{ matrix.scenario }}
+        run: ./tests/Invoke-CI.ps1 -Job "link-$env:BW_SCENARIO" -LinkOutput (Join-Path $env:RUNNER_TEMP 'bwtest-links')
       - name: Keep failed link measurements
         if: failure()
         uses: actions/upload-artifact@v7
@@ -43,6 +59,7 @@ jobs:
           retention-days: 3
 
   interoperability:
+    needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     permissions:
@@ -50,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        reference: [iperf2-ubuntu, iperf2-2.2.2, iperf3-ubuntu, iperf3-3.22.1, btest]
+        reference: ${{ fromJSON(needs.plan.outputs.references) }}
     env:
       BANDWIDTH_REFERENCE: ${{ matrix.reference }}
     steps:
@@ -60,11 +77,9 @@ jobs:
       - name: Install Pester
         shell: pwsh
         run: Install-Module Pester -RequiredVersion 5.9.1 -Scope CurrentUser -Force -SkipPublisherCheck
-      - name: Prepare the reference peer
-        run: bash tests/interop/Install-BandwidthReference.sh "$BANDWIDTH_REFERENCE" "$RUNNER_TEMP/bandwidth-reference"
       - name: Run reference interoperability tests
         shell: pwsh
-        run: ./tests/interop/Invoke-BandwidthInterop.ps1 -Profile $env:BANDWIDTH_REFERENCE -ReferenceDirectory (Join-Path $env:RUNNER_TEMP 'bandwidth-reference')
+        run: ./tests/Invoke-CI.ps1 -Job "interop-$env:BANDWIDTH_REFERENCE"
 
   bandwidth:
     runs-on: ubuntu-latest
@@ -77,7 +92,8 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y ethtool iproute2
           fi
       - name: Run bandwidth smoke test
-        run: sudo env "PATH=$PATH" pwsh -NoProfile -File tests/bandwidth/Invoke-BandwidthMatrix.ps1 -OutputDirectory "$RUNNER_TEMP/bwtest-ci"
+        shell: pwsh
+        run: ./tests/Invoke-CI.ps1 -Job bandwidth -MatrixOutput (Join-Path $env:RUNNER_TEMP 'bwtest-ci')
       - name: Keep failed measurements
         if: failure()
         uses: actions/upload-artifact@v7

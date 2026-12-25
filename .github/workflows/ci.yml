@@ -6,12 +6,26 @@ on:
   workflow_dispatch:
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.jobs.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: List Pester jobs
+        id: jobs
+        shell: pwsh
+        run: |
+          $jobs = ./tests/Invoke-CI.ps1 -ListJobs Pester
+          "matrix=$jobs" >> $env:GITHUB_OUTPUT
+
   test:
+    needs: plan
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        powershell: ['', '7.0.0'] # Empty means the version on the runner.
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     name: test (${{ matrix.os }}${{ matrix.powershell && format(', PowerShell {0}', matrix.powershell) }})
     runs-on: ${{ matrix.os }}
     steps:
@@ -72,10 +86,5 @@ jobs:
       - name: Run tests
         shell: pwsh
         env:
-          NETWORK_TOOLS_TEST_LINUX_ETHERNET: '1'
-        run: |
-          if ('${{ matrix.powershell }}' -and $PSVersionTable.PSVersion -ne '${{ matrix.powershell }}') {
-            throw "These tests are running on PowerShell $($PSVersionTable.PSVersion)."
-          }
-          Import-Module Pester -RequiredVersion 5.9.1
-          Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/Trace*.Tests.ps1, ./tests/web, ./tests/StartupSpeed.Tests.ps1 -CI
+          NT_CI_JOB: ${{ matrix.job }}
+        run: ./tests/Invoke-CI.ps1 -Job $env:NT_CI_JOB

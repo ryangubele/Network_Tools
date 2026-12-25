@@ -13347,7 +13347,7 @@ Describe 'Gallery package' -Tag 'GalleryPackage' {
 
         It 'includes every tracked file except the ones only maintainers use' {
             # A new top-level file or folder belongs in this list or in $packagePaths in the publishing script.
-            $maintainerOnly = '.github', '.gitignore', 'Network-Tools.ps1', 'scripts', 'tests'
+            $maintainerOnly = '.github', '.gitignore', 'AGENTS.md', 'Network-Tools.ps1', 'scripts', 'tests'
             $expected = @(& git -C $repositoryRoot ls-files | Where-Object { ($_ -split '/')[0] -cnotin $maintainerOnly } | Sort-Object)
             $expected | Should -Contain 'docs/contributing.md'
             Get-RelativeFile $package | Should -Be $expected

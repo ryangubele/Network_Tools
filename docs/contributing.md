@@ -9,14 +9,13 @@
    Import-Module ./Network-Tools.psd1 -Force
    ```
 
-3. Run the Pester suite before opening a pull request:
+3. Run the CI runner from the repository root on the commit you plan to publish.
 
    ```powershell
-   Import-Module Pester -RequiredVersion 5.9.1
-   Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1
+   pwsh -NoProfile -File ./tests/Invoke-CI.ps1
    ```
 
-   For changes to `Invoke-BandwidthTest`, also run the relevant bandwidth scripts described in [CI and testing](ci-and-testing.md#bandwidth-test-scripts).
+   Collect the Windows and Ubuntu results and require `FULL CI PASS` for that commit before pushing. See [CI and testing](ci-and-testing.md) for setup and verification.
 
 ## Where things live
 

@@ -2,8 +2,5 @@
 publish-local.ps1
 scripts/publish-local.ps1
 
-# Agent instructions
-AGENTS.md
-
 # Web tests
 /tests/web/node_modules/

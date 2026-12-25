@@ -5,7 +5,9 @@ param (
     [string]$Profile,
 
     [Parameter(Mandatory)]
-    [string]$ReferenceDirectory
+    [string]$ReferenceDirectory,
+
+    [switch]$PassThru
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,11 +25,12 @@ $data = switch -Wildcard ($Profile) {
         }
     }
 }
-& $data.Reference --version
+& $data.Reference --version | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "Unable to run the $Profile reference program." }
 
 $config = New-PesterConfiguration
 $config.Run.Container = New-PesterContainer -Path (Join-Path $PSScriptRoot 'BandwidthInterop.Tests.ps1') -Data $data
-$config.Run.Exit = $true
+$config.Run.Exit = !$PassThru
+$config.Run.PassThru = [bool]$PassThru
 $config.Output.Verbosity = 'Detailed'
 Invoke-Pester -Configuration $config
