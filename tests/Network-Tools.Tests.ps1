@@ -82,6 +82,33 @@ Describe 'Module import' -Tag 'ModuleImport' {
     }
 }
 
+Describe 'PowerShell 7.0 compatibility' -Tag 'Compatibility' {
+    BeforeAll {
+        $root = Split-Path -Parent (Resolve-Path -LiteralPath $modulePath).Path
+        $sources = @(Get-Item -LiteralPath (Join-Path $root 'Network-Tools.psm1')) + @(Get-ChildItem -LiteralPath (Join-Path $root 'features') -Filter *.ps1)
+        $trees = @(foreach ($file in $sources) {
+            $tokens = $errors = $null
+            $tree = [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+            @{ Name = $file.Name; Tree = $tree }
+        })
+        function Find-ModuleSyntax([scriptblock]$Predicate) {
+            foreach ($item in $trees) {
+                foreach ($node in $item.Tree.FindAll($Predicate, $true)) {
+                    [pscustomobject]@{ Node = $node; Place = "$($item.Name):$($node.Extent.StartLineNumber) $($node.Extent.Text)" }
+                }
+            }
+        }
+    }
+
+    It 'has no hexadecimal literal that 7.0 reads as a negative number' {
+        # 7.0 reads 0xFFFFFFFFL as -1. Later versions read 4294967295.
+        (Find-ModuleSyntax {
+            param ($node)
+            $node -is [Management.Automation.Language.ConstantExpressionAst] -and $node.Extent.Text -match '^[+-]?0x[89a-f][0-9a-f]{7}l$'
+        }).Place | Should -BeNullOrEmpty -Because '[long][uint32]::MaxValue is the same on every version'
+    }
+}
+
 Describe 'Strict network input' -Tag 'StrictNetworkInput' {
     It 'rejects <Value> in the shared parser' -ForEach @(
         @{ Value = '10'; Message = '*not a valid IPv4 address*' }

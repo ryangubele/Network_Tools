@@ -1,5 +1,8 @@
 $script:SubnetHostListLimit = 65536
 
+# PowerShell 7.0 reads the literal 0xFFFFFFFFL as -1.
+$script:SubnetAllBits = [long][uint32]::MaxValue
+
 # IPv4 special-purpose blocks (RFC 6890 and the IANA registry), most specific first.
 $script:SubnetSpecialRanges = @(
     @('255.255.255.255/32', 'Limited broadcast'),
@@ -128,7 +131,7 @@ function Invoke-SubnetCalculator {
             TotalAddresses     = $range.Size
             UsableHostCount    = $range.UsableCount
             SubnetMask         = ConvertFrom-SubnetIPv4Number $range.Mask
-            WildcardMask       = ConvertFrom-SubnetIPv4Number (0xFFFFFFFFL -bxor $range.Mask)
+            WildcardMask       = ConvertFrom-SubnetIPv4Number ($script:SubnetAllBits -bxor $range.Mask)
             PrefixLength       = $prefix
             BinarySubnetMask   = ConvertTo-SubnetBinaryText $range.Mask
             AddressClass       = $class
@@ -192,7 +195,7 @@ function ConvertFrom-SubnetIPv4Number {
 function Get-SubnetMaskPrefixLength {
     param ([string]$Text, [string]$Field = '-SubnetMask')
 
-    $wildcard = 0xFFFFFFFFL -bxor (ConvertTo-SubnetIPv4Number $Text $Field)
+    $wildcard = $script:SubnetAllBits -bxor (ConvertTo-SubnetIPv4Number $Text $Field)
     if (($wildcard -band ($wildcard + 1)) -ne 0) {
         throw "'$Text' is not a valid subnet mask. Its one bits must be contiguous from the left, as in 255.255.255.0."
     }
@@ -202,9 +205,9 @@ function Get-SubnetMaskPrefixLength {
 function Get-SubnetRange {
     param ([long]$Number, [int]$PrefixLength)
 
-    $mask = if ($PrefixLength -eq 0) { 0L } else { (0xFFFFFFFFL -shl (32 - $PrefixLength)) -band 0xFFFFFFFFL }
+    $mask = if ($PrefixLength -eq 0) { 0L } else { ($script:SubnetAllBits -shl (32 - $PrefixLength)) -band $script:SubnetAllBits }
     $network = $Number -band $mask
-    $last = $network -bor (0xFFFFFFFFL -bxor $mask)
+    $last = $network -bor ($script:SubnetAllBits -bxor $mask)
     $pointToPoint = $PrefixLength -ge 31
     [pscustomobject]@{
         Mask        = $mask
