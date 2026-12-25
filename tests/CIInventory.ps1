@@ -29,7 +29,11 @@ function ConvertTo-CaseData {
     if ($Data -is [ipaddress]) { return "ip:$Data" }
     if ($Data -is [bool]) { return "bool:$Data" }
     if ($Data -is [ValueType] -and $Data -is [IFormattable]) {
-        return 'value:' + $Data.ToString($null, [Globalization.CultureInfo]::InvariantCulture)
+        $format = if ($Data -is [datetime] -or $Data -is [datetimeoffset]) { 'o' }
+            elseif ($Data -is [double] -or $Data -is [float]) { 'R' }
+            else { $null }
+        $value = $Data.ToString($format, [Globalization.CultureInfo]::InvariantCulture)
+        return "$($Data.GetType().FullName):$value"
     }
     throw "Unsupported CI case data type $($Data.GetType().FullName)."
 }

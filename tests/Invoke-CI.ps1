@@ -317,6 +317,7 @@ function Confirm-TestCoverage {
         if ($case.Id -isnot [string] -or !$actual.TryAdd($case.Id, $case)) {
             throw "Invalid or duplicate case in the receipt for $JobId."
         }
+        if ($case.Result -isnot [string]) { throw "Invalid case outcome in the receipt for $JobId." }
         if ($case.Result -ceq 'Passed') { $passed++ }
         elseif ($case.Result -ceq 'Skipped') { $skipped++ }
         else { throw "Unaccounted case result in the receipt for $JobId." }
