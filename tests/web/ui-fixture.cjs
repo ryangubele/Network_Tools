@@ -1704,7 +1704,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 return {ok:true,json:async () => ({
                     Hostname:'Fixture host', CapturedAt:'2026-01-01T00:00:00Z', Interfaces:[],
                     Routes:[{Destination:'192.0.2.0/24',InterfaceIndex:13579,EffectiveMetric:24680}],
-                    Dns:{}, Dhcp:[], System:{Disks:[]}
+                    Dns:{}, Dhcp:[], System:{PowerShellVersion:'7.6.0',DotNetVersion:'10.0.1',Disks:[]}
                 })};
             }
             if (path === '/certificate-tools/convert') return {ok:false,status:400,text:async () => truncationError};
@@ -2024,13 +2024,16 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 stimulus:await renderRow('stimulus',{LocalPort:13579,Port:24680,Count:12345},[1,3,4]),
                 sockets:await renderRow('sockets',{LocalPort:13579,RemotePort:24680,ProcessId:12345},[3,5,7]),
                 interfaces:await renderRow('interfaces',{Index:13579,SpeedMbps:10000},[0,4]),
-                route:cells('#host-details tbody tr',[2,3])
+                route:cells('#host-details tbody tr',[2,3]),
+                versions:['PowerShell','.NET'].map(label => [...window.document.querySelectorAll('#host-details dt')]
+                    .find(term => term.textContent === label)?.nextElementSibling.textContent)
             },{
                 tcp:['13579',(1234.5).toLocaleString()],
                 stimulus:['13579','24680',(12345).toLocaleString()],
                 sockets:['13579','24680','12345'],
                 interfaces:['13579',(10000).toLocaleString()],
-                route:['13579',(24680).toLocaleString()]
+                route:['13579',(24680).toLocaleString()],
+                versions:['7.6.0','10.0.1']
             });
             return;
         }

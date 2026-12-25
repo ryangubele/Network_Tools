@@ -272,7 +272,8 @@ const {updateLinks:updateHostLinks, load:loadHostSummary} = (() => {
 
         const system = section('System');
         system.append(list([
-            ['Operating system', System.OS], ['CPU', System.CpuModel], ['Logical processors', System.LogicalProcessors],
+            ['Operating system', System.OS], ['PowerShell', System.PowerShellVersion], ['.NET', System.DotNetVersion],
+            ['CPU', System.CpuModel], ['Logical processors', System.LogicalProcessors],
             ['Total memory', bytes(System.MemoryTotalBytes)], ['Available memory', bytes(System.MemoryAvailableBytes)]
         ]));
         table(system, ['Disk', 'File system', 'Capacity', 'Available'],

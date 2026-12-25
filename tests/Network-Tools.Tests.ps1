@@ -13529,6 +13529,8 @@ Describe 'Get-NetworkHostInfo' -Tag 'HostInfo' {
         $hostInfo.PSObject.TypeNames | Should -Contain 'NetworkTools.HostInfo'
         $hostInfo.Hostname | Should -Be ([Net.Dns]::GetHostName())
         $hostInfo.System.LogicalProcessors | Should -BeGreaterThan 0
+        $hostInfo.System.PowerShellVersion | Should -Be $PSVersionTable.PSVersion.ToString()
+        ($hostInfo.System.DotNetVersion -split '-')[0] | Should -Be ([Environment]::Version.ToString())
         $hostInfo.Interfaces.Count | Should -BeGreaterThan 0
         ($hostInfo | Out-String) | Should -Match 'Primary address'
 

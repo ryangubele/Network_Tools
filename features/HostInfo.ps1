@@ -352,6 +352,8 @@ namespace NetworkTools {
     }
     [pscustomobject]@{
         OS = [Runtime.InteropServices.RuntimeInformation]::OSDescription
+        PowerShellVersion = $PSVersionTable.PSVersion.ToString()
+        DotNetVersion = [Runtime.InteropServices.RuntimeInformation]::FrameworkDescription -replace '^\D+'
         CpuModel = if ($cpu) { $cpu.Trim() }
         LogicalProcessors = [Environment]::ProcessorCount
         MemoryTotalBytes = $total
