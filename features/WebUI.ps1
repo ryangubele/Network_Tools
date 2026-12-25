@@ -2209,7 +2209,7 @@ function Start-NetworkToolsWebUI {
                             $argsMap.CheckpointSeconds = 3
                             if ($argsMap.SaveRecordings) {
                                 $dir = Join-Path $folder ("bwtest-" + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + $runId.Substring(0,8))
-                                [void][IO.Directory]::CreateDirectory($dir)
+                                (Get-NetworkToolsUserFiles)::CreateFolder($dir)
                                 $argsMap.OutputPath = $dir
                                 $argsMap.PlotFile = 'plot.svg'
                                 $argsMap.CsvFile = 'samples.csv'

@@ -58,6 +58,10 @@ Start-NetworkToolsWebUI
 
 See [Web UI](web-ui.md) for options.
 
+## Where files are saved
+
+If you use `sudo` on Linux with your own home folder, the module reads the lists it keeps there but doesn't update them, so root leaves no files that you can't delete.
+
 ## Run the tests
 
 See [CI and testing](ci-and-testing.md#running-the-pester-suite-locally).

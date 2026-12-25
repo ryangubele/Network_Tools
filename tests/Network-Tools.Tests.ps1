@@ -382,6 +382,74 @@ Describe 'Strict network input' -Tag 'StrictNetworkInput' {
     }
 }
 
+Describe 'Where files are saved' -Tag 'UserFiles' {
+    BeforeAll {
+        function New-TestFolder([string]$Name) { [IO.Directory]::CreateDirectory((Join-Path $TestDrive $Name)).FullName }
+    }
+
+    Context 'Files the module keeps' {
+        It 'replaces a file in one step and leaves no temporary file' {
+            $folder = Join-Path $TestDrive 'kept/nested'
+            $path = Join-Path $folder 'list.json'
+            foreach ($text in 'first', 'second') {
+                InModuleScope Network-Tools -Parameters @{ path = $path; text = $text } { param($path, $text) Save-NetworkToolsUserFile $path $text }
+                [IO.File]::ReadAllText($path) | Should -BeExactly $text
+            }
+            $null = [IO.Directory]::CreateDirectory((Join-Path $folder 'taken/file'))
+            { InModuleScope Network-Tools -Parameters @{ path = (Join-Path $folder 'taken') } { param($path) Save-NetworkToolsUserFile $path 'text' } } | Should -Throw
+            Get-ChildItem -LiteralPath $folder -Force -Name | Sort-Object | Should -Be 'list.json', 'taken'
+        }
+
+        It 'leaves nothing that root owns in another user''s folder' -Skip:(!$IsLinux -or !$(sudo -n true 2>$null; $LASTEXITCODE -eq 0)) {
+            $home2 = New-TestFolder 'user-home'
+            $script = Join-Path $TestDrive 'as-root.ps1'
+            [IO.File]::WriteAllText($script, @'
+param($Manifest, $Folder)
+$ErrorActionPreference = 'Stop'
+$env:NETWORK_TOOLS_NO_AUTO_UPDATE = '1'
+$module = Import-Module $Manifest -PassThru
+$result = & $module {
+    param($Folder)
+    $blocked = foreach ($path in "$Folder/cache/list.json", "$Folder/list.json") {
+        try { Save-NetworkToolsUserFile $path 'text'; 'saved' } catch { $_.Exception.Message }
+    }
+    $files = Get-NetworkToolsUserFiles
+    $files::CreateFolder("$Folder/recordings/run")
+    # A folder that an earlier run as root left behind.
+    $null = [IO.Directory]::CreateDirectory("$Folder/old/cache")
+    $blocked += try { Save-NetworkToolsUserFile "$Folder/old/cache/list.json" 'text'; 'saved' } catch { $_.Exception.Message }
+    # The peer list and its lock.
+    $hub = ("$(Initialize-NetworkTraceHub).TraceHub" -as [type])::new("$Folder/peers")
+    $identity = try { $null = $hub.GetType().GetMethod('LoadIdentity', [Reflection.BindingFlags]'Instance, NonPublic').Invoke($hub, @()); 'created' }
+        catch { $_.Exception.GetBaseException().Message }
+    $files::Save("$Folder/peers/saved", 'text')
+    # Root's own folder still works.
+    $root = "/root/network-tools-test-$PID"
+    try { Save-NetworkToolsUserFile "$root/list.json" 'text'; $rootSaved = [IO.File]::ReadAllText("$root/list.json") }
+    finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+    @{ Blocked = @($blocked); Identity = $identity; RootSaved = $rootSaved }
+} $Folder
+$result | ConvertTo-Json -Compress
+'@)
+            $manifest = (Resolve-Path -LiteralPath $modulePath).Path
+            try {
+                # HOME stays the user's, as it does with sudo -E.
+                $output = & sudo -n env "HOME=$home2" (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $script $manifest $home2
+                $LASTEXITCODE | Should -Be 0
+                $result = @($output)[-1] | ConvertFrom-Json
+                $result.Blocked | Should -HaveCount 3
+                $result.Blocked | Should -BeLike '* belongs to another user, who couldn''t delete files that root saves there. Run this again without sudo.'
+                $result.Identity | Should -BeLike "Root can't create the traceroute identity in $home2, which belongs to another user. *"
+                $result.RootSaved | Should -Be 'text'
+                "$home2/list.json", "$home2/cache" | Should -Not -Exist
+                & sudo -n find $home2 -name '*.pfx' | Should -BeNullOrEmpty
+                "$home2/recordings/run", "$home2/peers/saved", "$home2/peers/v1/identity.lock" | Should -Exist
+                & find $home2/recordings $home2/peers -user root | Should -BeNullOrEmpty
+            } finally { & sudo -n chown -R (& id -u) $home2 }
+        }
+    }
+}
+
 Describe 'Invoke-SubnetCalculator' {
     It 'calculates addresses, masks, and notations for a /30' {
         $result = Invoke-SubnetCalculator '192.0.2.5/30'

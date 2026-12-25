@@ -6,6 +6,7 @@ function Initialize-NetworkTraceHub {
     $sources = foreach ($file in 'TraceTransport.cs', 'TraceHub.cs', 'TraceRecording.cs', 'TraceAgent.cs', 'TraceTrust.cs', 'TraceDns.cs', 'TraceGraph.cs') {
         [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot "src/$file"))
     }
+    $sources += $script:UserFilesSource.Replace('namespace NetworkTools', 'namespace NetworkTools.Traces')
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($sources -join "`n"))), 0, 8).Replace('-', '') }
     finally { $sha.Dispose() }

@@ -22,6 +22,7 @@
 
 - Module code is in `features/`, with one file for each feature. `Network-Tools.psm1` loads those files in order and exports the public commands. See [Feature files](overview.md#feature-files) for what each one holds.
 - All feature files share one module scope, so any of them can use another's private functions and `$script:` variables. Put general shared helpers in `Common.ps1`, terminal helpers in `Terminal.ps1`, and elevation and authorization helpers in `Elevation.ps1`. Add a load line in `Network-Tools.psm1` for each new feature file.
+- Save files that the module keeps in the user's folders with `Save-NetworkToolsUserFile`, or with `UserFiles` from C#. They replace a file in one step and keep root from leaving files that the user can't delete.
 - In a feature file, find bundled files from `$script:NetworkToolsRoot`. `$PSScriptRoot` is the `features` folder there.
 - New public commands must be added to `FunctionsToExport` (and `AliasesToExport` for aliases) in `Network-Tools.psd1` and to the `Export-ModuleMember` line at the end of `Network-Tools.psm1`.
 - Web UI forms and result columns are defined in `web/tools.json`; the page itself is `web/index.html`, `web/app.js`, and `web/app.css`.

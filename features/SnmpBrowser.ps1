@@ -103,22 +103,19 @@ function Save-SnmpMib {
     $name = $type::new().Add($Text)
     $directory = Get-SnmpMibDirectory
     if ($Registry) { $directory = Join-Path $directory 'registry' }
-    [void][IO.Directory]::CreateDirectory($directory)
-    $path = Join-Path $directory "module-$name.mib"
-    $temp = Join-Path $directory ([IO.Path]::GetRandomFileName())
-    try {
-        [IO.File]::WriteAllText($temp, $Text)
-        [IO.File]::Move($temp, $path, $true)
-    } finally { [IO.File]::Delete($temp) }
+    Save-NetworkToolsUserFile (Join-Path $directory "module-$name.mib") $Text
     $name
 }
 
 function Save-SnmpVendorMibs {
     param ([Threading.CancellationToken]$StopToken)
     $directory = Get-SnmpMibDirectory
-    [void][IO.Directory]::CreateDirectory($directory)
-    $inputPath = Join-Path $directory ([IO.Path]::GetRandomFileName())
-    $outputPath = Join-Path $directory ([IO.Path]::GetRandomFileName())
+    Assert-NetworkToolsUserFolder $directory
+    $files = Get-NetworkToolsUserFiles
+    $files::CreateFolder($directory)
+    $archive = Join-Path $directory 'librenms.zip'
+    $inputPath = $files::TemporaryPath($archive)
+    $outputPath = $files::TemporaryPath($archive)
     $client = [Net.Http.HttpClient]::new()
     $limit = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
     $limit.CancelAfter([timespan]::FromMinutes(10))
@@ -140,7 +137,7 @@ function Save-SnmpVendorMibs {
         $type = Get-SnmpMibCatalogType
         $seeds = Get-SnmpBrowserLabels -Files @() -SkipVendors
         $count = $type::BuildArchive($inputPath, $outputPath, $seeds, $StopToken)
-        [IO.File]::Move($outputPath, (Join-Path $directory 'librenms.zip'), $true)
+        $files::Publish($outputPath, $archive)
         "LibreNMS ($count vendor files)"
     } finally {
         $client.Dispose()
@@ -171,6 +168,7 @@ function Update-SnmpMib {
         [switch]$IncludeVendorMibs,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
+    Assert-NetworkToolsUserFolder (Get-SnmpMibDirectory)
     if (!$IncludeVendorMibs) {
         Write-Information 'Vendor download skipped. Run Update-SnmpMib -IncludeVendorMibs to download LibreNMS and index 4,700+ vendor files (about 400 MiB uncompressed). Vendor license terms vary.' -InformationAction Continue
     }

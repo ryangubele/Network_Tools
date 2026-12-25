@@ -2674,21 +2674,13 @@ function Invoke-DnsTxtProviderUpdate {
 
     $cachePath = Get-DnsTxtProviderCachePath
     $script:DnsTxtProviderAttemptedAt = [datetime]::UtcNow
-    $directory = Split-Path -Parent $cachePath
-    if (!(Test-Path -LiteralPath $directory)) { $null = New-Item -ItemType Directory -Path $directory -Force }
     # The attempt marker keeps an unreachable network from costing a timeout in every new session.
-    [IO.File]::WriteAllText("$cachePath.attempt", [datetime]::UtcNow.ToString('o'))
+    Save-NetworkToolsUserFile "$cachePath.attempt" ([datetime]::UtcNow.ToString('o'))
 
     $json = Invoke-DnsTxtProviderFetch -Uri $script:DnsTxtProviderUri -TimeoutSec $TimeoutSec
     $list = ConvertFrom-DnsTxtProviderJson $json
     if (!$list) { throw "The downloaded provider list is not valid for schema version $($script:DnsTxtProviderSchemaVersion)." }
-    $temporary = "$cachePath.$([guid]::NewGuid().ToString('N')).tmp"
-    try {
-        [IO.File]::WriteAllText($temporary, $json)
-        [IO.File]::Move($temporary, $cachePath, $true)
-    } finally {
-        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction Ignore }
-    }
+    Save-NetworkToolsUserFile $cachePath $json
     [pscustomobject]@{
         Path = $cachePath; SchemaVersion = $list.SchemaVersion; LatestSchemaVersion = $list.LatestSchemaVersion
         Updated = $list.Updated.ToString('yyyy-MM-dd'); Providers = @($list.Providers).Count

@@ -44,6 +44,11 @@ namespace NetworkTools.Traces
                     if (selected != null) return selected;
                     if (expected != null) throw new InvalidOperationException(
                         "The saved traceroute identity is missing or expired. Restore its certificate and private key in your personal certificate store.");
+                    // .NET refuses a certificate folder that another user created, so root must not create it for someone else.
+                    var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    if (UserFiles.OtherOwner(home) != null)
+                        throw new InvalidOperationException("Root can't create the traceroute identity in " + home +
+                            ", which belongs to another user. Run Get-NetworkToolsPeer -Local once without sudo, then try again.");
                 }
                 using (var key = RSA.Create(2048))
                 {

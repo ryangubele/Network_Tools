@@ -6,6 +6,7 @@ $script:NetworkToolsRoot = $PSScriptRoot
 # Stop if one can't load, so a blocked or damaged file never leaves half a module.
 try {
     . "$PSScriptRoot/features/Common.ps1"
+    . "$PSScriptRoot/features/UserFiles.ps1"
     . "$PSScriptRoot/features/Terminal.ps1"
     . "$PSScriptRoot/features/Elevation.ps1"
     . "$PSScriptRoot/features/NeighborCache.ps1"

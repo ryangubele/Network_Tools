@@ -109,7 +109,7 @@ namespace NetworkTools.Traces
         X509Certificate2 LoadIdentity()
         {
             if (temporaryIdentity) return Identity.Load(true);
-            Directory.CreateDirectory(directory);
+            UserFiles.CreateFolder(directory);
             WatchTrust();
             var path = Path.Combine(directory, "identity");
             // Serialize first use across CLI and web processes in this profile.
@@ -122,11 +122,13 @@ namespace NetworkTools.Traces
             }
             using (handle)
             {
+                // The lock file stays, so its owner has to be able to open it later.
+                UserFiles.GiveToOwner(path + ".lock");
                 string expected = File.Exists(path) ? File.ReadAllText(path) : null;
                 var certificate = Identity.Load(false, expected);
                 if (expected == null)
                 {
-                    try { WriteRecord(path, Identity.Fingerprint(certificate)); }
+                    try { UserFiles.Save(path, Identity.Fingerprint(certificate)); }
                     catch { certificate.Dispose(); throw; }
                 }
                 return certificate;
@@ -155,18 +157,6 @@ namespace NetworkTools.Traces
             if (!String.IsNullOrEmpty(peer.Host))
                 yield return EndpointToken("host/" + peer.Host.ToLowerInvariant() + "/" + peer.Port);
             yield return EndpointToken("ip/" + peer.Endpoint);
-        }
-
-        static void WriteRecord(string path, string value)
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
-            var tmp = path + "." + Guid.NewGuid().ToString("N");
-            try
-            {
-                File.WriteAllText(tmp, value);
-                File.Move(tmp, path, true);
-            }
-            finally { File.Delete(tmp); }
         }
 
         bool Saved(string key, string suffix)
@@ -202,7 +192,7 @@ namespace NetworkTools.Traces
                 if (CommandSession || !Saved(key, ".verified"))
                     throw new InvalidOperationException("Choose a saved verified peer key.");
                 if (!enabled) { Revoke(key, false); return; }
-                WriteRecord(KeyPath(key, ".auto-accept"), key);
+                UserFiles.Save(KeyPath(key, ".auto-accept"), key);
                 knownVerified.Add(key);
                 knownAuto.Add(key);
                 disabledPermissions.Remove(key);
@@ -331,8 +321,8 @@ namespace NetworkTools.Traces
                 if (!Saved(peer.Key, ".verified") && Directory.Exists(directory))
                     File.Delete(KeyPath(peer.Key, ".auto-accept"));
                 foreach (var token in Endpoints(peer))
-                    WriteRecord(Path.Combine(directory, token + "." + peer.Key + ".endpoint"), peer.Key);
-                WriteRecord(KeyPath(peer.Key, ".verified"), peer.Key);
+                    UserFiles.Save(Path.Combine(directory, token + "." + peer.Key + ".endpoint"), peer.Key);
+                UserFiles.Save(KeyPath(peer.Key, ".verified"), peer.Key);
                 knownVerified.Add(peer.Key);
             }
             forgottenKeys.Remove(peer.Key);
