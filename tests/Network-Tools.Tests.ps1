@@ -17178,9 +17178,10 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             catch [UnauthorizedAccessException] { Set-ItResult -Skipped -Because 'ICMP sockets are restricted'; return }
         }
         # An open, silent port suppresses the destination's UDP port-unreachable response.
-        $silent = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback,33434))
+        # Its own address keeps it out of the other traceroute tests, which may run at the same time.
+        $silent = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]'127.0.0.9',33434))
         try {
-            $id = (Invoke-TestLocalTrace @{action='local';target='127.0.0.1';probe='Both';hops=30;timeout=250}).selected
+            $id = (Invoke-TestLocalTrace @{action='local';target='127.0.0.9';probe='Both';hops=30;timeout=250}).selected
             $run = Wait-TestLocalTrace $id {
                 param($state)
                 $state.rows.Where({ $_.Protocol -eq 'ICMP' -and $_.Sent -ge 3 }).Count -or
