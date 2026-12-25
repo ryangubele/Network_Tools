@@ -13618,6 +13618,49 @@ Describe 'Get-NetworkHostInfo' -Tag 'HostInfo' {
             (Select-NetworkHostPrimary $interfaces $routes).IPAddress | Should -Be '2001:db8::1'
         }
     }
+
+    It 'reads a systemd-networkd lease file with a lifetime of <Lifetime>' -ForEach @(
+        @{ Lifetime = '3600'; Seconds = 3600 }
+        @{ Lifetime = '1d 12h 30min 5s'; Seconds = 131405 }
+        @{ Lifetime = 'infinity'; Seconds = $null }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Lifetime = $Lifetime; Seconds = $Seconds } {
+            param ($Lifetime, $Seconds)
+            Mock Read-NetworkHostFile {
+                "ADDRESS=192.0.2.5`nSERVER_ADDRESS=192.0.2.1`nLIFETIME=$Lifetime`nNTP=192.0.2.3 192.0.2.4`n"
+            } -ParameterFilter { $Path -eq '/run/systemd/netif/leases/3' }
+            Mock Invoke-NetworkHostProgram { throw 'The lease file is enough.' }
+
+            $lease = Get-NetworkdDhcpLease 3
+            $lease.Address | Should -Be '192.0.2.5'
+            $lease.Server | Should -Be '192.0.2.1'
+            $lease.LeaseSeconds | Should -Be $Seconds
+            $lease.NtpServers | Should -Be '192.0.2.3', '192.0.2.4'
+        }
+    }
+
+    It 'asks networkctl for the lease when systemd-networkd keeps no lease file' {
+        InModuleScope Network-Tools {
+            $script:networkdLink = 'ADMIN_STATE=configured'
+            Mock Test-Path { $true } -ParameterFilter { $LiteralPath -eq '/run/systemd/netif' }
+            Mock Read-NetworkHostFile { if ($Path -eq '/run/systemd/netif/links/3') { $script:networkdLink } }
+            Mock Invoke-NetworkHostProgram {
+                '{"op":2,"yiaddr":"c0000205","siaddr":"c0000209","options":[{"tag":42,"data":"c0000203c0000204"},' +
+                    '{"tag":51,"data":"00000e10"},{"tag":54,"data":"c0000201"}]}'
+            } -ParameterFilter { $Name -eq 'networkctl' -and $Arguments[-1] -eq '3' }
+            try {
+                $lease = Get-NetworkdDhcpLease 3
+                $lease.Address | Should -Be '192.0.2.5'
+                $lease.Server | Should -Be '192.0.2.1'
+                $lease.LeaseSeconds | Should -Be 3600
+                $lease.NtpServers | Should -Be '192.0.2.3', '192.0.2.4'
+
+                $script:networkdLink = 'ADMIN_STATE=unmanaged'
+                Get-NetworkdDhcpLease 3 | Should -BeNullOrEmpty
+                Should -Invoke Invoke-NetworkHostProgram -Times 1 -Exactly
+            } finally { Remove-Variable networkdLink -Scope Script }
+        }
+    }
 }
 
 Describe 'Get-LocalSocket' -Tag 'LocalSockets' {
