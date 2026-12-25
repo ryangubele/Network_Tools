@@ -72,7 +72,7 @@ function Initialize-TlsInspector {
                     $compiler.ReferencedAssemblies = [IO.Directory]::GetFiles($referenceDir, '*.dll') +
                         (Join-Path $PSHOME 'System.Security.Cryptography.Cng.dll')
                 }
-                Add-Type -TypeDefinition (($defines + $imports + $body -join [Environment]::NewLine).Replace('__NAMESPACE__', $namespace)) -ErrorAction Stop @compiler
+                Import-NetworkToolsCompiledType -Engine tls -TypeName $typeName -TypeDefinition (($defines + $imports + $body -join [Environment]::NewLine).Replace('__NAMESPACE__', $namespace)) @compiler
             }
         } finally { [Threading.Monitor]::Exit([string]::Intern($typeName)) }
     }
@@ -962,7 +962,7 @@ function Initialize-CertificateTools {
             $sourceLines = $imports + $body
             if ($legacy) { $sourceLines = @('#define NETWORK_TOOLS_PS70') + $sourceLines }
             if ([Environment]::Version.Major -ge 9) { $sourceLines = @('#define MODERN_CERTIFICATE_LOADER') + $sourceLines }
-            Add-Type -TypeDefinition ($sourceLines -join "`n") @compiler -ErrorAction Stop
+            Import-NetworkToolsCompiledType -Engine certificates -TypeName $typeName -TypeDefinition ($sourceLines -join "`n") @compiler
         }
         $script:CertificateToolsType = $typeName -as [type]
         $script:CertificateToolsType

@@ -13,7 +13,7 @@ function Initialize-NetworkToolsCommon {
     [Threading.Monitor]::Enter($compileLock)
     try {
         if (!("$namespace.StrictNetworkInput" -as [type])) {
-            Add-Type -TypeDefinition ($source.Replace('namespace NetworkTools', "namespace $namespace")) -ErrorAction Stop
+            Import-NetworkToolsCompiledType -Engine common -TypeName "$namespace.StrictNetworkInput" -TypeDefinition ($source.Replace('namespace NetworkTools', "namespace $namespace"))
         }
     } finally { [Threading.Monitor]::Exit($compileLock) }
     $script:UserFilesType = "$namespace.UserFiles" -as [type]
@@ -82,4 +82,176 @@ function Get-NetworkToolsCachePath {
         $directory = Join-Path $base 'Network-Tools'
     }
     Join-Path $directory $FileName
+}
+
+function Get-NetworkToolsModuleFolder {
+    $module = $script:NetworkToolsRoot
+    $parent = Split-Path -Parent $module
+    if ((Split-Path -Leaf $module) -as [version] -and (Split-Path -Leaf $parent) -eq 'Network-Tools') { return $parent }
+    $module
+}
+
+function Test-NetworkToolsCompileCacheAccess {
+    # The per-user cache is writable without elevation. A checksum cannot authenticate the assembly.
+    try {
+        if ($IsWindows) {
+            # A thread can impersonate a less privileged account inside an elevated process.
+            $impersonation = [Security.Principal.WindowsIdentity]::GetCurrent($true)
+            if ($impersonation) { $impersonation.Dispose(); return $false }
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            try {
+                $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+                return !$identity.IsSystem -and !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            } finally { $identity.Dispose() }
+        }
+        if ($IsLinux) {
+            foreach ($path in '/proc/self/status', '/proc/thread-self/status') {
+                $status = [IO.File]::ReadAllText($path)
+                if ($status -notmatch '(?m)^Uid:[ \t]+([1-9]\d*)(?:[ \t]+\1){3}$' -or
+                    $status -notmatch '(?m)^Gid:[ \t]+([1-9]\d*)(?:[ \t]+\1){3}$' -or
+                    $status -notmatch '(?m)^CapPrm:[ \t]+0+$' -or $status -notmatch '(?m)^CapEff:[ \t]+0+$') { return $false }
+            }
+            return $true
+        }
+    } catch { Write-Debug "Compiled cache privilege check failed: $_" }
+    return $false
+}
+
+function Clear-NetworkToolsCompileCache {
+    param ([string]$Directory)
+
+    $now = [datetime]::UtcNow
+    if ($script:CompileCacheCleanupDirectory -eq $Directory -and $script:CompileCacheCleanupAfter -gt $now) { return }
+    $script:CompileCacheCleanupAfter = $now.AddHours(1)
+    $script:CompileCacheCleanupDirectory = $Directory
+    $pattern = '^[a-z][a-z0-9-]*\.ps[0-9]+\.[0-9]+-(?:win|linux|osx)-[a-z0-9]+\.ntc(?<temp>\.[a-f0-9]{32}\.(?:tmp|dll))?$'
+    foreach ($item in [IO.Directory]::EnumerateFiles($Directory)) {
+        if ([IO.Path]::GetFileName($item) -cmatch $pattern) {
+            $cutoff = if ($Matches.temp) { $now.AddDays(-1) } else { $now.AddDays(-180) }
+            try { if ([IO.File]::GetLastWriteTimeUtc($item) -lt $cutoff) { [IO.File]::Delete($item) } }
+            catch [UnauthorizedAccessException], [IO.IOException] { }
+        }
+    }
+}
+
+function Import-NetworkToolsCompiledType {
+    [CmdletBinding()]
+    param ([string]$Engine, [string]$TypeName, [string]$TypeDefinition,
+        [string[]]$ReferencedAssemblies, [string[]]$CompilerOptions, [string]$OutputAssembly)
+
+    # Add-Type's in-memory compiler state is process-wide. A cached assembly must obey the same rule.
+    $gate = [string]::Intern("NetworkTools.Compile.$Engine")
+    [Threading.Monitor]::Enter($gate)
+    try {
+        if ($TypeName -and ($TypeName -as [type])) { return }
+        $compile = @{ ErrorAction = 'Stop'; TypeDefinition = $TypeDefinition }
+        if ($ReferencedAssemblies) { $compile.ReferencedAssemblies = $ReferencedAssemblies }
+        if ($CompilerOptions) { $compile.CompilerOptions = $CompilerOptions }
+        if ($OutputAssembly) { $compile.OutputAssembly = $OutputAssembly }
+        if ($env:NETWORK_TOOLS_NO_COMPILE_CACHE -eq '1' -or !(Test-NetworkToolsCompileCacheAccess)) {
+            Add-Type @compile
+            return
+        }
+
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $path = $null
+            $key = $null
+            $data = $null
+            $offset = 0
+            $maximum = 32MB
+            $header = 64 # Cache key and checksum, each 32 bytes, followed by the PE image.
+            try {
+                $directory = [IO.Path]::GetFullPath((Get-NetworkToolsCachePath 'compiled'))
+                $root = [IO.Path]::GetFullPath((Get-NetworkToolsModuleFolder)).TrimEnd([IO.Path]::DirectorySeparatorChar)
+                $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+                if ($directory.Equals($root, $comparison) -or $directory.StartsWith($root + [IO.Path]::DirectorySeparatorChar, $comparison)) {
+                    throw [IO.IOException]::new('The compiled cache must be outside the module folder.')
+                }
+                $version = $PSVersionTable.PSVersion
+                $platform = if ($IsWindows) { 'win' } else { 'linux' }
+                $arch = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant()
+                $file = "$Engine.ps$($version.Major).$($version.Minor)-$platform-$arch.ntc"
+                $references = @(foreach ($reference in $ReferencedAssemblies) {
+                    $info = [IO.FileInfo]::new($reference)
+                    if (!$info.Exists) { throw [IO.FileNotFoundException]::new('Cannot identify a compiler reference.', $reference) }
+                    "$($info.FullName)`0$($info.Length)`0$($info.LastWriteTimeUtc.Ticks)"
+                })
+                $identity = @('1', $file, "$version", [Runtime.InteropServices.RuntimeInformation]::FrameworkDescription,
+                    [psobject].Assembly.ManifestModule.ModuleVersionId, $CompilerOptions.Count) + @($CompilerOptions) +
+                    @($references.Count) + $references + @($TypeDefinition)
+                $key = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($identity -join "`0")))
+                $path = [IO.Path]::Combine($directory, $file)
+                if ([IO.File]::Exists($path)) {
+                    $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'Read, Delete')
+                    try {
+                        if ($stream.Length -gt $header -and $stream.Length -le $maximum) {
+                            $reader = [IO.BinaryReader]::new($stream)
+                            $record = $reader.ReadBytes([int]$stream.Length)
+                            if ($record.Length -gt $header -and
+                                [BitConverter]::ToString($record, 0, 32) -ceq [BitConverter]::ToString($key) -and
+                                [BitConverter]::ToString($record, 32, 32) -ceq [BitConverter]::ToString($sha.ComputeHash($record, $header, $record.Length - $header))) {
+                                $data = $record
+                                $offset = $header
+                            }
+                        }
+                    } finally { $stream.Dispose() }
+                }
+                if ($data) {
+                    if ($OutputAssembly) {
+                        $stream = [IO.FileStream]::new($OutputAssembly, [IO.FileMode]::CreateNew)
+                        try { $stream.Write($data, $offset, $data.Length - $offset) } finally { $stream.Dispose() }
+                    } else {
+                        $stream = [IO.MemoryStream]::new($data, $offset, $data.Length - $offset)
+                        try { [void][Runtime.Loader.AssemblyLoadContext]::Default.LoadFromStream($stream) } finally { $stream.Dispose() }
+                    }
+                    try {
+                        $now = [datetime]::UtcNow
+                        if ([IO.File]::GetLastWriteTimeUtc($path) -lt $now.AddDays(-30)) {
+                            [IO.File]::SetLastWriteTimeUtc($path, $now)
+                        }
+                    } catch { Write-Debug "Compiled cache timestamp update for $Engine failed: $_" }
+                    try { Clear-NetworkToolsCompileCache $directory }
+                    catch { Write-Debug "Compiled cache maintenance for $Engine failed: $_" }
+                    return
+                }
+            } catch { Write-Debug "Compiled cache read for $Engine failed: $_" }
+
+            if ($path) {
+                $dll = $null
+                $temp = $null
+                try {
+                    [void][IO.Directory]::CreateDirectory($directory)
+                    $prefix = "$path.$([guid]::NewGuid().ToString('N'))"
+                    $dll = "$prefix.dll"
+                    $temp = "$prefix.tmp"
+                    $emit = $compile.Clone()
+                    $emit.OutputAssembly = $dll
+                    Add-Type @emit
+                    $bytes = [IO.File]::ReadAllBytes($dll)
+                    if ($OutputAssembly) { [IO.File]::Copy($dll, $OutputAssembly) }
+                    else {
+                        $stream = [IO.MemoryStream]::new($bytes)
+                        try { [void][Runtime.Loader.AssemblyLoadContext]::Default.LoadFromStream($stream) } finally { $stream.Dispose() }
+                    }
+                    try {
+                        if ($bytes.Length -le $maximum - $header) {
+                            $record = [byte[]]::new($header + $bytes.Length)
+                            $key.CopyTo($record, 0)
+                            $sha.ComputeHash($bytes).CopyTo($record, 32)
+                            $bytes.CopyTo($record, $header)
+                            [IO.File]::WriteAllBytes($temp, $record)
+                            [IO.File]::Move($temp, $path, $true)
+                            Clear-NetworkToolsCompileCache $directory
+                        }
+                    } catch { Write-Debug "Compiled cache publication for $Engine failed: $_" }
+                    return
+                } catch { Write-Debug "Compiled cache creation for $Engine failed: $_" }
+                finally {
+                    foreach ($scratch in $dll, $temp) { if ($scratch) { try { [IO.File]::Delete($scratch) } catch { } } }
+                }
+            }
+            Add-Type @compile
+        } finally { $sha.Dispose() }
+    } finally { [Threading.Monitor]::Exit($gate) }
 }

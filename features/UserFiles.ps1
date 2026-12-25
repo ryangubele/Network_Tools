@@ -2,18 +2,15 @@
 # file, for the user or for another machine, checks the path with Assert-NetworkToolsOutputPath first.
 
 function Get-NetworkToolsOwnFolder {
-    # An installed module keeps each version in a subfolder.
-    $module = $script:NetworkToolsRoot
-    $parent = Split-Path -Parent $module
-    if ((Split-Path -Leaf $module) -as [version] -and (Split-Path -Leaf $parent) -eq 'Network-Tools') { $module = $parent }
-    $module
+    Get-NetworkToolsModuleFolder
     Split-Path -Parent (Get-NetworkToolsCachePath 'cache')
+    Get-NetworkToolsCachePath 'compiled'
     Get-SnmpMibDirectory
     Get-NetworkTraceProfilePath
     # With sudo, the folders above can be root's. Include those of the person who ran it.
     $invokingHome = (Get-NetworkToolsUserFiles)::InvokingHome()
     if ($invokingHome) {
-        foreach ($folder in '.cache/Network-Tools', '.local/share/Network-Tools/mibs', '.local/share/NetworkTools/TracePeers') {
+        foreach ($folder in '.cache/Network-Tools', '.cache/Network-Tools/compiled', '.local/share/Network-Tools/mibs', '.local/share/NetworkTools/TracePeers') {
             Join-Path $invokingHome $folder
         }
     }

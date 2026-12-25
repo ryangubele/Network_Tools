@@ -315,7 +315,7 @@ function Start-NetworkScanWorker {
         $Worker.Directory = Join-Path ([IO.Path]::GetTempPath()) ('network-tools-scan-' + [guid]::NewGuid().ToString('N'))
         [void][IO.Directory]::CreateDirectory($Worker.Directory)
         $Worker.Assembly = Join-Path $Worker.Directory 'IPv4ProbeWorker.dll'
-        Add-Type -TypeDefinition $script:NetworkScanWorkerCode -OutputAssembly $Worker.Assembly -ErrorAction Stop
+        Import-NetworkToolsCompiledType -Engine scan-worker -TypeDefinition $script:NetworkScanWorkerCode -OutputAssembly $Worker.Assembly
     }
     if ($StopToken.IsCancellationRequested) { return }
 

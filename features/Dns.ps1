@@ -2422,7 +2422,7 @@ function Initialize-DnsClient {
     [Threading.Monitor]::Enter($compileLock)
     try {
         if (!("$namespace.Client" -as [type])) {
-            Add-Type -TypeDefinition $source.Replace('namespace NetworkTools.DnsClient', "namespace $namespace") -ErrorAction Stop
+            Import-NetworkToolsCompiledType -Engine dns -TypeName "$namespace.Client" -TypeDefinition $source.Replace('namespace NetworkTools.DnsClient', "namespace $namespace")
         }
     } finally { [Threading.Monitor]::Exit($compileLock) }
     $script:DnsClient = "$namespace.Client" -as [type]

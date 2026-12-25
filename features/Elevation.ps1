@@ -5,6 +5,7 @@ function Start-NetworkToolsWebElevation {
     $escapedManifest = $Manifest.Replace("'", "''")
     $escapedOutput = $OutputPath.Replace("'", "''")
     $webUiCommand = "Import-Module -Name '$escapedManifest' -ErrorAction Stop; Start-NetworkToolsWebUI -OutputPath '$escapedOutput' -InitialTool '$Tool'"
+    if ($env:NETWORK_TOOLS_NO_COMPILE_CACHE -eq '1') { $webUiCommand = '$env:NETWORK_TOOLS_NO_COMPILE_CACHE = ''1''; ' + $webUiCommand }
     $webUiArgs = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($webUiCommand))
     $request = @"
 try {
@@ -171,6 +172,7 @@ try {
     exit 1
 }
 "@
+    if ($env:NETWORK_TOOLS_NO_COMPILE_CACHE -eq '1') { $request = '$env:NETWORK_TOOLS_NO_COMPILE_CACHE = ''1''; ' + $request }
     $launch = [Diagnostics.ProcessStartInfo]@{
         FileName = $Launcher; UseShellExecute = $false
         RedirectStandardInput = $true; RedirectStandardOutput = $true; RedirectStandardError = $true

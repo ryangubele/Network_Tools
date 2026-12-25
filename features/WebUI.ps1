@@ -140,7 +140,7 @@ namespace NetworkTools
 function Initialize-NetworkToolsWebWakeup {
     # Job and file notifications run on threads without a PowerShell runspace.
     if ('NetworkTools.WebWakeup' -as [type]) { return }
-    Add-Type -TypeDefinition @'
+    Import-NetworkToolsCompiledType -Engine web-wakeup -TypeName NetworkTools.WebWakeup -TypeDefinition @'
 using System;
 using System.Diagnostics;
 using System.IO;

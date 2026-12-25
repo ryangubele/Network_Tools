@@ -821,7 +821,7 @@ function Initialize-Tftp {
         $compileLock = [string]::Intern($typeName)
         [Threading.Monitor]::Enter($compileLock)
         try {
-            if (!($typeName -as [type])) { Add-Type -TypeDefinition ($source.Replace('__TFTP_NAMESPACE__', $namespace)) -ErrorAction Stop }
+            if (!($typeName -as [type])) { Import-NetworkToolsCompiledType -Engine tftp -TypeName $typeName -TypeDefinition ($source.Replace('__TFTP_NAMESPACE__', $namespace)) }
         } finally { [Threading.Monitor]::Exit($compileLock) }
     }
     $namespace

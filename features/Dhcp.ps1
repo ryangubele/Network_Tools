@@ -3159,7 +3159,7 @@ function Initialize-DhcpClient {
     if (!($typeName -as [type])) {
         [Threading.Monitor]::Enter([string]::Intern($typeName))
         try {
-            if (!($typeName -as [type])) { Add-Type -TypeDefinition ($script:DhcpClientSource.Replace('__NAMESPACE__', $namespace)) -ErrorAction Stop }
+            if (!($typeName -as [type])) { Import-NetworkToolsCompiledType -Engine dhcp -TypeName $typeName -TypeDefinition ($script:DhcpClientSource.Replace('__NAMESPACE__', $namespace)) }
         } finally { [Threading.Monitor]::Exit([string]::Intern($typeName)) }
     }
     $namespace

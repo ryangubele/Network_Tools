@@ -206,7 +206,7 @@ function Initialize-LocalSocketReader {
     [Threading.Monitor]::Enter($compileLock)
     try {
         if (!("$namespace.Reader" -as [type])) {
-            Add-Type -TypeDefinition $script:LocalSocketSource.Replace('namespace NetworkTools.LocalSockets', "namespace $namespace") -ErrorAction Stop
+            Import-NetworkToolsCompiledType -Engine local-sockets -TypeName "$namespace.Reader" -TypeDefinition $script:LocalSocketSource.Replace('namespace NetworkTools.LocalSockets', "namespace $namespace")
         }
     } finally { [Threading.Monitor]::Exit($compileLock) }
     $script:LocalSocketReader = "$namespace.Reader" -as [type]
