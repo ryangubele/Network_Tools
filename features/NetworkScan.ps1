@@ -70,13 +70,13 @@ function Get-NetworkScanAttachedRange {
     $limited = $false
     $attached = @(
         foreach ($adapter in Get-NetworkScanInterface) {
-            if ($adapter.OperationalStatus -ne 'Up' -or $adapter.NetworkInterfaceType -eq 'Loopback') { continue }
+            if (!(Test-NetworkAdapterUp $adapter) -or $adapter.NetworkInterfaceType -eq 'Loopback') { continue }
             $broadcastLink = $adapter.NetworkInterfaceType -in @(
                 'Ethernet', 'Ethernet3Megabit', 'FastEthernetT', 'FastEthernetFx', 'GigabitEthernet', 'Wireless80211'
             )
             foreach ($unicast in $adapter.GetIPProperties().UnicastAddresses) {
                 $address = $unicast.Address
-                $prefix = $unicast.PrefixLength
+                $prefix = Get-NetworkAddressPrefixLength $unicast
                 if ($address.AddressFamily -ne 'InterNetwork' -or $prefix -lt 1 -or $prefix -gt 32 -or ($prefix -eq 32 -and $broadcastLink) -or
                     [System.Net.IPAddress]::IsLoopback($address)) { continue }
 
@@ -446,7 +446,7 @@ function Get-NetworkScanLocalMacTable {
 
     $table = @{}
     foreach ($adapter in $Adapters) {
-        if ($adapter.OperationalStatus -ne 'Up' -or $adapter.NetworkInterfaceType -eq 'Loopback') { continue }
+        if (!(Test-NetworkAdapterUp $adapter) -or $adapter.NetworkInterfaceType -eq 'Loopback') { continue }
         try {
             $mac = $adapter.GetPhysicalAddress().ToString()
             if ($mac -notmatch '^[0-9A-F]{12}$' -or $mac -eq '000000000000') { continue }
@@ -570,7 +570,8 @@ function Update-NetworkScanLookups {
 
     if ($State.ArpRead -and $State.ArpRead.IsCompleted) {
         try {
-            $State.Arp = (Receive-NetworkScanLookup -Reader $State.ArpReader -Read $State.ArpRead) ?? @{}
+            $arp = Receive-NetworkScanLookup -Reader $State.ArpReader -Read $State.ArpRead
+            $State.Arp = $arp ?? @{}
         } catch {
             Write-Verbose "Could not read the neighbor cache: $($_.Exception.Message)"
         }

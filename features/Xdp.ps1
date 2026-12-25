@@ -146,8 +146,25 @@ public static class NetworkToolsXdpSocketAccess {
 }
 '@
 
+# PowerShell 7.0 leaves these assemblies out of its compiler references. The elevated setup command runs this too.
+$script:XdpSocketAccessCompiler = {
+    $references = Join-Path $PSHOME 'ref'
+    $missing = @(foreach ($assembly in 'System.Security.AccessControl.dll', 'System.Security.Principal.Windows.dll') {
+        if (![IO.File]::Exists((Join-Path $references $assembly))) { Join-Path $PSHOME $assembly }
+    })
+    # They were built against slightly different versions of each other, which the compiler reports as warning 1702.
+    if ($missing.Count) { @{ ReferencedAssemblies = [IO.Directory]::GetFiles($references, '*.dll') + $missing; CompilerOptions = '/nowarn:1702' } }
+    else { @{} }
+}
+
+function Initialize-NetworkToolsXdpSocketAccess {
+    if ('NetworkToolsXdpSocketAccess' -as [type]) { return }
+    $compiler = & $script:XdpSocketAccessCompiler
+    Add-Type -TypeDefinition $script:XdpSocketAccessSource -ErrorAction Stop @compiler
+}
+
 function Test-NetworkToolsXdpCurrentUserEntry {
-    if (!('NetworkToolsXdpSocketAccess' -as [type])) { Add-Type -TypeDefinition $script:XdpSocketAccessSource -ErrorAction Stop }
+    Initialize-NetworkToolsXdpSocketAccess
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try { [NetworkToolsXdpSocketAccess]::HasConfiguredSocketAccess($identity.User) }
     finally { $identity.Dispose() }
@@ -185,7 +202,8 @@ $code = 0
 __INSTALL_SCRIPT__
 try {
     $configSource = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CONFIG_SOURCE__'))
-    Add-Type -TypeDefinition $configSource
+    $compiler = & {__CONFIG_COMPILER__}
+    Add-Type -TypeDefinition $configSource @compiler
     $changed = [NetworkToolsXdpSocketAccess]::Grant('__USER_SID__')
 } catch {
     if ($code -eq 0x0004a020) { exit 0x20000004 }
@@ -197,6 +215,7 @@ exit 0x20000005
 '@
         $encodedSource = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script:XdpSocketAccessSource))
         $command = $command.Replace('__CONFIG_SOURCE__', $encodedSource).Replace('__USER_SID__', $UserSid.Value).
+            Replace('__CONFIG_COMPILER__', [string]$script:XdpSocketAccessCompiler).
             Replace('__INSTALL_SCRIPT__', [string]$install)
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         New-NetworkToolsXdpProcessStartInfo (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile','-EncodedCommand',$encoded)

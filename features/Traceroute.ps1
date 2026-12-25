@@ -245,7 +245,7 @@ function New-WindowsTraceUdp {
     if ($Method -ne 'Npcap' -and ![Net.IPAddress]::IsLoopback($Address) -and (Test-DhcpPacketPrivileges)) {
         $link = "$(Initialize-DhcpClient).PktmonDiscoveryLink" -as [type]
         if ($link::IsAvailable) {
-            $openMonitor = [Func[Net.NetworkInformation.NetworkInterface,Tuple[IDisposable,Func[ValueTuple[byte[],long]],Threading.WaitHandle]]]$link::OpenTrace
+            $openMonitor = [Func[Net.NetworkInformation.NetworkInterface,Tuple[IDisposable,Func[ValueTuple[[byte[]],long]],Threading.WaitHandle]]]$link::OpenTrace
         }
     }
     $type::new($Address, ($Method -eq 'Npcap'), $openMonitor)
@@ -721,7 +721,7 @@ function Resolve-NetworkTraceListenAddress {
         return $ip.ToString()
     }
     $addresses = @(foreach ($adapter in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
-        if ($adapter.OperationalStatus -eq 'Up') {
+        if (Test-NetworkAdapterUp $adapter) {
             foreach ($entry in $adapter.GetIPProperties().UnicastAddresses) { $entry.Address.ToString() }
         }
     }) | Sort-Object -Unique

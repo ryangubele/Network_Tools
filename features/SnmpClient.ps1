@@ -1470,7 +1470,8 @@ function New-SnmpSession {
         $address = ConvertTo-NetworkInput $ComputerName '-ComputerName' -AllowHostname
         if (!$address) {
             $candidates = @([System.Net.Dns]::GetHostAddresses($ComputerName))
-            $address = ($candidates | Where-Object AddressFamily -eq ([System.Net.Sockets.AddressFamily]::InterNetwork) | Select-Object -First 1) ?? $candidates[0]
+            $address = $candidates | Where-Object AddressFamily -eq ([System.Net.Sockets.AddressFamily]::InterNetwork) | Select-Object -First 1
+            if ($null -eq $address) { $address = $candidates[0] }
             if ($null -eq $address) {
                 throw "Could not resolve '$ComputerName'."
             }

@@ -544,7 +544,7 @@ function Get-BandwidthMonitorVisibleRows {
         'Errors' {
             $errorSum = {
                 $sum = 0.0
-                foreach ($field in $script:BandwidthErrorFields) { $sum += [double]((Get-BandwidthErrorValue $_ $field $totals) ?? 0) }
+                foreach ($field in $script:BandwidthErrorFields) { $sum += [double](Get-BandwidthErrorValue $_ $field $totals) }
                 $sum
             }
             return @($rows | Sort-Object -Property @{ Expression = $errorSum; Descending = $true }, Index)
@@ -791,7 +791,7 @@ function Format-BandwidthMonitorList {
             }
             'Combined' {
                 $sum = 0.0
-                foreach ($field in $script:BandwidthErrorFields) { $sum += [double]((Get-BandwidthErrorValue $row $field $totals) ?? 0) }
+                foreach ($field in $script:BandwidthErrorFields) { $sum += [double](Get-BandwidthErrorValue $row $field $totals) }
                 $line += ' ' + (& $errorCell $sum (Test-BandwidthFlash $row $script:BandwidthErrorFields $now) 7)
             }
         }
@@ -944,7 +944,7 @@ function Get-BandwidthMonitorHeader {
 
     $sum = @{}
     foreach ($field in $script:BandwidthErrorFields) {
-        $sum[$field] = [double](($State.Rows | ForEach-Object { [double]((Get-BandwidthErrorValue $_ $field $totals) ?? 0) } | Measure-Object -Sum).Sum)
+        $sum[$field] = [double](($State.Rows | ForEach-Object { [double](Get-BandwidthErrorValue $_ $field $totals) } | Measure-Object -Sum).Sum)
     }
     $anyErrors = ($sum.Values | Measure-Object -Sum).Sum -gt 0
     $errorText = "err/disc in $(Format-SnmpCount $sum.InErrors)/$(Format-SnmpCount $sum.InDiscards) out $(Format-SnmpCount $sum.OutErrors)/$(Format-SnmpCount $sum.OutDiscards)"

@@ -29,6 +29,36 @@ function ConvertTo-NetworkInput {
     }
 }
 
+function Test-NetworkAdapterUp {
+    param ($Adapter)
+
+    # .NET Core 3.1 reports Unknown for Linux loopback, VPN and other virtual adapters that are up.
+    $Adapter.OperationalStatus -eq 'Up' -or
+        ($IsLinux -and [Environment]::Version.Major -lt 5 -and $Adapter.OperationalStatus -eq 'Unknown')
+}
+
+function Get-NetworkAddressPrefixLength {
+    # Takes one of an adapter's UnicastAddresses. .NET Core 3.1 has no PrefixLength on Linux.
+    param ($Address, [string]$Ipv6Table = '/proc/net/if_inet6')
+
+    $length = $Address.PrefixLength
+    if ($null -ne $length) { return $length }
+    if ($Address.Address.AddressFamily -eq 'InterNetwork') {
+        if ($Address.IPv4Mask) { return Get-SubnetMaskPrefixLength $Address.IPv4Mask.ToString() }
+        return
+    }
+    $hex = [BitConverter]::ToString($Address.Address.GetAddressBytes()).Replace('-', '')
+    # Each line has the address, interface index and prefix length in hexadecimal. Two adapters can
+    # have the same link-local address, and its scope is the interface index.
+    $scope = $Address.Address.ScopeId
+    foreach ($line in [IO.File]::ReadLines($Ipv6Table)) {
+        $fields = -split $line
+        if ($fields[0] -eq $hex -and (!$scope -or [Convert]::ToInt64($fields[1], 16) -eq $scope)) {
+            return [Convert]::ToInt32($fields[2], 16)
+        }
+    }
+}
+
 function Get-NetworkToolsCachePath {
     param ([string]$FileName)
 

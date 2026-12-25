@@ -68,13 +68,37 @@ namespace __NAMESPACE__
             catch (NotSupportedException) { return 0; }
         }
 
+        public static Oid SignatureAlgorithm(X509Certificate2 cert)
+        {
+            try { return cert.SignatureAlgorithm; }
+            catch (CryptographicException) { } // .NET Core 3.1 rejects an OID it has no name for, such as ML-DSA.
+            var certificate = new DerValue(cert.RawData).Read(0x30);
+            certificate.Read(0x30); // TBSCertificate
+            var arcs = new StringBuilder();
+            var value = System.Numerics.BigInteger.Zero;
+            foreach (byte part in certificate.Read(0x30).Read(0x06).Rest())
+            {
+                value = value * 128 + (part & 0x7f);
+                if (part >= 0x80) continue;
+                if (arcs.Length == 0)
+                {
+                    int root = value < 40 ? 0 : value < 80 ? 1 : 2;
+                    arcs.Append(root);
+                    value -= 40 * root;
+                }
+                arcs.Append('.').Append(value);
+                value = System.Numerics.BigInteger.Zero;
+            }
+            return new Oid(arcs.ToString());
+        }
+
         public static string Describe(X509Certificate2 cert, int bits)
         {
             var text = new StringBuilder();
             text.AppendLine("Certificate:");
             text.AppendLine($"  Version: {cert.Version}");
             text.AppendLine($"  Serial number: {cert.SerialNumber}");
-            text.AppendLine($"  Signature algorithm: {DescribeOid(cert.SignatureAlgorithm)}");
+            text.AppendLine($"  Signature algorithm: {DescribeOid(SignatureAlgorithm(cert))}");
             text.AppendLine($"  Issuer: {cert.Issuer}");
             text.AppendLine($"  Valid from: {cert.NotBefore.ToUniversalTime():O}");
             text.AppendLine($"  Valid until: {cert.NotAfter.ToUniversalTime():O}");

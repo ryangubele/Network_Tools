@@ -107,6 +107,62 @@ Describe 'PowerShell 7.0 compatibility' -Tag 'Compatibility' {
             $node -is [Management.Automation.Language.ConstantExpressionAst] -and $node.Extent.Text -match '^[+-]?0x[89a-f][0-9a-f]{7}l$'
         }).Place | Should -BeNullOrEmpty -Because '[long][uint32]::MaxValue is the same on every version'
     }
+
+    It 'has no command or method call on the left of ??' {
+        # 7.0 evaluates the left side twice, so a call that reads or changes something does it again.
+        (Find-ModuleSyntax {
+            param ($node)
+            $node -is [Management.Automation.Language.BinaryExpressionAst] -and $node.Operator -eq 'QuestionQuestion' -and
+                $node.Left.Find({
+                    param ($child)
+                    $child -is [Management.Automation.Language.CommandAst] -or $child -is [Management.Automation.Language.InvokeMemberExpressionAst]
+                }, $true)
+        }).Place | Should -BeNullOrEmpty -Because 'the result of a call belongs in a variable first'
+    }
+
+    It 'uses only static members and generic types that this version has' {
+        $missing = @(foreach ($item in Find-ModuleSyntax { param ($node) $node -is [Management.Automation.Language.TypeExpressionAst] }) {
+            $type = $item.Node.TypeName.GetReflectionType()
+            if ($item.Node.TypeName -is [Management.Automation.Language.GenericTypeName] -and !$type) { $item.Place; continue }
+            $parent = $item.Node.Parent
+            if (!$type -or $parent -isnot [Management.Automation.Language.MemberExpressionAst] -or !$parent.Static -or
+                $parent.Member -isnot [Management.Automation.Language.StringConstantExpressionAst] -or $parent.Member.Value -eq 'new') { continue }
+            if (!$type.GetMember($parent.Member.Value, [Reflection.BindingFlags]'Public, Static, FlattenHierarchy, IgnoreCase')) {
+                "$($item.Place)::$($parent.Member.Value)"
+            }
+        })
+        $missing | Should -BeNullOrEmpty
+    }
+
+    It 'reports the prefix length of every local address' {
+        $addresses = @((Get-NetworkHostInfo).Interfaces.Addresses)
+        ($addresses | Where-Object IPAddress -eq '127.0.0.1').PrefixLength | Should -Be 8
+        $addresses | Where-Object { $_.PrefixLength -isnot [int] } | Should -BeNullOrEmpty
+    }
+
+    It 'finds the prefix length another way when the runtime has none' {
+        $table = Join-Path $TestDrive 'if_inet6'
+        [IO.File]::WriteAllLines($table, [string[]]@(
+            'fe800000000000000000000000000001 02 40 20 80     eth0'
+            'fe800000000000000000000000000001 0b 80 20 80     eth1'
+            '20010db8000000000000000000000001 0b 30 00 80     eth1'))
+        InModuleScope Network-Tools -Parameters @{ Table = $table } {
+            foreach ($case in @(@('255.255.255.0', 24), @('255.255.255.254', 31), @('255.255.255.255', 32), @('128.0.0.0', 1))) {
+                Get-NetworkAddressPrefixLength @{ Address = [ipaddress]'192.0.2.1'; IPv4Mask = [ipaddress]$case[0] } | Should -Be $case[1]
+            }
+            foreach ($case in @(@('fe80::1%2', 64), @('fe80::1%11', 128), @('2001:db8::1', 48))) {
+                Get-NetworkAddressPrefixLength @{ Address = [ipaddress]$case[0] } -Ipv6Table $Table | Should -Be $case[1]
+            }
+        }
+    }
+
+    It 'treats a Linux loopback adapter as up' -Skip:(!$IsLinux) {
+        InModuleScope Network-Tools {
+            $loopback = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object NetworkInterfaceType -eq 'Loopback'
+            Test-NetworkAdapterUp $loopback | Should -BeTrue
+            Test-NetworkAdapterUp @{ OperationalStatus = 'Down' } | Should -BeFalse
+        }
+    }
 }
 
 Describe 'Strict network input' -Tag 'StrictNetworkInput' {
@@ -17212,7 +17268,7 @@ namespace NetworkTools.Tests {
 
     It 'adds only the requesting account to the socket ACL and preserves existing entries' -Skip:(!$IsWindows) {
         InModuleScope Network-Tools {
-            if (!('NetworkToolsXdpSocketAccess' -as [type])) { Add-Type -TypeDefinition $script:XdpSocketAccessSource }
+            Initialize-NetworkToolsXdpSocketAccess
             $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new('D:P(D;;GW;;;BG)(A;;GA;;;SY)(A;;GA;;;BA)')
             $user = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1001')
             [NetworkToolsXdpSocketAccess]::HasSocketAccess($descriptor.DiscretionaryAcl,$user) | Should -BeFalse
@@ -17236,6 +17292,8 @@ namespace NetworkTools.Tests {
             $parseErrors | Should -BeNullOrEmpty
             $command | Should -Match ([regex]::Escape("C:\Setup\user''s runtime\xdp.inf"))
             $command | Should -Match ([regex]::Escape("Grant('S-1-5-21-1-2-3-1001')"))
+            $command | Should -Match 'Add-Type -TypeDefinition \$configSource @compiler'
+            $command | Should -Not -Match '__[A-Z_]+__'
             $launch = New-NetworkToolsXdpInstallStartInfo $null $sid
             $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($launch.ArgumentList[2]))
             $command | Should -Not -Match 'netcfg'

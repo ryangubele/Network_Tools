@@ -33,6 +33,7 @@ $script:BandwidthTestMaxPendingConnections = 128
 
 $script:BandwidthTestTotalName = 'Total'
 
+$script:BandwidthTestRandom = [Random]::new()
 $script:BandwidthTestMulticastToken = [uint64]0x4D43415354425754
 
 $script:BandwidthTestInvariant = [System.Globalization.CultureInfo]::InvariantCulture
@@ -3075,7 +3076,7 @@ function Update-BandwidthTestReverseControl {
         if ($request -and $request.Flow -eq $Message.flow -and $reason) {
             $Peer.ReverseRequests.Remove($Message.rid)
             $Peer.PumpError = "Reverse TCP failed: $reason"
-            $Peer.NextPump = $Now + 1 + 0.5 * [Random]::Shared.NextDouble()
+            $Peer.NextPump = $Now + 1 + 0.5 * $script:BandwidthTestRandom.NextDouble()
             $Wrapper.LastValidMessage = $Now
         }
         return
@@ -3173,7 +3174,7 @@ function Set-BandwidthTestPumpCount {
             if ($Now -lt $Peer.ReverseRequests[$requestId].Deadline) { continue }
             $Peer.ReverseRequests.Remove($requestId)
             $Peer.PumpError = 'Reverse TCP failed: request timed out'
-            $Peer.NextPump = $Now + 1 + 0.5 * [Random]::Shared.NextDouble()
+            $Peer.NextPump = $Now + 1 + 0.5 * $script:BandwidthTestRandom.NextDouble()
         }
     }
     if ($failed -and $Peer.Up -and $null -eq $Peer.RemoteStreamLimit) {
@@ -5660,7 +5661,8 @@ function Invoke-BandwidthTest {
 
             $runWindow = $state.RunWindow
             $windowDeadline = if ($runWindow -and $null -ne $runWindow.UsableAt) {
-                (Get-BandwidthTestRunStop $runWindow $now $peers) ?? ($runWindow.UsableAt + $script:BandwidthTestStabilitySeconds)
+                $runStop = Get-BandwidthTestRunStop $runWindow $now $peers
+                $runStop ?? ($runWindow.UsableAt + $script:BandwidthTestStabilitySeconds)
             }
             if ($now -ge $nextTick -or ($null -ne $windowDeadline -and $now -ge $windowDeadline)) {
                 if ($Interop) { Update-BandwidthInteropTest $state }
