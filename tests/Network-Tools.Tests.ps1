@@ -16319,19 +16319,50 @@ Describe 'NTP clock algorithms' -Tag 'Ntp' {
         $clock.Observe(1900, 1200) | Should -Be 'Panic threshold exceeded'
     }
 
+    It 'keeps the simulated correction bounded across constant input and retains a residual panic' {
+        $clock = ("$namespace.NtpSimulatedClock" -as [type])::new()
+        $now = 0
+        foreach ($observation in 1..50) {
+            $null = $clock.Observe($now, 0)
+            $now += 1 -shl $clock.PollExponent
+        }
+        $clock.PollExponent | Should -Be 10
+        $peak = 0
+        foreach ($observation in 1..400) {
+            $null = $clock.Observe($now, 0.010)
+            $peak = [Math]::Max($peak, [Math]::Abs($clock.Correction))
+            $now += 1 -shl $clock.PollExponent
+        }
+        $peak | Should -BeLessThan 0.012
+
+        $clock = ("$namespace.NtpSimulatedClock" -as [type])::new()
+        $clock.Observe(0, 600) | Should -Be 'Step'
+        $clock.Observe(64, -600) | Should -Be 'Panic threshold exceeded'
+        $clock.Advance(96)
+        $clock.Panic | Should -BeTrue
+        $clock.Observe(128, 600) | Should -Be 'Measuring frequency'
+        $clock.Panic | Should -BeFalse
+    }
+
     It 'advances poll deadlines, shifts reach and loses a peer that stops responding' {
         $association = ("$namespace.NtpAssociation" -as [type])::new(0, 0)
         $packet = ("$namespace.NtpPacket" -as [type])::new()
         $packet.Stratum = 2
         $packet.Precision = -20
         $resultType = "$namespace.NtpQueryResult" -as [type]
-        $reply = $resultType::new()
-        $reply.Responded = $reply.Usable = $true
-        $reply.Status = 'OK'
         $fields = [Reflection.BindingFlags]'Instance, NonPublic'
-        $resultType.GetField('Genuine', $fields).SetValue($reply, $true)
-        $resultType.GetField('ReplyPacket', $fields).SetValue($reply, $packet)
-        $resultType.GetField('DelaySeconds', $fields).SetValue($reply, [double]0.02)
+        $makeReply = {
+            param($header, [double]$delay, [double]$offset = 0)
+            $item = $resultType::new()
+            $item.Responded = $item.Usable = $true
+            $item.Status = 'OK'
+            $resultType.GetField('Genuine', $fields).SetValue($item, $true)
+            $resultType.GetField('ReplyPacket', $fields).SetValue($item, $header)
+            $resultType.GetField('DelaySeconds', $fields).SetValue($item, $delay)
+            $resultType.GetField('OffsetSeconds', $fields).SetValue($item, $offset)
+            $item
+        }
+        $reply = & $makeReply $packet 0.02
 
         foreach ($epoch in 0, 2, 4, 6) {
             $association.NextPoll | Should -Be $epoch
@@ -16346,17 +16377,33 @@ Describe 'NTP clock algorithms' -Tag 'Ntp' {
         $association.UpdatePoll(7)
         $association.NextPoll | Should -Be 134
 
-        $spike = $resultType::new()
-        $spike.Responded = $spike.Usable = $true
-        $resultType.GetField('Genuine', $fields).SetValue($spike, $true)
-        $resultType.GetField('ReplyPacket', $fields).SetValue($spike, $packet)
-        $resultType.GetField('DelaySeconds', $fields).SetValue($spike, [double]0.001)
-        $resultType.GetField('OffsetSeconds', $fields).SetValue($spike, [double]0.025)
+        $spike = & $makeReply $packet 0.001 0.025
         $previousSample = $association.Filtered.Sample
         $association.BeginPoll(134)
         $association.Record($spike, 134.01)
         [object]::ReferenceEquals($association.Filtered.Sample, $previousSample) | Should -BeTrue
-        $association.Filtered.Jitter | Should -BeGreaterThan 0.001
+
+        $association.BeginPoll(262)
+        $association.Record((& $makeReply $packet 0.015), 262.01)
+        $association.Filtered.Sample.Epoch | Should -Be 262.01
+        $association.Filtered.Sample.Offset | Should -Be 0
+
+        $changedHeader = ("$namespace.NtpPacket" -as [type])::new()
+        $changedHeader.Stratum = 15
+        $changedHeader.Precision = -20
+        $association.BeginPoll(390)
+        $association.Record((& $makeReply $changedHeader 0.03), 390.01)
+        $association.Filtered.Sample.Epoch | Should -Be 262.01
+        $association.Candidate(390.01, [ref]$reason).Stratum | Should -Be 15
+
+        $distantHeader = ("$namespace.NtpPacket" -as [type])::new()
+        $distantHeader.Stratum = 2
+        $distantHeader.Precision = -20
+        $distantHeader.RootDispersion = 5 * 65536
+        $association.BeginPoll(518)
+        $association.Record((& $makeReply $distantHeader 0.03), 518.01)
+        $association.Candidate(518.01, [ref]$reason) | Should -BeNullOrEmpty
+        $reason | Should -Be 'Root distance exceeds the selection limit'
 
         $silent = $resultType::new()
         $silent.Status = 'No reply'
@@ -16793,8 +16840,8 @@ public static class NtpDhcpTestRequest$PID {
     It 'serves the combined upstream time and rejects a falseticker' {
         $first = $second = $bad = $server = $null
         try {
-            $first = Start-NtpTestServer @{ ClockOffsetSeconds = 0.05; Stratum = 2; ReferenceId = '192.0.2.1' }
-            $second = Start-NtpTestServer @{ ClockOffsetSeconds = 0.06; Stratum = 2; ReferenceId = '192.0.2.2' }
+            $first = Start-NtpTestServer @{ ClockOffsetSeconds = 0.01; Stratum = 2; ReferenceId = '192.0.2.1' }
+            $second = Start-NtpTestServer @{ ClockOffsetSeconds = 0.19; Stratum = 2; ReferenceId = '192.0.2.2' }
             $bad = Start-NtpTestServer @{ ClockOffsetSeconds = 5; Stratum = 2; ReferenceId = '192.0.2.3' }
             $server = Start-NtpTestServer @{ Upstream = @($first.Endpoint, $second.Endpoint, $bad.Endpoint); ControlQueries = $true }
             $synced = $null
@@ -16808,13 +16855,58 @@ public static class NtpDhcpTestRequest$PID {
             $result = Invoke-NtpQuery -Sntp $server.Endpoint -AsObject
             $result.Stratum | Should -Be 3
             $result.ReferenceId | Should -Be '127.0.0.1'
-            [Math]::Abs($result.OffsetMs - 55) | Should -BeLessThan 30
+            $combined = $synced.Upstream[0].System.OffsetMs
+            $combined | Should -BeGreaterThan 60
+            $combined | Should -BeLessThan 140
+            [Math]::Abs($result.OffsetMs - $combined) | Should -BeLessThan 25
             $control = Invoke-NtpControlQuery $server.Endpoint -AsObject
             $control.Peers.Selection | Should -Contain 'falsetick'
-            [Math]::Abs(([datetime]::UtcNow - (Get-Date).ToUniversalTime()).TotalSeconds) | Should -BeLessThan 5
         } finally {
             foreach ($item in $server, $first, $second, $bad) { if ($item) { Stop-NtpTestServer $item } }
         }
+    }
+
+    It 'keeps mode 6 unsynchronized for a stratum-15 upstream and advertises its fixed poll' {
+        $upstream = Start-NtpTestServer @{ Stratum = 15; ReferenceId = '192.0.2.1' }
+        $server = $null
+        try {
+            $server = Start-NtpTestServer @{ Upstream = $upstream.Endpoint; UpstreamPollSeconds = 16; ControlQueries = $true }
+            $initial = Invoke-NtpControlQuery $server.Endpoint -AsObject
+            $initial.System['tc'] | Should -Be '4'
+            $initial.Peers[0].Variables['hpoll'] | Should -Be '4'
+            $failed = $null
+            for ($i = 0; $i -lt 50 -and !$failed; $i++) {
+                $failed = (Read-NtpTestEvents $server 1) | Where-Object Event -eq 'Upstream failed'
+            }
+            $failed.Summary | Should -Match 'stratum 16'
+            $control = Invoke-NtpControlQuery $server.Endpoint -AsObject
+            $control.System['leap'] | Should -Be '3'
+            $control.System['peer'] | Should -Be '0'
+            $control.Peers[0].Selection | Should -Be 'reject'
+        } finally {
+            if ($server) { Stop-NtpTestServer $server }
+            Stop-NtpTestServer $upstream
+        }
+    }
+
+    It 'rejects an association reply with a reference timestamp later than transmit time' {
+        $server = Start-NtpTestServer @{ Fault = 'reference now+5'; FaultClient = '127.0.0.1' }
+        try {
+            $namespace = InModuleScope Network-Tools { Initialize-Ntp }
+            $optionsType = "$namespace.NtpQueryOptions" -as [type]
+            $options = $optionsType::new()
+            $poll = $optionsType.GetMethod('ForAssociationPoll', [Reflection.BindingFlags]'NonPublic, Instance')
+            $options = $poll.Invoke($options, [object[]](6, 1))
+            $client = "$namespace.NtpClient" -as [type]
+            $reply = $client::Query($server.Endpoint, [Net.IPEndPoint]::Parse($server.Endpoint), $options, [Threading.CancellationToken]::None)
+            $reply.Status | Should -Be 'Rejected'
+            $reply.Warnings -join ' ' | Should -Match 'reference timestamp is later than the transmit timestamp'
+            $association = ("$namespace.NtpAssociation" -as [type])::new(0, 0)
+            $association.BeginPoll(0)
+            $association.Record($reply, 0.01)
+            $association.Reach | Should -Be 0
+            $association.Filtered | Should -BeNullOrEmpty
+        } finally { Stop-NtpTestServer $server }
     }
 
     It 'reports an unsynchronized upstream server before the first reply' {

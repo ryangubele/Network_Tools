@@ -303,6 +303,7 @@ namespace NetworkTools.Ntp
         private double rateInterval;
         private int startupAttempts;
         private int consecutiveMisses;
+        private double acceptedJitter;
         private double lastPolled;
 
         public NtpAssociation(int id, double fixedInterval)
@@ -320,6 +321,7 @@ namespace NetworkTools.Ntp
         public double PollSeconds { get; private set; }
         public NtpFilteredClock Filtered { get; private set; }
         public NtpQueryResult Latest { get; private set; }
+        internal NtpQueryResult CurrentReply { get; private set; }
         public bool HasResponded { get; private set; }
         public bool InStartup { get { return startupAttempts < StartupPolls && rateInterval == 0 && !Disabled; } }
         public int PollExponent { get { return (int)Math.Ceiling(Math.Log(PollSeconds, 2)); } }
@@ -396,6 +398,7 @@ namespace NetworkTools.Ntp
                 return;
 
             Reach |= 1;
+            CurrentReply = reply;
             double delay = Math.Max(Precision, reply.DelaySeconds);
             double dispersion = Precision + Math.Pow(2, reply.ReplyPacket.Precision) +
                 NtpClockAlgorithms.FrequencyTolerance * delay;
@@ -414,11 +417,22 @@ namespace NetworkTools.Ntp
                 // in place while the other filter stages fill.
                 bool old = next.Sample.Epoch <= Filtered.Sample.Epoch;
                 bool spike = next.Sample.Epoch - Filtered.Sample.Epoch < 2 * PollSeconds &&
-                    Math.Abs(next.Sample.Offset - Filtered.Sample.Offset) > 3 * Filtered.Jitter;
-                if (old || spike)
-                    next = new NtpFilteredClock(Filtered.Sample, next.Dispersion, next.Jitter);
+                    Math.Abs(next.Sample.Offset - Filtered.Sample.Offset) > 3 * acceptedJitter;
+                if (!old && spike)
+                {
+                    int index = Array.IndexOf(register, next.Sample);
+                    Array.Copy(register, index + 1, register, index, register.Length - index - 1);
+                    register[register.Length - 1] = null;
+                    next = NtpClockAlgorithms.Filter(register, now, Precision);
+                }
+                if (next != null && (old || spike))
+                {
+                    Filtered = new NtpFilteredClock(Filtered.Sample, next.Dispersion, next.Jitter);
+                    return;
+                }
             }
             Filtered = next;
+            acceptedJitter = next?.Jitter ?? Precision;
         }
 
         public NtpClockCandidate Candidate(double now, out string reason)
@@ -436,7 +450,7 @@ namespace NetworkTools.Ntp
             if (reason != null)
                 return null;
 
-            NtpQueryResult reply = Filtered.Sample.Reply;
+            NtpQueryResult reply = CurrentReply;
             NtpPacket packet = reply.ReplyPacket;
             if (packet.Stratum > 1 && reply.LocalAddress != null &&
                 packet.ReferenceId.SequenceEqual(NtpClient.AddressReferenceId(reply.LocalAddress)))
@@ -456,18 +470,20 @@ namespace NetworkTools.Ntp
 
         internal double RootDelay
         {
-            get { return unchecked((int)Filtered.Sample.Reply.ReplyPacket.RootDelay) / 65536.0; }
+            get { return unchecked((int)CurrentReply.ReplyPacket.RootDelay) / 65536.0; }
         }
 
         internal double RootDispersion
         {
-            get { return NtpTime.ShortToSeconds(Filtered.Sample.Reply.ReplyPacket.RootDispersion); }
+            get { return NtpTime.ShortToSeconds(CurrentReply.ReplyPacket.RootDispersion); }
         }
 
         internal void ResetFilter(double now)
         {
             Array.Clear(register, 0, register.Length);
             Filtered = null;
+            CurrentReply = null;
+            acceptedJitter = Precision;
             Reach = 0;
             consecutiveMisses = 0;
             startupAttempts = 0;
@@ -507,6 +523,7 @@ namespace NetworkTools.Ntp
 
         public double Correction { get; private set; }
         public double Frequency { get; private set; }
+        public bool Panic { get; private set; }
         public int PollExponent { get; private set; } = NtpAssociation.MinimumPollExponent;
 
         public void Advance(double now)
@@ -525,7 +542,8 @@ namespace NetworkTools.Ntp
             double elapsed = now - lastMeasurement;
             Advance(now);
             double offset = measuredOffset - Correction;
-            if (Math.Abs(offset) > PanicThreshold)
+            Panic = Math.Abs(offset) > PanicThreshold;
+            if (Panic)
                 return "Panic threshold exceeded";
 
             bool step = Math.Abs(offset) > StepThreshold;
@@ -571,7 +589,7 @@ namespace NetworkTools.Ntp
             jitter = Math.Sqrt(0.75 * jitter * jitter + 0.25 * change * change);
             double poll = 1 << PollExponent;
             double mu = Math.Min(elapsed, poll);
-            double gain = 4 * poll;
+            double gain = 4 * PllGain * poll;
             double pll = offset * mu / (gain * gain);
             double fll = poll > Allan / 2 ? (offset - residual) / (4 * Math.Max(elapsed, Allan)) : 0;
             Frequency = ClampFrequency(Frequency + pll + fll);
@@ -635,6 +653,7 @@ namespace NetworkTools.Ntp
         public double SimulatedCorrectionMs { get; internal set; }
         public double SimulatedFrequencyPpm { get; internal set; }
         public string ClockAction { get; internal set; }
+        public bool Panic { get; internal set; }
     }
 
     public sealed class NtpClientEvent
@@ -740,17 +759,18 @@ namespace NetworkTools.Ntp
                         if ((changed || allStopped) && (!acquiring || settled))
                         {
                             NtpQueryResult[] results = Snapshot(now, ++snapshots);
-                            publish(new NtpClientEvent { Results = results });
-                            if (allStopped || (count > 0 && snapshots >= count))
-                                return;
-                            bool stepped = results[active[0].Association.Id].System?.ClockAction == "Step";
+                            bool stepped = results.FirstOrDefault()?.System?.ClockAction == "Step";
                             foreach (Target target in active)
                             {
                                 if (acquiring) target.Association.FinishStartup();
                                 target.Association.UpdatePoll(simulatedClock.PollExponent);
+                                results[target.Association.Id].PollIntervalSeconds = target.Association.PollSeconds;
                                 if (stepped)
                                     target.Association.ResetFilter(now);
                             }
+                            publish(new NtpClientEvent { Results = results });
+                            if (allStopped || (count > 0 && snapshots >= count))
+                                return;
                             acquiring = stepped;
                             changed = false;
                         }
@@ -851,7 +871,13 @@ namespace NetworkTools.Ntp
                     continue;
                 }
                 row.Reach = Convert.ToString(peer.Reach, 8).PadLeft(3, '0');
-                row.PollIntervalSeconds = peer.PollSeconds;
+                row.PeerHeader = peer.CurrentReply;
+                if (row.PeerHeader != null)
+                {
+                    row.Stratum = row.PeerHeader.Stratum;
+                    row.Leap = row.PeerHeader.Leap;
+                    row.ReferenceId = row.PeerHeader.ReferenceId;
+                }
                 if (peer.Filtered != null)
                 {
                     row.OffsetMs = 1000 * peer.Filtered.Sample.Offset;
@@ -866,7 +892,7 @@ namespace NetworkTools.Ntp
                     Mark(row, 0, reason);
                     continue;
                 }
-                NtpQueryResult selectedReply = peer.Filtered.Sample.Reply;
+                NtpQueryResult selectedReply = peer.CurrentReply;
                 var identity = EndpointIdentity(IPAddress.Parse(selectedReply.Address), selectedReply.Port);
                 if (endpoints.TryGetValue(identity, out string duplicate))
                 {
@@ -919,8 +945,8 @@ namespace NetworkTools.Ntp
             Target target = targets[combined.Peer.Association];
             NtpAssociation peer = target.Association;
             NtpClockSample sample = peer.Filtered.Sample;
-            NtpQueryResult reply = sample.Reply;
-            string clockAction = "No new system-peer sample";
+            NtpQueryResult reply = peer.CurrentReply;
+            string clockAction = simulatedClock.Panic ? "Panic threshold exceeded" : "No new system-peer sample";
             if (sample.Epoch > systemEpoch)
             {
                 systemEpoch = sample.Epoch;
@@ -931,7 +957,7 @@ namespace NetworkTools.Ntp
             double rootDispersion = NtpClockAlgorithms.SystemDispersion(peer.Filtered,
                 peer.RootDispersion, combined.Offset, now - sample.Epoch);
             return new NtpSystemResult {
-                SampleTime = reply.Received ?? reply.Time,
+                SampleTime = sample.Reply.Received ?? sample.Reply.Time,
                 ServingDispersion = NtpClockAlgorithms.SystemDispersion(peer.Filtered, peer.RootDispersion, 0, now - sample.Epoch),
                 Peer = target.Name, OffsetMs = 1000 * combined.Offset, JitterMs = 1000 * combined.Jitter,
                 RootDelayMs = 1000 * rootDelay, RootDispersionMs = 1000 * rootDispersion,
@@ -942,7 +968,7 @@ namespace NetworkTools.Ntp
                 Survivors = cluster.Survivors.Length, Associations = targets.Length,
                 CrossChecked = cluster.Survivors.Length > 1,
                 SimulatedCorrectionMs = 1000 * simulatedClock.Correction, SimulatedFrequencyPpm = 1e6 * simulatedClock.Frequency,
-                ClockAction = clockAction
+                ClockAction = clockAction, Panic = simulatedClock.Panic
             };
         }
 
