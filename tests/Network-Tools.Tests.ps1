@@ -41,6 +41,45 @@ AfterAll {
     foreach ($name in $script:savedAutoUpdateEnv.Keys) { Set-Item -Path "Env:$name" -Value $script:savedAutoUpdateEnv[$name] -ErrorAction SilentlyContinue }
 }
 
+Describe 'Module import' -Tag 'ModuleImport' {
+    BeforeAll {
+        # Copy the module to a new path before timing its first import.
+        $source = Split-Path -Parent (Resolve-Path -LiteralPath $modulePath).Path
+        $importRoot = Join-Path $TestDrive 'module-import'
+        [void][IO.Directory]::CreateDirectory($importRoot)
+        foreach ($file in 'Network-Tools.psd1','Network-Tools.psm1','Network-Tools.Format.ps1xml') {
+            Copy-Item -LiteralPath (Join-Path $source $file) -Destination $importRoot
+        }
+        Copy-Item -LiteralPath (Join-Path $source 'src') -Destination $importRoot -Recurse
+        $importManifest = (Join-Path $importRoot 'Network-Tools.psd1').Replace("'", "''")
+        # The module compiles C# with Add-Type, so record any call instead of running it.
+        $importCommand = "`$ErrorActionPreference = 'Stop'; `$compiled = `$false; function Add-Type { `$global:compiled = `$true }; " +
+            "`$clock = [Diagnostics.Stopwatch]::StartNew(); Import-Module '$importManifest'; `$clock.ElapsedMilliseconds; `$compiled"
+        $imports = @(foreach ($run in 0..5) {
+            $time, $compiled = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command $importCommand
+            [pscustomobject]@{ Time = [int]$time; Compiled = $compiled }
+        })
+        $firstTime = $imports[0].Time
+        $nextTimes = @($imports[1..5].Time | Sort-Object)
+        Write-Host "    Import times: first $firstTime ms, next five (sorted) $($nextTimes -join ', ') ms"
+    }
+
+    It 'loads a new copy of the module within 10000 ms' {
+        $firstTime | Should -BeGreaterThan 0
+        $firstTime | Should -BeLessOrEqual 10000
+    }
+
+    It 'keeps the median of the next five imports within 2500 ms' {
+        # The median keeps one slow run from failing the test.
+        $nextTimes[0] | Should -BeGreaterThan 0
+        $nextTimes[2] | Should -BeLessOrEqual 2500 -Because "the next five imports took $($nextTimes -join ', ') ms (sorted)"
+    }
+
+    It 'compiles no C# while loading the module' {
+        $imports.Compiled | Should -Be (@('False') * 6)
+    }
+}
+
 Describe 'Strict network input' -Tag 'StrictNetworkInput' {
     It 'rejects <Value> in the shared parser' -ForEach @(
         @{ Value = '10'; Message = '*not a valid IPv4 address*' }
