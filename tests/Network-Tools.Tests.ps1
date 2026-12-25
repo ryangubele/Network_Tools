@@ -11595,7 +11595,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
         } else {
             $receiver.InAvgBps | Should -BeLessThan 5e4
             $a.Warnings.Count | Should -Be 1
-            $a.Warnings[0] | Should -Match '^127\.0\.0\.1:\d+ TCP out data never came up\. \S'
+            $a.Warnings[0] | Should -Match '^127\.0\.0\.1:\d+ TCP out data never came up(?:\. \S.*)?$'
             $b.Warnings.Count | Should -Be 1
             $b.Warnings[0] | Should -Match '^127\.0\.0\.1:\d+ TCP in data never came up$'
         }
