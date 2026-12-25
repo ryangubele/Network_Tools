@@ -1023,6 +1023,7 @@ function New-CertificateRequest {
             throw 'Supply a nonempty -Password for the private key or explicitly choose -UnencryptedPrivateKey.'
         }
         $destination = Resolve-CertificateConversionPath $OutFile
+        Assert-NetworkToolsOutputPath $destination -Command $MyInvocation.MyCommand.Name -Bound $PSBoundParameters -Parameter OutFile
         if (!$PSCmdlet.ShouldProcess($destination, 'Generate certificate request and private key')) { return }
     }
     $engine = Initialize-CertificateTools
@@ -1166,6 +1167,7 @@ function Convert-Certificate {
 
     $source = Resolve-CertificateConversionPath $LiteralPath
     $destination = Resolve-CertificateConversionPath $OutputPath
+    Assert-NetworkToolsOutputPath $destination -Command $MyInvocation.MyCommand.Name -Bound $PSBoundParameters -Parameter OutputPath
     $key = if ($PrivateKeyPath) { Resolve-CertificateConversionPath $PrivateKeyPath }
     $chain = if ($ChainPath) { Resolve-CertificateConversionPath $ChainPath }
     if ($PSCmdlet.ShouldProcess($destination, "Write $outputFormat conversion")) {

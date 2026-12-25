@@ -62,7 +62,7 @@ Use `-Streams` for a fixed count. `-MaxStreams` limits all inbound and outbound 
 | `-Csv` | switch | | Write CSV measurements in one-second buckets. |
 | `-CsvInterval` | double[] | | Enable CSV recording at these bucket durations in seconds. |
 | `-CsvFile` | string | | Filename for a single CSV interval. Appends to an existing compatible recording. |
-| `-OutputPath` | string | `.` | Directory for recordings. |
+| `-OutputPath` | string | `.` | Directory for recordings, [outside the module and cache folders](../setup.md#where-files-are-saved). |
 | `-OutputPrefix` | string | `bwtest` | Prefix for timestamped recording filenames. |
 | `-CheckpointSeconds` | double | `60` | Seconds between SVG saves during a run. |
 | `-BarStyle` | `Block`, `Ascii` | `Block` | Directional meter glyphs. |

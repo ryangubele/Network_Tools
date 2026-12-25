@@ -60,6 +60,10 @@ See [Web UI](web-ui.md) for options.
 
 ## Where files are saved
 
+Commands save recordings, logs, certificates and downloads where you choose. For recordings, that's the current folder unless you pass another path.
+
+The folders that hold the module and its cache are only for Network Tools' own files. A command that would save your files there stops before it starts and suggests a path that works. The web UI still opens from the module folder, with saving to disk turned off. Start it with `-OutputPath` to choose another folder.
+
 If you use `sudo` on Linux with your own home folder, the module reads the lists it keeps there but doesn't update them, so root leaves no files that you can't delete.
 
 ## Run the tests

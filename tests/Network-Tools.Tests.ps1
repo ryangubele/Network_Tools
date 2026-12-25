@@ -383,8 +383,362 @@ Describe 'Strict network input' -Tag 'StrictNetworkInput' {
 }
 
 Describe 'Where files are saved' -Tag 'UserFiles' {
+    BeforeDiscovery {
+        $canSudo = $IsLinux -and (Get-Command sudo -ErrorAction Ignore) -and $(sudo -n true 2>$null; $LASTEXITCODE -eq 0)
+        # Each command that saves a file where the user asks, with a call that would write in $folder.
+        # $name is a new filename without an extension, and $source is an existing file.
+        $savingCommands = @(
+            @{ Output = 'Invoke-BandwidthTest -OutputPath'; Run = { Invoke-BandwidthTest -Peer 127.0.0.1:1 -Duration 1 -OutputPath $folder } }
+            @{ Output = 'Invoke-BandwidthTest -PlotFile'; Run = { Invoke-BandwidthTest -Peer 127.0.0.1:1 -Duration 1 -PlotFile "$folder/$name.svg" } }
+            @{ Output = 'Invoke-BandwidthTest -CsvFile'; Run = { Invoke-BandwidthTest -Peer 127.0.0.1:1 -Duration 1 -NoPlot -Csv -CsvFile "$folder/$name.csv" } }
+            @{ Output = 'Invoke-NetworkTraceroute -CsvPath'; Run = { Invoke-NetworkTraceroute 127.0.0.1 -MaxHops 1 -CsvPath "$folder/$name.csv" } }
+            @{ Output = 'Invoke-NetworkTraceroute -GraphPath'; Run = { Invoke-NetworkTraceroute 127.0.0.1 -MaxHops 1 -GraphPath "$folder/$name.svg" } }
+            @{ Output = 'Invoke-SyslogServer -Path'; Run = { Invoke-SyslogServer -Port 0 -Path "$folder/$name.log" -StopToken $stopped } }
+            @{ Output = 'New-CertificateRequest -OutFile'; Needs = [version]'7.1'; Run = { New-CertificateRequest -Subject 'CN=test' -UnencryptedPrivateKey -OutFile "$folder/$name.zip" } }
+            @{ Output = 'Convert-Certificate -OutputPath'; Run = { Convert-Certificate $source "$folder/$name.pem" } }
+            @{ Output = 'Invoke-TftpClient -Destination'; Run = { Invoke-TftpClient 127.0.0.1 get "$name.bin" "$folder/$name.bin" -TimeoutMs 100 -Retries 0 } }
+            @{ Output = 'Start-TftpServer -Path'; Run = { Start-TftpServer $folder -Port 0 -AllowWrite -StopToken $stopped } }
+        )
+    }
+
     BeforeAll {
+        $module = Get-Module Network-Tools
+        $moduleFolder = & $module { $script:NetworkToolsRoot }
+        $source = Join-Path $TestDrive 'source.txt'
+        [IO.File]::WriteAllText($source, 'source')
+        $stopped = [Threading.CancellationToken]::new($true)
+        $files = & $module { Get-NetworkToolsUserFiles }
+        $linkType = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+        function Get-TestShortPath([string]$Path) {
+            $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($Path).ShortPath
+            if ((Split-Path -Leaf $short) -ne (Split-Path -Leaf $Path)) { $short }
+        }
+        function Get-TestSnapshot([string]$Folder) {
+            Get-ChildItem -LiteralPath $Folder -Recurse -Force |
+                ForEach-Object { "$($_.FullName.Substring($Folder.Length))$(if (!$_.PSIsContainer) { " $($_.Length) $($_.LastWriteTimeUtc.Ticks)" })" }
+        }
         function New-TestFolder([string]$Name) { [IO.Directory]::CreateDirectory((Join-Path $TestDrive $Name)).FullName }
+    }
+
+    Context 'Refusing the folders that hold the module and its cache' {
+        It '<Output> refuses the module folder before it writes anything' -ForEach $savingCommands {
+            if ($Needs -gt $PSVersionTable.PSVersion) { Set-ItResult -Skipped -Because "it needs PowerShell $Needs" }
+            $name = "refused-$([guid]::NewGuid().ToString('N'))"
+            $folder = Join-Path $moduleFolder 'docs'
+            $before = @(Get-ChildItem -LiteralPath $folder -Recurse -Force -Name)
+            $refusal = { & $Run } | Should -Throw -PassThru
+            $refusal.Exception.Message | Should -BeLike "$moduleFolder holds Network Tools' own files, so yours can't be saved there. Choose another folder, for example: $(($Output -split ' ')[0]) *"
+            @(Get-ChildItem -LiteralPath $folder -Recurse -Force -Name) | Should -Be $before
+        }
+
+        It '<Output> refuses the cache folder even before it exists' -ForEach $savingCommands {
+            if ($Needs -gt $PSVersionTable.PSVersion) { Set-ItResult -Skipped -Because "it needs PowerShell $Needs" }
+            $savedCache = $env:NETWORK_TOOLS_CACHE_DIR
+            $env:NETWORK_TOOLS_CACHE_DIR = Join-Path $TestDrive "cache-$([guid]::NewGuid().ToString('N'))"
+            try {
+                $name = 'refused'
+                $folder = $env:NETWORK_TOOLS_CACHE_DIR
+                { & $Run } | Should -Throw "$folder holds Network Tools' own files*"
+                $folder | Should -Not -Exist
+            } finally { $env:NETWORK_TOOLS_CACHE_DIR = $savedCache }
+        }
+
+        It 'covers every command parameter that names a file or folder' -ForEach @(@{ Saves = $savingCommands.Output }) {
+            # When this fails for a new parameter, either add a refusal case to $savingCommands or list it here as one
+            # that is only read. Commands that save a file have to call Assert-NetworkToolsOutputPath first.
+            $readOnly = @(
+                'Convert-Certificate -ChainPath', 'Convert-Certificate -LiteralPath', 'Convert-Certificate -PrivateKeyPath'
+                'Get-TlsCertificate -LiteralPath', 'Invoke-DhcpServer -BootFileName', 'Invoke-DnsServer -ZoneFile'
+                'Invoke-NtpControlQuery -KeyFile', 'Invoke-NtpListener -KeyFile', 'Invoke-NtpQuery -KeyFile', 'Invoke-NtpServer -KeyFile'
+                'Invoke-SnmpServer -Path', 'New-CertificateRequest -FromPath', 'Resolve-MacVendor -OuiMapPath'
+                'Invoke-TftpClient -Source'
+                # A filename's start, a size, and a value the module passes to itself.
+                'Invoke-BandwidthTest -OutputPrefix', 'Invoke-SyslogServer -MaxFileBytes', 'Start-TftpServer -OwnFolder'
+            )
+            # The web UI turns saving off instead of refusing to start, which its own test covers.
+            $covered = @($Saves) + 'Start-NetworkToolsWebUI -OutputPath' + $readOnly
+            $found = foreach ($command in $module.ExportedFunctions.Values) {
+                foreach ($parameter in $command.Parameters.Values) {
+                    if ($parameter.Name -match 'Path|File|Folder|Director|Destination|^Source$|^Output(?!Password)' -and
+                        $parameter.ParameterType -ne [switch] -and $parameter.ParameterType -ne [ipaddress] -and
+                        !($command.Name -ne 'Invoke-TftpClient' -and $parameter.Name -match '^(Source|Destination)')) {
+                        "$($command.Name) -$($parameter.Name)"
+                    }
+                }
+            }
+            @($found | Sort-Object) | Should -Be @($covered | Sort-Object)
+        }
+
+        It 'knows every place in the source that writes files' {
+            # A change to a number here means a file gained or lost a call that can write to disk. If it saves a file for the
+            # user or for another machine, check the path with Assert-NetworkToolsOutputPath first and add a refusal test. If it
+            # keeps a file for the module, use Save-NetworkToolsUserFile. Then update the number.
+            $expected = [ordered]@{
+                'BandwidthTest.ps1' = 8; 'BandwidthTestEngine.ps1' = 4; 'Discovery.ps1' = 2; 'Dns.ps1' = 2; 'NetworkScan.ps1' = 1
+                'SnmpBrowser.ps1' = 4; 'Syslog.ps1' = 1; 'Tftp.ps1' = 7; 'Traceroute.ps1' = 1; 'UserFiles.ps1' = 3; 'WebUI.ps1' = 2
+                'Xdp.ps1' = 3
+                'CertificateTools.cs' = 3; 'SnmpMibCatalog.cs' = 1; 'Syslog.cs' = 1; 'TraceGraph.cs' = 3; 'TraceRecording.cs' = 1
+                'TraceTrust.cs' = 6; 'UserFiles.cs' = 3
+            }
+            $writes = '\bFile\]?(?:\.|::)(?:WriteAll\w*|Append\w*|Create|Open|OpenWrite|Move|Copy|Replace)\(|\bnew FileStream\(|\bFileStream\]::new\(|' +
+                '\bZipFile\]?(?:\.|::)Open\(|\bCreateDirectory\(|\bOutputFile\]?(?:\.|::)Open\(|\bUserFiles\.(?:Save|Publish|CreateFolder)\(|' +
+                '(?:\)|[Ff]iles)::(?:Save|Publish|CreateFolder)\(|\bSave-NetworkToolsUserFile\b|-OutFile \$|' +
+                '\b(?:New-Item|Set-Content|Add-Content|Out-File|Tee-Object|Copy-Item|Move-Item|Start-Transcript|Export-(?:Csv|Clixml))\b'
+            $found = [ordered]@{}
+            foreach ($file in Get-ChildItem "$moduleFolder/*.ps1", "$moduleFolder/*.psm1", "$moduleFolder/features/*.ps1", "$moduleFolder/src/*.cs") {
+                $code = [IO.File]::ReadAllText($file.FullName) -replace '(?s)<#.*?#>' -replace '(?m)^\s*(?:#|//).*$'
+                $calls = @([regex]::Matches($code, $writes))
+                if ($calls) { $found[$file.Name] = $calls.Count }
+            }
+            @($found.Keys | Sort-Object | ForEach-Object { "$_ = $($found[$_])" }) |
+                Should -Be @($expected.Keys | Sort-Object | ForEach-Object { "$_ = $($expected[$_])" })
+        }
+    }
+
+    Context 'Finding the folder a path is really in' {
+        BeforeAll {
+            $own = New-TestFolder 'own/Network-Tools'
+            $null = New-TestFolder 'own/Network-Tools/web'
+        }
+
+        It 'finds <Case>' -ForEach @(
+            @{ Case = 'the folder itself'; Path = 'own/Network-Tools' }
+            @{ Case = 'the folder with a separator at the end'; Path = 'own/Network-Tools/' }
+            @{ Case = 'a new file'; Path = 'own/Network-Tools/new.csv' }
+            @{ Case = 'a new file in new folders'; Path = 'own/Network-Tools/a/b/new.csv' }
+            @{ Case = 'a path that leaves and comes back'; Path = 'own/other/../Network-Tools/web/new.csv' }
+        ) {
+            $files::FindFolder((Join-Path $TestDrive $Path), [string[]]$own) | Should -BeExactly $own
+        }
+
+        It 'accepts <Case>' -ForEach @(
+            @{ Case = 'the parent folder'; Path = 'own' }
+            @{ Case = 'a folder with a longer name'; Path = 'own/Network-Tools-data/new.csv' }
+            @{ Case = 'a path that only passes through'; Path = 'own/Network-Tools/../new.csv' }
+        ) {
+            $files::FindFolder((Join-Path $TestDrive $Path), [string[]]$own) | Should -BeNullOrEmpty
+        }
+
+        It 'resolves a relative path from the current PowerShell folder' {
+            Push-Location -LiteralPath $moduleFolder
+            try { { Convert-Certificate $source './docs/refused.pem' } | Should -Throw "$moduleFolder holds*" }
+            finally { Pop-Location }
+        }
+
+        It 'follows links in the path and in the protected folder' {
+            $link = Join-Path $TestDrive 'link-in'
+            $null = New-Item -ItemType $linkType -Path $link -Target $own
+            $files::FindFolder("$link/new.csv", [string[]]$own) | Should -BeExactly $own
+            $files::FindFolder("$own/new.csv", [string[]]$link) | Should -BeExactly $link
+            $outside = New-TestFolder 'outside'
+            $null = New-Item -ItemType $linkType -Path "$own/link-out" -Target $outside
+            $files::FindFolder("$own/link-out/new.csv", [string[]]$own) | Should -BeNullOrEmpty
+        }
+
+        It 'refuses a link whose target is missing' {
+            $target = New-TestFolder 'gone'
+            $link = Join-Path $TestDrive 'broken'
+            $null = New-Item -ItemType $linkType -Path $link -Target $target
+            [IO.Directory]::Delete($target)
+            { $files::FindFolder("$link/new.csv", [string[]]$own) } | Should -Throw "*$link is a link to something that isn't there.*"
+        }
+
+        It 'ignores letter case on Windows' -Skip:(!$IsWindows) {
+            $files::FindFolder($own.ToUpperInvariant() + '\NEW.CSV', [string[]]$own) | Should -BeExactly $own
+            $files::FindFolder($own, [string[]]($own.ToUpperInvariant() + '\missing')) | Should -BeNullOrEmpty
+            $files::FindFolder("$own\MISSING\new.csv", [string[]]"$own\missing") | Should -BeExactly "$own\missing"
+            $files::FindFolder("\\?\$own\new.csv", [string[]]$own) | Should -BeExactly $own
+        }
+
+        It 'expands short names' -Skip:(!$IsWindows) {
+            $short = Get-TestShortPath $own
+            if (!$short) { Set-ItResult -Skipped -Because 'this volume has no short names' }
+            $files::FindFolder("$short\new.csv", [string[]]$own) | Should -BeExactly $own
+        }
+
+        It 'recognizes a local folder behind a network share' -Skip:(!$IsWindows) {
+            $unc = $own -replace '^(\w):', '\\localhost\$1$$'
+            if (![IO.Directory]::Exists($unc)) { Set-ItResult -Skipped -Because 'administrative shares need an administrator' }
+            $files::FindFolder("$unc\new.csv", [string[]]$own) | Should -BeExactly $own
+            $files::FindFolder((Split-Path -Parent $unc), [string[]]$own) | Should -BeNullOrEmpty
+        }
+
+        It 'checks the folder that holds a link to a file, as well as its target' {
+            $outsideFile = Join-Path (New-TestFolder 'outside-file') 'real.pem'
+            [IO.File]::WriteAllText($outsideFile, 'x')
+            $link = Join-Path $own 'link.pem'
+            try { $null = New-Item -ItemType SymbolicLink -Path $link -Target $outsideFile -ErrorAction Stop }
+            catch { Set-ItResult -Skipped -Because 'this account cannot create file links' }
+            $files::FindFolder($link, [string[]]$own) | Should -BeExactly $own
+        }
+
+        It 'recognizes a mounted folder when <Case>' -Skip:(!$canSudo) -ForEach @(
+            @{ Case = 'the share holds a folder from inside it'; Mounts = @(,('own/Network-Tools/web', 'mounts/share/firm ware')) }
+            @{ Case = 'both hold the same other folder'
+                Mounts = @(('mounts/other', 'own/Network-Tools/web'), ('mounts/other', 'mounts/share/firm ware')) }
+            @{ Case = 'a mount hides an earlier one'
+                Mounts = @(('mounts/empty', 'mounts/share/firm ware'), ('mounts/own-parent', 'mounts/share')) }
+        ) {
+            foreach ($name in 'share/firm ware', 'other', 'empty', 'own-parent/firm ware') { $null = New-TestFolder "mounts/$name" }
+            $protected = if ($Case -like '*hides*') { New-TestFolder 'mounts/own-parent' } else { $own }
+            $file = Join-Path $TestDrive 'mounts/share/firm ware/new.bin'
+            $files::FindFolder($file, [string[]]$protected) | Should -BeNullOrEmpty
+            $done = [Collections.Generic.Stack[string]]::new()
+            try {
+                foreach ($mount in $Mounts) {
+                    & sudo -n mount --bind (Join-Path $TestDrive $mount[0]) (Join-Path $TestDrive $mount[1])
+                    $LASTEXITCODE | Should -Be 0
+                    $done.Push((Join-Path $TestDrive $mount[1]))
+                }
+                $files::FindFolder($file, [string[]]$protected) | Should -BeExactly $protected
+            } finally { while ($done.Count) { & sudo -n umount $done.Pop() } }
+        }
+
+        It 'allows a named recording outside the module folder it starts from' {
+            Push-Location -LiteralPath $moduleFolder
+            try {
+                $outside = [IO.Path]::GetRelativePath($moduleFolder, (Join-Path $TestDrive 'named.csv'))
+                { Invoke-BandwidthTest -Peer 127.0.0.1:1 -Duration 1 -NoPlot -Csv -CsvFile $outside -LocalAddress 203.0.113.9 } |
+                    Should -Throw "*Can't listen on port*"
+            } finally { Pop-Location }
+        }
+
+        It 'protects every version of an installed module' {
+            $installed = New-TestFolder 'Modules/Network-Tools/9.9.9'
+            $checkout = New-TestFolder 'checkout'
+            InModuleScope Network-Tools -Parameters @{ installed = $installed; checkout = $checkout } {
+                param($installed, $checkout)
+                $saved = $script:NetworkToolsRoot
+                try {
+                    $script:NetworkToolsRoot = $installed
+                    @(Get-NetworkToolsOwnFolder)[0] | Should -Be (Split-Path -Parent $installed)
+                    $script:NetworkToolsRoot = $checkout
+                    @(Get-NetworkToolsOwnFolder)[0] | Should -Be $checkout
+                } finally { $script:NetworkToolsRoot = $saved }
+            }
+        }
+
+        It 'moves every blocked path in the suggested command' -ForEach @(
+            @{ Run = { Invoke-NetworkTraceroute 127.0.0.1 -MaxHops 1 -CsvPath "$moduleFolder/a.csv" -GraphPath "$moduleFolder/b.svg" } }
+            @{ Run = { Invoke-BandwidthTest -Peer 127.0.0.1:1 -Csv -OutputPath $moduleFolder -CsvFile a.csv -PlotFile "$moduleFolder/b.svg" } }
+        ) {
+            $command = try { & $Run } catch { ($_.Exception.Message -split 'for example: ', 2)[1] }
+            $elements = [Management.Automation.Language.Parser]::ParseInput($command, [ref]$null, [ref]$null).EndBlock.Statements[0].PipelineElements[0].CommandElements
+            foreach ($file in 'a.csv', 'b.svg') {
+                $suggested = @($elements | Where-Object { "$($_.Value)" -like "*$file" })
+                $suggested | Should -HaveCount 1
+                InModuleScope Network-Tools -Parameters @{ path = $suggested[0].Value } { param($path) Find-NetworkToolsOwnFolder $path } | Should -BeNullOrEmpty
+            }
+        }
+
+        It 'suggests the same command with a folder that works' {
+            $message = try { Convert-Certificate $source "$moduleFolder/it's new.pem" -Format Pem -Force } catch { $_.Exception.Message }
+            $command = ($message -split 'for example: ', 2)[1]
+            $elements = [Management.Automation.Language.Parser]::ParseInput($command, [ref]$null, [ref]$null).EndBlock.Statements[0].PipelineElements[0].CommandElements
+            $elements[0].Value | Should -Be 'Convert-Certificate'
+            $elements.ParameterName | Should -Contain 'Force'
+            $suggested = $elements[-1].Value
+            Split-Path -Leaf $suggested | Should -Be "it's new.pem"
+            Split-Path -Parent $suggested | Should -Exist
+            InModuleScope Network-Tools -Parameters @{ suggested = $suggested } { param($suggested) Find-NetworkToolsOwnFolder $suggested } |
+                Should -BeNullOrEmpty
+        }
+    }
+
+    Context 'Uploads from other machines' {
+        BeforeAll {
+            # A share that holds an installed copy of the module and its cache, as a shared drive or home folder would.
+            $share = New-TestFolder 'share'
+            $installed = New-TestFolder 'share/Modules/Network-Tools/9.9.9'
+            foreach ($item in 'Network-Tools.psd1', 'Network-Tools.psm1', 'Network-Tools.Format.ps1xml', 'features', 'src') {
+                Copy-Item -LiteralPath (Join-Path $moduleFolder $item) -Destination $installed -Recurse
+            }
+            $manifestCopy = Join-Path $installed 'Network-Tools.psd1'
+            [IO.File]::WriteAllText($manifestCopy, ([IO.File]::ReadAllText($manifestCopy) -replace "ModuleVersion = '[^']+'", "ModuleVersion = '9.9.9'"))
+            $null = New-TestFolder 'share/cache/Network-Tools'
+            $null = New-TestFolder 'share/passed'
+            [IO.File]::WriteAllText((Join-Path $share 'cache/Network-Tools/list.json'), '{}')
+            $payload = Join-Path $TestDrive 'payload.bin'
+            [IO.File]::WriteAllBytes($payload, [byte[]](0..255))
+            $savedCache = $env:NETWORK_TOOLS_CACHE_DIR
+            $env:NETWORK_TOOLS_CACHE_DIR = Join-Path $share 'cache/Network-Tools'
+            $job = Start-ThreadJob -ArgumentList $manifestCopy, $share {
+                param($manifest, $share)
+                Import-Module $manifest -ErrorAction Stop
+                Start-TftpServer $share -Port 0 -AllowWrite -OwnFolder (Join-Path $share 'passed') -ErrorAction Stop
+            }
+            for ($i = 0; $i -lt 200 -and !$port; $i++) {
+                $port = @(Receive-Job $job -ErrorAction Stop).Where({ $_.Port })[0].Port
+                if (!$port) { Start-Sleep -Milliseconds 50 }
+            }
+            if (!$port) { throw 'The TFTP server did not start.' }
+            $server = @{ Server = '127.0.0.1'; Port = $port; TimeoutMs = 1000 }
+        }
+
+        AfterAll {
+            if ($job) { Remove-Job $job -Force }
+            $env:NETWORK_TOOLS_CACHE_DIR = $savedCache
+        }
+
+        It 'refuses an upload to <RemoteFile>' -ForEach @(
+            @{ RemoteFile = 'Modules/Network-Tools/9.9.9/new.ps1' }
+            @{ RemoteFile = 'Modules/Network-Tools/9.9.9/features/new.ps1' }
+            @{ RemoteFile = 'Modules/Network-Tools/new.psd1' }
+            @{ RemoteFile = 'Modules\Network-Tools\9.9.9\features\new.ps1' }
+            @{ RemoteFile = '/Modules/Network-Tools/9.9.9/new.ps1' }
+            @{ RemoteFile = 'Modules/other/../Network-Tools/9.9.9/new.ps1' }
+            @{ RemoteFile = 'MODULES/network-tools/9.9.9/new.ps1' }
+            @{ RemoteFile = 'Modules/Network-Tools./9.9.9/new.ps1' }
+            @{ RemoteFile = 'Modules/Network-Tools/9.9.9/Network-Tools.psm1' }
+            @{ RemoteFile = 'cache/Network-Tools/new.json' }
+            @{ RemoteFile = 'cache/Network-Tools/list.json' }
+            @{ RemoteFile = 'passed/new.txt' }
+        ) {
+            $before = Get-TestSnapshot $share
+            { Invoke-TftpClient @server put $payload $RemoteFile } | Should -Throw
+            Get-TestSnapshot $share | Should -Be $before
+        }
+
+        It 'refuses an upload through a short name' -Skip:(!$IsWindows) {
+            $short = Get-TestShortPath (Split-Path -Parent $installed)
+            if (!$short) { Set-ItResult -Skipped -Because 'this volume has no short names' }
+            { Invoke-TftpClient @server put $payload "Modules/$(Split-Path -Leaf $short)/9.9.9/new.ps1" } | Should -Throw "*Uploads can't go into*"
+            Join-Path $installed 'new.ps1' | Should -Not -Exist
+        }
+
+        It 'says why, and accepts uploads beside those folders' {
+            { Invoke-TftpClient @server put $payload 'cache/Network-Tools/new.json' } | Should -Throw "*Uploads can't go into Network Tools' own folders.*"
+            foreach ($remote in 'new.bin', 'Modules/new.bin', 'cache/Network-Tools.bin') {
+                (Invoke-TftpClient @server put $payload $remote).Bytes | Should -Be 256
+                (Get-Item -LiteralPath (Join-Path $share $remote)).Length | Should -Be 256
+            }
+        }
+
+        It 'still lets other machines read from the share' {
+            $local = Join-Path $TestDrive 'read.psd1'
+            $null = Invoke-TftpClient @server get 'Modules/Network-Tools/9.9.9/Network-Tools.psd1' $local
+            (Get-FileHash -LiteralPath $local).Hash | Should -Be (Get-FileHash -LiteralPath $manifestCopy).Hash
+        }
+
+        It 'tells an elevated server which folders belong to the user' -Skip:(!$IsLinux) {
+            $launcher = Join-Path $TestDrive 'launcher.sh'
+            $received = Join-Path $TestDrive 'received'
+            [IO.File]::WriteAllText($launcher, "#!/bin/sh`nhead -n 1 > '$received'`n")
+            & chmod +x $launcher
+            InModuleScope Network-Tools -Parameters @{ launcher = $launcher; share = $share } {
+                param($launcher, $share)
+                Start-LinuxToolElevation $launcher 'unused' @{ Path = $share; AllowWrite = $true; StopToken = [Threading.CancellationToken]::None } 'Start-TftpServer'
+            }
+            $settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([IO.File]::ReadAllText($received).Trim())) | ConvertFrom-Json
+            $settings.OwnFolder | Should -Contain $env:NETWORK_TOOLS_CACHE_DIR
+            $settings.OwnFolder | Should -Contain $moduleFolder
+        }
+
+        It 'shares the module folder for reading only' {
+            $stop = [Threading.CancellationTokenSource]::new()
+            try { @(Start-TftpServer $moduleFolder -Port 0 -StopToken $stop.Token | ForEach-Object { $_; $stop.Cancel() })[0].Operation | Should -Be 'Listen' }
+            finally { $stop.Dispose() }
+        }
     }
 
     Context 'Files the module keeps' {
@@ -400,7 +754,7 @@ Describe 'Where files are saved' -Tag 'UserFiles' {
             Get-ChildItem -LiteralPath $folder -Force -Name | Sort-Object | Should -Be 'list.json', 'taken'
         }
 
-        It 'leaves nothing that root owns in another user''s folder' -Skip:(!$IsLinux -or !$(sudo -n true 2>$null; $LASTEXITCODE -eq 0)) {
+        It 'leaves nothing that root owns in another user''s folder' -Skip:(!$canSudo) {
             $home2 = New-TestFolder 'user-home'
             $script = Join-Path $TestDrive 'as-root.ps1'
             [IO.File]::WriteAllText($script, @'
@@ -427,7 +781,7 @@ $result = & $module {
     $root = "/root/network-tools-test-$PID"
     try { Save-NetworkToolsUserFile "$root/list.json" 'text'; $rootSaved = [IO.File]::ReadAllText("$root/list.json") }
     finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
-    @{ Blocked = @($blocked); Identity = $identity; RootSaved = $rootSaved }
+    @{ Blocked = @($blocked); Identity = $identity; RootSaved = $rootSaved; Own = @(Get-NetworkToolsOwnFolder) }
 } $Folder
 $result | ConvertTo-Json -Compress
 '@)
@@ -441,6 +795,7 @@ $result | ConvertTo-Json -Compress
                 $result.Blocked | Should -BeLike '* belongs to another user, who couldn''t delete files that root saves there. Run this again without sudo.'
                 $result.Identity | Should -BeLike "Root can't create the traceroute identity in $home2, which belongs to another user. *"
                 $result.RootSaved | Should -Be 'text'
+                $result.Own | Should -Contain (Join-Path $HOME '.cache/Network-Tools')
                 "$home2/list.json", "$home2/cache" | Should -Not -Exist
                 & sudo -n find $home2 -name '*.pfx' | Should -BeNullOrEmpty
                 "$home2/recordings/run", "$home2/peers/saved", "$home2/peers/v1/identity.lock" | Should -Exist
@@ -20007,6 +20362,77 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
         }
     }
 
+    It 'starts from the module folder with saving turned off' -Tag 'UserFiles' {
+        $folder = Split-Path -Parent $manifest
+        $before = @(Get-ChildItem -LiteralPath $folder -Force -Name)
+        $ownPort = Get-WebTestPort
+        $ownBase = "http://127.0.0.1:$ownPort"
+        $ownServer = Start-ThreadJob -ArgumentList $manifest,$ownPort,$folder {
+            param($manifest,$port,$folder)
+            Import-Module $manifest -ErrorAction Stop
+            Set-Location -LiteralPath $folder
+            Start-NetworkToolsWebUI -Port $port -NoBrowser
+        }
+        try {
+            $ownCatalog = $null
+            for ($i = 0; $i -lt 100 -and !$ownCatalog; $i++) {
+                try { $ownCatalog = Invoke-RestMethod "$ownBase/tools.json" -TimeoutSec 2 }
+                catch { if ($ownServer.State -eq 'Failed') { Receive-Job $ownServer -ErrorAction Stop }; Start-Sleep -Milliseconds 100 }
+            }
+            $field = $ownCatalog.fields.SaveRecordings
+            $field.disabled | Should -BeTrue
+            $field.disabledReason | Should -BeLike "Saving to disk is off. $folder holds Network Tools' own files,*for example: Start-NetworkToolsWebUI *-OutputPath *"
+            $catalog.fields.SaveRecordings.disabled | Should -Not -BeTrue
+            $request = @{ Method = 'Post'; ContentType = 'application/json'; Headers = @{'X-Network-Tools'='1'}; SkipHttpErrorCheck = $true; TimeoutSec = 10 }
+            $refused = Invoke-WebRequest "$ownBase/tools/bandwidth/start" @request -Body (ConvertTo-Json @{
+                LocalAddress = '127.0.0.1'; Port = (Get-WebTestPort); Peer = @('127.0.0.1:1'); Duration = 1; SaveRecordings = $true })
+            $refused.StatusCode | Should -Be 400
+            $refused.Content | Should -Match 'Saving to disk is off'
+            (Invoke-WebRequest "$ownBase/tools/subnetcalc/start" @request -Body '{"SubnetAddress":"10.2.3.4/20"}').StatusCode | Should -Be 202
+            $listing = Invoke-RestMethod "$ownBase/tftp/paths" -Headers $request.Headers -TimeoutSec 5
+            $listing.path | Should -Not -Be $folder
+            $listing.blocked | Should -BeNullOrEmpty
+            $messages = @()
+            $null = Receive-Job $ownServer -InformationVariable messages -InformationAction SilentlyContinue
+            $messages -join "`n" | Should -Match 'Saving to disk is off'
+        } finally { Remove-Job $ownServer -Force }
+        @(Get-ChildItem -LiteralPath $folder -Force -Name) | Should -Be $before
+    }
+
+    It 'refuses to save <Case> in the module or cache folder' -Tag 'UserFiles' -ForEach @(
+        @{ Case = 'a trace CSV file'; Path = 'trace/peers'; Body = { @{ action = 'save'; trace = 'x'; file = "$name.csv"; directory = $folder } } }
+        @{ Case = 'an upload from the browser'; Path = 'tftp/client/put'; Upload = $true }
+        @{ Case = 'a TFTP download'; Path = 'tftp/client/get' }
+        @{ Case = 'files from a writable TFTP share'; Path = 'tools/tftpserver/start'; Body = { @{ Path = $folder; Port = 0; AllowWrite = $true } } }
+    ) {
+        $name = "refused-$([guid]::NewGuid().ToString('N'))"
+        $null = [IO.Directory]::CreateDirectory($env:NETWORK_TOOLS_CACHE_DIR)
+        foreach ($folder in (Join-Path (Split-Path -Parent $manifest) 'docs'), $env:NETWORK_TOOLS_CACHE_DIR) {
+            $request = @{ Method = 'Post'; Headers = @{ 'X-Network-Tools' = '1'; Origin = $base }; SkipHttpErrorCheck = $true; TimeoutSec = 10 }
+            $uri = "$base/$Path"
+            if ($Body) { $request.Body = ConvertTo-Json (& $Body); $request.ContentType = 'application/json' }
+            else {
+                $uri += "?server=127.0.0.1&port=1&id=$([guid]::NewGuid().ToString('N'))&file=$name.bin&folder=$([uri]::EscapeDataString($folder))"
+                if ($Upload) { $request.Body = [byte[]](0..255); $request.ContentType = 'application/octet-stream' }
+            }
+            $response = Invoke-WebRequest $uri @request
+            $response.StatusCode | Should -Be 400
+            $response.Content | Should -Match "holds Network Tools' own files|holds Network Tools\\u0027 own files"
+            Get-ChildItem -LiteralPath $folder -Recurse -Force -Filter "*$name*" | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'marks the module folder as one where the file chooser cannot save' -Tag 'UserFiles' {
+        $folder = Split-Path -Parent $manifest
+        $headers = @{ 'X-Network-Tools' = '1' }
+        $query = [uri]::EscapeDataString($folder)
+        (Invoke-RestMethod "$base/tftp/paths?path=$query" -Headers $headers -TimeoutSec 5).blocked | Should -BeLike "$folder holds Network Tools' own files*"
+        (Invoke-RestMethod "$base/tftp/destination?path=$query&file=new.bin" -Headers $headers -TimeoutSec 5).blocked | Should -BeLike "$folder holds Network Tools' own files*"
+        $query = [uri]::EscapeDataString($TestDrive)
+        (Invoke-RestMethod "$base/tftp/paths?path=$query" -Headers $headers -TimeoutSec 5).blocked | Should -BeNullOrEmpty
+        (Invoke-RestMethod "$base/tftp/destination?path=$query&file=new.bin" -Headers $headers -TimeoutSec 5).blocked | Should -BeNullOrEmpty
+    }
+
     It 'uses the selected netascii mode for browser uploads, host uploads, and downloads' -Tag 'TFTP' {
         $share = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'web-text-share')).FullName
         $folder = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'web-text-local')).FullName
@@ -20335,6 +20761,10 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             $save.file = '../capture.log'
             Save-TestSyslog | Should -Be 400
             $save.file = 'capture.log'
+            $save.directory = Join-Path (Split-Path -Parent $manifest) 'docs'
+            Save-TestSyslog | Should -Be 400
+            Join-Path $save.directory $save.file | Should -Not -Exist
+            $save.directory = $TestDrive
             Save-TestSyslog | Should -Be 204
             $flushed = Wait-WebTool syslog { param($r) $r.recording.saved -eq 1 }
             $flushed.recording.active | Should -BeTrue

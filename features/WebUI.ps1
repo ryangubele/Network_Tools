@@ -175,6 +175,7 @@ function Start-NetworkToolsWebUI {
     Use this exact TCP port. By default, the web UI uses port 13579, then 17080, then a port the operating system assigns.
     .PARAMETER OutputPath
     Directory for bandwidth recordings. Each test with recording enabled gets a new folder. Defaults to the current directory.
+    Use a folder outside the module's own. Otherwise the web UI starts with saving to disk turned off.
     .PARAMETER NoBrowser
     Print the local address without opening the default browser.
     #>
@@ -258,6 +259,14 @@ function Start-NetworkToolsWebUI {
     foreach ($key in $tabLists.Keys) { $tabLists[$key].Add($key) }
     $version = 0L
     $folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+    $savingOff = $null
+    try {
+        Assert-NetworkToolsOutputPath $folder -Command $MyInvocation.MyCommand.Name -Bound $PSBoundParameters -Parameter OutputPath -Folder
+    } catch {
+        $savingOff = "Saving to disk is off. $($_.Exception.Message)"
+        $catalog.fields.SaveRecordings.disabled = $true
+        $catalog.fields.SaveRecordings.disabledReason = $savingOff
+    }
     $downloads = [Collections.Generic.List[object]]::new()
     $static = @{ '/'='index.html'; '/app.js'='app.js'; '/app.css'='app.css'; '/discovery.js'='discovery.js'
         '/host-info.js'='host-info.js'; '/host-info.css'='host-info.css'; '/certificate-tools.js'='certificate-tools.js'
@@ -516,6 +525,7 @@ function Start-NetworkToolsWebUI {
         $startupCatalog = & $makeStartupCatalog
         [void](& $startCapabilityRequest $null 'details')
         Write-Host "Network Tools is listening at $address/  (Ctrl+C to stop)"
+        if ($savingOff) { Write-Host $savingOff }
         if (!$NoBrowser) {
             $browserUrl = if ($InitialTool) { "$address/#$InitialTool" } else { "$address/" }
             try { [void][Diagnostics.Process]::Start([Diagnostics.ProcessStartInfo]@{ FileName = $browserUrl; UseShellExecute = $true }) }
@@ -540,7 +550,9 @@ function Start-NetworkToolsWebUI {
                         [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory)).DriveType -eq [IO.DriveType]::Network)) {
                         throw 'Choose a folder on a local drive.'
                     }
-                    $traceHub.SaveCsv($selectedPeer, $selectedTrace, [IO.Path]::Combine($directory,$name),
+                    $csvFile = [IO.Path]::Combine($directory, $name)
+                    Assert-NetworkToolsOutputPath $csvFile
+                    $traceHub.SaveCsv($selectedPeer, $selectedTrace, $csvFile,
                         ($operation.append -is [bool] -and $operation.append), ($operation.omitSourceKey -is [bool] -and $operation.omitSourceKey))
                 }
                 'listen' {
@@ -1511,8 +1523,9 @@ function Start-NetworkToolsWebUI {
                     if ($path -cin '/tftp/paths', '/tftp/destination') {
                         if ($request.Headers['X-Network-Tools'] -cne '1') { $response.StatusCode = 403; continue }
                         if ($path -ceq '/tftp/destination') {
-                            $destination = Get-TftpWebDestination $request.QueryString['path'] $request.QueryString['file']
-                            $listing = @{ path = $destination; exists = [IO.File]::Exists($destination) }
+                            $destination = Get-TftpWebDestination $request.QueryString['path'] $request.QueryString['file'] -AllowOwnFolder
+                            $listing = @{ path = $destination; exists = [IO.File]::Exists($destination)
+                                blocked = Get-NetworkToolsOutputProblem $destination }
                         } else {
                             $offset = 0
                             $requestedOffset = $request.QueryString['offset']
@@ -1714,6 +1727,8 @@ function Start-NetworkToolsWebUI {
                         $localFile = $localPath
                     } elseif ($streamUpload) {
                         if (![IO.Directory]::Exists($localPath)) { throw 'Choose an existing local folder for the transfer.' }
+                        # The browser's file is staged here until the transfer ends.
+                        Assert-NetworkToolsOutputPath $localPath
                         if ($request.ContentType -cne 'application/octet-stream') { $response.StatusCode = 415; continue }
                         if ($request.ContentLength64 -lt 0) { $response.StatusCode = 411; continue }
                     } else {
@@ -2002,7 +2017,9 @@ function Start-NetworkToolsWebUI {
                                     [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory)).DriveType -eq 'Network'))) {
                                 throw 'Choose a folder on a local drive.'
                             }
-                            try { $syslogLog.StartRecording([IO.Path]::Combine($directory, $argsMap.file), $argsMap.append) }
+                            $logFile = [IO.Path]::Combine($directory, $argsMap.file)
+                            Assert-NetworkToolsOutputPath $logFile
+                            try { $syslogLog.StartRecording($logFile, $argsMap.append) }
                             catch { throw $_.Exception.GetBaseException().Message }
                             if (!$run.Job) { $syslogLog.FinishRecording() }
                             $null = Update-SyslogWebView $syslogLog $run.View -Force
@@ -2208,6 +2225,7 @@ function Start-NetworkToolsWebUI {
                             $argsMap.Csv = $true
                             $argsMap.CheckpointSeconds = 3
                             if ($argsMap.SaveRecordings) {
+                                if ($savingOff) { throw $savingOff }
                                 $dir = Join-Path $folder ("bwtest-" + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + $runId.Substring(0,8))
                                 (Get-NetworkToolsUserFiles)::CreateFolder($dir)
                                 $argsMap.OutputPath = $dir
@@ -2244,6 +2262,7 @@ function Start-NetworkToolsWebUI {
                         if ($id -in 'tftpserver','snmpserver') {
                             if ($id -eq 'tftpserver') {
                                 $argsMap.Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($argsMap.Path)
+                                if ($argsMap.AllowWrite) { Assert-NetworkToolsOutputPath $argsMap.Path -NewFolder tftp }
                             }
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token

@@ -5165,7 +5165,7 @@ function Invoke-BandwidthTest {
     Filename for a single CSV interval. Appends to an existing compatible recording.
     Defaults to one-second buckets when CsvInterval is omitted.
     .PARAMETER OutputPath
-    Directory for recordings. Defaults to the current directory.
+    Directory for recordings. Defaults to the current directory. Use a folder outside the module's own.
     .PARAMETER OutputPrefix
     Prefix for timestamped recording filenames. Defaults to bwtest.
     .PARAMETER CheckpointSeconds
@@ -5383,6 +5383,17 @@ function Invoke-BandwidthTest {
     if ($CsvFile -and ($csvIntervals.Count -ne 1 -or [IO.Path]::GetExtension($CsvFile) -ne '.csv')) {
         throw '-CsvFile requires a CSV filename and a single CSV interval.'
     }
+    $files = @{}
+    if ($plotIntervals.Count -and $PlotFile) { $files.PlotFile = [IO.Path]::GetFullPath($PlotFile, $outputDirectory) }
+    if ($csvIntervals.Count -and $CsvFile) { $files.CsvFile = [IO.Path]::GetFullPath($CsvFile, $outputDirectory) }
+    $timestamped = ($plotIntervals.Count -and !$PlotFile) -or ($csvIntervals.Count -and !$CsvFile)
+    if (!$MemoryRecording) {
+        $check = @{ Command = $MyInvocation.MyCommand.Name; Bound = $PSBoundParameters; OtherFile = $files }
+        if ($timestamped) { Assert-NetworkToolsOutputPath $outputDirectory @check -Parameter OutputPath -Folder }
+        foreach ($name in $files.Keys) {
+            Assert-NetworkToolsOutputPath $files[$name] @check -Parameter $name
+        }
+    }
     $interactive = -not $NoDisplay -and (Test-BandwidthMonitorTerminal)
 
     $engine = Initialize-BandwidthTestEngine
@@ -5453,7 +5464,7 @@ function Invoke-BandwidthTest {
 
     $outputs = [System.Collections.Generic.List[object]]::new()
     $userFiles = Get-NetworkToolsUserFiles
-    if (!$MemoryRecording -and ($plotIntervals.Count -or $csvIntervals.Count)) { $userFiles::CreateFolder($outputDirectory) }
+    if (!$MemoryRecording -and $timestamped) { $userFiles::CreateFolder($outputDirectory) }
     try {
         $recordingStart = [DateTimeOffset]::UtcNow
         $recordings = @{}

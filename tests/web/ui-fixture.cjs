@@ -431,7 +431,8 @@ async function testSyslog({find, update, window}) {
         if (url.startsWith('/tftp/destination?')) {
             const query = new URL(url,'http://localhost').searchParams;
             assert.equal(query.get('path'),'/tmp');
-            return {ok:true,json:async () => ({exists:['old.log','later.log'].includes(query.get('file'))})};
+            return {ok:true,json:async () => ({exists:['old.log','later.log'].includes(query.get('file')),
+                blocked:query.get('file') === 'blocked.log' ? 'This folder is not for saved files.' : null})};
         }
         assert.equal(url,'/tools/syslog/save');
         submitted = JSON.parse(options.body);
@@ -448,6 +449,11 @@ async function testSyslog({find, update, window}) {
     await flush();
     assert.equal(find('#path-select').textContent,'Append log');
     const filename = find('#path-filename');
+    filename.value = 'blocked.log';
+    filename.dispatchEvent(new window.Event('input'));
+    await flush();
+    assert.equal(find('#path-select').disabled,true);
+    assert.match(dialog.textContent,/This folder is not for saved files\./);
     filename.value = 'later.log';
     filename.dispatchEvent(new window.Event('input'));
     await flush();

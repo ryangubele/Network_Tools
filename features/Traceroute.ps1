@@ -1419,6 +1419,15 @@ function Invoke-NetworkTraceroute {
         return
     }
     if ($Append -and !$CsvPath) { throw 'Append requires -CsvPath.' }
+    $files = @{}
+    foreach ($name in 'CsvPath','GraphPath') {
+        if ($PSBoundParameters.ContainsKey($name)) {
+            $files[$name] = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PSBoundParameters[$name])
+        }
+    }
+    foreach ($name in $files.Keys) {
+        Assert-NetworkToolsOutputPath $files[$name] -Command $MyInvocation.MyCommand.Name -Bound $PSBoundParameters -Parameter $name -OtherFile $files
+    }
     if ($CsvPath) { $CsvPath = Resolve-NetworkTraceOutput $CsvPath @('.csv') -Append:$Append }
     if ($RawCounts -and !$GraphPath) { throw 'RawCounts requires -GraphPath.' }
     $graph = if ($GraphPath) { New-NetworkTraceGraph $GraphPath $RawCounts }

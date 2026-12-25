@@ -10,7 +10,7 @@ Start-TftpServer ./images -LocalAddress 192.0.2.10
 Start-TftpServer ./backups -LocalAddress 192.0.2.10 -AllowWrite
 ```
 
-The first command serves `firmware.bin` by name. A folder share serves its files by relative path, such as `switches/firmware.bin`. `-AllowWrite` permits uploads to existing folders within the share and preserves existing files. Use a share directory managed by trusted local users. Press Ctrl+C to stop the server.
+The first command serves `firmware.bin` by name. A folder share serves its files by relative path, such as `switches/firmware.bin`. `-AllowWrite` permits uploads to existing folders within the share and preserves existing files. The [folders that hold the module and its cache](../setup.md#where-files-are-saved) never accept uploads, even inside a share. Use a share directory managed by trusted local users. Press Ctrl+C to stop the server.
 
 The client chooses the mode for each transfer. The server accepts `octet` for binary files and `netascii` for ASCII text.
 

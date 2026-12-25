@@ -12,7 +12,7 @@ Start-NetworkToolsWebUI
 | Parameter | Default | Description |
 |---|---|---|
 | `-Port` | `13579` | Use this exact TCP port. Without `-Port`, the web UI uses 13579, then 17080 if that port is busy, then a port the operating system assigns. The command prints the URL it uses. |
-| `-OutputPath` | `.` | Directory for bandwidth recordings. Each test with disk saving enabled gets a new folder. |
+| `-OutputPath` | `.` | Directory for bandwidth recordings. Each test with disk saving enabled gets a new folder. In the module or cache folder, [saving is turned off](setup.md#where-files-are-saved). |
 | `-NoBrowser` | | Print the URL without opening the default browser. |
 
 Press Ctrl+C in the PowerShell session, or select **Shut down** at the bottom of the tool menu, to stop the server and all of its tools.

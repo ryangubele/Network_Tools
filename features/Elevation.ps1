@@ -150,6 +150,8 @@ function Start-LinuxToolElevation {
     $mask = 0
     if ($Command -in 'Start-TftpServer','Invoke-SnmpServer','Invoke-NtpServer','Invoke-NtpListener','Invoke-SyslogServer') {
         $settings.BindIdentity = $identity
+        # The elevated process has a new environment, so it can't find this user's folders itself.
+        if ($Command -eq 'Start-TftpServer') { $settings.OwnFolder = @(Get-NetworkToolsOwnFolder) }
     } else {
         $mask = 0x2000
         $caps = '-all,+net_raw'
