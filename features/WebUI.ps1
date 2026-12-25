@@ -1,3 +1,13 @@
+function Set-WebDownloadName {
+    # Browsers prefer this name to the page's. timestampedName in web/app.js makes the same names.
+    param ([Parameter(Mandatory)]$Response, [Parameter(Mandatory)][string]$Name)
+
+    $stamp = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH-mm-ss-fffZ', [cultureinfo]::InvariantCulture)
+    # Replace once, because the pattern also matches the empty end of the name.
+    $file = [regex]::new('(?:\.der\.b64|\.[^.]+|)$', 'IgnoreCase').Replace($Name, "-$stamp`$0", 1)
+    $Response.Headers['Content-Disposition'] = "attachment; filename=`"$file`""
+}
+
 function Test-NetworkToolsWebInput {
     param ([string]$Kind, [string]$Value,
         [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None)
@@ -1461,7 +1471,7 @@ function Start-NetworkToolsWebUI {
                         $payload = Export-TlsInspectorCertificates $certificates $format
                         $extension = @{ pem = 'pem'; der = 'der'; base64 = 'b64'; pkcs7 = 'p7b'; pkcs12 = 'p12' }[$format]
                         $response.ContentType = 'application/octet-stream'
-                        $response.Headers['Content-Disposition'] = "attachment; filename=$name.$extension"
+                        Set-WebDownloadName $response "$name.$extension"
                         $response.ContentLength64 = $payload.Length
                         $response.OutputStream.Write($payload, 0, $payload.Length)
                         continue
@@ -1553,7 +1563,7 @@ function Start-NetworkToolsWebUI {
                         if (!$archive -or !$archive.Count) { $response.StatusCode = 404; continue }
                         if ($packetDownloads.Count -ge 2) { $response.StatusCode = 503; continue }
                         $response.ContentType = 'text/csv; charset=utf-8'
-                        $response.Headers['Content-Disposition'] = 'attachment; filename="discovery-packets.csv"'
+                        Set-WebDownloadName $response 'discovery-packets.csv'
                         $response.SendChunked = $true
                         $job = Start-ThreadJob -ScriptBlock $packetWriter -ThrottleLimit ($capacity + 2) -ArgumentList $response,($archive.ToArray())
                         $wakeup.WatchJob($job, $false)
@@ -1589,7 +1599,7 @@ function Start-NetworkToolsWebUI {
                         # Each reader can pin one complete generation of the log.
                         if ($downloads.Where({ $_.Syslog }).Count -ge 2) { $response.StatusCode = 503; continue }
                         $response.ContentType = 'application/octet-stream'
-                        $response.Headers['Content-Disposition'] = 'attachment; filename="syslog.log"'
+                        Set-WebDownloadName $response 'syslog.log'
                         $response.SendChunked = $true
                         $downloads.Add(@{ Syslog = $true; Response = $response; Copy = $syslogLog.Download($response.OutputStream) })
                         $isStream = $true

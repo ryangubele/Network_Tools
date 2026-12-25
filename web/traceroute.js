@@ -37,10 +37,6 @@ function configureTraceAccess(form, updates) {
     refresh();
 }
 
-function traceDownloadName(file) {
-    return file + '-' + new Date().toISOString().replace(/[:.]/g,'-');
-}
-
 function traceDownloads(container, file, title, columns, rows) {
     const actions = el('div',undefined,'downloads');
     const csv = el('button',columns ? 'Download table CSV' : 'Save CSV');
@@ -50,9 +46,9 @@ function traceDownloads(container, file, title, columns, rows) {
     const copy = el('button','Copy graph');
     const graph = el('button','Download graph');
     csv.type = copy.type = graph.type = 'button';
-    if (columns) csv.onclick = () => downloadTable(columns,rows(),traceDownloadName(file));
+    if (columns) csv.onclick = () => downloadTable(columns,rows(),file);
     graph.onclick = async () => {
-        const name = traceDownloadName(file) + '.' + format.value;
+        const name = file + '.' + format.value;
         const snapshot = traceGraphExport(container,title());
         try {
             downloadBlob(format.value === 'png' ? await traceGraphPng(snapshot) : snapshot.blob,name);
@@ -274,7 +270,7 @@ function tracerouteReadings(run, box) {
             status.setAttribute('role','status');
             results.showRecording = recording => traceRecordingStatus(save,status,recording);
             save.onclick = () => browseLocalPath(null,'csv',{
-                name:traceDownloadName('traceroute-probes') + '.csv',
+                name:timestampedName('traceroute-probes.csv'),
                 submit:fields => traceWorkspace.saveLocal(captureId,fields)
             });
             results.querySelector('.downloads button').after(save);

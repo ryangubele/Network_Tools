@@ -338,7 +338,7 @@ function createCertificateRequestTools(panel) {
         editor.file.onchange = () => loadConfigFile(editor);
         editor.save.onclick = () => {
             if (!canSubmit() || !prepared[syntax].text) return;
-            downloadCertificateFile(new Blob([prepared[syntax].text],{type:'text/plain;charset=utf-8'}),filename);
+            downloadBlob(new Blob([prepared[syntax].text],{type:'text/plain;charset=utf-8'}),filename);
         };
         editor.discard.onclick = () => {
             cancelValidation();
@@ -640,7 +640,7 @@ function createCertificateRequestTools(panel) {
             clearPasswords();
             const {data:output,filename} = await result;
             if (signing !== controller) return;
-            downloadCertificateFile(output,filename || 'certificate-request');
+            downloadBlob(output,filename || 'certificate-request');
             key.value = '';
             status.textContent = 'Download started.';
         } catch (error) {

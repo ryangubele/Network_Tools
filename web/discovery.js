@@ -1229,10 +1229,7 @@ function createDiscoveryView() {
     exportKind.onchange = () => renderDiscoveryView(view);
     exportButton.onclick = () => {
         if (exportKind.value === 'packets') {
-            const link = el('a');
-            link.href = '/tools/discovery/packets.csv';
-            link.download = 'discovery-packets.csv';
-            link.click();
+            link('','/tools/discovery/packets.csv','discovery-packets.csv').click();
         } else {
             const now = Date.now();
             const rows = view.visible.map(group => ({

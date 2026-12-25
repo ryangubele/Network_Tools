@@ -1205,9 +1205,7 @@ function configureSnmpServer(form) {
     };
     const read = () => records.hidden ? OidJson.value : serializeRows();
     const save = button('Download',() => {
-        const url = URL.createObjectURL(new Blob([read()],{type:'application/json'}));
-        link('Download',url,'snmp-server.json').click();
-        setTimeout(() => URL.revokeObjectURL(url),1000);
+        downloadBlob(new Blob([read()],{type:'application/json'}),'snmp-server.json');
     });
     bar.append(addRow,useJson,button('Import JSON',() => file.click()),save,file);
     editor.append(records);
@@ -1670,9 +1668,7 @@ function buildForm(t,slot) {
         const save = el('button','Download zone');
         save.type = 'button';
         save.onclick = () => {
-            const url = URL.createObjectURL(new Blob([ZoneText.value],{type:'text/plain;charset=utf-8'}));
-            link('Download zone',url,'dns-server.zone').click();
-            setTimeout(() => URL.revokeObjectURL(url),1000);
+            downloadBlob(new Blob([ZoneText.value],{type:'text/plain;charset=utf-8'}),'dns-server.zone');
         };
         zoneActions.append(zoneField.querySelector('.copy-button'),open,save,file);
         zoneBar.append(zoneCaption,zoneActions);
@@ -1755,7 +1751,7 @@ function buildForm(t,slot) {
         save.onclick = () => {
             const id = runs[slot].id;
             browseLocalPath(null,'log',{
-                name:'syslog-' + new Date().toISOString().replace(/[:.]/g,'-') + '.log',
+                name:timestampedName('syslog.log'),
                 submit:async destination => {
                     const ok = await send(t,slot,'save',{id,...destination});
                     if (!ok) {
@@ -2410,10 +2406,15 @@ function downloadTable(columns,rows,file) {
     const csv = lines.map(line => line.map(cell).join(',')).join('\r\n') + '\r\n';
     downloadBlob(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}), file + '.csv');
 }
+function timestampedName(file) {
+    const stamp = new Date().toISOString().replace(/[:.]/g,'-');
+    // Keep .der.b64 together. Other dots before the extension belong to the name.
+    return file.replace(/(?:\.der\.b64|\.[^.]+|)$/i,extension => '-' + stamp + extension);
+}
 function downloadBlob(blob,file) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url; a.download = file; a.click();
+    a.href = url; a.download = timestampedName(file); a.click();
     setTimeout(() => URL.revokeObjectURL(url),1000);
 }
 function createTable(columns,download = true) {
@@ -2498,7 +2499,11 @@ function tiles(items,strip = el('div',undefined,'tiles')) {
 function link(text,url,download) {
     const a = el('a',text);
     a.href = url;
-    if (download) a.download = download;
+    if (download) {
+        const rename = () => { a.download = timestampedName(download); };
+        rename();
+        a.onclick = rename;
+    }
     else { a.target = '_blank'; a.rel = 'noopener'; }
     return a;
 }
@@ -3419,7 +3424,7 @@ function renderTls(box,run) {
         pem.append(el('summary','PEM request'),el('pre',Request.Pem));
         const download = el('button','Download PEM');
         download.type = 'button';
-        download.onclick = () => downloadCertificateFile(new Blob([Request.Pem]),'request.csr');
+        download.onclick = () => downloadBlob(new Blob([Request.Pem]),'request.csr');
         card.append(download,pem);
         panel.append(card);
     } else if (report.File) {

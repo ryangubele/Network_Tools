@@ -1078,7 +1078,7 @@ function createTraceWorkspace() {
         save.after(sourceKeysLabel);
         save.onclick = () => {
             const selection = {trace:trace.id,selectedPeer:peer.id,omitSourceKey:!sourceKeys.checked};
-            browseLocalPath(null,'csv',{name:traceDownloadName('traceroute-peers') + '.csv',
+            browseLocalPath(null,'csv',{name:timestampedName('traceroute-peers.csv'),
                 submit:fields => request('save',{...selection,...fields})});
         };
         const saved = el('span');
