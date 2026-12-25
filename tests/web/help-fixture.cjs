@@ -236,6 +236,11 @@ async function run() {
         assert.equal(toolCopy.hidden,true);
         await copyActions('#tool-copy-secrets',snmpVariables,snmpCommand + " -ListenAddress '127.0.0.1'");
 
+        const dnsServer = await openTool('dnsserver');
+        assert.match(await copyTool(),/^Invoke-DnsServer .*-ClientQueriesPerSecond 100(?: |$)/);
+        set(dnsServer.ClientQueriesPerSecond,'0');
+        assert.match(await copyTool(),/-ClientQueriesPerSecond 0(?: |$)/);
+
         const bandwidth = await openTool('bandwidth');
         assert.equal(bandwidth.SaveRecordings.checked,false);
         assert.match(await copyTool(),/ -NoPlot(?: |$)/);

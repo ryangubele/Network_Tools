@@ -1669,8 +1669,10 @@ namespace NetworkTools.DnsClient
         internal readonly DnsZone Zone;
         internal readonly IPEndPoint[] Forwarders, Roots;
         internal readonly RecursiveDnsCache Cache;
+        internal readonly int ClientQueriesPerSecond;
 
-        public DnsServerSettings(string mode, string[] zoneFiles, IPEndPoint[] forwarders, IPEndPoint[] roots)
+        public DnsServerSettings(string mode, string[] zoneFiles, IPEndPoint[] forwarders, IPEndPoint[] roots,
+            int clientQueriesPerSecond = 100)
         {
             if (mode != "Forward" && mode != "Recursive" && mode != "Authoritative")
                 throw new ArgumentException("Choose Forward, Recursive, or Authoritative mode.");
@@ -1680,11 +1682,44 @@ namespace NetworkTools.DnsClient
                 ep.Address.Equals(IPAddress.Broadcast) || ep.Address.IsIPv6Multicast ||
                 ep.AddressFamily == AddressFamily.InterNetwork && ep.Address.GetAddressBytes()[0] >= 224))
                 throw new ArgumentException("Forwarders must use unicast IP addresses.");
+            if (clientQueriesPerSecond < 0 || clientQueriesPerSecond > 100000)
+                throw new ArgumentException("Enter 1 to 100000 queries per second per client, or 0 for no limit.");
             Mode = mode;
+            ClientQueriesPerSecond = clientQueriesPerSecond;
             if (mode == "Recursive") Cache = new RecursiveDnsCache();
             Zone = DnsZone.Parse(zoneFiles);
             Forwarders = (IPEndPoint[])forwarders.Clone();
             Roots = roots == null ? null : (IPEndPoint[])roots.Clone();
+        }
+    }
+
+    // Counts queries per client address in one-second windows.
+    internal sealed class ClientQueryLimit
+    {
+        private const int MaxClients = 4096;
+        private readonly Dictionary<IPAddress, int> clients = new Dictionary<IPAddress, int>();
+        private readonly Func<long> clock = () => Environment.TickCount64;
+        private long window = -1;
+
+        internal bool Allow(IPAddress address, int limit)
+        {
+            lock (clients)
+            {
+                // Read the clock under the lock so a delayed thread can't move the window back and reset the counts.
+                long current = clock() / 1000;
+                if (window != current)
+                {
+                    clients.Clear();
+                    window = current;
+                }
+                if (clients.TryGetValue(address, out int count))
+                {
+                    if (count >= limit) return false;
+                }
+                else if (clients.Count >= MaxClients) return false;
+                clients[address] = count + 1;
+                return true;
+            }
         }
     }
 
@@ -1697,10 +1732,10 @@ namespace NetworkTools.DnsClient
             new Dictionary<IPAddress, (UdpClient Socket, Task Loop)>();
         private readonly CancellationTokenSource quit = new CancellationTokenSource();
         private readonly CancellationToken stop;
-        private readonly SemaphoreSlim udpSlots = new SemaphoreSlim(64), tcpSlots = new SemaphoreSlim(32);
-        private readonly SemaphoreSlim recursiveSlots = new SemaphoreSlim(16);
-        private readonly Dictionary<IPAddress, int> recursiveClients = new Dictionary<IPAddress, int>();
-        private long recursiveWindow = -1;
+        private readonly SemaphoreSlim udpSlots = new SemaphoreSlim(256), tcpSlots = new SemaphoreSlim(32);
+        // Remote clients share these. The remaining UDP slots stay free for local answers.
+        private readonly SemaphoreSlim lookupSlots = new SemaphoreSlim(128);
+        private readonly ClientQueryLimit clientLimit = new ClientQueryLimit();
         private readonly Task tcpLoop;
         private readonly TaskCompletionSource<string> failure = new TaskCompletionSource<string>();
         private DnsServerSettings settings;
@@ -1990,37 +2025,18 @@ namespace NetworkTools.DnsClient
             }
         }
 
-        private bool AllowRecursiveQuery(IPAddress address)
-        {
-            lock (recursiveClients)
-            {
-                long window = Environment.TickCount64 / 1000;
-                if (recursiveWindow != window)
-                {
-                    recursiveClients.Clear();
-                    recursiveWindow = window;
-                }
-                if (recursiveClients.TryGetValue(address, out int count))
-                {
-                    if (count >= 8) return false;
-                }
-                else if (recursiveClients.Count >= 256) return false;
-                recursiveClients[address] = count + 1;
-                return true;
-            }
-        }
+        private sealed class LookupsBusyException : Exception { }
 
-        private sealed class RecursionBusyException : Exception { }
-
-        private sealed class RecursionBudget : IDisposable
+        // Takes one shared slot at the first upstream lookup and keeps it until the query is answered.
+        private sealed class LookupBudget : IDisposable
         {
             private readonly SemaphoreSlim slots;
             private bool held;
-            internal RecursionBudget(SemaphoreSlim slots) { this.slots = slots; }
+            internal LookupBudget(SemaphoreSlim slots) { this.slots = slots; }
             internal void Begin()
             {
                 if (held) return;
-                if (!slots.Wait(0)) throw new RecursionBusyException();
+                if (!slots.Wait(0)) throw new LookupsBusyException();
                 held = true;
             }
             public void Dispose() { if (held) slots.Release(); }
@@ -2032,24 +2048,30 @@ namespace NetworkTools.DnsClient
             var config = Volatile.Read(ref settings);
             bool available = config.Mode != "Authoritative";
             var query = new Request(bytes);
+            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+            bool remote = !IPAddress.IsLoopback(address);
+            if (remote && config.ClientQueriesPerSecond > 0 && !clientLimit.Allow(address, config.ClientQueriesPerSecond))
+            {
+                // Echo the question when it can be read.
+                try { query.Read(); }
+                catch (InvalidDataException) { }
+                return Encode(query, new Response { Rcode = 5 }, available, viaTcp);
+            }
             if ((query.Flags & 0x7800) != 0) return Encode(query, new Response { Rcode = 4 }, available, viaTcp);
             try { query.Read(); }
             catch (InvalidDataException) { return Encode(query, new Response { Rcode = 1 }, available, viaTcp); }
             if (query.Version != 0) return Encode(query, new Response { Rcode = 16 }, available, viaTcp);
             if (query.Class != 1 || query.Type == 0 || query.Type == 41 || query.Type >= 249 && query.Type <= 254)
                 return Encode(query, new Response { Rcode = 4 }, available, viaTcp);
-            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
-            bool limited = config.Mode == "Recursive" && query.Recursive && !IPAddress.IsLoopback(address);
-            if (limited && !AllowRecursiveQuery(address)) return Encode(query, new Response { Rcode = 5 }, available, viaTcp);
-            using (var budget = limited ? new RecursionBudget(recursiveSlots) : null)
+            using (var budget = remote ? new LookupBudget(lookupSlots) : null)
             {
                 try { return await AnswerQuery(query, config, available, viaTcp, cancel, budget).ConfigureAwait(false); }
-                catch (RecursionBusyException) { return Encode(query, new Response { Rcode = 5 }, available, viaTcp); }
+                catch (LookupsBusyException) { return Encode(query, new Response { Rcode = 5 }, available, viaTcp); }
             }
         }
 
         private static async Task<byte[]> AnswerQuery(Request query, DnsServerSettings config, bool available,
-            bool viaTcp, CancellationToken cancel, RecursionBudget budget)
+            bool viaTcp, CancellationToken cancel, LookupBudget budget)
         {
             var local = config.Zone.Lookup(query.Name, query.Type);
             using (var deadline = Client.QueryDeadline(cancel, QueryTimeoutMs))
@@ -2065,6 +2087,7 @@ namespace NetworkTools.DnsClient
                 if (!available || !query.Recursive) return Encode(query, new Response { Rcode = 5 }, available, viaTcp);
                 if (config.Mode == "Forward")
                 {
+                    budget?.Begin();
                     byte[] upstream = await Forward(query, config.Forwarders, deadline.Token).ConfigureAwait(false);
                     if (upstream != null)
                     {
@@ -2088,7 +2111,7 @@ namespace NetworkTools.DnsClient
         }
 
         private static async Task FollowLocalAlias(Request query, DnsServerSettings config, Response result,
-            CancellationToken stop, RecursionBudget budget)
+            CancellationToken stop, LookupBudget budget)
         {
             var alias = UnresolvedAlias(result, query.Type);
             if (alias == null) return;
@@ -2158,7 +2181,7 @@ namespace NetworkTools.DnsClient
         }
 
         private static async Task<Response> ResolveDelegation(string name, Request query, DnsServerSettings config, Response referral,
-            CancellationToken stop, RecursionBudget budget)
+            CancellationToken stop, LookupBudget budget)
         {
             string cut = referral.Authority.First(r => r.Code == 2).Name;
             var cached = config.Cache?.Read(name, query.Type, query.Dnssec, cut);
@@ -2205,7 +2228,7 @@ namespace NetworkTools.DnsClient
         }
 
         private static async Task<Response> Resolve(string name, ushort type, bool dnssec, DnsServerSettings config,
-            CancellationToken stop, RecursionBudget budget)
+            CancellationToken stop, LookupBudget budget)
         {
             if (config.Mode == "Recursive")
             {
@@ -2213,6 +2236,7 @@ namespace NetworkTools.DnsClient
                     config.Cache, budget == null ? null : new Action(budget.Begin)).ConfigureAwait(false);
                 return resolved.Error == null ? resolved : null;
             }
+            budget?.Begin();
             var result = await FirstReply(config.Forwarders,
                 (upstream, token) => Client.Plain(upstream, name, type, false, true, dnssec, token, true),
                 reply => reply.Rcode == 0 || reply.Rcode == 3, stop).ConfigureAwait(false);
@@ -3015,8 +3039,13 @@ function Invoke-DnsQuery {
 #region DNS server
 
 function New-DnsServerSettings {
-    param ([string]$Mode, [string[]]$ZoneText = @(), [string[]]$Forwarder)
+    param ([string]$Mode, [string[]]$ZoneText = @(), [string[]]$Forwarder, [object]$ClientQueriesPerSecond = 100)
 
+    # PowerShell turns empty, null and Boolean values into numbers. Only a real 0 may turn the limit off.
+    $limit = if ($ClientQueriesPerSecond -isnot [bool] -and "$ClientQueriesPerSecond".Trim()) { $ClientQueriesPerSecond -as [double] }
+    if ($null -eq $limit -or $limit -lt 0 -or $limit -gt 100000 -or $limit -ne [Math]::Truncate($limit)) {
+        throw 'Enter 1 to 100000 queries per second per client, or 0 for no limit.'
+    }
     if ($Mode -ne 'Forward' -and $Forwarder) { throw 'Forwarders require Forward mode.' }
     $endpoints = [Collections.Generic.List[Net.IPEndPoint]]::new()
     if ($Mode -eq 'Forward') {
@@ -3028,7 +3057,7 @@ function New-DnsServerSettings {
     }
     $client = Initialize-DnsClient
     $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
-    try { $settingsType::new($Mode, $ZoneText, $endpoints.ToArray(), $null) }
+    try { $settingsType::new($Mode, $ZoneText, $endpoints.ToArray(), $null, [int]$limit) }
     catch [Management.Automation.MethodInvocationException] {
         $detail = $_.Exception.InnerException
         if ($detail -is [ArgumentException] -or $detail -is [FormatException]) { throw $detail.Message }
@@ -3067,6 +3096,10 @@ function Invoke-DnsServer {
     DNS IP addresses with optional ports, or local to use the system DNS servers. Defaults to local in Forward mode.
     .PARAMETER ZoneFile
     One or more UTF-8 DNS master files. An SOA establishes an authoritative zone. Records outside those zones act as overrides.
+    .PARAMETER ClientQueriesPerSecond
+    Queries per second to answer from each client address. Extra queries get REFUSED. Defaults to 100.
+    Raise it for a DNS load test or for many devices behind one router address. Use 0 for no limit.
+    Queries from loopback addresses are never limited.
     .EXAMPLE
     Invoke-DnsServer -Mode Recursive -Port 5353
     .EXAMPLE
@@ -3078,7 +3111,8 @@ function Invoke-DnsServer {
         [ValidateRange(1, 65535)][int]$Port = 53,
         [ValidateSet('Forward','Recursive','Authoritative')][string]$Mode = 'Forward',
         [string[]]$Forwarder,
-        [string[]]$ZoneFile
+        [string[]]$ZoneFile,
+        [ValidateRange(0, 100000)][object]$ClientQueriesPerSecond = 100
     )
 
     $ErrorActionPreference = 'Stop'
@@ -3089,10 +3123,13 @@ function Invoke-DnsServer {
         [IO.File]::ReadAllText($file.FullName, [Text.UTF8Encoding]::new($false, $true))
     })
     $Mode = [cultureinfo]::InvariantCulture.TextInfo.ToTitleCase($Mode.ToLowerInvariant())
-    $settings = New-DnsServerSettings -Mode $Mode -ZoneText $zoneText -Forwarder $Forwarder
+    $settings = New-DnsServerSettings -Mode $Mode -ZoneText $zoneText -Forwarder $Forwarder `
+        -ClientQueriesPerSecond $ClientQueriesPerSecond
     $server = Start-DnsServerListener -ListenAddress $listenIp -Port $Port -Settings $settings
     try {
-        Write-Host "DNS is listening on $($server.Endpoint) over UDP and TCP ($Mode). Press Ctrl+C to stop."
+        $limit = [double]$ClientQueriesPerSecond
+        $limitText = if ($limit) { "$limit queries/s per client" } else { 'no limit per client' }
+        Write-Host "DNS is listening on $($server.Endpoint) over UDP and TCP ($Mode, $limitText). Press Ctrl+C to stop."
         while (!$server.Error) { Start-Sleep -Milliseconds 250 }
         throw $server.Error
     } finally {

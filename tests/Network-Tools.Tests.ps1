@@ -14623,39 +14623,250 @@ ns.child IN A 192.0.2.30
         } finally { $leaf.Dispose() }
     }
 
-    It 'serves local answers while remote recursion is busy and shares the source limit across transports' {
-        $client = & $dnsModule { Initialize-DnsClient }
-        $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
-        $zone = @'
-local.test. A 192.0.2.7
-home.test. SOA ns.home.test. hostmaster.home.test. (1 300 300 300 30)
-empty.home.test. NS missing.home.test.
-'@
-        $config = $settingsType::new('Recursive', @($zone), @(), $null)
-        $listener = & $dnsModule { param($settings) Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings } $config
-        try {
+    Context 'Limits for remote clients' {
+        BeforeAll {
+            $client = & $dnsModule { Initialize-DnsClient }
+            $instance = [Reflection.BindingFlags]'Instance, NonPublic'
             $question = $client.GetMethod('Question', [Reflection.BindingFlags]'Static, NonPublic')
-            $flags = [Reflection.BindingFlags]'Instance, NonPublic'
-            $answer = $listener.GetType().GetMethod('Answer', $flags)
-            $slots = $listener.GetType().GetField('recursiveSlots', $flags).GetValue($listener)
-            while ($slots.Wait(0)) { }
-            $source = [ipaddress]'192.0.2.100'
-            $query = $question.Invoke($null, @('local.test.', [uint16]1, [uint16]42, $true, $false, $false))
-            $reply = $answer.Invoke($listener, @($query, $source, $false, [Threading.CancellationToken]::None)).GetAwaiter().GetResult()
-            ($reply[3] -band 15) | Should -Be 0
-            $query = $question.Invoke($null, @('host.empty.home.test.', [uint16]1, [uint16]45, $true, $false, $false))
-            $reply = $answer.Invoke($listener, @($query, $source, $false, [Threading.CancellationToken]::None)).GetAwaiter().GetResult()
-            ($reply[3] -band 15) | Should -Be 2
-            $query = $question.Invoke($null, @('upstream.test.', [uint16]1, [uint16]43, $true, $false, $false))
-            $reply = $answer.Invoke($listener, @($query, $source, $true, [Threading.CancellationToken]::None)).GetAwaiter().GetResult()
-            ($reply[3] -band 15) | Should -Be 5
-            $query = $question.Invoke($null, @('local.test.', [uint16]1, [uint16]44, $true, $false, $false))
-            $codes = foreach ($attempt in 1..20) {
-                $reply = $answer.Invoke($listener, @($query, $source, [bool]($attempt % 2), [Threading.CancellationToken]::None)).GetAwaiter().GetResult()
-                $reply[3] -band 15
+            $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
+            $serverType = "$($client.Namespace).DnsServer" -as [type]
+            $answer = $serverType.GetMethod('Answer', $instance)
+            $remote = [ipaddress]'192.0.2.100'
+            $limitZone = @'
+local.test. A 192.0.2.7
+alias.test. CNAME example.test.
+home.test. SOA ns.home.test. hostmaster.home.test. (1 300 300 300 30)
+child.home.test. NS ns.child.home.test.
+ns.child.home.test. A 127.0.0.1
+'@
+            # The listener stays on loopback. Queries go to its Answer method with a chosen client address and time.
+            function Start-LimitedDnsServer($Settings) {
+                $listener = & $dnsModule { param($settings) Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings } $Settings
+                $script:limitClock = 5000
+                $limit = $serverType.GetField('clientLimit', $instance).GetValue($listener)
+                $limit.GetType().GetField('clock', $instance).SetValue($limit, [Func[long]]{ $script:limitClock })
+                $listener
             }
-            $codes | Should -Contain 5
-        } finally { $listener.Dispose() }
+            function Start-DnsServerQuery($Listener, [byte[]]$Query, [ipaddress]$Source = $remote, [switch]$Tcp, $Cancel = [Threading.CancellationToken]::None) {
+                # The comma keeps PowerShell from unrolling the task's byte array later.
+                , $answer.Invoke($Listener, @($Query, $Source, [bool]$Tcp, $Cancel))
+            }
+            function New-DnsServerQuery($Name = 'local.test.', [switch]$NoRecursion) {
+                , [byte[]]$question.Invoke($null, @($Name, [uint16]1, [uint16]42, !$NoRecursion, $false, $false))
+            }
+            function Get-DnsServerCode($Listener, $Name = 'local.test.', [ipaddress]$Source = $remote, [switch]$Tcp, [switch]$NoRecursion) {
+                $task = Start-DnsServerQuery $Listener (New-DnsServerQuery $Name -NoRecursion:$NoRecursion) $Source -Tcp:$Tcp
+                $task.GetAwaiter().GetResult()[3] -band 15
+            }
+            function Get-DnsServerLookupSlots($Listener) { $serverType.GetField('lookupSlots', $instance).GetValue($Listener) }
+        }
+
+        It 'answers 100 queries per second from each client by default in <_> mode' -ForEach 'Forward', 'Recursive', 'Authoritative' {
+            $mode = $_
+            $settings = & $dnsModule {
+                param($mode, $zone)
+                $forwarder = if ($mode -eq 'Forward') { '127.0.0.1:9' }
+                New-DnsServerSettings $mode -ZoneText $zone -Forwarder $forwarder
+            } $mode $limitZone
+            $listener = Start-LimitedDnsServer $settings
+            try {
+                # UDP, TCP, recursive and nonrecursive queries share one count, even for local answers.
+                $codes = foreach ($i in 1..100) { Get-DnsServerCode $listener -Tcp:($i % 2 -eq 0) -NoRecursion:($i % 3 -eq 0) }
+                $codes | Select-Object -Unique | Should -Be 0
+                Get-DnsServerCode $listener | Should -Be 5
+                Get-DnsServerCode $listener -Tcp | Should -Be 5
+                Get-DnsServerCode $listener -NoRecursion | Should -Be 5
+                Get-DnsServerCode $listener -Source '::ffff:192.0.2.100' | Should -Be 5
+                Get-DnsServerCode $listener -Source '192.0.2.101' | Should -Be 0
+                $local = foreach ($i in 1..120) { Get-DnsServerCode $listener -Source ('127.0.0.1', '::1')[$i % 2] }
+                $local | Select-Object -Unique | Should -Be 0
+                $script:limitClock = 5999
+                Get-DnsServerCode $listener | Should -Be 5
+                $script:limitClock = 6000
+                Get-DnsServerCode $listener | Should -Be 0
+            } finally { $listener.Dispose() }
+        }
+
+        It 'changes the limit of a running server and turns it off at 0 in <_> mode' -ForEach 'Forward', 'Recursive', 'Authoritative' {
+            $mode = $_
+            $newSettings = {
+                param($limit)
+                & $dnsModule {
+                    param($mode, $zone, $limit)
+                    $forwarder = if ($mode -eq 'Forward') { '127.0.0.1:9' }
+                    New-DnsServerSettings $mode -ZoneText $zone -Forwarder $forwarder -ClientQueriesPerSecond $limit
+                } $mode $limitZone $limit
+            }
+            $listener = Start-LimitedDnsServer (& $newSettings 2)
+            try {
+                (1..3).ForEach({ Get-DnsServerCode $listener }) | Should -Be 0, 0, 5
+                $listener.Apply((& $newSettings 4))
+                (1..3).ForEach({ Get-DnsServerCode $listener }) | Should -Be 0, 0, 5
+                $listener.Apply((& $newSettings 0))
+                (1..300).ForEach({ Get-DnsServerCode $listener }) | Select-Object -Unique | Should -Be 0
+            } finally { $listener.Dispose() }
+        }
+
+        It 'counts malformed and unsupported queries, and never sends a refusal longer than the query' {
+            $listener = Start-LimitedDnsServer ($settingsType::new('Authoritative', @($limitZone), @(), $null, 2))
+            try {
+                $status = New-DnsServerQuery
+                $status[2] = $status[2] -bor 0x10
+                (Start-DnsServerQuery $listener $status).GetAwaiter().GetResult()[3] -band 15 | Should -Be 4
+                $broken = (New-DnsServerQuery)[0..14]
+                (Start-DnsServerQuery $listener $broken).GetAwaiter().GetResult()[3] -band 15 | Should -Be 1
+                $query = New-DnsServerQuery
+                $reply = (Start-DnsServerQuery $listener $query).GetAwaiter().GetResult()
+                $reply[3] -band 15 | Should -Be 5
+                $reply.Length | Should -Be $query.Length
+                $reply[12..($reply.Length - 1)] | Should -Be $query[12..($query.Length - 1)]
+                $reply = (Start-DnsServerQuery $listener $broken).GetAwaiter().GetResult()
+                $reply[3] -band 15 | Should -Be 5
+                $reply.Length | Should -BeLessOrEqual $broken.Length
+            } finally { $listener.Dispose() }
+        }
+
+        It 'tracks 4,096 client addresses per second' {
+            $listener = Start-LimitedDnsServer ($settingsType::new('Authoritative', @($limitZone), @(), $null, 2))
+            try {
+                $limit = $serverType.GetField('clientLimit', $instance).GetValue($listener)
+                $allow = $limit.GetType().GetMethod('Allow', $instance)
+                $allowed = foreach ($i in 0..4095) { $allow.Invoke($limit, @([ipaddress]"198.18.$($i -shr 8).$($i -band 255)", 2)) }
+                $allowed | Select-Object -Unique | Should -BeTrue
+                Get-DnsServerCode $listener | Should -Be 5
+                (1..2).ForEach({ Get-DnsServerCode $listener -Source 198.18.0.0 }) | Should -Be 0, 5
+                Get-DnsServerCode $listener -Source 127.0.0.1 | Should -Be 0
+                $script:limitClock = 6000
+                Get-DnsServerCode $listener | Should -Be 0
+            } finally { $listener.Dispose() }
+        }
+
+        It 'shares upstream lookups in <Mode> mode and keeps serving local answers when they are in use (limit <Limit>)' -ForEach @(
+            @{ Mode = 'Forward'; Limit = 100 }
+            @{ Mode = 'Forward'; Limit = 0 }
+            @{ Mode = 'Recursive'; Limit = 100 }
+            @{ Mode = 'Recursive'; Limit = 0 }
+        ) {
+            $upstream = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 3, $false)
+            try {
+                $listener = Start-LimitedDnsServer ($settingsType::new($Mode, @($limitZone), @($upstream.Endpoint), @($upstream.Endpoint), $Limit))
+                $slots = Get-DnsServerLookupSlots $listener
+                $slots.CurrentCount | Should -Be 128
+                while ($slots.Wait(0)) { }
+                # A forwarded or recursive name, a local alias to one, and a local delegation.
+                $names = 'example.test.', 'alias.test.', 'host.child.home.test.'
+                foreach ($name in $names) { Get-DnsServerCode $listener $name | Should -Be 5 -Because "$name needs a lookup" }
+                $upstream.Requests.Count | Should -Be 0
+                Get-DnsServerCode $listener | Should -Be 0
+                Get-DnsServerCode $listener example.test. -Source 127.0.0.1 | Should -Be 0
+                [void]$slots.Release(128)
+                foreach ($name in $names) { Get-DnsServerCode $listener $name | Should -Be 0 -Because "$name can use a free lookup" }
+                $slots.CurrentCount | Should -Be 128
+                if ($Mode -eq 'Recursive') {
+                    while ($slots.Wait(0)) { }
+                    Get-DnsServerCode $listener example.test. | Should -Be 0 -Because 'a cached answer needs no lookup'
+                }
+            } finally {
+                if ($listener) { $listener.Dispose() }
+                $upstream.Dispose()
+            }
+        }
+
+        It 'refuses a remote lookup at once when 128 are in progress, still answers local records, and frees them afterwards' {
+            $silent = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 4, 0, 0, $false)
+            $stop = [Threading.CancellationTokenSource]::new()
+            try {
+                $listener = Start-LimitedDnsServer ($settingsType::new('Forward', @($limitZone), @($silent.Endpoint), $null, 0))
+                $slots = Get-DnsServerLookupSlots $listener
+                # Hold most of the 128 here. Starting that many real lookups could outlast their deadline on a slow computer.
+                foreach ($i in 1..125) { $slots.Wait(0) | Should -BeTrue }
+                $query = New-DnsServerQuery parallel.example.test.
+                $tasks = @(foreach ($i in 1..4) { Start-DnsServerQuery $listener $query -Cancel $stop.Token })
+                $tasks[3].Wait(1000) | Should -BeTrue
+                $tasks[3].Result[3] -band 15 | Should -Be 5
+                Get-DnsServerCode $listener | Should -Be 0
+                (Read-DnsServerAnswer $listener.Endpoint.ToString() local.test A -TimeoutMs 1500).Answer.Data | Should -Be '192.0.2.7'
+                $tasks[0..2].IsCompleted | Should -Not -Contain $true
+                # Lookups in progress still count after the mode changes.
+                $listener.Apply($settingsType::new('Recursive', @($limitZone), @(), @($silent.Endpoint), 0))
+                Get-DnsServerCode $listener fresh.example.test. | Should -Be 5
+                Get-DnsServerCode $listener | Should -Be 0
+                $stop.Cancel()
+                [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]$tasks, 5000) | Should -BeTrue
+                $slots.CurrentCount | Should -Be 3
+                $task = Start-DnsServerQuery $listener (New-DnsServerQuery fresh.example.test.)
+                $slots.CurrentCount | Should -Be 2
+                $task.Wait(10000) | Should -BeTrue
+                $slots.CurrentCount | Should -Be 3
+            } finally {
+                $stop.Cancel()
+                if ($listener) { $listener.Dispose() }
+                $silent.Dispose()
+                $stop.Dispose()
+            }
+        }
+
+        It 'frees a lookup when its forwarder never answers' {
+            $silent = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 4, 0, 0, $false)
+            try {
+                $listener = Start-LimitedDnsServer ($settingsType::new('Forward', @(), @($silent.Endpoint), $null, 0))
+                $task = Start-DnsServerQuery $listener (New-DnsServerQuery parallel.example.test.)
+                (Get-DnsServerLookupSlots $listener).CurrentCount | Should -Be 127
+                $task.Wait(10000) | Should -BeTrue
+                $task.Result[3] -band 15 | Should -Be 2
+                (Get-DnsServerLookupSlots $listener).CurrentCount | Should -Be 128
+            } finally {
+                if ($listener) { $listener.Dispose() }
+                $silent.Dispose()
+            }
+        }
+
+        It 'drops UDP queries while 256 are in progress and answers again afterwards' {
+            $listener = Start-LimitedDnsServer ($settingsType::new('Authoritative', @($limitZone), @(), $null, 0))
+            $peer = [Net.Sockets.UdpClient]::new()
+            try {
+                $slots = $serverType.GetField('udpSlots', $instance).GetValue($listener)
+                $slots.CurrentCount | Should -Be 256
+                while ($slots.Wait(0)) { }
+                $peer.Connect($listener.Endpoint)
+                $query = New-DnsServerQuery
+                [void]$peer.Send($query, $query.Length)
+                $peer.Client.Poll(1000000, 'SelectRead') | Should -BeFalse
+                [void]$slots.Release(256)
+                # A different ID shows that this reply is for the second query.
+                $query[1] = 43
+                [void]$peer.Send($query, $query.Length)
+                $peer.Client.Poll(3000000, 'SelectRead') | Should -BeTrue
+                $source = [Net.IPEndPoint]::new([ipaddress]::Any, 0)
+                $reply = $peer.Receive([ref]$source)
+                $reply[1] | Should -Be 43
+                $reply[3] -band 15 | Should -Be 0
+            } finally { $peer.Dispose(); $listener.Dispose() }
+        }
+
+        It 'accepts the limit in every mode from the command and rejects values outside its range' {
+            Mock Start-DnsServerListener -ModuleName Network-Tools {
+                throw "limit $($Settings.GetType().GetField('ClientQueriesPerSecond', [Reflection.BindingFlags]'Instance, NonPublic').GetValue($Settings))"
+            }
+            foreach ($mode in 'Forward', 'Recursive', 'Authoritative') {
+                $forwarder = if ($mode -eq 'Forward') { @{ Forwarder = '192.0.2.53' } } else { @{} }
+                { Invoke-DnsServer -Mode $mode @forwarder } | Should -Throw 'limit 100'
+                { Invoke-DnsServer -Mode $mode @forwarder -ClientQueriesPerSecond 0 } | Should -Throw 'limit 0'
+                { Invoke-DnsServer -Mode $mode @forwarder -ClientQueriesPerSecond 2500 } | Should -Throw 'limit 2500'
+            }
+            foreach ($value in -1, 100001) {
+                { Invoke-DnsServer -Mode Authoritative -ClientQueriesPerSecond $value } | Should -Throw '*ClientQueriesPerSecond*'
+                { $settingsType::new('Authoritative', @(), @(), $null, $value) } | Should -Throw '*0 for no limit*'
+            }
+            { Invoke-DnsServer -Mode Authoritative -ClientQueriesPerSecond '0' } | Should -Throw 'limit 0'
+            # Only a real 0 may turn the limit off.
+            foreach ($value in 0.5, 1.5, '', ' ', $false, @()) {
+                { Invoke-DnsServer -Mode Authoritative -ClientQueriesPerSecond $value } | Should -Throw '*0 for no limit*'
+            }
+            foreach ($value in $null, [switch]$false, 'many') {
+                { Invoke-DnsServer -Mode Authoritative -ClientQueriesPerSecond $value } | Should -Throw '*ClientQueriesPerSecond*'
+            }
+        }
     }
 
     It 'uses the parent zone for delegation addresses and applies Forward mode to aliases leaving the child' {
@@ -19392,6 +19603,7 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             Send-WebToolRequest 'dnsserver/start' @{ Mode = 'Authoritative'; Port = $dnsPort; ZoneText = 'adopt. A 192.0.2.10' }
             $initial = Wait-WebTool dnsserver {param($r) $r.status -eq 'Running'}
             $initial.endpoint | Should -Be "127.0.0.1:$dnsPort"
+            $initial.settings.ClientQueriesPerSecond | Should -Be 100
             $settings = @{ Mode = 'Authoritative'; Port = $dnsPort; ListenAddress = '::1'; ZoneText = 'adopt. A 192.0.2.20' }
             Send-WebToolRequest "dnsserver/$slot/start" $settings
             $other = Wait-WebTool $slot {param($r) $r.status -eq 'Running'}
@@ -19400,12 +19612,19 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
                 -Headers @{'X-Network-Tools'='1'} -Body (@{Mode='Authoritative'; ZoneText='adopt. A invalid'; BaseRevision="$($initial.id):$($initial.revision)"} | ConvertTo-Json) -SkipHttpErrorCheck
             $bad.StatusCode | Should -Be 400
             $bad.Content | Should -Match '^Zone file 1, line 1: Invalid address'
+            foreach ($limit in -1, 0.5, 100001) {
+                $bad = Invoke-WebRequest "$base/tools/dnsserver/apply" -Method Post -ContentType application/json `
+                    -Headers @{'X-Network-Tools'='1'} -Body (@{Mode='Authoritative'; ZoneText='adopt. A 192.0.2.99'; ClientQueriesPerSecond=$limit; BaseRevision="$($initial.id):$($initial.revision)"} | ConvertTo-Json) -SkipHttpErrorCheck
+                $bad.StatusCode | Should -Be 400
+                $bad.Content | Should -Match '0 for no limit'
+            }
             $reply = Invoke-DnsQuery adopt A -Server $initial.endpoint -AsObject
             $reply.Queries[0].Responses[0].Answer[0].Data | Should -Be '192.0.2.10'
-            Send-WebToolRequest 'dnsserver/apply' @{ Mode = 'Authoritative'; ZoneText = 'adopt. A 192.0.2.11'; BaseRevision = "$($initial.id):$($initial.revision)" }
+            Send-WebToolRequest 'dnsserver/apply' @{ Mode = 'Authoritative'; ZoneText = 'adopt. A 192.0.2.11'; ClientQueriesPerSecond = 0; BaseRevision = "$($initial.id):$($initial.revision)" }
             $updated = Wait-WebTool dnsserver {param($r) $r.settings.ZoneText -match '192\.0\.2\.11$'}
             $updated.id | Should -Be $initial.id
             $updated.endpoint | Should -Be $initial.endpoint
+            $updated.settings.ClientQueriesPerSecond | Should -Be 0
             $stale = Invoke-WebRequest "$base/tools/dnsserver/apply" -Method Post -ContentType application/json `
                 -Headers @{'X-Network-Tools'='1'} -Body (@{Mode='Authoritative'; ZoneText='adopt. A 192.0.2.99'; BaseRevision="$($initial.id):$($initial.revision)"} | ConvertTo-Json) -SkipHttpErrorCheck
             $stale.StatusCode | Should -Be 409
