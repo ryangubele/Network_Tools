@@ -1487,7 +1487,7 @@ function buildForm(t,slot) {
     const checkAddresses = () => { for (const check of addressChecks) check(); };
     if (advanced.children.length > 1) form.append(advanced);
     const updateAdvanced = hideWhenEmpty(advanced);
-    if (t.id === 'snmp') {
+    if (snmp) {
         const syncVersion = () => {
             const v3 = form.elements.Version.value === '3';
             for (const name of ['Community','UserName','AuthProtocol','AuthPassword','PrivProtocol','PrivPassword','Context']) {
