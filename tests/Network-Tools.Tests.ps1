@@ -21062,6 +21062,17 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
         (Wait-WebTool ntp { param($r) $r.status -eq 'Failed' }).message | Should -Match 'using DHCP is turned off'
     }
 
+    It 'loads the NTP network watcher when the web wakeup assembly is already loaded' -Tag 'Ntp' {
+        InModuleScope Network-Tools {
+            Initialize-NetworkToolsWebWakeup
+            Initialize-NetworkToolsWebNetworkWatch
+            $wakeup = [NetworkTools.WebWakeup]::new()
+            $watcher = [NetworkTools.WebNetworkWatch]::new($wakeup.Notify)
+            try { $watcher.Revision | Should -BeGreaterOrEqual 0 }
+            finally { $watcher.Dispose() }
+        }
+    }
+
     It 'lists the NTP control query and broadcast listener after the NTP client' -Tag 'Ntp' {
         $ids = @($catalog.tools.id)
         $ids.IndexOf('ntpcontrol') | Should -Be ($ids.IndexOf('ntp') + 1)

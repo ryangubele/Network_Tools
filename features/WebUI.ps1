@@ -97,17 +97,17 @@ function Test-NetworkToolsWebInput {
     }
 }
 
-function Initialize-NetworkToolsWebWakeup {
-    # Job and file notifications run on threads without a PowerShell runspace.
-    if ('NetworkTools.WebWakeup' -as [type]) { return }
-    Add-Type -TypeDefinition @'
+function Initialize-NetworkToolsWebNetworkWatch {
+    if ('NetworkTools.WebNetworkWatch' -as [type]) { return }
+    # An older module may already have loaded WebWakeup in this session.
+    $compileLock = [string]::Intern('NetworkTools.WebNetworkWatch')
+    [Threading.Monitor]::Enter($compileLock)
+    try {
+        if ('NetworkTools.WebNetworkWatch' -as [type]) { return }
+        Add-Type -ErrorAction Stop -TypeDefinition @'
 using System;
-using System.Diagnostics;
-using System.IO;
-using System.Management.Automation;
 using System.Net.NetworkInformation;
 using System.Threading;
-using System.Threading.Tasks;
 
 namespace NetworkTools
 {
@@ -132,7 +132,23 @@ namespace NetworkTools
 
         public void Dispose() { NetworkChange.NetworkAddressChanged -= Changed; }
     }
+}
+'@
+    } finally { [Threading.Monitor]::Exit($compileLock) }
+}
 
+function Initialize-NetworkToolsWebWakeup {
+    # Job and file notifications run on threads without a PowerShell runspace.
+    if ('NetworkTools.WebWakeup' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Management.Automation;
+using System.Threading.Tasks;
+
+namespace NetworkTools
+{
     public sealed class WebWakeup
     {
         private readonly object gate = new object();
@@ -503,7 +519,10 @@ function Start-NetworkToolsWebUI {
     $startNtpDhcpLookup = {
         # The web server owns the subscription from before the first lookup
         # and can dispose it even if the worker is still waiting for DHCP.
-        if (!$ntpDhcp.Watch) { $ntpDhcp.Watch = [NetworkTools.WebNetworkWatch]::new($wakeup.Notify) }
+        if (!$ntpDhcp.Watch) {
+            Initialize-NetworkToolsWebNetworkWatch
+            $ntpDhcp.Watch = [NetworkTools.WebNetworkWatch]::new($wakeup.Notify)
+        }
         $ntpDhcp.Job = Start-ThreadJob -ThrottleLimit ($capacity + 8) -ArgumentList $manifest,$ntpDhcp.Watch.Revision -ScriptBlock {
             param ($ModulePath, $Revision)
             $ErrorActionPreference = 'Stop'
