@@ -460,7 +460,1074 @@ async function testSyslog({find, update, window}) {
     assert.equal(download.disabled,true);
 }
 
-const rendererTests = {dns:testDns, monitor:testMonitor, bandwidth:testBandwidth, dhcp:testDhcp, syslog:testSyslog};
+// Lay out three sources with long names, IPv6, parallel responders and loss, then
+// check the geometry that keeps lines, markers and text apart.
+function testTraceGraphLayout(window, destination) {
+    const {traceComparisonGraph,traceSourceStyle,trimSilentHops,createTraceHopTable} = window.traceLayout;
+    const node = (hop,address,count = 9,reached = false) => ({hop,address:address || 'No reply',sent:10,count,
+        missing:!address,reached,values:address ? [1234.56,2345.67,9876.54] : [],
+        stats:address ? '1,234.56 / 2,345.67 / 9,876.54' : ''});
+    const router = '2001:db8:1111:2222:3333:4444:5555:6666';
+    const paths = [
+        {name:'branch-office-monitoring-host-east-01',address:router,columns:[
+            [node(1,router),node(1,null,1)],[node(2,'192.0.2.1',5),node(2,'192.0.2.2',5)],
+            [node(3,'192.0.2.3',4),node(3,'192.0.2.4',4),node(3,null,2)],[node(4,null,10)],[node(5,destination,10,true)]]},
+        {name:'branch-office-monitoring-host-east-02',address:'192.0.2.9',columns:[
+            [node(1,'198.51.100.1',10)],[node(2,destination,9,true),node(2,null,1)]]},
+        {name:'branch-office-monitoring-host-west-02',address:'192.0.2.10',columns:[
+            [node(1,'198.51.100.7',10)],[node(2,'198.51.100.8',10)],[node(3,destination,10,true)]]}
+    ].map((path,index) => ({...path,state:'Running',...traceSourceStyle(index)}));
+    const svg = traceComparisonGraph(paths,false);
+    assert.equal(new Set(paths.map(path => path.glyph)).size,3);
+    const number = (node,name) => Number(node.getAttribute(name));
+    const boxes = [];
+    for (const label of svg.querySelectorAll('text')) {
+        const x = number(label,'x');
+        let y = number(label,'y');
+        const spans = [...label.querySelectorAll('tspan[dy]')];
+        const lines = spans.length ? spans.map(span => [span.textContent,Number(span.getAttribute('dy'))]) :
+            [[[...label.childNodes].filter(node => node.nodeName !== 'title').map(node => node.textContent).join(''),0]];
+        for (const [text,dy] of lines) {
+            y += dy;
+            const half = text.length * 3.3;
+            if (text) boxes.push({text,left:x-half,right:x+half,top:y-9,bottom:y+2});
+        }
+    }
+    assert.ok(boxes.every(box => box.left >= 0 && box.right <= number(svg,'width') && box.top >= 0 && box.bottom <= number(svg,'height')));
+    for (const [i,a] of boxes.entries()) for (const b of boxes.slice(i+1)) {
+        assert.ok(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top,
+            `Labels overlap: ${a.text}, ${b.text}`);
+    }
+    for (const edge of svg.querySelectorAll('path[stroke]')) {
+        let x, y;
+        const points = [];
+        for (const [,command,values] of edge.getAttribute('d').matchAll(/([MHC])([^MHC]*)/g)) {
+            const next = values.trim().split(/\s+/).map(Number);
+            const [fromX,fromY] = [x,y];
+            if (command === 'M') [x,y] = next;
+            else if (command === 'H') x = next[0];
+            else [x,y] = next.slice(-2);
+            for (let t = 0; command !== 'M' && t <= 1; t += 0.02) {
+                const curve = (a,b,c,d) => a*(1-t)**3 + 3*b*t*(1-t)**2 + 3*c*t*t*(1-t) + d*t**3;
+                points.push(command === 'H' ? [fromX + (x-fromX)*t,y] :
+                    [curve(fromX,next[0],next[2],x),curve(fromY,next[1],next[3],y)]);
+            }
+        }
+        const crossed = boxes.find(box => points.some(([px,py]) =>
+            px > box.left && px < box.right && py > box.top && py < box.bottom));
+        assert.ok(!crossed,'A path crosses ' + crossed?.text);
+    }
+    const text = boxes.map(box => box.text);
+    assert.ok(text.some(t => t.endsWith('east-01')) && text.some(t => t.endsWith('east-02')) && text.some(t => t.endsWith('west-02')),
+        'Shortened names keep their distinguishing ends');
+    const address = [...svg.querySelectorAll('text')].find(label => label.textContent === paths[0].address);
+    assert.equal(address.querySelectorAll('tspan').length,2,'A long IPv6 address is shown in full on two lines');
+    assert.equal(svg.querySelectorAll('.trace-silent').length,1);
+    assert.equal(svg.querySelectorAll('.trace-loss').length,2);
+    const columns = [[node(1,'192.0.2.1',10)],[node(2,null,10)],[node(3,null,10)]];
+    const silent = trimSilentHops(columns);
+    const table = createTraceHopTable('UDP');
+    table.update([{...paths[0],columns,silent}],false,'Latest results');
+    assert.deepEqual([...table.element.querySelectorAll('tbody tr')].map(row => [row.cells[0].textContent,row.cells[3].textContent]),
+        [['1','100%'],['2–3','100% unanswered']],'Silent UDP hops left out of the graph remain in the table');
+}
+
+async function testTraceroute({find, update, window, catalog, clipboard, agentUpdate, events}) {
+    const downloads = new Map();
+    window.Blob = Blob;
+    let blob;
+    window.URL.createObjectURL = value => { blob = value; return 'blob:test'; };
+    window.URL.revokeObjectURL = () => {};
+    window.HTMLAnchorElement.prototype.click = function () {
+        const name = this.download.replace(/-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z(?=\.)/,'');
+        assert.notEqual(name,this.download);
+        downloads.set(name,blob);
+    };
+    const access = find('#settings select[name="UdpCapture"]');
+    assert.equal(access.value,'PacketMonitor');
+    assert.equal(access.selectedOptions[0].textContent,'Packet Monitor');
+    const field = access.closest('.field');
+    assert.ok(field.querySelector('#trace-elevate'));
+    const help = field.querySelector('.license-help');
+    const terms = help.querySelector('a');
+    assert.equal(help.querySelector('summary').getAttribute('aria-label'),'Npcap licensing help');
+    assert.deepEqual([...help.querySelectorAll('p')].map(p => p.textContent),[
+        'Choose how Windows captures UDP probe replies.',
+        'Npcap may require a paid license. Review the terms for your use.'
+    ]);
+    assert.equal(terms.textContent,'Npcap licensing terms');
+    assert.equal(terms.href,'https://npcap.com/guide/#npcap-license');
+    assert.equal(terms.target,'_blank');
+    assert.ok(!find('#trace-modes').querySelector('#trace-elevate'));
+    access.value = 'Npcap';
+    catalog.discoveryAccess.npcap = {available:true};
+    access.dispatchEvent(new window.Event('change',{bubbles:true}));
+    assert.ok(!field.querySelector('#trace-elevate'));
+    assert.doesNotMatch(field.textContent,/Npcap available/);
+    catalog.discoveryAccess.npcap = {available:false,requiresElevation:true};
+    access.dispatchEvent(new window.Event('change',{bubbles:true}));
+    assert.ok(field.querySelector('#trace-elevate'));
+    access.value = 'PacketMonitor';
+    const probe = find('#settings select[name="Probe"]');
+    help.querySelector('summary').click();
+    assert.equal(help.open,true);
+    probe.value = 'ICMP';
+    probe.dispatchEvent(new window.Event('change',{bubbles:true}));
+    assert.equal(access.closest('.field').hidden,true);
+    assert.equal(help.open,false);
+    probe.value = 'Auto';
+    probe.dispatchEvent(new window.Event('change',{bubbles:true}));
+    assert.equal(access.closest('.field').hidden,false);
+    const originalFetch = window.fetch;
+    let approval;
+    window.fetch = async (path,options) => { approval = {path,options}; return {ok:true}; };
+    find('#trace-elevate').dispatchEvent(new window.MouseEvent('click',{cancelable:true}));
+    await flush();
+    assert.equal(approval.path,'/tools/traceroute/elevate');
+    assert.equal(approval.options.headers['X-Network-Tools'],'1');
+    window.fetch = originalFetch;
+    const destination = '203.0.113.42';
+    const gap = {Hop:1, DestinationReplies:0, Destination:destination, Responders:[], Sent:2, Received:0, LossPercent:100};
+    const final = {Hop:2, DestinationReplies:2, Destination:destination, DestinationReached:true, Responders:[{Address:destination,Received:2}],
+        FirstProbeUTC:'2026-12-22T19:42:01.123Z', LastProbeUTC:'2026-12-22T19:42:02.456Z',
+        Sent:2, Received:2, LossPercent:0, LastMs:4, MinMs:2, AvgMs:3, MaxMs:4, StdDevMs:1};
+    update([final, gap]);
+    const rawCounts = find('#trace-raw-counts');
+    assert.equal(rawCounts.checked,false);
+    assert.match(find('.trace-path').textContent,/100% unanswered/);
+    assert.match(find('.trace-path').textContent,/100% replies/);
+    assert.match(find('.trace-summary').textContent,/Reached at hop 2/);
+    assert.match(find('.trace-path').textContent,/No reply/);
+    assert.match(find('.trace-path').textContent,/2 \/ 3 \/ 4/);
+    assert.doesNotMatch(find('.trace-path').textContent,/Min \/ Avg/);
+    assert.match(find('.trace-path text title').textContent,/milliseconds/);
+    assert.ok(find('.trace-path svg line.trace-gap'));
+    assert.equal(find('.trace-path svg').querySelectorAll('line.trace-gap').length,2,'Show a gap through a fully silent hop');
+    const table = find('.trace-results table');
+    assert.equal(table.tBodies[0].rows.length, 2);
+    assert.equal(table.tBodies[0].rows[0].cells[4].textContent, '100%');
+    assert.equal(table.tBodies[0].rows[1].cells[1].textContent, '203.0.113.42 (2)');
+    assert.equal(find('#settings input[name="Count"]').value,'');
+    assert.equal(find('#settings select[name="Probe"]').value,'Auto');
+    assert.equal(find('#settings input[name="ResolveDns"]').checked,true);
+    update([final,gap,{...final,Hop:1,Protocol:'UDP',CaptureMethod:'Packet Monitor',
+        Responders:[{...final.Responders[0],HostName:'router.example.org'}]}]);
+    assert.match(find('[data-protocol="UDP"] tbody').textContent,/203\.0\.113\.42 router\.example\.org/);
+    assert.match(find('[data-protocol="UDP"] .trace-summary').textContent,/Packet Monitor/);
+    find('#results .downloads button').click();
+    const csv = await downloads.get('traceroute.csv').text();
+    assert.match(csv,/"Destination","Protocol","CaptureMethod","Hop"/);
+    assert.match(csv,/"UDP","Packet Monitor","1"/);
+    assert.match(csv,/"HostNames"/);
+    assert.match(csv,/203\.0\.113\.42 router\.example\.org/);
+    assert.match(csv,/"FirstProbeUTC","LastProbeUTC"/);
+    assert.match(csv,/"2026-12-22T19:42:01.123Z","2026-12-22T19:42:02.456Z"/);
+    assert.equal(csv.trim().split('\r\n').length,4);
+    find('#results .downloads button:last-child').click();
+    const svg = new window.DOMParser().parseFromString(await downloads.get('traceroute.svg').text(),'image/svg+xml');
+    assert.equal(svg.querySelectorAll('svg svg').length,2);
+    assert.match(svg.documentElement.textContent,/router\.example\.org/);
+    assert.ok(svg.querySelector('style'));
+    const format = find('#results .trace-graph-format');
+    assert.equal(format.value,'svg');
+    const copyGraph = format.nextElementSibling;
+    copyGraph.click();
+    await flush();
+    assert.equal(clipboard(),await downloads.get('traceroute.svg').text());
+    assert.equal(find('#copy-status').textContent,'SVG source copied');
+    let image;
+    window.ClipboardItem = class {
+        static supports(type) { return type === 'image/svg+xml'; }
+        constructor(data) { this.data = data; }
+    };
+    window.navigator.clipboard.write = async ([item]) => { image = await Object.values(item.data)[0]; };
+    copyGraph.click();
+    await flush();
+    assert.equal(image.type,'image/svg+xml');
+    assert.equal(await image.text(),clipboard());
+    format.value = 'png';
+    window.Image = class { async decode() {} };
+    window.HTMLCanvasElement.prototype.getContext = () => ({drawImage() {}});
+    window.HTMLCanvasElement.prototype.toBlob = (callback,type) => callback(new Blob(['png fixture'],{type}));
+    copyGraph.click();
+    await flush();
+    assert.equal(image.type,'image/png');
+    find('#results .downloads button:last-child').click();
+    await flush();
+    assert.equal(downloads.get('traceroute.png').type,'image/png');
+    format.value = 'svg';
+    assert.match(svg.documentElement.textContent,/UDP · 203\.0\.113\.42/);
+    assert.equal(find('[data-protocol="ICMP"] tbody').rows.length,2);
+    assert.equal(find('[data-protocol="UDP"] tbody').rows.length,1);
+    const icmpScroll = find('[data-protocol="ICMP"] .scroll');
+    const udpScroll = find('[data-protocol="UDP"] .scroll');
+    const udpGraph = find('[data-protocol="UDP"] .trace-path');
+    icmpScroll.scrollTop = 19;
+    udpScroll.scrollTop = 222;
+    udpScroll.scrollLeft = 13;
+    udpGraph.scrollLeft = 450;
+    const udpRows = Array.from({length:30},(_,i) => ({...(i < 5 ? final : gap),Hop:i+1,Protocol:'UDP',DestinationReached:false}));
+    update([{...final,Hop:6},...udpRows]);
+    assert.equal(find('[data-protocol="ICMP"] .scroll').scrollTop,19);
+    assert.equal(find('[data-protocol="UDP"] .scroll').scrollTop,222);
+    assert.equal(find('[data-protocol="UDP"] .scroll').scrollLeft,13);
+    assert.equal(find('[data-protocol="UDP"] .trace-path').scrollLeft,450);
+    assert.equal(find('[data-protocol="UDP"] tbody').rows.length,5);
+    assert.match(find('[data-protocol="UDP"] .trace-summary').textContent,/No UDP replies at hops 6–30/);
+    assert.match(find('[data-protocol="ICMP"] .trace-summary').textContent,/Reached at hop 6/);
+    find('#results .downloads button').click();
+    assert.equal((await downloads.get('traceroute.csv').text()).trim().split('\r\n').length,32);
+    udpRows[7] = {...final,Hop:8,Protocol:'UDP'};
+    update([final,...udpRows]);
+    assert.equal(find('[data-protocol="UDP"] tbody').rows.length,8);
+    assert.match(find('[data-protocol="UDP"] .trace-path').textContent,/No reply/);
+    // One missed destination probe followed by a higher TTL reply must not draw a route through the destination.
+    const sixth = {...final,Hop:6,Sent:40,Received:39,DestinationReplies:39,LossPercent:2.5,Responders:[{Address:destination,Received:39}]};
+    const seventh = {...final,Hop:7,Sent:1,Received:1,DestinationReplies:1,Responders:[{Address:destination,Received:1}]};
+    update([sixth,seventh]);
+    const icmp = find('[data-protocol="ICMP"]');
+    assert.match(icmp.querySelector('.trace-summary').textContent,/hop 6 \(39×\), hop 7 \(1×\)/);
+    assert.match(icmp.querySelector('.trace-note').textContent,/timeout/);
+    const chart = icmp.querySelector('svg');
+    const branches = [...chart.querySelectorAll('g')];
+    assert.equal(branches.length,3);
+    assert.match(branches[0].textContent,/97\.5% replies/);
+    assert.match(branches[1].textContent,/2\.5% unanswered/);
+    rawCounts.click();
+    assert.match(branches[0].textContent,/Destination · 6.*39\/40 replies/);
+    assert.match(branches[1].textContent,/Hop 6No reply1\/40 unanswered/);
+    assert.match(branches[2].textContent,/Destination · 7.*1\/1 replies/);
+    assert.notEqual(branches[0].getAttribute('transform'),branches[1].getAttribute('transform'));
+    assert.equal(branches[1].getAttribute('transform'),branches[2].getAttribute('transform'));
+    assert.ok(chart.querySelector('path.trace-gap'));
+    assert.equal(icmp.querySelector('tbody').rows[0].cells[4].textContent,'2.5%');
+    find('#results .downloads button:last-child').click();
+    const splitSvg = new window.DOMParser().parseFromString(await downloads.get('traceroute.svg').text(),'image/svg+xml');
+    assert.ok(splitSvg.querySelector('svg svg path.trace-gap'));
+    assert.match(splitSvg.documentElement.textContent,/1\/40 unanswered/);
+    assert.equal(splitSvg.querySelector('path.trace-gap').closest('svg').querySelectorAll('line.trace-edge').length,1,
+        'No line from the timeout beside a destination reply');
+    // A real intermediate router at the same TTL continues on its own lane.
+    const workerRows = [{...sixth,Received:40,DestinationReplies:10,Responders:[
+        {Address:destination,Received:10},{Address:'192.0.2.6',Received:30}
+    ]},{...seventh,Sent:30,Received:30,DestinationReplies:30,Responders:[{Address:destination,Received:30}]}];
+    update(workerRows);
+    assert.match(icmp.querySelector('.trace-summary').textContent,/hop 6 \(10×\), hop 7 \(30×\)/);
+    assert.doesNotMatch(icmp.querySelector('.trace-note').textContent,/timeout/);
+    assert.match(icmp.querySelector('svg').textContent,/Hop 6192\.0\.2\.630\/40 replies/);
+    assert.equal(icmp.querySelector('tbody').rows[0].cells[1].childElementCount,2);
+    assert.equal(icmp.querySelectorAll('svg line.trace-edge').length,2);
+    const calls = [];
+    let lastWatch;
+    let lastSnapshot;
+    const pushTrace = (view,activity,watch=lastWatch) => events.onmessage({data:JSON.stringify({
+        traceOnly:true,runs:[],trace:{watch,view,activity}
+    })});
+    const localKey = '0'.repeat(63) + '1';
+    const peerKey = '123456789abcdef0'.repeat(4);
+    const wordRequests = [];
+    const phrases = ['jump stunt cogwheel matador gotten','deceit eatery flinch starving reverb'];
+    let failWords = false;
+    let expectedKey, always = false;
+    let pendingRequests = [];
+    let comparisonRequest;
+    let remainingPeer;
+    let secondLink;
+    let secondLinkReads = 0;
+    let firstHopLoss = false, sharedEndpoint = false;
+    let archived = false;
+    const localRows = [gap,final].map(row => ({...row,CaptureId:'test-local'}));
+    let saveRequest;
+    const helpCatalog = Promise.withResolvers();
+    const chooser = find('#path-chooser');
+    chooser.showModal = () => { chooser.open = true; };
+    chooser.close = () => { chooser.open = false; };
+    const remote = [{Hop:1,Round:1,Sequence:1,Address:'192.0.2.2',Ms:3,Time:1000,Reached:true}];
+    const local = [{...remote[0],Address:'192.0.2.1'}];
+    remote.push({...remote[0],Round:2,Sequence:2,Address:null,Reached:false,Ms:null,Time:2000});
+    window.fetch = async (url,options) => {
+        if (url === '/help/catalog') return {ok:true,json:() => helpCatalog.promise};
+        if (url === '/tools/validate') {
+            const {kind,value} = JSON.parse(options.body);
+            assert.equal(kind,value === '::1' ? 'address' : 'host');
+            return {ok:true,json:async () => value === 'bad..host' ? {ok:false,message:'Invalid hostname.'} : {ok:true}};
+        }
+        if (url.startsWith('/tftp/paths?')) return {ok:true,json:async () => ({
+            path:'/tmp', entries:[{name:'trace.csv',path:'/tmp/trace.csv',directory:false}]
+        })};
+        if (url.startsWith('/tftp/destination?')) return {ok:true,json:async () => ({
+            path:'/tmp',exists:new URL(url,'http://localhost').searchParams.get('file') === 'trace.csv'
+        })};
+        if (url === '/agent/prefill/trace-ticket') return {ok:true};
+        assert.equal(url,'/trace/peers');
+        if (options.headers['X-Network-Tools-Ticket']) {
+            assert.equal(options.headers['X-Network-Tools-Ticket'],'trace-ticket');
+            assert.equal(JSON.parse(options.body).action,'compare');
+        }
+        const payload = JSON.parse(options.body);
+        const {action,trace} = payload;
+        if (payload.watch) lastWatch = payload.watch;
+        if (action === 'leave') return {ok:true,json:async () => ({})};
+        if (action === 'words') {
+            wordRequests.push(payload.key);
+            const words = failWords ? null : phrases[[localKey,peerKey].indexOf(payload.key)];
+            return {ok:true,json:async () => ({key:payload.key,words})};
+        }
+        if (action === 'save') saveRequest = payload;
+        if (action === 'save' && trace === 'test-local') {
+            const tab = {id:trace,target:destination,state:'Completed',canClose:true,rows:localRows,
+                recording:{path:'/tmp/solo.csv',active:true}};
+            return {ok:true,json:async () => ({view:{peers:[],locals:[tab],storage:{used:0,capacity:67108864}}})};
+        }
+        if (action === 'verify') assert.equal(payload.key,peerKey);
+        if (action === 'always' || action === 'revoke') {
+            assert.equal(payload.key,peerKey);
+            always = action === 'always';
+        }
+        calls.push(action);
+        if (action === 'view' && trace === 'test-local') {
+            return {ok:true,json:async () => ({view:{peers:[],locals:[{id:trace,target:destination,state:'Completed',canClose:true,rows:localRows}]}})};
+        }
+        if (action === 'local') {
+            assert.deepEqual(payload.peers,[]);
+            assert.equal(payload.target,trace === 'test-local' ? destination : 'example.org');
+            const tab = {id:'test-local',target:destination,state:'Completed',canClose:true,rows:localRows};
+            if (trace === tab.id) {
+                const next = {...tab,id:'restarted',state:'Running',canClose:false};
+                return {ok:true,json:async () => ({selected:next.id,view:{peers:[],locals:[tab,next]}})};
+            }
+            return {ok:true,json:async () => ({selected:tab.id,view:{peers:[],locals:[tab]}})};
+        }
+        if (action === 'close' || action === 'closeLocal') {
+            assert.equal(trace,action === 'close' ? 'second' : 'test-local');
+            return {ok:true,json:async () => ({view:{peers:[],locals:[],storage:{used:0,capacity:67108864}}})};
+        }
+        const path = address => [
+            {...local[0],Address:'192.0.2.254',Reached:false},
+            {...local[0],Hop:2,Sequence:2,Address:address,Reached:false},
+            {...local[0],Hop:3,Sequence:3,Address:destination}
+        ];
+        const peer = {id:'A',name:'London',address:'192.0.2.1',endpoint:'192.0.2.1:13581',dialEndpoint:'192.0.2.1:13581',pairEndpoint:'192.0.2.1:13581',local:'192.0.2.2',waitingOn:'192.0.2.2:13581',ready:true,direct:true,key:peerKey,expected:expectedKey,
+            traces:[{id:'link',streamId:'link-A',open:true,local,remote},{id:'request',streamId:'request-A',incoming:true,state:'Completed',localState:'Completed',
+                target:destination,local:path('198.51.100.1'),remote:path('198.51.100.2'),open:action === 'open'}]};
+        peer.verified = expectedKey === peerKey;
+        peer.always = always;
+        const peers = [peer];
+        peer.traces.push(...pendingRequests);
+        if (secondLink) {
+            const detail = payload.trace === 'link';
+            if (payload.selectedPeer === 'B') secondLinkReads++;
+            peers.push({...peer,id:'B',name:'Seattle',address:'192.0.2.3',endpoint:'[192.0.2.3]:incoming',dialEndpoint:null,pairEndpoint:'192.0.2.3:13582',
+                key:'A'.repeat(64),ready:secondLink === 'Connected',status:secondLink,
+                traces:[{id:'link',open:true,localState:'Completed',state:'Completed',
+                    local:detail ? [{...local[0],Address:'192.0.2.3'}] : null,
+                    remote:detail ? [{...remote[0],Address:'192.0.2.99'}] : null}]});
+        }
+        if (firstHopLoss) {
+            const {local,remote} = peer.traces[1];
+            local[0].Address = '10.205.231.1';
+            remote[0].Address = '192.168.122.1';
+            for (const side of [local,remote]) {
+                side.push({...side[0],Round:2,Sequence:4,Address:null,Ms:null});
+            }
+            if (firstHopLoss === 'multipath' || firstHopLoss === 'parallel') remote.push({...remote[0],Round:3,Sequence:5,Address:'192.168.122.2'});
+            if (firstHopLoss === 'parallel') remote.push({...remote[1],Round:3,Sequence:6,Address:'192.0.2.44'});
+        }
+        if (action === 'open' || action === 'compare' || firstHopLoss) {
+            peers.push({...peer,id:'B',name:'Seattle',address:'192.0.2.3',endpoint:'[192.0.2.3]:incoming',dialEndpoint:null,pairEndpoint:'192.0.2.3:13582',traces:[]});
+        }
+        if (sharedEndpoint) {
+            peer.dialEndpoint = null;
+            peers[1].pairEndpoint = peer.pairEndpoint;
+        }
+        if (action === 'compare') {
+            comparisonRequest = payload;
+            const comparison = {id:'multi',target:destination,state:'Completed',localState:'Completed',open:true,
+                captureId:'shared-run',canClose:true,probe:'Both',rounds:0,hops:17,timeout:650,
+                local:path('198.51.100.1'), remote:path('198.51.100.2')};
+            comparison.remote.push({...comparison.remote[2],Round:2,Sequence:4,Reached:false,Address:null,Ms:null});
+            peer.traces = [comparison];
+            const other = path('198.51.100.3');
+            other[1] = {...other[1], Address:null, Ms:null};
+            other.push(
+                {...other[1],Round:2,Sequence:4,Address:'198.51.100.3',Ms:7,Protocol:'UDP',Status:'DestinationHostUnreachable'},
+                {...other[1],Round:3,Sequence:5,Address:'198.51.100.3',Ms:11,Protocol:'UDP',Status:'TtlExpired'}
+            );
+            peers[1].traces = [{...comparison,id:'old',captureId:'older-run',local:null,remote:null},
+                {...comparison,id:'second',local:null,remote:other,missing:true,probe:'Both',rounds:0,hops:17,timeout:650}];
+            remainingPeer = peers[1];
+        }
+        if (action === 'disconnect' || trace === 'second') {
+            if (trace === 'second') {
+                const earlier = path(destination);
+                earlier[1].Reached = true;
+                earlier[2] = {...earlier[1],Round:2,Sequence:3,Address:null,Ms:null,Reached:false};
+                remainingPeer.traces[1].local = earlier;
+            }
+            if (archived) {
+                const item = remainingPeer.traces[1];
+                if (saveRequest) item.recording = {path:'/tmp/trace.csv',active:true};
+                item.local = [{...local[0],Sequence:3}];
+                item.localTotals = [
+                    {...local[0],Count:1000,Min:2,Sum:4000,Max:17,LastMs:5,M2:9000},
+                    {...local[0],Count:5,Address:null,Reached:false},
+                    {Protocol:'UDP',Hop:2,Address:'198.51.100.3',Count:30,Min:3,Sum:180,Max:10,LastMs:8,M2:120,
+                        RejectionStatus:'DestinationProhibited',RejectionAddress:'198.51.100.3'}
+                ];
+            }
+            return {ok:true,json:async () => ({selected:trace,view:{peers:[remainingPeer],storage:{used:1048576,capacity:67108864}}})};
+        }
+        const locals = action === 'compare' ? [{id:'shared-run',target:destination,state:'Completed'}] : [];
+        lastSnapshot = {verifiedKeys:expectedKey === peerKey ? [peerKey] : [],displayName:'Test host',key:localKey,peers,locals,savedKeys:always ? [peerKey] : []};
+        return {ok:true,json:async () => ({selected:action === 'compare' ? 'multi' : trace,view:lastSnapshot})};
+    };
+    const suggestions = catalog.fields.ListenAddress.suggestions;
+    suggestions.push({value:'127.0.0.1',label:'Loopback'},{value:'fe80::2%5',label:'Test adapter'},
+        {value:'169.254.0.1',label:'Other adapter'});
+    window.refreshTrace();
+    await flush();
+    const listenIP = find('#trace-listen-ip'), picker = find('#trace-listen select');
+    assert.equal(listenIP.value,'192.0.2.8');
+    assert.match(picker.textContent,/192\.0\.2\.8.*Test adapter/);
+    assert.ok(![...picker.options].some(o => ['0.0.0.0','::'].includes(o.value)));
+    suggestions.push({value:'2001:db8::2',label:'Second adapter'});
+    window.refreshTrace();
+    await flush();
+    assert.equal(listenIP.value,'');
+    assert.ok(find('#trace-listen button').disabled);
+    picker.value = '::1';
+    picker.dispatchEvent(new window.Event('change'));
+    await new Promise(resolve => setTimeout(resolve,200));
+    assert.equal(listenIP.value,'::1');
+    assert.equal(find('#trace-listen button').disabled,false);
+    suggestions.pop();
+    window.refreshTrace();
+    await flush();
+    assert.equal(listenIP.value,'::1');
+    assert.equal(find('#tool-workspace').hidden,false);
+    assert.equal(find('#trace-solo,#trace-shared,#trace-compare'),null);
+    assert.ok(!find('#trace-recipients input').checked);
+    assert.ok(!find('#trace-tabs .trace-close'));
+    assert.doesNotMatch(find('#trace-contacts').textContent,/Always accept/);
+    assert.equal(find('#trace-connect button').textContent,'Add peer');
+    assert.equal(find('#trace-name input').value,'Test host');
+    assert.match(find('#trace-contacts').textContent,/Listening for this peer on 192\.0\.2\.2:13581/);
+    // The server installs the first watch, then the overlapping request fails.
+    // A new view must restore the subscription even if the first response arrives last.
+    const peerFetch = window.fetch, delayed = Promise.withResolvers();
+    let attempts = 0;
+    window.fetch = async (url,options) => {
+        if (url === '/trace/peers' && JSON.parse(options.body).action === 'view') {
+            attempts++;
+            if (attempts === 1) {
+                const response = await peerFetch(url,options);
+                await delayed.promise;
+                return response;
+            }
+            if (attempts === 2) throw new TypeError('lost request');
+        }
+        return peerFetch(url,options);
+    };
+    window.refreshTrace();
+    window.refreshTrace();
+    await flush();
+    delayed.resolve();
+    await flush();
+    assert.equal(attempts,3);
+    window.fetch = peerFetch;
+    pushTrace({...lastSnapshot,revision:1,peers:[{...lastSnapshot.peers[0],name:'Recovered'}]},{});
+    assert.match(find('#trace-contacts').textContent,/Recovered/);
+    const pending = {id:'pending1',state:'Pending',incoming:true,target:'192.0.2.80',probe:'Both',hops:20,timeout:500};
+    pendingRequests = [pending];
+    window.refreshTrace();
+    await flush();
+    const acceptFirst = find('#trace-requests button');
+    acceptFirst.focus();
+    pendingRequests.unshift({...pending,id:'pending2',target:'192.0.2.81'});
+    window.refreshTrace();
+    await flush();
+    assert.equal(find('#trace-requests button'),acceptFirst);
+    assert.equal(window.document.activeElement,acceptFirst);
+    assert.match(find('#trace-requests').textContent,/192\.0\.2\.80.*London.*Unverified peer.*Both.*192\.0\.2\.81/);
+    pendingRequests = [];
+    window.refreshTrace();
+    await flush();
+    assert.equal(find('#trace-requests').children.length,0);
+    const peerAddress = find('#trace-connect input[name="address"]');
+    peerAddress.value = 'bad..host';
+    peerAddress.dispatchEvent(new window.Event('input'));
+    await new Promise(resolve => setTimeout(resolve,200));
+    assert.equal(peerAddress.getAttribute('aria-invalid'),'true');
+    assert.ok(find('#trace-connect button').disabled);
+    peerAddress.value = 'peer.example.org';
+    peerAddress.dispatchEvent(new window.Event('input'));
+    await new Promise(resolve => setTimeout(resolve,200));
+    find('#trace-connect button').click();
+    await flush();
+    assert.equal(calls.at(-1),'pair');
+    assert.ok(find('#trace-comparison svg[aria-label="Bidirectional paths between peers"]'));
+    const rename = value => {
+        find('#trace-contacts .trace-rename').click();
+        const edit = find('#trace-contacts .trace-nickname');
+        const field = edit.querySelector('input');
+        assert.equal(field.placeholder,'London');
+        field.value = value;
+        edit.querySelector('button').click();
+    };
+    const beforeRename = calls.length;
+    rename('West lab');
+    assert.equal(calls.length,beforeRename,'Renaming is private to this browser');
+    assert.equal(window.localStorage.getItem('network-tools.traceroute.peer.' + peerKey),'West lab');
+    for (const selector of ['#trace-contacts strong','#trace-recipients label','#trace-comparison svg']) {
+        assert.match(find(selector).textContent,/West lab/);
+    }
+    assert.match(find('#trace-tab-link').title,/West lab/);
+    assert.equal(find('#trace-tab-link small').textContent,'1/1 connected');
+    window.refreshTrace();
+    await flush();
+    assert.match(find('#trace-comparison svg').textContent,/West lab/);
+    rename('');
+    assert.equal(window.localStorage.getItem('network-tools.traceroute.peer.' + peerKey),null);
+    assert.match(find('#trace-comparison svg').textContent,/London/);
+    // A destination and a timeout at the same TTL both end their branches.
+    const linkGraph = () => find('#trace-comparison svg');
+    assert.equal(linkGraph().querySelectorAll('path[stroke]').length,4);
+    assert.doesNotMatch(linkGraph().textContent,/Hop 2|Reply after timeout/);
+    assert.match(linkGraph().textContent,/1\/2 unanswered/);
+    rawCounts.click();
+    assert.match(linkGraph().textContent,/50% unanswered/);
+    assert.match(linkGraph().textContent,/50% replies/);
+    remote.push({...remote[0],Round:2,Sequence:3,Hop:2,Time:3000});
+    remote[0].Reached = false;
+    window.refreshTrace();
+    await flush();
+    const noReply = [...linkGraph().querySelectorAll('text')].find(t => t.textContent === 'No reply');
+    const timeout = noReply.previousElementSibling;
+    const outgoing = [...linkGraph().querySelectorAll('path[stroke]')];
+    assert.match(linkGraph().textContent,/Hop 2/);
+    assert.equal(outgoing.length,5,'Only the responding intermediate hop continues');
+    assert.ok(!outgoing.some(edge => edge.getAttribute('d').startsWith(
+        'M' + timeout.getAttribute('cx') + ' ' + timeout.getAttribute('cy') + ' ')));
+    // Rolling history can change which responder appears first without changing the route.
+    const router = remote[0];
+    remote[2].Address = destination;
+    const otherRouter = {...router,Round:3,Sequence:4,Address:'192.0.2.10'};
+    remote.push(otherRouter);
+    for (let i = 0; i < 2; i++) {
+        window.refreshTrace();
+        await flush();
+        const names = [...linkGraph().querySelectorAll('text.trace-data')].map(t => t.textContent);
+        assert.deepEqual(names.filter(t => ['192.0.2.2','192.0.2.10','No reply'].includes(t)),
+            ['192.0.2.2','192.0.2.10','No reply']);
+        if (!i) {
+            remote.shift();
+            remote.push({...router,Round:4,Sequence:5});
+        }
+    }
+    const contact = find('#trace-contacts .trace-contact');
+    const peerHelp = contact.querySelector('.help-trigger');
+    peerHelp.click();
+    const note = contact.querySelector('.help-text');
+    assert.equal(note.hidden,false);
+    assert.match(note.textContent,/Peer link.*both directions.*Auto-accept.*until you disconnect/);
+    assert.match(note.textContent,/Turning it off stops auto-accepted traces/);
+    const graph = find('#trace-comparison [data-protocol="ICMP"]');
+    const historyBox = find('#trace-comparison .trace-history');
+    const peerFormat = find('#trace-comparison .trace-graph-format');
+    peerFormat.value = 'png';
+    historyBox.open = true;
+    const historyScroll = historyBox.querySelector('.scroll');
+    const hopBox = find('#trace-comparison .trace-hops');
+    assert.equal(hopBox.open,false,'The graph stays primary until the table is requested');
+    hopBox.open = true;
+    const hopScroll = hopBox.querySelector('.scroll');
+    const hopCopy = hopBox.querySelector('tbody .copy-button');
+    const detached = [];
+    const observer = new window.MutationObserver(changes => {
+        for (const change of changes) detached.push(...change.removedNodes);
+    });
+    observer.observe(find('#trace-comparison'),{childList:true,subtree:true});
+    for (const offset of [240,90]) {
+        graph.scrollLeft = offset;
+        historyScroll.scrollLeft = offset;
+        hopScroll.scrollLeft = offset;
+        local[0].Ms = offset;
+        window.refreshTrace();
+        await flush();
+        assert.match(graph.textContent,new RegExp(offset + ' / ' + offset));
+        assert.equal(find('#trace-comparison [data-protocol="ICMP"]'),graph);
+        assert.equal(find('#trace-comparison .trace-history .scroll'),historyScroll);
+        assert.equal(find('#trace-comparison .trace-graph-format'),peerFormat);
+        assert.equal(peerFormat.value,'png');
+        assert.equal(graph.scrollLeft,offset);
+        assert.equal(historyScroll.scrollLeft,offset);
+        assert.equal(hopScroll.scrollLeft,offset);
+        assert.ok(hopBox.isConnected && hopBox.open);
+        assert.ok(hopCopy.isConnected);
+        assert.equal(hopCopy.closest('tr').cells[5].textContent,String(offset));
+        assert.ok(historyBox.open && note.isConnected && !note.hidden);
+    }
+    observer.disconnect();
+    const historyCell = historyScroll.querySelector('tbody tr td:nth-child(6)');
+    const selection = window.getSelection();
+    selection.selectAllChildren(historyCell);
+    const delta = structuredClone(lastSnapshot);
+    delta.revision = 1;
+    const link = delta.peers[0].traces[0];
+    link.local = [];
+    link.remote = [{...router,Round:5,Sequence:6,Address:'192.0.2.33'}];
+    link.remoteNames = {'192.0.2.33':'edge.example.org'};
+    const oldLength = historyScroll.querySelector('tbody').rows.length;
+    pushTrace(delta,{running:true,waiting:0});
+    assert.equal(historyScroll.querySelector('tbody').rows.length,oldLength+1);
+    assert.equal(selection.toString(),historyCell.textContent);
+    assert.equal(historyScroll.scrollLeft,90);
+    assert.match(graph.textContent,/192\.0\.2\.33/);
+    assert.match(graph.textContent,/edge\.example\.org/);
+    assert.match(hopBox.textContent,/edge\.example\.org/);
+    selection.removeAllRanges();
+    peerFormat.value = 'svg';
+    assert.ok(!detached.includes(graph) && !detached.includes(historyBox) && !detached.includes(historyScroll));
+    peerHelp.click();
+    hopCopy.focus();
+    local[0].Ms = 3;
+    window.refreshTrace();
+    await flush();
+    assert.equal(window.document.activeElement,hopCopy,'A refresh keeps focus inside the table');
+    assert.deepEqual(wordRequests,[]);
+    contact.querySelector('summary').click();
+    assert.match(contact.querySelector('.trace-words').textContent,/Computing/);
+    await new Promise(resolve => setTimeout(resolve,10));
+    assert.deepEqual(wordRequests,[localKey,peerKey]);
+    assert.deepEqual([...contact.querySelectorAll('.trace-words')].map(node => node.textContent),phrases);
+    assert.equal(contact.querySelector('details details').open,false);
+    const copies = contact.querySelectorAll('details .copy-button');
+    assert.equal(copies.length,4);
+    for (const [index,value] of [...phrases,localKey,peerKey].entries()) {
+        copies[index].click();
+        await flush();
+        assert.equal(clipboard(),value);
+    }
+    contact.querySelector('details button:not(.copy-button)').click();
+    await flush();
+    assert.equal(calls.at(-1),'verify');
+    // The full fingerprint remains authoritative when a key changes.
+    expectedKey = peerKey.slice(0,-1) + '1';
+    window.refreshTrace();
+    await flush();
+    assert.equal(find('#trace-contacts summary').textContent,'Key changed');
+    assert.ok(find('#trace-contacts details details').open);
+    assert.match(find('#trace-contacts details details').textContent,/Expected/);
+    find('#trace-contacts details details .field-caption:last-of-type .copy-button').click();
+    await flush();
+    assert.equal(clipboard(),expectedKey);
+    expectedKey = peerKey;
+    window.refreshTrace();
+    await flush();
+    [...find('#trace-contacts').querySelectorAll('button')].find(b => b.textContent.startsWith('Always accept')).click();
+    await flush();
+    assert.match(find('#trace-contacts').textContent,/Disable saved auto-accept/);
+    assert.equal(find('#trace-saved').hidden,false);
+    find('#trace-saved summary').click();
+    await new Promise(resolve => setTimeout(resolve,10));
+    assert.equal(find('#trace-saved .trace-words').textContent,phrases[1]);
+    let confirmation;
+    window.confirm = message => { confirmation = message; return false; };
+    [...find('#trace-saved').querySelectorAll('button')].find(b => b.textContent === 'Forget verified key').click();
+    assert.match(confirmation,/disconnect all its sessions.*stops sharing/);
+    assert.notEqual(calls.at(-1),'forget');
+    find('#trace-saved button').click();
+    await flush();
+    assert.equal(find('#trace-saved').hidden,false,'Revoking auto-accept keeps the verified key');
+    assert.doesNotMatch(find('#trace-saved').textContent,/Revoke auto-accept/);
+    assert.match(find('#trace-saved').textContent,/Forget verified key/);
+    failWords = true;
+    expectedKey = undefined;
+    secondLink = 'Connected';
+    window.refreshTrace();
+    await flush();
+    assert.ok(find('#trace-contacts details details').open);
+    assert.equal(find('#trace-contacts .trace-contact').querySelector('.trace-words'),null);
+    assert.match(find('#trace-contacts .trace-hint').textContent,/full fingerprints/);
+    failWords = false;
+    const linkTab = () => find('#trace-tab-link small').textContent;
+    assert.equal(linkTab(),'2/2 connected');
+    assert.equal(find('#trace-tabs').querySelectorAll('[role=tab]').length,2,'One comparison and one peer links tab');
+    const sections = find('#trace-comparison').querySelectorAll('.trace-panel');
+    assert.equal(sections.length,2);
+    assert.match(sections[0].textContent,/Local ↔ London/);
+    assert.match(sections[1].textContent,/Local ↔ Seattle/);
+    assert.match(sections[1].querySelector('svg').textContent,/192\.0\.2\.99/);
+    assert.doesNotMatch(sections[0].textContent,/Seattle|192\.0\.2\.99/);
+    sections[1].querySelector('.downloads button:last-child').click();
+    const linkExport = await downloads.get('traceroute-peers.svg').text();
+    assert.match(linkExport,/Seattle/);
+    assert.doesNotMatch(linkExport,/London/);
+    window.refreshTrace();
+    await flush();
+    assert.equal(secondLinkReads,0,'All peer links arrive in one selection');
+    secondLink = 'Disconnected';
+    window.refreshTrace();
+    await flush();
+    assert.equal(linkTab(),'1/2 connected');
+    assert.match(sections[1].textContent,/Disconnected/);
+    assert.equal(find('#trace-comparison .trace-panel'),sections[0]);
+    secondLink = null;
+    window.refreshTrace();
+    await flush();
+    assert.equal(linkTab(),'1/1 connected');
+    assert.equal(sections[1].isConnected,false);
+    assert.ok(find('#trace-tabs').compareDocumentPosition(find('#trace-comparison')) & window.Node.DOCUMENT_POSITION_FOLLOWING);
+    assert.match(find('#trace-tabs [aria-selected=true]').textContent,/Peer link/);
+    find('#trace-tabs button').click();
+    await flush();
+    assert.equal(calls.at(-1),'open');
+    assert.match(find('#trace-tabs [aria-selected=true]').textContent,/203\.0\.113\.42/);
+    assert.match(find('#trace-comparison').textContent,/203\.0\.113\.42/);
+    assert.match(find('#trace-comparison svg').textContent,/Same first-hop IP/);
+    assert.match(find('#trace-comparison').textContent,/first different reply at hop 2/);
+    assert.equal(find('#trace-comparison svg').querySelectorAll('.trace-marker').length,6);
+    firstHopLoss = true;
+    window.refreshTrace();
+    await flush();
+    assert.doesNotMatch(find('#trace-comparison').textContent,/first different reply/);
+    assert.equal(find('#trace-comparison svg').querySelectorAll('path[stroke-dasharray="4 4"]').length,2,
+        'With one responder per hop, only the two timeout branches are dashed');
+    firstHopLoss = 'multipath';
+    window.refreshTrace();
+    await flush();
+    assert.doesNotMatch(find('#trace-comparison').textContent,/first different reply/);
+    assert.equal(find('#trace-comparison svg').querySelectorAll('path[stroke-dasharray="4 4"]').length,2,
+        'An isolated fork and merge have solid responder branches');
+    firstHopLoss = 'parallel';
+    window.refreshTrace();
+    await flush();
+    assert.equal(find('#trace-comparison svg').querySelectorAll('path[stroke-dasharray="4 4"]').length,3,
+        'Consecutive forks have one dashed connection between the two sets of responders');
+    firstHopLoss = false;
+    const first = () => find('#trace-recipients input[value="A"]');
+    const second = () => find('#trace-recipients input[value="B"]');
+    assert.ok(!first().checked);
+    assert.ok(!second().checked,'A newly connected peer must not join a selection automatically');
+    const copy = find('#tool-copy-command'), copyReason = find('#tool-copy-reason');
+    first().click();
+    assert.ok(!copy.disabled && copyReason.hidden);
+    copy.click();
+    await flush();
+    first().click();
+    helpCatalog.resolve(JSON.parse(readAsset('help-catalog.json')));
+    await flush();
+    assert.match(clipboard(),/-Peer @\('192\.0\.2\.1:13581'\)/,'Keep the selection at click time while the catalog loads');
+    assert.ok(!copy.disabled && copyReason.hidden);
+    second().click();
+    assert.ok(!copy.disabled && !copyReason.hidden);
+    assert.match(copyReason.textContent,/same port/);
+    copy.click();
+    await flush();
+    assert.match(clipboard(),/-Peer @\('192\.0\.2\.3:13582'\)/);
+    second().click();
+    assert.ok(!copy.disabled && copyReason.hidden);
+    copy.click();
+    await flush();
+    const localCommand = clipboard();
+    assert.match(localCommand,/^Invoke-NetworkTraceroute\b/,find('#problem').textContent);
+    assert.match(localCommand,/-ResolveDns\b/);
+    assert.doesNotMatch(localCommand,/-Peer\b/);
+    const ticket = 'trace-ticket';
+    agentUpdate({prefills:[{ticket,tool:'traceroute',values:{Peers:['A']}}]});
+    await flush();
+    assert.ok(first().checked && !second().checked);
+    assert.equal(find('#settings').dataset.agentTicket,ticket);
+    assert.ok(find('#settings .actions button[type="submit"]').disabled);
+    delete find('#settings').dataset.agentHold;
+    second().click();
+    assert.ok(!copy.disabled && !copyReason.hidden);
+    copy.click();
+    await flush();
+    assert.match(clipboard(),/-Peer @\('192\.0\.2\.1:13581', '192\.0\.2\.3:13582'\)/);
+    assert.match(clipboard(),/-DisplayName 'Test host'/);
+    assert.match(clipboard(),/-ResolveDns\b/);
+    assert.doesNotMatch(clipboard(),/PeerFingerprint|incoming|London|Seattle/);
+    sharedEndpoint = firstHopLoss = true;
+    window.refreshTrace();
+    await flush();
+    assert.ok(!copy.disabled && !copyReason.hidden);
+    assert.match(copyReason.textContent,/Correct their addresses before replaying/);
+    copy.click();
+    await flush();
+    assert.match(clipboard(),/-Peer @\('192\.0\.2\.1:13581', '192\.0\.2\.1:13581'\)/);
+    sharedEndpoint = firstHopLoss = false;
+    const target = find('#settings input[name="Destination"]');
+    const startTrace = find('#settings .actions button[type="submit"]');
+    target.value = 'example.org';
+    target.dispatchEvent(new window.Event('input',{bubbles:true}));
+    assert.ok(startTrace.disabled);
+    await new Promise(resolve => setTimeout(resolve,200));
+    assert.ok(!startTrace.disabled,'Start trace becomes available after destination validation');
+    startTrace.click();
+    await flush();
+    assert.deepEqual(comparisonRequest.peers,['A','B']);
+    assert.equal(find('#settings').dataset.agentTicket,undefined);
+    assert.equal(comparisonRequest.rounds,0);
+    assert.equal(comparisonRequest.probe,'Auto');
+    assert.equal(comparisonRequest.target,'example.org');
+    assert.equal(find('#trace-tabs').querySelectorAll('[role=tab]').length,2);
+    assert.match(find('#trace-tabs [aria-selected=true]').textContent,/2 peers/);
+    assert.match(find('#trace-comparison svg').textContent,/Seattle/);
+    const labels = [...find('#trace-comparison svg').querySelectorAll('text')].map(t => t.textContent);
+    assert.deepEqual(labels.filter(t => t.startsWith('Hop ')),['Hop 1','Hop 2']);
+    assert.equal(labels.filter(t => t === 'Destination').length,1);
+    assert.ok(labels.includes('hop 3 · 50% replies'),'An isolated loss retains the shared destination and its reply rate');
+    const hopTable = protocol => [...find('#trace-comparison').querySelectorAll('.trace-hops')]
+        .find(item => item.querySelector('summary').textContent.startsWith(protocol));
+    const hopRows = protocol => [...hopTable(protocol).querySelectorAll('tbody tr')].map(row =>
+        [...row.cells].map(cell => cell.textContent));
+    assert.deepEqual(hopRows('ICMP'),[
+        ['1','● Local','192.0.2.254','100%','3','3','3','3','0','—'],
+        ['1','■ London','192.0.2.254','100%','3','3','3','3','0','—'],
+        ['1','◆ Seattle','192.0.2.254','100%','3','3','3','3','0','—'],
+        ['2','● Local','198.51.100.1','100%','3','3','3','3','0','—'],
+        ['2','■ London','198.51.100.2','100%','3','3','3','3','0','—'],
+        ['2','◆ Seattle','No reply','100% unanswered','—','—','—','—','—','—'],
+        ['3','● Local',destination + 'Destination','100%','3','3','3','3','0','—'],
+        ['3','■ London',destination + 'Destination','50%','3','3','3','3','0','—'],
+        ['3','■ London','No reply','50% unanswered','—','—','—','—','—','—'],
+        ['3','◆ Seattle',destination + 'Destination','100%','3','3','3','3','0','—']
+    ]);
+    assert.deepEqual(hopRows('UDP'),[['2','◆ Seattle','198.51.100.3','100%','11','7','9','11','2',
+        'DestinationHostUnreachable by 198.51.100.3']],
+        'Each protocol has its own table');
+    const hopRegion = hopTable('ICMP').querySelector('.scroll');
+    assert.equal(hopRegion.getAttribute('role'),'region');
+    assert.equal(hopRegion.tabIndex,0);
+    assert.ok([...hopRegion.querySelectorAll('thead th')].every(cell => cell.scope === 'col'));
+    assert.ok([...hopRegion.querySelectorAll('tbody th')].every(cell => cell.scope === 'row'));
+    hopRegion.querySelector('.copy-button').click();
+    await flush();
+    assert.equal(clipboard(),'192.0.2.254');
+    rawCounts.click();
+    assert.equal(hopRows('ICMP')[8][3],'1/2 unanswered');
+    assert.match(find('#trace-comparison svg').textContent,/■ Londonhop 3 · 1\/2 replies/);
+    assert.ok(labels.includes('London'));
+    assert.match(find('#trace-comparison [data-protocol="UDP"] svg').textContent,/198\.51\.100\.3/);
+    assert.doesNotMatch(find('#trace-comparison [data-protocol="ICMP"] svg').textContent,/198\.51\.100\.3/);
+    assert.match(find('#trace-comparison .trace-hint').textContent,/missing or expired/);
+    assert.equal(find('#trace-comparison .trace-history tbody').rows.length,12);
+    const timeline = find('#trace-comparison input[type=range]');
+    timeline.value = '1';
+    timeline.dispatchEvent(new window.Event('input'));
+    assert.match(timeline.parentElement.textContent,/Through round 1/);
+    timeline.dispatchEvent(new window.Event('change'));
+    timeline.parentElement.querySelector('button').click();
+    assert.equal(timeline.value,timeline.max);
+    timeline.value = '1';
+    timeline.dispatchEvent(new window.Event('change'));
+    assert.equal(find('#trace-comparison .trace-history tbody').rows.length,9);
+    const sourceKeys = find('#trace-comparison .downloads input[type=checkbox]');
+    assert.equal(sourceKeys.labels[0].textContent.trim(),'Include source keys');
+    assert.equal(sourceKeys.checked,true);
+    assert.match(hopTable('ICMP').querySelector('caption').textContent,/through round 1/);
+    assert.equal(hopRows('ICMP').length,9,'Replay updates the table');
+    assert.ok(hopTable('UDP').hidden);
+    find('#trace-comparison .downloads button').click();
+    await flush();
+    assert.equal(chooser.open,true);
+    assert.match(find('#path-filename').value,/^traceroute-peers-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.csv$/);
+    assert.equal(find('#path-select').textContent,'Save CSV');
+    find('#path-cancel').click();
+    assert.equal(saveRequest,undefined);
+    find('#trace-comparison .downloads button:last-child').click();
+    const comparison = await downloads.get('traceroute-peers.svg').text();
+    assert.match(comparison,/through round 1/);
+    assert.doesNotMatch(comparison,/198\.51\.100\.3/);
+    assert.doesNotMatch(find('#trace-comparison svg').textContent,/198\.51\.100\.3/);
+    assert.doesNotMatch(find('#trace-comparison').textContent,/Seattle · Completed · first different/);
+    assert.equal(find('#trace-comparison svg').querySelectorAll('.trace-marker').length,8);
+    assert.equal(find('#trace-comparison svg').querySelectorAll('path[stroke-dasharray="4 4"]').length,2,
+        'A completely silent intermediate hop connects both ways with dashed lines');
+    find('#trace-contacts .trace-contact .trace-actions button:last-child').click();
+    await flush();
+    assert.deepEqual(calls.slice(-2),['disconnect','view']);
+    assert.match(find('#trace-comparison svg').textContent,/192\.0\.2\.3/);
+    assert.equal(find('#trace-comparison .trace-history tbody').rows.length,5);
+    const aligned = find('#trace-comparison svg');
+    assert.doesNotMatch(aligned.textContent,/Reply after timeout/);
+    const alignedText = [...aligned.querySelectorAll('text')].map(t => t.textContent);
+    assert.equal(alignedText.filter(t => t === destination).length,1);
+    assert.equal(alignedText.filter(t => t === 'Destination').length,1);
+    assert.ok(alignedText.includes('● Local') && alignedText.includes('hop 2 · 1/1 replies'));
+    assert.ok(alignedText.includes('◆ Seattle') && alignedText.includes('hop 3 · 1/1 replies'));
+    assert.ok(aligned.querySelector('path[stroke-dasharray="none"][d*=" H"]'),
+        'The shorter path crosses empty space without implying a missing router');
+    find('#trace-comparison .downloads button:last-child').click();
+    const exported = await downloads.get('traceroute-peers.svg').text();
+    assert.match(exported,/hop 2 · 1\/1 replies/);
+    assert.match(exported,/hop 3 · 1\/1 replies/);
+    assert.match(exported,/Latency: minimum \/ average \/ maximum/);
+    assert.match(exported,/◆<\/tspan> Seattle · 192\.0\.2\.3</);
+    timeline.value = timeline.max;
+    timeline.dispatchEvent(new window.Event('change'));
+    assert.equal(find('#trace-comparison .trace-history tbody').rows.length,8);
+    const replay = find('#trace-comparison svg');
+    assert.doesNotMatch(replay.textContent,/Reply after timeout/);
+    assert.equal([...replay.querySelectorAll('text')].filter(t => t.textContent === destination).length,1,
+        'A missed destination reply must not split the shared destination');
+    assert.match(replay.textContent,/● Localhop 2 · 1\/2/);
+    assert.match(replay.textContent,/◆ Seattlehop 3 · 1\/1/);
+    rawCounts.click();
+    assert.match(replay.textContent,/● Localhop 2 · 50%/);
+    find('#trace-comparison .downloads button:last-child').click();
+    assert.match(await downloads.get('traceroute-peers.svg').text(),/50%/);
+    archived = true;
+    window.refreshTrace();
+    await flush();
+    const meter = find('#trace-modes progress');
+    assert.equal(meter.value / meter.max,1/64);
+    assert.equal(meter.getAttribute('aria-label'),'Sample buffer');
+    assert.match(meter.parentElement.textContent,/Sample buffer · 1\.6%/);
+    assert.match(meter.parentElement.querySelector('.help-text').textContent,
+        /unsaved probes across all traces.*oldest samples are dropped.*Save CSV writes samples to disk and frees buffer space/);
+    rawCounts.click();
+    assert.match(meter.parentElement.textContent,/Sample buffer · 1 \/ 64 MiB/);
+    assert.match(find('#trace-comparison svg').textContent,/1000\/1005/);
+    assert.match(find('#trace-comparison svg').textContent,/2 \/ 4 \/ 17/);
+    assert.deepEqual(hopRows('ICMP').filter(row => row[1] === '● Local').map(row => row.slice(2)),[
+        ['192.0.2.1Destination','1000/1005','5','2','4','17','3','—'],
+        ['No reply','5/1005 unanswered','—','—','—','—','—','—']
+    ],'The table keeps totals for probes that are no longer retained');
+    assert.deepEqual(hopRows('UDP').find(row => row[1] === '● Local'),
+        ['2','● Local','198.51.100.3','30/30','8','3','6','10','2','DestinationProhibited by 198.51.100.3']);
+    const selectedSourceKeys = find('#trace-comparison .downloads input[type=checkbox]');
+    assert.equal(selectedSourceKeys.checked,true);
+    selectedSourceKeys.click();
+    window.refreshTrace();
+    await flush();
+    assert.equal(find('#trace-comparison .downloads input[type=checkbox]'),selectedSourceKeys);
+    assert.equal(selectedSourceKeys.checked,false);
+    find('#trace-comparison .downloads button').click();
+    await flush();
+    find('#path-items button').click();
+    await flush();
+    assert.equal(find('#path-select').textContent,'Append CSV');
+    find('#path-select').click();
+    await flush();
+    assert.equal(saveRequest.trace,'second');
+    assert.equal(saveRequest.selectedPeer,'B');
+    assert.equal(saveRequest.file,'trace.csv');
+    assert.equal(saveRequest.directory,'/tmp');
+    assert.ok(saveRequest.append);
+    assert.equal(saveRequest.omitSourceKey,true);
+    assert.ok(find('#trace-comparison .downloads button').disabled);
+    assert.match(find('#trace-comparison').textContent,/Recording to \/tmp\/trace.csv/);
+    const restart = find('#trace-current button');
+    assert.equal(restart.textContent,'Restart trace');
+    restart.click();
+    await flush();
+    assert.deepEqual(comparisonRequest.peers,['B']);
+    assert.equal(comparisonRequest.target,destination);
+    assert.equal(comparisonRequest.probe,'Both');
+    assert.equal(comparisonRequest.rounds,0);
+    assert.equal(comparisonRequest.hops,17);
+    assert.equal(comparisonRequest.timeout,650);
+    find('#trace-tabs [aria-selected=true] + .trace-close').click();
+    await flush();
+    assert.equal(calls.at(-1),'close');
+    assert.ok(find('#trace-tabs').hidden,find('#trace-tabs').textContent + find('#trace-error').textContent);
+    assert.ok(find('#trace-recipients').hidden);
+    startTrace.click();
+    await flush();
+    assert.match(find('#trace-tabs [aria-selected=true]').textContent,/Local/);
+    assert.match(find('#trace-local table').textContent,/203\.0\.113\.42/);
+    const soloSave = find('#trace-local .downloads button:nth-child(2)');
+    assert.equal(soloSave.textContent,'Save CSV');
+    soloSave.click();
+    await flush();
+    const filename = find('#path-filename');
+    filename.value = 'solo.csv';
+    filename.dispatchEvent(new window.Event('input'));
+    await flush();
+    find('#path-select').click();
+    await flush();
+    assert.equal(saveRequest.file,'solo.csv');
+    assert.equal(saveRequest.trace,'test-local');
+    assert.equal(saveRequest.selectedPeer,'');
+    assert.equal(saveRequest.append,false);
+    assert.equal(saveRequest.omitSourceKey,undefined);
+    assert.ok(soloSave.disabled);
+    assert.equal(meter.value,0);
+    assert.match(meter.parentElement.textContent,/Sample buffer · 0 \/ 64 MiB/);
+    assert.match(find('#trace-local .trace-recording-status').textContent,/Recording to \/tmp\/solo.csv/);
+    const beforeStream = calls.length;
+    const nav = find('#nav a[href="#traceroute"]');
+    const incoming = {id:'C',key:peerKey,endpoint:'192.0.2.3',status:'Awaiting approval',traces:[]};
+    const live = {id:'test-local',target:destination,state:'Running',rows:[gap,{...final,LastMs:47}]};
+    pushTrace({revision:1,key:localKey,peers:[incoming],locals:[live]},{running:true,waiting:1});
+    assert.ok(nav.hasAttribute('data-running'));
+    assert.equal(nav.dataset.waiting,'1');
+    assert.match(find('#trace-requests').textContent,/Review pairing/);
+    assert.match(find('#trace-local table').textContent,/47/);
+    assert.match(find('#trace-tabs [aria-selected=true]').textContent,/Running/);
+    pushTrace({revision:2,peers:[],locals:[{...live,state:'Stopped',canClose:true}]},{running:false,waiting:0});
+    assert.equal(nav.dataset.waiting,undefined);
+    assert.match(find('#trace-tabs [aria-selected=true]').textContent,/Stopped/);
+    await new Promise(resolve => setTimeout(resolve,2300));
+    assert.equal(calls.length,beforeStream,'Events and idle time must not poll the workspace');
+    events.onmessage({data:JSON.stringify({reset:true,monitors:[],dnsTabs:[],runs:[
+        {tool:'traceroute',slot:'traceroute',status:'Running',omitted:0,rows:workerRows}
+    ]})});
+    await flush();
+    assert.deepEqual(calls.slice(beforeStream),['view']);
+    assert.match(find('#trace-tabs [aria-selected=true]').textContent,/Completed/);
+    target.value = destination;
+    find('#trace-current button').click();
+    await flush();
+    assert.equal(find('#trace-tabs').querySelectorAll('[role=tab]').length,1);
+    assert.match(find('#trace-tabs [aria-selected=true]').textContent,/Running/);
+    const previousRuns = find('#trace-modes select');
+    assert.equal(previousRuns.hidden,false);
+    previousRuns.value = 'test-local';
+    previousRuns.dispatchEvent(new window.Event('change'));
+    await flush();
+    find('#trace-tabs .trace-close').click();
+    await flush();
+    assert.equal(calls.at(-1),'closeLocal');
+    rawCounts.click();
+    assert.ok(meter.isConnected && !meter.parentElement.hidden);
+    assert.equal(find('#tool-workspace').hidden,false);
+    assert.match(icmp.querySelector('svg').textContent,/75% replies/);
+    testTraceGraphLayout(window,destination);
+    const snapshots = [];
+    const previousFetch = window.fetch;
+    window.fetch = async (path,options) => {
+        if (!path.startsWith('/agent/trace-graph/')) return previousFetch(path,options);
+        assert.equal(options.headers['X-Network-Tools'],'1');
+        snapshots.push(options.body);
+        return {ok:true};
+    };
+    const trace = {endpoint:destination,kind:'comparison',sources:['Local','Test peer'].map(name => ({
+        name,status:'Running',rows:[{Protocol:'ICMP',Hop:1,Sent:700,Received:699,
+            Responders:[{Address:destination,Reached:true,Received:699,Min:1,Sum:1398,Max:3}]}]
+    }))};
+    const jobs = ['svg','png'].map(format => ({id:format,format,trace}));
+    agentUpdate({graphs:jobs});
+    agentUpdate({graphs:jobs});
+    await flush();
+    assert.deepEqual(snapshots.map(blob => blob.type),['image/svg+xml','image/png']);
+    assert.match(await snapshots[0].text(),/Test peer/);
+    assert.match(await snapshots[0].text(),/1 \/ 2 \/ 3/);
+    assert.ok(icmp.isConnected,'Agent snapshots leave the worker display intact');
+    assert.doesNotMatch(find('#results .downloads').textContent,/Save CSV/);
+    window.fetch = previousFetch;
+    window.history.replaceState(null,'','#subnetcalc');
+    window.dispatchEvent(new window.Event('hashchange'));
+    await flush();
+    assert.equal(find('#trace-modes').hidden,true);
+    pushTrace(undefined,{running:true,waiting:2});
+    assert.equal(nav.dataset.waiting,'2');
+    assert.match(nav.getAttribute('aria-label'),/running, pending peer requests: 2/);
+}
+
+const rendererTests = {dns:testDns, monitor:testMonitor, bandwidth:testBandwidth, dhcp:testDhcp, syslog:testSyslog, traceroute:testTraceroute};
 
 function testPostQuantum({find, deliver, variant}) {
     const audit = (key, signature, status, extra = {}) => ({Key:key, Signature:signature, Status:status,
@@ -555,6 +1622,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
         catalog.dhcpAccess = {available:true,windows:true,xdp:{available:true}};
         catalog.dhcpServerAccess = {available:true};
         catalog.discoveryAccess = {windows:true,raw:true,pktmon:true,npcap:{},automaticAdapter:'Fallback adapter'};
+        if (renderer === 'traceroute') Object.assign(catalog.discoveryAccess,{raw:false,canElevate:true});
         catalog.fields.InterfaceName.options = ['Fallback adapter','XDP adapter'];
         let finishCapabilities;
         let capabilityRequests = 0;
@@ -666,7 +1734,8 @@ async function exerciseUi(fixture, catalogSnapshot) {
             constructor() { events = this; }
             close() {}
         };
-        window.eval(['host-info.js','discovery.js','snmp.js','certificate-tools.js','certificate-requests.js','app.js'].map(readAsset).join('\n'));
+        window.eval(['host-info.js','discovery.js','snmp.js','certificate-tools.js','certificate-requests.js','traceroute.js','trace-peers.js','help.js','app.js'].map(readAsset).join('\n') +
+            '\nwindow.refreshTrace = () => setTraceWorkspace(true);\nwindow.traceLayout = {traceComparisonGraph,traceSourceStyle,trimSilentHops,createTraceHopTable};');
         await flush();
         const find = selector => window.document.querySelector(selector);
         assert.ok(events?.onopen,'The web app did not initialize: ' + find('#problem').textContent);
@@ -806,7 +1875,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
         }
 
         if (renderer) {
-            const payload = {dns:'dns', monitor:'monitor', bandwidth:'live', dhcp:'rows'}[renderer];
+            const payload = {dns:'dns', monitor:'monitor', bandwidth:'live', dhcp:'rows', traceroute:'rows'}[renderer];
             const update = (reading, slot = renderer) => events.onmessage({data:JSON.stringify({
                 monitors:renderer === 'monitor' ? [slot] : [],
                 dnsTabs:renderer === 'dns' ? [slot] : [],
@@ -818,7 +1887,10 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 assert.ok(dhcpSlot,'The DHCP form did not start a client: ' + find('#problem').textContent);
                 return dhcpSlot;
             };
-            await rendererTests[renderer]({find, update, startDhcp, window});
+            const agentUpdate = agent => events.onmessage({data:JSON.stringify({
+                monitors:[],dnsTabs:[],runs:[],agent:{recent:[],prefills:[],...agent}
+            })});
+            await rendererTests[renderer]({find, update, startDhcp, window, catalog, clipboard:() => copied, agentUpdate, events});
             return;
         }
 
@@ -881,6 +1953,26 @@ async function exerciseUi(fixture, catalogSnapshot) {
                     assert.equal(find('#state').textContent,'Running');
                 }
             }
+            await navigate('traceroute');
+            const trace = find('#settings');
+            assert.ok(trace.elements.UdpCapture.closest('.field').hidden);
+            assert.equal(trace.elements.LinuxElevate.hidden,false);
+            assert.equal(trace.querySelector('.actions button').disabled,true,'Enter a destination before starting');
+            trace.elements.Destination.value = '127.0.0.1';
+            trace.elements.Destination.dispatchEvent(new window.Event('input',{bubbles:true}));
+            for (let i = 0; trace.elements.LinuxElevate.disabled && i < 40; i++) await new Promise(resolve => setTimeout(resolve,25));
+            assert.equal(trace.querySelector('.actions button').disabled,false);
+            trace.elements.Probe.value = 'UDP';
+            trace.elements.Probe.dispatchEvent(new window.Event('change',{bubbles:true}));
+            assert.equal(trace.elements.LinuxElevate.hidden,true);
+            trace.elements.Probe.value = 'ICMP';
+            trace.elements.Probe.dispatchEvent(new window.Event('change',{bubbles:true}));
+            trace.elements.LinuxElevate.click();
+            await flush();
+            const approved = launches.pop();
+            assert.equal(approved.path,'/tools/traceroute/elevate');
+            assert.equal(approved.args.Probe,'ICMP');
+            assert.ok(!Object.hasOwn(approved.args,'UdpCapture'));
             // NTP server shares the UDP-bind approval path with TFTP and SNMP.
             await navigate('ntpserver');
             events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],ntpServers:['ntpserver'],runs:[]})});
@@ -1382,7 +2474,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
         await flush();
         assert.deepEqual(submitted,{ListenAddress:'127.0.0.1',Mode:'Host',Version:'1/2c'});
         assert.equal(snmp.elements.Port.placeholder,'161');
-        const chooser = find('.snmp-address select');
+        const chooser = find('#settings .listen-address select');
         assert.match(chooser.textContent,/192\.0\.2\.8.*Test adapter/);
         chooser.value = '192.0.2.8';
         chooser.dispatchEvent(new window.Event('change'));

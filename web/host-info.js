@@ -25,6 +25,10 @@ async function copyToClipboard(button, value, notice = document.getElementById('
         button.removeAttribute('data-copy-feedback');
         message = 'Clipboard unavailable';
     }
+    showCopyNotice(button,message,notice);
+}
+
+function showCopyNotice(button,message,notice = document.getElementById('copy-status')) {
     if (!button.isConnected) return;
     hideCopyNotices();
     notice.textContent = message;

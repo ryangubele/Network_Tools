@@ -50,7 +50,8 @@ async function openUi(url) {
     window.HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
     let now = Date.now();
     window.Date.now = () => now;
-    window.eval(['host-info.js','discovery.js','certificate-tools.js','certificate-requests.js','app.js'].map(readAsset).join('\n'));
+    window.eval(['host-info.js','discovery.js','certificate-tools.js','certificate-requests.js',
+        'traceroute.js','trace-peers.js','app.js'].map(readAsset).join('\n'));
     await flush();
     events.onopen();
     const send = async change => {

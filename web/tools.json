@@ -921,6 +921,25 @@
       "overrides": {"Port": {"label": "DNS port", "type": "number", "min": 1, "max": 65535, "defaultValue": 53, "placeholder": "53"}}
     },
     {
+      "id": "traceroute",
+      "title": "Traceroute",
+      "command": "Invoke-NetworkTraceroute",
+      "description": "Trace a route from this computer and see how each hop responds.",
+      "group": "Discover",
+      "action": "Start trace",
+      "fields": ["Destination", "Probe", "UdpCapture", "Count", "MaxHops", "TimeoutMs", "ResolveDns"],
+      "required": ["Destination"],
+      "overrides": {
+        "Destination": {"label": "Hostname or IP address", "type": "text", "placeholder": "example.org"},
+        "ResolveDns": {"label": "Resolve hostnames", "type": "switch", "defaultValue": true, "help": "Look up hop names locally. Skip private addresses reported by peers."},
+        "Probe": {"label": "Probes", "type": "select", "options": ["Auto", "ICMP", "UDP", "Both"], "defaultValue": "Auto", "help": "Auto tries ICMP first when available. Both runs ICMP and UDP in parallel."},
+        "UdpCapture": {"label": "UDP capture", "type": "select", "options": ["PacketMonitor", "Npcap"], "defaultValue": "PacketMonitor", "help": "Choose how Windows captures UDP probe replies."},
+        "Count": {"label": "Rounds", "type": "number", "min": 1, "max": 1000, "placeholder": "Until stopped"},
+        "MaxHops": {"label": "Hop limit", "type": "number", "min": 1, "max": 64, "defaultValue": 30},
+        "TimeoutMs": {"label": "Probe timeout (ms)", "type": "number", "min": 100, "max": 10000, "defaultValue": 1000}
+      }
+    },
+    {
       "id": "ntp",
       "title": "NTP client",
       "navTitle": "NTP",

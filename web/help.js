@@ -335,10 +335,10 @@ function createToolkitHelp() {
             render(data,id);
             search.focus();
         },
-        async toolCommand(tool,form,action) {
+        async toolCommand(tool,form,action,traceArgs) {
             const {commands,tools} = await load();
             const name = tools.find(entry => entry.id === tool.id)?.command;
-            return commandFromTool(commands.find(item => item.name === name),tool,form,action);
+            return commandFromTool(commands.find(item => item.name === name),tool,form,action,traceArgs);
         }
     };
 }
@@ -372,7 +372,7 @@ function appendHelpDescription(container,description) {
     flush();
 }
 
-function commandFromTool(command,tool,form,action) {
+function commandFromTool(command,tool,form,action,traceArgs) {
     if (!command) throw Error('This tool has no PowerShell command.');
     const expressions = {}, values = {}, secrets = configuredToolSecrets(tool,form);
     const pathPrompt = name => '(Read-Host ' + quotePowerShell(name) + ')';
@@ -421,6 +421,8 @@ function commandFromTool(command,tool,form,action) {
             if (formField('TftpFolder').value) args.Destination = formField('TftpFolder').value;
             if (formField('TftpOverwrite')?.checked) args.Force = true;
         }
+    } else if (traceArgs) {
+        args = traceArgs;
     } else {
         const draft = readToolForm(tool,form);
         if (draft.emptyPicker) throw Error('Select a protocol or choose Automatic.');

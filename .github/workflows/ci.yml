@@ -44,7 +44,7 @@ jobs:
           NETWORK_TOOLS_TEST_LINUX_ETHERNET: '1'
         run: |
           Import-Module Pester -RequiredVersion 5.9.1
-          Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/web -CI
+          Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/Trace*.Tests.ps1, ./tests/web -CI
 
       - name: Run HostInfo tests on PowerShell 7.0
         if: runner.os == 'Windows'

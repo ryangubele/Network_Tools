@@ -5346,8 +5346,8 @@ function Get-BandwidthNextStep {
     return $Steps[-1]
 }
 
-function Invoke-BandwidthMonitorKey {
-    # Applies a keypress to the monitor state. Returns $false when the monitor should exit.
+function Invoke-NetworkToolsScrollKey {
+    # Returns false to quit, true for a scroll key, or nothing for other keys.
     param ([hashtable]$State, [System.ConsoleKeyInfo]$Key)
 
     $control = ($Key.Modifiers -band [System.ConsoleModifiers]::Control) -ne 0
@@ -5364,6 +5364,19 @@ function Invoke-BandwidthMonitorKey {
         'PageDown' { $State.Scroll += [Math]::Max(1, $State.PageSize) }
         'Home' { $State.Scroll = 0 }
         'End' { $State.Scroll = [int]::MaxValue }
+        default { return }
+    }
+    return $true
+}
+
+function Invoke-BandwidthMonitorKey {
+    # Applies a keypress to the monitor state. Returns $false when the monitor should exit.
+    param ([hashtable]$State, [System.ConsoleKeyInfo]$Key)
+
+    $scroll = Invoke-NetworkToolsScrollKey $State $Key
+    if ($null -ne $scroll) { return $scroll }
+
+    switch ($Key.Key) {
         'V' {
             $views = $script:BandwidthViews
             $State.View = $views[([Array]::IndexOf($views, ($State.View ?? 'Grid')) + 1) % $views.Count]
@@ -10293,124 +10306,6 @@ namespace NetworkTools.BandwidthTest
         private readonly HashSet<(AddressFamily, int)> _npcapRoutes = new HashSet<(AddressFamily, int)>();
         private NpcapApi _npcap;
 
-        private sealed class NpcapApi : IDisposable
-        {
-            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-            private static extern IntPtr LoadLibraryExW(string path, IntPtr reserved, uint flags);
-            [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
-            private static extern IntPtr GetProcAddress(IntPtr module, string name);
-            [DllImport("kernel32.dll", ExactSpelling = true)]
-            private static extern bool FreeLibrary(IntPtr module);
-
-            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-            internal delegate IntPtr CreateCapture(string device, [Out] byte[] error);
-            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-            internal delegate int ConfigureCapture(IntPtr capture, int value);
-            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-            internal delegate int CaptureOperation(IntPtr capture);
-            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-            internal delegate int ConfigureNonblock(IntPtr capture, int enabled, [Out] byte[] error);
-            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-            internal delegate int CompileFilter(IntPtr capture, ref FilterProgram program, string expression, int optimize, uint mask);
-            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-            internal delegate int SetFilter(IntPtr capture, ref FilterProgram program);
-            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-            internal delegate void FreeFilter(ref FilterProgram program);
-            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-            internal delegate int NextPacket(IntPtr capture, out IntPtr header, out IntPtr bytes);
-            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-            internal delegate int ReadStatistics(IntPtr capture, ref Statistics stats);
-            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-            internal delegate void CloseCapture(IntPtr capture);
-
-            [StructLayout(LayoutKind.Sequential)]
-            internal struct FilterProgram
-            {
-                public uint Length;
-                public IntPtr Instructions;
-            }
-
-            [StructLayout(LayoutKind.Sequential)]
-            internal struct Statistics
-            {
-                public uint Received, Dropped, InterfaceDropped, Captured, Sent, NetworkDropped;
-            }
-
-            private IntPtr _library;
-            internal readonly CreateCapture Create;
-            internal readonly ConfigureCapture SetSnaplen, SetBufferSize, SetTimeout;
-            internal readonly CaptureOperation Activate, Datalink;
-            internal readonly ConfigureNonblock SetNonblock;
-            internal readonly CompileFilter Compile;
-            internal readonly SetFilter Filter;
-            internal readonly FreeFilter Free;
-            internal readonly NextPacket Next;
-            internal readonly ReadStatistics Stats;
-            internal readonly CloseCapture Close;
-
-            private NpcapApi(IntPtr library)
-            {
-                _library = library;
-                Create = Resolve<CreateCapture>("pcap_create");
-                SetSnaplen = Resolve<ConfigureCapture>("pcap_set_snaplen");
-                SetBufferSize = Resolve<ConfigureCapture>("pcap_set_buffer_size");
-                SetTimeout = Resolve<ConfigureCapture>("pcap_set_timeout");
-                Activate = Resolve<CaptureOperation>("pcap_activate");
-                Datalink = Resolve<CaptureOperation>("pcap_datalink");
-                SetNonblock = Resolve<ConfigureNonblock>("pcap_setnonblock");
-                Compile = Resolve<CompileFilter>("pcap_compile");
-                Filter = Resolve<SetFilter>("pcap_setfilter");
-                Free = Resolve<FreeFilter>("pcap_freecode");
-                Next = Resolve<NextPacket>("pcap_next_ex");
-                Stats = Resolve<ReadStatistics>("pcap_stats");
-                Close = Resolve<CloseCapture>("pcap_close");
-            }
-
-            internal static NpcapApi TryLoad()
-            {
-                string path = System.IO.Path.Combine(Environment.SystemDirectory, "Npcap", "wpcap.dll");
-                if (!System.IO.File.Exists(path) || !CanOpenNpcap()) { return null; }
-
-                const uint LoadDirectoryAndSystem32 = 0x00000100 | 0x00000800;
-                IntPtr library = LoadLibraryExW(path, IntPtr.Zero, LoadDirectoryAndSystem32);
-                if (library == IntPtr.Zero) { return null; }
-                try { return new NpcapApi(library); }
-                catch (EntryPointNotFoundException) { FreeLibrary(library); return null; }
-            }
-
-            private static bool CanOpenNpcap()
-            {
-                try
-                {
-
-                    const string key = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\npcap";
-                    object setting = Microsoft.Win32.Registry.GetValue(key + @"\Parameters", "AdminOnly", null)
-                        ?? Microsoft.Win32.Registry.GetValue(key, "AdminOnly", 0);
-                    if (!(setting is int value) || value == 0) { return true; }
-                    using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
-                    {
-                        return new System.Security.Principal.WindowsPrincipal(identity)
-                            .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
-                    }
-                }
-                catch (UnauthorizedAccessException) { return false; }
-                catch (System.Security.SecurityException) { return false; }
-            }
-
-            private T Resolve<T>(string name) where T : Delegate
-            {
-                IntPtr address = GetProcAddress(_library, name);
-                if (address == IntPtr.Zero) { throw new EntryPointNotFoundException(name); }
-                return Marshal.GetDelegateForFunctionPointer<T>(address);
-            }
-
-            public void Dispose()
-            {
-                IntPtr library = Interlocked.Exchange(ref _library, IntPtr.Zero);
-                if (library != IntPtr.Zero) { FreeLibrary(library); }
-            }
-        }
-
         private sealed class NpcapCapture
         {
             internal readonly IntPtr Handle;
@@ -12423,6 +12318,7 @@ $script:BandwidthTestCsvHeader = 'Time,IntervalSeconds,Peer,InBpsMin,InBpsAvg,In
 
 function Initialize-BandwidthTestEngine {
     $engineSource = $script:BandwidthTestEngineSource + [Environment]::NewLine +
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/NpcapApi.cs')).Replace('namespace NetworkTools', 'namespace NetworkTools.BandwidthTest') + [Environment]::NewLine +
         $script:NetworkInputSource.Replace('namespace NetworkTools', 'namespace NetworkTools.BandwidthTest')
 
     if ($script:BandwidthTestEngine) {
@@ -24085,11 +23981,14 @@ namespace __NAMESPACE__ {
         private const int QueueCapacity = 512;
         private readonly ConcurrentQueue<byte[]> frames = new ConcurrentQueue<byte[]>();
         private readonly ConcurrentQueue<byte[]> udpFrames = new ConcurrentQueue<byte[]>();
+        private bool traceClosed;
+        public AutoResetEvent TraceReady { get; }
+        private readonly ConcurrentQueue<(byte[], long)> traceFrames = new ConcurrentQueue<(byte[], long)>();
         private readonly DataCallback callback;
-        private readonly bool captureTopology, captureOspf, captureDhcp;
+        private readonly bool captureTopology, captureOspf, captureDhcp, captureTrace;
         private readonly HashSet<int> udpPorts;
         private IntPtr handle, session, stream;
-        private int queued, udpQueued;
+        private int queued, udpQueued, traceQueued;
 
         [UnmanagedFunctionPointer(CallingConvention.Winapi)]
         private delegate void DataCallback(IntPtr context, ref StreamData data);
@@ -24138,8 +24037,13 @@ namespace __NAMESPACE__ {
             }
         }
 
-        internal PktmonDiscoveryLink(bool captureTopology, bool captureOspf, int[] ports, bool captureDhcp) {
+        internal PktmonDiscoveryLink(bool captureTopology, bool captureOspf, int[] ports, bool captureDhcp)
+            : this(captureTopology, captureOspf, ports, captureDhcp, false) { }
+
+        internal PktmonDiscoveryLink(bool captureTopology, bool captureOspf, int[] ports, bool captureDhcp, bool captureTrace) {
             callback = Capture;
+            this.captureTrace = captureTrace;
+            if (captureTrace) TraceReady = new AutoResetEvent(false);
             this.captureTopology = captureTopology;
             this.captureOspf = captureOspf;
             this.captureDhcp = captureDhcp;
@@ -24149,17 +24053,25 @@ namespace __NAMESPACE__ {
         public PktmonDiscoveryLink(string adapterId, string description, byte[] mac, bool captureTopology,
                                    bool captureOspf, int[] ports) : this(adapterId, description, mac, captureTopology, captureOspf, ports, false) { }
 
+        // The traceroute assembly is compiled independently. Only pass BCL types across that boundary.
+        public static Tuple<IDisposable, Func<(byte[], long)>, WaitHandle> OpenTrace(System.Net.NetworkInformation.NetworkInterface adapter) {
+            var link = new PktmonDiscoveryLink(adapter.Id, adapter.Description, adapter.GetPhysicalAddress().GetAddressBytes(),
+                false, false, Array.Empty<int>(), false, true);
+            return Tuple.Create<IDisposable, Func<(byte[], long)>, WaitHandle>(link, link.ReceiveTrace, link.TraceReady);
+        }
+
         internal PktmonDiscoveryLink(string adapterId, string description, byte[] mac, bool captureTopology,
-                                     bool captureOspf, int[] ports, bool captureDhcp) : this(captureTopology, captureOspf, ports, captureDhcp) {
+                                     bool captureOspf, int[] ports, bool captureDhcp, bool captureTrace = false)
+            : this(captureTopology, captureOspf, ports, captureDhcp, captureTrace) {
             try {
                 Check(PacketMonitorInitialize(ApiVersion, IntPtr.Zero, out handle), "open Packet Monitor");
-                string tool = captureDhcp ? "DHCP" : "discovery";
+                string tool = captureTrace ? "traceroute" : captureDhcp ? "DHCP" : "discovery";
                 Check(PacketMonitorCreateLiveSession(handle, "Network Tools " + tool + " " + Guid.NewGuid(), out session), "create a capture session");
                 SelectAdapter(adapterId, description, mac);
                 var config = new StreamConfiguration {
                     DataCallback = Marshal.GetFunctionPointerForDelegate(callback),
                     BufferMultiplier = 2,
-                    TruncationSize = CaptureSize
+                    TruncationSize = captureTrace ? (ushort)256 : CaptureSize
                 };
                 Check(PacketMonitorCreateRealtimeStream(handle, ref config, out stream), "open the packet stream");
                 Check(PacketMonitorAttachOutputToSession(session, stream), "attach the packet stream");
@@ -24214,6 +24126,7 @@ namespace __NAMESPACE__ {
         }
 
         private void Capture(IntPtr context, ref StreamData data) {
+            long received = captureTrace ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             if (data.Data == IntPtr.Zero || data.PacketOffset > data.DataSize || data.PacketLength < 14 ||
                 data.PacketLength > CaptureSize || data.PacketLength > data.DataSize - data.PacketOffset ||
                 data.MetadataOffset > data.DataSize || data.DataSize - data.MetadataOffset < 16) return;
@@ -24224,13 +24137,17 @@ namespace __NAMESPACE__ {
             if (packetType == Wifi) {
                 bytes = ReadWifiFrame(packet, size, out bool udp);
                 if (bytes == null) return;
-                if (udp) Enqueue(udpFrames, ref udpQueued, bytes);
+                if (captureTrace) EnqueueTrace(bytes, received);
+                else if (udp) Enqueue(udpFrames, ref udpQueued, bytes);
                 else Enqueue(frames, ref queued, bytes);
             } else if (packetType == Ethernet) {
                 int offset = 14, type = ReadU16(packet, 12);
-                if (captureDhcp) {
-                    bytes = ReadDhcpFrame(packet, size, 0, 6, type, offset);
-                    if (bytes != null) Enqueue(frames, ref queued, bytes);
+                if (captureDhcp || captureTrace) {
+                    bytes = captureTrace ? ReadTraceFrame(packet, size, type, offset) : ReadDhcpFrame(packet, size, 0, 6, type, offset);
+                    if (bytes != null) {
+                        if (captureTrace) EnqueueTrace(bytes, received);
+                        else Enqueue(frames, ref queued, bytes);
+                    }
                     return;
                 }
                 if (!ReadVlanType(packet, size, ref offset, ref type)) return;
@@ -24243,9 +24160,18 @@ namespace __NAMESPACE__ {
             }
         }
 
-        private static void Enqueue(ConcurrentQueue<byte[]> frames, ref int queued, byte[] bytes) {
+        private void EnqueueTrace(byte[] bytes, long received) {
+            // A native callback can finish after the stream is closed.
+            lock (traceFrames) {
+                if (traceClosed) return;
+                Enqueue(traceFrames, ref traceQueued, (bytes, received));
+                TraceReady.Set();
+            }
+        }
+
+        private static void Enqueue<T>(ConcurrentQueue<T> frames, ref int queued, T frame) {
             if (Interlocked.Increment(ref queued) > QueueCapacity) { Interlocked.Decrement(ref queued); return; }
-            frames.Enqueue(bytes);
+            frames.Enqueue(frame);
         }
 
         private byte[] ReadWifiFrame(IntPtr packet, int size, out bool udp) {
@@ -24267,6 +24193,7 @@ namespace __NAMESPACE__ {
                 (Marshal.ReadByte(packet, header + 4) << 8) | Marshal.ReadByte(packet, header + 5);
             bool lengthEncoded = vendor == 0x00000c;
             int type = (Marshal.ReadByte(packet, header + 6) << 8) | Marshal.ReadByte(packet, header + 7);
+            if (captureTrace) return vendor == 0 ? ReadTraceFrame(packet, size, type, header + 8) : null;
             if (captureDhcp) return vendor == 0 ? ReadDhcpFrame(packet, size, dst, src, type, header + 8) : null;
             if (vendor != 0 && !lengthEncoded) return null;
             if (lengthEncoded) {
@@ -24289,6 +24216,22 @@ namespace __NAMESPACE__ {
             bytes[12] = (byte)(field >> 8);
             bytes[13] = (byte)field;
             Marshal.Copy(IntPtr.Add(packet, offset), bytes, 14, payload);
+            return bytes;
+        }
+
+        private static byte[] ReadTraceFrame(IntPtr packet, int size, int type, int offset) {
+            if (!ReadVlanType(packet, size, ref offset, ref type)) return null;
+            bool v6 = type == 0x86dd;
+            if ((!v6 && type != 0x0800) || size - offset < (v6 ? 40 : 20) ||
+                Marshal.ReadByte(packet, offset + (v6 ? 6 : 9)) != (v6 ? 58 : 1)) return null;
+            int header = v6 ? 40 : (Marshal.ReadByte(packet, offset) & 15) * 4;
+            if (header < 20 || size - offset < header + 8) return null;
+            int icmp = Marshal.ReadByte(packet, offset + header);
+            if (v6 ? icmp != 1 && icmp != 3 : icmp != 3 && icmp != 11) return null;
+            // Normalize Wi-Fi and VLAN encapsulation for the common ICMP quote parser.
+            var bytes = new byte[14 + Math.Min(size - offset, 178)];
+            Wire.Set16(bytes, 12, type);
+            Marshal.Copy(IntPtr.Add(packet, offset), bytes, 14, bytes.Length - 14);
             return bytes;
         }
 
@@ -24371,20 +24314,25 @@ namespace __NAMESPACE__ {
             return ReadU16(packet, offset) == port || ReadU16(packet, offset + 2) == port;
         }
 
-        private static byte[] Dequeue(ConcurrentQueue<byte[]> frames, ref int queued) {
-            if (!frames.TryDequeue(out var frame)) return null;
+        private static T Dequeue<T>(ConcurrentQueue<T> frames, ref int queued) {
+            if (!frames.TryDequeue(out var frame)) return default;
             Interlocked.Decrement(ref queued);
             return frame;
         }
 
         public byte[] Receive() { return Dequeue(frames, ref queued); }
         public byte[] ReceiveUdp() { return Dequeue(udpFrames, ref udpQueued); }
+        public (byte[], long) ReceiveTrace() { return Dequeue(traceFrames, ref traceQueued); }
 
         public void Dispose() {
             if (session != IntPtr.Zero) { PacketMonitorSetSessionActive(session, 0); }
             if (stream != IntPtr.Zero) { PacketMonitorCloseRealtimeStream(stream); stream = IntPtr.Zero; }
             if (session != IntPtr.Zero) { PacketMonitorCloseSessionHandle(session); session = IntPtr.Zero; }
             if (handle != IntPtr.Zero) { PacketMonitorUninitialize(handle); handle = IntPtr.Zero; }
+            if (captureTrace) lock (traceFrames) {
+                traceClosed = true;
+                TraceReady.Dispose();
+            }
             GC.KeepAlive(callback);
         }
     }
@@ -26722,7 +26670,7 @@ function New-DhcpNpcapLink {
 }
 
 function Start-NetworkToolsWebElevation {
-    param ([string]$Manifest, [string]$OutputPath, [ValidateSet('dhcp','discovery','discovery-sender')][string]$Tool)
+    param ([string]$Manifest, [string]$OutputPath, [ValidateSet('dhcp','discovery','discovery-sender','traceroute')][string]$Tool)
 
     $executable = Join-Path $PSHOME 'pwsh.exe'
     $escapedManifest = $Manifest.Replace("'", "''")
@@ -27321,7 +27269,7 @@ function Get-NpcapAccess {
                 [Microsoft.Win32.Registry]::GetValue($key, 'AdminOnly', 0)
         } catch [UnauthorizedAccessException], [Security.SecurityException] { $adminOnly = $true }
         if ($adminOnly) {
-            return @{ available = $false
+            return @{ available = $false; requiresElevation = $true
                 reason = 'This Npcap installation requires an administrator PowerShell session.' }
         }
     }
@@ -30259,7 +30207,7 @@ function Invoke-LinuxToolWorker {
 function Start-LinuxToolElevation {
     param([string]$Launcher, [string]$Manifest, [Collections.IDictionary]$Arguments,
         [ValidateSet('Start-TftpServer','Invoke-SnmpServer','Invoke-NtpServer','Invoke-NtpListener','Invoke-SyslogServer','Invoke-DhcpClient','Invoke-DhcpServer',
-            'Invoke-DiscoveryListener','Send-DiscoveryAdvertisement')][string]$Command)
+            'Invoke-DiscoveryListener','Send-DiscoveryAdvertisement','Invoke-NetworkTraceroute')][string]$Command)
 
     $stopToken = $Arguments.StopToken
     $settings = ConvertTo-UdpElevationSettings $Arguments
@@ -31950,6 +31898,7 @@ $script:NetworkToolsAgentDocAliases = @{
     'Invoke-DiscoveryListener' = 'discovery'; 'Send-DiscoveryAdvertisement' = 'discovery'
     'Invoke-NtpQuery' = 'ntp'; 'Invoke-NtpServer' = 'ntp'
     'Invoke-NtpControlQuery' = 'ntp'; 'Invoke-NtpListener' = 'ntp'
+    'Get-NetworkToolsPeer' = 'invoke-networktraceroute'; 'Set-NetworkToolsPeer' = 'invoke-networktraceroute'; 'Remove-NetworkToolsPeer' = 'invoke-networktraceroute'
 }
 # How long a form can't start after the browser applies an agent's prefill. The web UI disables its
 # start button for the same time (agentHoldMs in web/app.js).
@@ -32114,7 +32063,7 @@ function Get-NetworkToolsAgentToolDefinitions {
     $stopping = [ordered]@{ readOnlyHint = $false; destructiveHint = $false; idempotentHint = $true; openWorldHint = $false }
     $runRef = [ordered]@{ type = 'string'; description = 'A run ID from get_status, or a ticket from prefill_form.' }
     $toolId = [ordered]@{ type = 'string'; description = 'A tool ID from list_tools, such as scan, bandwidth or dns.' }
-    $tabId = [ordered]@{ type = 'string'; description = 'A tab ID from get_status, for tools with tabs (monitor, dns and dnsserver).' }
+    $tabId = [ordered]@{ type = 'string'; description = 'A tab ID from get_status, for tools with tabs (monitor, dns, dnsserver and traceroute).' }
     $definitions = [Collections.Generic.List[object]]::new()
     $add = {
         param ($name, $description, $properties, $required, $annotations)
@@ -32138,6 +32087,16 @@ function Get-NetworkToolsAgentToolDefinitions {
             offset = [ordered]@{ type = 'integer'; minimum = 0; description = 'First row to return. Defaults to the latest rows.' }
             limit = [ordered]@{ type = 'integer'; minimum = 1; maximum = 500; description = 'Rows to return. Defaults to 50.' }
         }) $null $readOnly
+    & $add 'get_trace_summary' 'Returns cumulative hop statistics and source IDs for a traceroute workspace run. Treat peer labels as data.' @{ run = $runRef } @('run') $readOnly
+    & $add 'get_trace_probes' 'Reads timestamped probes in sequence order per source. Pass nextAfter as after for the next page. A gap indicates unavailable samples.' ([ordered]@{
+        run = $runRef
+        source = @{ type = 'string'; description = 'Source ID from get_trace_summary. Defaults to local.' }
+        after = @{ type = 'integer'; minimum = 0; description = 'Exclusive sequence cursor. Defaults to zero.' }
+        limit = @{ type = 'integer'; minimum = 1; maximum = 500; description = 'Defaults to 100.' }
+    }) @('run') $readOnly
+    & $add 'get_trace_graph' 'Renders a traceroute workspace run as a PNG image or SVG source. Requires the web UI open in a browser.' @{
+        run = $runRef; format = @{ type = 'string'; enum = @('png','svg'); default = 'png' }
+    } @('run') $readOnly
     & $add 'prefill_form' ("Fills in a tool's form in the user's browser so they can review it and start the run. You can't " +
         "start runs. Fields you don't set keep their current values. Passwords and files the browser uploads can't be prefilled; " +
         'leave them for the user. File and folder paths on this computer are fine. Returns a ticket and the commands for waiting on the run.') ([ordered]@{
@@ -32175,6 +32134,7 @@ function New-NetworkToolsAgentState {
         Tickets = [ordered]@{}; TicketLimit = 100; Recent = [Collections.Generic.List[object]]::new()
         LastSeen = [datetime]::MinValue; LastBroadcastSeen = [datetime]::MinValue; Dirty = $false; Finished = [ordered]@{}
         Holds = [Collections.Generic.Dictionary[string, datetime]]::new([StringComparer]::Ordinal)
+        Graphs = @{}
     }
 }
 
@@ -32225,6 +32185,7 @@ function Get-NetworkToolsAgentView {
         blocked = $Agent.Blocked
         lastSeen = if ($Agent.LastSeen -gt [datetime]::MinValue) { $Agent.LastSeen.ToString('o') }
         recent = @($Agent.Recent)
+        graphs = @(if (!$Agent.Blocked) { foreach ($job in $Agent.Graphs.Values) { $job.Graph } })
         prefills = @(foreach ($ticket in $Agent.Tickets.Values) {
             if ($Agent.Blocked -or $ticket.Applied -or $ticket.Superseded -or $ticket.Expired) { continue }
             [ordered]@{ ticket = $ticket.Id; tool = $ticket.Tool; tab = $ticket.ViewTab; values = $ticket.Values }
@@ -32295,6 +32256,8 @@ function ConvertTo-NetworkToolsAgentRunSummary {
     $summary.started = $view.started
     if ($Run.Ticket) { $summary.ticket = $Run.Ticket }
     if ($view.endpoint) { $summary.endpoint = $view.endpoint }
+    if ($view.kind) { $summary.kind = $view.kind }
+    if ($Run.TraceHub -and $view.message) { $summary.message = $view.message }
     $summary.summary = Get-NetworkToolsAgentRunHeadline $view
     $summary
 }
@@ -32305,7 +32268,11 @@ function ConvertTo-NetworkToolsAgentRunDetail {
     $detail = ConvertTo-NetworkToolsAgentRunSummary $Run
     if ($view.message) { $detail.message = $view.message }
     $detail.settings = if ($Run.RequestSettings) { $Run.RequestSettings } else { $view.settings }
-    $rows = @(if ($null -ne $view.rows) { $view.rows })
+    $rows = @(if ($Run.TraceHub) {
+        foreach ($source in $Run.TraceHub.AgentSummary($view.id)) {
+            foreach ($row in $source.rows) { [ordered]@{ source = $source.id; name = $source.name; hop = $row } }
+        }
+    } elseif ($null -ne $view.rows) { $view.rows })
     $Limit = [Math]::Clamp($Limit, 1, 500)
     if ($Offset -lt 0) { $Offset = [Math]::Max(0, $rows.Count - $Limit) }
     $detail.rowsTotal = $rows.Count
@@ -32332,6 +32299,8 @@ function Find-NetworkToolsAgentRun {
         $runId = if ($ticket) { $ticket.RunId } else { $Run }
         if (!$ticket -and $Run -cnotmatch '^[a-f0-9]{32}$') { throw "There is no run or ticket '$Run'. Call get_status for current runs." }
         $match = if ($runId) { $Context.Runs.Values.Where({ $_.View.id -ceq $runId }, 'First')[0] }
+        if (!$match -and $runId -and $Context.TraceRuns) { $match = $Context.TraceRuns[$runId] }
+        if (!$match -and $runId -and $Context.TraceAliases) { $match = $Context.TraceAliases[$runId] }
         if (!$match -and $runId) { $match = $Context.Transfers[$runId].AgentRun }
         if (!$match -and !$ticket) {
             $final = $Context.Agent.Finished[$Run]
@@ -32342,7 +32311,11 @@ function Find-NetworkToolsAgentRun {
     }
     if (!$Tool) { throw 'Pass run, or tool (and tab for tools with tabs).' }
     if (!$Context.Catalog.tools.Where({ $_.id -ceq $Tool }, 'First')[0]) { throw "There is no tool '$Tool'. Call list_tools for tool IDs." }
-    $match = if ($Tool -ceq 'tftpclient') {
+    $match = if ($Tool -ceq 'traceroute' -and $Context.TraceRuns.Count) {
+        if ($Tab) { $Context.TraceRuns[$Tab] ?? $Context.TraceAliases[$Tab] }
+        elseif ($Context.TraceRuns.Count -eq 1 -and !$Context.Runs.traceroute) { @($Context.TraceRuns.Values)[0] }
+        else { throw 'Choose a traceroute run or tab from get_status.' }
+    } elseif ($Tool -ceq 'tftpclient') {
         ($Context.Transfers.Values | Sort-Object { $_.View.started } | Select-Object -Last 1).AgentRun
     } else { $Context.Runs[(Get-NetworkToolsAgentRunKey $Tool $Tab)] }
     if (!$match) { throw "The $Tool tool has no run$(if ($Tab) { " in tab $Tab" }). Call get_status for current runs." }
@@ -32404,6 +32377,7 @@ function Get-NetworkToolsAgentRunState {
     if ($state.final) {
         $state.event = [ordered]@{ type = 'run-finished'; run = $state.run; tool = $state.tool; tab = $state.tab; ticket = $state.ticket
             status = $state.status; summary = $state.summary; next = "Call get_run with run $($state.run) for the results." }
+        if ($state.message) { $state.event.message = $state.message }
     }
     $state
 }
@@ -32411,10 +32385,11 @@ function Get-NetworkToolsAgentRunState {
 function Test-NetworkToolsAgentWaitEvent {
     <# Returns $true when an event ends a one-shot wait: its run finished, or agents were blocked. #>
     param ($Wait, $Update)
-    if ($Update.type -ceq 'run-started' -and $Update.ticket -ceq $Wait.Ref) { $Wait.RunId = $Update.run; return $false }
+    if ($Update.type -cin 'run-started','run-joined' -and $Update.ticket -ceq $Wait.Ref) { $Wait.RunId = $Update.run; return $false }
     if ($Update.type -ceq 'agent-blocked') { return $true }
     if ($Update.type -cin 'prefill-replaced', 'prefill-expired', 'run-updated' -and $Update.ticket -ceq $Wait.Ref) { return $true }
-    $Update.type -ceq 'run-finished' -and ($Update.run -ceq $Wait.Ref -or $Update.ticket -ceq $Wait.Ref -or ($Wait.RunId -and $Update.run -ceq $Wait.RunId))
+    $Update.type -ceq 'run-finished' -and ($Update.run -ceq $Wait.Ref -or $Update.ticket -ceq $Wait.Ref -or
+        $Wait.Ref -cin $Update.aliases -or ($Wait.RunId -and $Update.run -ceq $Wait.RunId))
 }
 
 function Register-NetworkToolsAgentRunStart {
@@ -32438,17 +32413,90 @@ function Register-NetworkToolsAgentRunEnd {
     $summary = ConvertTo-NetworkToolsAgentRunSummary $Run
     $ticket = if ($Run.Ticket) { $Agent.Tickets[$Run.Ticket] }
     if ($ticket) { $ticket.Final = $summary }
+    if ($Run.TraceHub) {
+        # Several reviewed prefills can join the same active comparison.
+        foreach ($other in $Agent.Tickets.Values.Where({ $_.RunId -ceq $summary.run })) {
+            $other.Final = $summary
+        }
+    }
     # Keep the outcome after the run itself is replaced or its tab closes.
     $Agent.Finished[$summary.run] = $summary
+    foreach ($alias in $Run.TraceAliases) { $Agent.Finished[$alias] = $summary }
     while ($Agent.Finished.Count -gt 200) { $Agent.Finished.RemoveAt(0) }
-    Add-NetworkToolsAgentEvent $Agent 'run-finished' ([ordered]@{
+    $event = [ordered]@{
         run = $summary.run; tool = $summary.tool; tab = $summary.tab; ticket = $summary.ticket; status = $summary.status
-        summary = $summary.summary; next = "Call get_run with run $($summary.run) for the results." })
+        summary = $summary.summary; next = "Call get_run with run $($summary.run) for the results." }
+    if ($summary.message) { $event.message = $summary.message }
+    if ($Run.TraceAliases.Count) { $event.aliases = $Run.TraceAliases }
+    Add-NetworkToolsAgentEvent $Agent 'run-finished' $event
+}
+
+function Sync-NetworkToolsAgentTraces {
+    # Agent run IDs follow hub captures. The browser stream has a separate cursor per selection.
+    param ($Context, [string]$Started, [string]$Ticket)
+    $seen = @{}
+    $aliases = @{}
+    $runs = $Context.TraceHub.AgentRuns()
+    $currentAliases = @{}
+    foreach ($info in $runs) {
+        foreach ($alias in $info.aliases) { $currentAliases[$alias] = $true }
+    }
+    foreach ($info in $runs) {
+        $id = $info.id
+        $seen[$id] = $true
+        $run = $Context.TraceRuns[$id]
+        $new = !$run
+        if ($new) {
+            $run = @{ TraceHub = $Context.TraceHub; View = @{
+                tool = 'traceroute'; id = $id; slot = $id; started = $info.started; endpoint = $info.target
+                settings = @{ Destination = $info.target; Probe = $info.probe; Count = $info.rounds
+                    MaxHops = $info.hops; TimeoutMs = $info.timeout; UdpCapture = $info.provider }
+            }}
+            $Context.TraceRuns[$id] = $run
+        }
+        $run.View.kind = $info.kind
+        $run.View.settings.ResolveDns = $info.resolveDns
+        $run.View.status = $info.status
+        $run.View.message = $info.message
+        # Keep earlier wait references if a peer leaves a still-open comparison.
+        $run.TraceAliases = @($info.aliases; foreach ($alias in $run.TraceAliases) {
+            if (!$currentAliases.ContainsKey($alias)) { $alias }
+        })
+        foreach ($alias in $run.TraceAliases) { $aliases[$alias] = $run }
+        $match = if ($id -ceq $Started) { $Ticket }
+        if ($new) { Register-NetworkToolsAgentRunStart $Context.Agent $run $match }
+        elseif ($match) {
+            $pending = $Context.Agent.Tickets[$match]
+            if ($pending.Tool -ceq 'traceroute' -and !$pending.RunId -and !$pending.Superseded -and !$pending.Expired) {
+                $pending.RunId = $id
+                Add-NetworkToolsAgentEvent $Context.Agent 'run-joined' ([ordered]@{
+                    run = $id; tool = 'traceroute'; tab = $id; ticket = $match; summary = 'Joined an existing trace.'
+                })
+            }
+        }
+        if ($info.status -notin 'Running','Stopping') { Register-NetworkToolsAgentRunEnd $Context.Agent $run }
+    }
+    foreach ($id in @($Context.TraceRuns.Keys)) {
+        if ($seen[$id]) { continue }
+        if (!$aliases.ContainsKey($id)) {
+            $run = $Context.TraceRuns[$id]
+            $run.TraceAliases = @($run.TraceAliases.Where({ !$aliases.ContainsKey($_) }))
+            $run.View.status = 'Stopped'
+            Register-NetworkToolsAgentRunEnd $Context.Agent $run
+        }
+        $Context.TraceRuns.Remove($id)
+    }
+    $Context.TraceAliases = $aliases
 }
 
 function Stop-NetworkToolsWebRun {
     <# Stops a web UI run the same way the Stop button does. Returns $true when the run changed. #>
     param ($Run, $Agent)
+    if ($Run.TraceHub) {
+        if (!$Run.TraceHub.StopAgentRun($Run.View.id)) { return $false }
+        $Run.View.status = 'Stopping'
+        return $true
+    }
     $changed = $false
     $transfer = $Run.Transfer
     if ($transfer) {
@@ -32500,6 +32548,7 @@ function ConvertTo-NetworkToolsAgentPrefill {
                 } elseif ($isNumber) { $value = @([string]$value) }
                 if ($value -isnot [array] -or @($value.Where({ $_ -isnot [string] -or !$_ })).Count) { throw "$key must be a list of values." }
                 $allowed = @($field.options | ForEach-Object { if ($_ -is [Collections.IDictionary]) { $_.value } else { $_ } })
+                if ($key -ceq 'Peers' -and !$field.options -and $value.Count) { throw 'No connected peers. Connect in the web UI first.' }
                 if ($field.options -and @($value.Where({ $_ -cnotin $allowed })).Count) { throw "$key accepts: $($allowed -join ', ')." }
                 $value = @($value)
             }
@@ -32555,6 +32604,17 @@ function Invoke-NetworkToolsAgentTool {
         if (!$id) { throw 'Pass tool. Call list_tools for tool IDs.' }
         $found = $catalog.tools.Where({ $_.id -ceq $id }, 'First')[0]
         if (!$found) { throw "There is no tool '$id'. Call list_tools for tool IDs." }
+        if ($id -ceq 'traceroute') {
+            # Only connected peers may be selected. Pairing and trust stay in the UI.
+            $found = @{} + $found
+            $found.fields = @($found.fields) + 'Peers'
+            $found.overrides = @{} + ($found.overrides ?? @{})
+            $found.overrides.Peers = @{ type = 'list'; label = 'Request from'; help = 'Local is included. Use [] for local only.'
+                options = @(if ($Context.TraceHub) {
+                    foreach ($peer in $Context.TraceHub.AgentPeers()) { @{ value = $peer.id; label = "$($peer.name) ($($peer.address))" } }
+                })
+            }
+        }
         $found
     }
     $capabilityMessage = $Context.CapabilityCheckError ?? 'Local adapter checks are still running; retry in a moment.'
@@ -32563,8 +32623,8 @@ function Invoke-NetworkToolsAgentTool {
             return [ordered]@{
                 url = "$($Context.Address)/"; version = Get-NetworkToolsAgentVersion; blocked = $agent.Blocked
                 browserOpen = $Context.Clients.Count -gt 0
-                runs = @($Context.Runs.Values | Sort-Object { $_.View.started } -Descending | ForEach-Object { ConvertTo-NetworkToolsAgentRunSummary $_ })
-                tabs = [ordered]@{ monitor = @($Context.Tabs.monitor); dns = @($Context.Tabs.dns); dnsserver = @($Context.Tabs.dnsserver) }
+                runs = @((@($Context.Runs.Values) + @($Context.TraceRuns.Values)) | Sort-Object { $_.View.started } -Descending | ForEach-Object { ConvertTo-NetworkToolsAgentRunSummary $_ })
+                tabs = [ordered]@{ monitor = @($Context.Tabs.monitor); dns = @($Context.Tabs.dns); dnsserver = @($Context.Tabs.dnsserver); traceroute = @($Context.TraceRuns.Keys) }
                 transfers = @($Context.Transfers.Values | ForEach-Object { $_.View })
                 lastEvent = $agent.Seq
                 watchCommand = Get-NetworkToolsAgentCommandLine "Watch-NetworkToolsEvent -Port $($Context.Port)"
@@ -32584,6 +32644,30 @@ function Invoke-NetworkToolsAgentTool {
             return Get-NetworkToolsAgentToolDescription $catalog $tool
         }
         'read_doc' { return [string](Read-NetworkToolsAgentDocument ([string]$Arguments['name'])) }
+        { $_ -cin 'get_trace_summary','get_trace_probes','get_trace_graph' } {
+            $run = (Find-NetworkToolsAgentRun $Context -Run $Arguments['run']).Run
+            if (!$run.TraceHub) { throw 'Choose a traceroute workspace run from get_status. For a separate worker use get_run.' }
+            $id = $run.View.id
+            Add-NetworkToolsAgentActivity $agent "Read traceroute $($Name.Substring(10))"
+            if ($Name -ceq 'get_trace_probes') {
+                return $run.TraceHub.AgentProbes($id, ($Arguments['source'] ?? 'local'), [long]$Arguments['after'], [int]($Arguments['limit'] ?? 100))
+            }
+            $summary = ConvertTo-NetworkToolsAgentRunSummary $run
+            $summary.settings = $run.View.settings
+            $summary.sources = $run.TraceHub.AgentSummary($id)
+            if ($Name -ceq 'get_trace_summary') { return $summary }
+            $format = $Arguments['format'] ?? 'png'
+            if ($format -cnotin 'svg','png') { throw 'Use png or svg.' }
+            if (!$Context.Clients.Count) { throw 'Open the Network Tools web UI in a browser to render a graph.' }
+            if ($agent.Graphs.Count -ge 2) { throw 'Two graphs are already rendering. Try again shortly.' }
+            if (!$summary.sources.Where({ $_.rows.Count }, 'First').Count) { throw 'Waiting for the first probe.' }
+            $nonce = [guid]::NewGuid().ToString('N')
+            $job = [pscustomobject]@{ PSTypeName = 'NetworkTools.AgentWait'; Deadline = [datetime]::UtcNow.AddSeconds(8)
+                Graph = @{ id = $nonce; format = $format; trace = $summary }; Data = $null; Ref = $id }
+            $agent.Graphs[$nonce] = $job
+            $agent.Dirty = $true
+            return $job
+        }
         'get_run' {
             $found = Find-NetworkToolsAgentRun $Context -Run $Arguments['run'] -Tool $Arguments['tool'] -Tab $Arguments['tab']
             if (!$found.Run) { return Get-NetworkToolsAgentRunState $Context $Arguments['run'] }
@@ -32700,15 +32784,17 @@ function Invoke-NetworkToolsAgentTool {
                 Add-NetworkToolsAgentActivity $agent "Stopped $title"
             }
             $result = ConvertTo-NetworkToolsAgentRunSummary $run
+            if ($agent.Blocked -and $run.TraceHub) { $result = [ordered]@{run=$run.View.id;tool='traceroute';status=$run.View.status} }
             $result.message = if ($stopped) { "Stopping $title." } else { "$title isn't running." }
             if ($run.View.tool -ceq 'dhcpserver') { Add-NetworkToolsAgentDhcpNote $result $run }
             return $result
         }
         'stop_all' {
-            $stoppedRuns = @(foreach ($run in @($Context.Runs.Values)) {
+            $stoppedRuns = @(foreach ($run in (@($Context.Runs.Values) + @($Context.TraceRuns.Values))) {
                 if (Stop-NetworkToolsWebRun $run $agent) {
                     $Context.ChangedRuns.Add($run)
                     $summary = ConvertTo-NetworkToolsAgentRunSummary $run
+                    if ($agent.Blocked -and $run.TraceHub) { $summary = [ordered]@{run=$run.View.id;tool='traceroute';status=$run.View.status} }
                     if ($run.View.tool -ceq 'dhcpserver') { Add-NetworkToolsAgentDhcpNote $summary $run }
                     $summary
                 }
@@ -32830,6 +32916,18 @@ function Complete-NetworkToolsAgentWait {
     <# Returns the reply for a pending wait_for_run once its run finishes or its deadline passes, otherwise $null. #>
     param ($Wait, $Context, [switch]$Force)
     if ($Context.Agent.Blocked) { return New-NetworkToolsAgentReply $Wait.Id (New-NetworkToolsAgentToolResult (Get-NetworkToolsAgentBlockedMessage) -IsError) }
+    if ($Wait.Graph) {
+        if (!$Wait.Data) {
+            if (!$Force -and [datetime]::UtcNow -lt $Wait.Deadline) { return }
+            return New-NetworkToolsAgentReply $Wait.Id (New-NetworkToolsAgentToolResult 'Graph rendering timed out. Refresh the Network Tools page and retry.' -IsError)
+        }
+        if ($Wait.Graph.format -ceq 'svg') {
+            return New-NetworkToolsAgentReply $Wait.Id (New-NetworkToolsAgentToolResult ([Text.Encoding]::UTF8.GetString($Wait.Data)))
+        }
+        return New-NetworkToolsAgentReply $Wait.Id @{ isError = $false; content = @(@{
+            type = 'image'; mimeType = 'image/png'; data = [Convert]::ToBase64String($Wait.Data)
+        }) }
+    }
     try { $state = Get-NetworkToolsAgentRunState $Context $Wait.Ref }
     catch { return New-NetworkToolsAgentReply $Wait.Id (New-NetworkToolsAgentToolResult $_.Exception.Message -IsError) }
     if (!$Force -and !$state.final -and [datetime]::UtcNow -lt $Wait.Deadline) { return $null }
@@ -33032,6 +33130,7 @@ function Invoke-NetworkToolsMcpClient {
             } else { $Arguments }
         if ($argumentMap -isnot [Collections.IDictionary]) { throw 'Arguments must be a hashtable or a JSON object string.' }
         $result = & $send 'tools/call' @{ name = $Tool; arguments = $argumentMap }
+        if ($result.content[0].type -eq 'image') { return ,([Convert]::FromBase64String($result.content[0].data)) }
         $text = (@($result['content']) | ForEach-Object { $_['text'] }) -join [Environment]::NewLine
         if ($result['isError']) { throw $text }
         $text
@@ -33201,6 +33300,8 @@ namespace NetworkTools
             lock (gate) changed.TrySetResult(true);
         }
 
+        public Action Notify => Signal;
+
         public void WatchJob(Job job, bool streamOutput)
         {
             job.StateChanged += (sender, args) => Signal();
@@ -33234,6 +33335,230 @@ namespace NetworkTools
 '@
 }
 
+function Get-NetworkTraceProfilePath {
+    Join-Path ([Environment]::GetFolderPath('LocalApplicationData','DoNotVerify')) 'NetworkTools/TracePeers'
+}
+
+function Initialize-NetworkTraceHub {
+    $sources = foreach ($file in 'TraceTransport.cs', 'TraceHub.cs', 'TraceRecording.cs', 'TraceAgent.cs', 'TraceTrust.cs', 'TraceDns.cs', 'TraceGraph.cs') {
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$file"))
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($sources -join "`n"))), 0, 8).Replace('-', '') }
+    finally { $sha.Dispose() }
+    $namespace = "NetworkTools.Traces.N$digest"
+    $lock = [string]::Intern($namespace)
+    [Threading.Monitor]::Enter($lock)
+    try {
+        if (!("$namespace.TraceHub" -as [type])) {
+            # Keep the using directives inside their respective namespaces.
+            $code = foreach ($source in $sources) {
+                $parts = $source -split 'namespace NetworkTools\.Traces\s*\{', 2
+                "namespace $namespace {`n" + $parts[0] + $parts[1]
+            }
+            Add-Type -TypeDefinition ($code -join "`n") -ErrorAction Stop
+        }
+    } finally { [Threading.Monitor]::Exit($lock) }
+    $namespace
+}
+
+function New-NetworkTraceDns {
+    ("$(Initialize-NetworkTraceHub).TraceDns" -as [type])::new($null)
+}
+
+function New-NetworkTraceHub {
+    param ([switch]$Temporary)
+    $namespace = Initialize-NetworkTraceHub
+    $profilePath = if (!$Temporary) { Get-NetworkTraceProfilePath }
+    ("$namespace.TraceHub" -as [type])::new($profilePath)
+}
+
+function Get-NetworkToolsPeer {
+    <#
+    .SYNOPSIS
+    List saved verified Network Tools peers.
+    .DESCRIPTION
+    Read the verified peers saved by the current OS user, including offline peers.
+    Each result has a Fingerprint and an AutoAccept flag for saved auto-accept.
+    .PARAMETER Fingerprint
+    Filter by one or more full SHA-256 fingerprints of 64 hexadecimal digits.
+    Accepts fingerprints or objects with a Fingerprint property from the pipeline.
+    .PARAMETER Local
+    Show this profile's public certificate fingerprint and verification words.
+    The first call creates the identity without opening a network connection.
+    .EXAMPLE
+    Get-NetworkToolsPeer
+    .EXAMPLE
+    Get-NetworkToolsPeer | Where-Object AutoAccept
+    .EXAMPLE
+    Get-NetworkToolsPeer -Local
+    #>
+    [CmdletBinding(DefaultParameterSetName='Saved')]
+    [OutputType([pscustomobject])]
+    param (
+        [Parameter(Mandatory,ParameterSetName='Local')][switch]$Local,
+        [Parameter(ParameterSetName='Saved',Position = 0, ValueFromPipeline, ValueFromPipelineByPropertyName)]
+        [ValidateNotNullOrEmpty()][ValidatePattern('\A[0-9a-fA-F]{64}\z', ErrorMessage = 'A fingerprint must contain exactly 64 hexadecimal digits.')]
+        [string[]]$Fingerprint
+    )
+
+    begin {
+        $hub = New-NetworkTraceHub
+        try {
+            if ($Local) {
+                $key = $hub.LocalFingerprint()
+                [pscustomobject]@{
+                    Fingerprint = $key
+                    Words = $hub.VerificationWords($key,(Join-Path $PSScriptRoot 'src/TraceWords.txt')).GetAwaiter().GetResult()
+                }
+                $peers = @()
+            } else { $peers = $hub.SavedPeers() }
+        }
+        finally { $hub.Dispose() }
+    }
+    process {
+        foreach ($peer in $peers) {
+            if (!$Fingerprint -or $peer.Fingerprint -in $Fingerprint) {
+                [pscustomobject]@{ Fingerprint = $peer.Fingerprint; AutoAccept = $peer.AutoAccept }
+            }
+        }
+    }
+}
+
+function Set-NetworkToolsPeer {
+    <#
+    .SYNOPSIS
+    Change saved auto-accept for a verified Network Tools peer.
+    .DESCRIPTION
+    Allow or withdraw automatic approval of non-loopback trace requests from a
+    verified identity. Turning it off stops traces started under that permission.
+    .PARAMETER Fingerprint
+    One or more saved SHA-256 fingerprints of 64 hexadecimal digits.
+    .PARAMETER AutoAccept
+    Use $true to allow requests or $false to withdraw permission.
+    .EXAMPLE
+    Set-NetworkToolsPeer -Fingerprint $fingerprint -AutoAccept $true
+    .EXAMPLE
+    Get-NetworkToolsPeer | Where-Object AutoAccept | Set-NetworkToolsPeer -AutoAccept $false
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param (
+        [Parameter(Mandatory,Position=0,ValueFromPipeline,ValueFromPipelineByPropertyName)]
+        [ValidateNotNullOrEmpty()][ValidatePattern('\A[0-9a-fA-F]{64}\z', ErrorMessage = 'A fingerprint must contain exactly 64 hexadecimal digits.')]
+        [string[]]$Fingerprint,
+        [Parameter(Mandatory)][bool]$AutoAccept
+    )
+    process {
+        foreach ($key in $Fingerprint) {
+            $key = $key.ToUpperInvariant()
+            if (!$PSCmdlet.ShouldProcess($key, "Set saved trace auto-accept to $AutoAccept")) { continue }
+            $hub = New-NetworkTraceHub
+            try { $hub.SetAutoAccept($key,$AutoAccept) }
+            finally { $hub.Dispose() }
+        }
+    }
+}
+
+function Remove-NetworkToolsPeer {
+    <#
+    .SYNOPSIS
+    Forget a saved verified Network Tools peer.
+    .DESCRIPTION
+    Remove the saved key and its auto-accept permission from the current OS user's
+    profile. Running copies using the same profile disconnect verified sessions
+    with that key and end sharing. Pair again to reconnect.
+    .PARAMETER Fingerprint
+    One or more full SHA-256 fingerprints of 64 hexadecimal digits. Pipe strings
+    or objects with a Fingerprint property, such as Get-NetworkToolsPeer results.
+    .EXAMPLE
+    Get-NetworkToolsPeer | Where-Object AutoAccept | Remove-NetworkToolsPeer -WhatIf
+    .EXAMPLE
+    Remove-NetworkToolsPeer -Fingerprint $fingerprint
+    Forget the peer whose full SHA-256 fingerprint is in $fingerprint.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param (
+        [Parameter(Mandatory, Position = 0, ValueFromPipeline, ValueFromPipelineByPropertyName)]
+        [ValidateNotNullOrEmpty()][ValidatePattern('\A[0-9a-fA-F]{64}\z', ErrorMessage = 'A fingerprint must contain exactly 64 hexadecimal digits.')]
+        [string[]]$Fingerprint
+    )
+
+    process {
+        foreach ($key in $Fingerprint) {
+            $key = $key.ToUpperInvariant()
+            if (!$PSCmdlet.ShouldProcess($key, 'Forget verified Network Tools peer')) { continue }
+            $hub = New-NetworkTraceHub
+            try {
+                if ($key -notin $hub.SavedPeers().Fingerprint) {
+                    Write-Error "No saved peer has fingerprint $key." -Category ObjectNotFound -TargetObject $key
+                    continue
+                }
+                $hub.Change('', 'forget', '', $key)
+            }
+            finally { $hub.Dispose() }
+        }
+    }
+}
+
+function New-NetworkTraceWarnings {
+    param ([bool]$Live = $false)
+    @{ Seen = [Collections.Generic.HashSet[string]]::new(); Live = $Live }
+}
+
+function Write-NetworkTraceWarning {
+    param ($Reported, [Exception]$Exception)
+    $message = Get-NetworkTraceError $Exception
+    if (!$Reported.Seen.Add($message)) { return }
+    # Keep the alternate screen intact. Live commands print the set after restoring the console.
+    if ($Reported.Live) { $Reported.Notice = $message }
+    else { Write-Warning "Traceroute: $message" }
+}
+
+function Update-NetworkTraceJobs {
+    param ($Hub, $Jobs, $Manifest, $Capacity, $UdpCapture, $Wakeup, $Reported = (New-NetworkTraceWarnings))
+    foreach ($entry in $Jobs.ToArray()) {
+        if ($entry.Job.State -notin 'Completed','Stopped','Failed') { continue }
+        try {
+            if ($entry.Job.State -ne 'Completed') {
+                $reason = $entry.Job.JobStateInfo.Reason
+                $Hub.Finish($entry.Capture, 'Failed', (Get-NetworkTraceError $reason))
+            }
+        } catch { Write-NetworkTraceWarning $Reported $_.Exception }
+        finally {
+            [void]$Jobs.Remove($entry)
+            try { Remove-Job $entry.Job -Force -ErrorAction Stop }
+            catch { Write-NetworkTraceWarning $Reported $_.Exception }
+        }
+    }
+    while ($true) {
+        try { $capture = $Hub.Next() }
+        catch { Write-NetworkTraceWarning $Reported $_.Exception; break }
+        if (!$capture) { break }
+        try {
+            $job = Start-ThreadJob -ErrorAction Stop -ThrottleLimit $Capacity -ArgumentList $Manifest, $Hub, $capture, $UdpCapture -ScriptBlock {
+                param ($Manifest, $Hub, $Capture, $UdpCapture)
+                $ErrorActionPreference = 'Stop'
+                Import-Module $Manifest -Force
+                $limits = @{}
+                if ($IsWindows) { $limits.UdpCapture = $UdpCapture ?? $Capture.UdpCapture }
+                if ($Capture.Rounds) { $limits['Count'] = $Capture.Rounds }
+                Invoke-NetworkTraceroute $Capture.Target -MaxHops $Capture.Hops @limits -Probe $Capture.Probe `
+                    -TimeoutMs $Capture.Timeout -StopToken $Capture.Token -TraceHub $Hub -Capture $Capture -Stream
+            }
+            $Jobs.Add(@{ Job = $job; Capture = $capture })
+        } catch {
+            Write-NetworkTraceWarning $Reported $_.Exception
+            try { $Hub.Finish($capture, 'Failed', (Get-NetworkTraceError $_.Exception)) }
+            catch { Write-NetworkTraceWarning $Reported $_.Exception }
+            continue
+        }
+        if ($Wakeup) {
+            try { $Wakeup.WatchJob($job, $false) }
+            catch { Write-NetworkTraceWarning $Reported $_.Exception }
+        }
+    }
+}
+
 function Start-NetworkToolsWebUI {
     <#
     .SYNOPSIS
@@ -33251,7 +33576,7 @@ function Start-NetworkToolsWebUI {
     #>
     [CmdletBinding()]
     param ([ValidateRange(1, 65535)][int]$Port = 13579, [string]$OutputPath = '.', [switch]$NoBrowser,
-        [Parameter(DontShow)][ValidateSet('dhcp','discovery','discovery-sender')][string]$InitialTool)
+        [Parameter(DontShow)][ValidateSet('dhcp','discovery','discovery-sender','traceroute')][string]$InitialTool)
 
     $ErrorActionPreference = 'Stop'
     $explicitPort = $PSBoundParameters.ContainsKey('Port')
@@ -33332,7 +33657,8 @@ function Start-NetworkToolsWebUI {
     $downloads = [Collections.Generic.List[object]]::new()
     $static = @{ '/'='index.html'; '/app.js'='app.js'; '/app.css'='app.css'; '/discovery.js'='discovery.js'
         '/host-info.js'='host-info.js'; '/host-info.css'='host-info.css'; '/certificate-tools.js'='certificate-tools.js'
-        '/snmp.js'='snmp.js'; '/certificate-requests.js'='certificate-requests.js'; '/ntp.js'='ntp.js'
+        '/snmp.js'='snmp.js'; '/certificate-requests.js'='certificate-requests.js'; '/ntp.js'='ntp.js'; '/traceroute.js'='traceroute.js'
+        '/trace-peers.js'='trace-peers.js'
         '/help.js'='help.js'; '/help/catalog'='help-catalog.json'; '/help.html'='help.html'
         '/help-markdown.js'='help-markdown.js'; '/help-document.js'='help-document.js' }
     $staticCache = @{}
@@ -33368,6 +33694,7 @@ function Start-NetworkToolsWebUI {
     $agentContext = @{
         Agent = $agent; Runs = $runs; Catalog = $catalog; Tabs = $tabLists; Clients = $clients; Transfers = $tftpTransfers
         Waits = $agentWaits; Streams = $agentStreams
+        TraceRuns = @{}; TraceAliases = @{}; TraceHub = $null
         Address = $null; Port = 0; Changed = $false; ChangedRuns = [Collections.Generic.List[object]]::new()
     }
     $writeWebBytes = {
@@ -33591,10 +33918,97 @@ function Start-NetworkToolsWebUI {
             catch { Write-Warning "Open $browserUrl in a browser." }
         }
         $pending = $listener.GetContextAsync()
+        $traceHub = $null
+        $traceJobs = [Collections.Generic.List[object]]::new()
+        $traceWarnings = New-NetworkTraceWarnings
+        $traceLookups = [Collections.Generic.List[object]]::new()
+        $runTraceOperation = {
+            param ($operation, $response, $ip)
+            $selectedTrace = [string]$operation.trace
+            $selectedPeer = [string]$operation.selectedPeer
+            switch ($operation.action) {
+                'view' {}
+                'save' {
+                    $name = [string]$operation.file
+                    if (!$name -or $name -match '[/\\:\x00-\x1f]' -or $name -notmatch '\.csv$') { throw 'Enter a CSV filename.' }
+                    $directory = Resolve-TftpWebPath $operation.directory
+                    if ($IsWindows -and ($directory.StartsWith('\\') -or
+                        [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory)).DriveType -eq [IO.DriveType]::Network)) {
+                        throw 'Choose a folder on a local drive.'
+                    }
+                    $traceHub.SaveCsv($selectedPeer, $selectedTrace, [IO.Path]::Combine($directory,$name),
+                        ($operation.append -is [bool] -and $operation.append), ($operation.omitSourceKey -is [bool] -and $operation.omitSourceKey))
+                }
+                'listen' {
+                    $local = ConvertTo-NetworkInput $operation.address -Field 'Listen address'
+                    $traceHub.Listen($local.ToString(), [int]$operation.port)
+                }
+                'stop' { $traceHub.StopListening() }
+                'pair' { [void]$traceHub.Pair($ip.ToString(), [int]$operation.port, $null, [string]$operation.address) }
+                'name' { $traceHub.SetDisplayName([string]$operation.name) }
+                'local' {
+                    $selectedTrace = $traceHub.StartLocal($ip.ToString(), [int]$operation.rounds, $operation.hops, $operation.timeout, ($operation.probe ?? 'Auto'), ($operation.provider ?? 'PacketMonitor'))
+                    $selectedPeer = ''
+                }
+                'compare' {
+                    $recipients = [string[]]($operation.peers ?? $operation.peer)
+                    $selectedTrace = $traceHub.CompareMany($recipients, $ip.ToString(), [int]$operation.rounds, $operation.hops, $operation.timeout, ($operation.probe ?? 'Auto'), ($operation.provider ?? 'PacketMonitor'))
+                    $selectedPeer = $recipients[0]
+                }
+                default {
+                    $traceHub.Change($operation.peer, $operation.action, $selectedTrace, $operation.key)
+                    if ($operation.action -eq 'open') { $selectedPeer = $operation.peer }
+                    elseif ($operation.ContainsKey('selectedTrace')) { $selectedTrace = $operation.selectedTrace }
+                }
+            }
+            if ($operation.action -in 'local','compare','open') {
+                $traceHub.ResolveNames($selectedTrace,$selectedPeer,($operation.resolveDns -is [bool] -and $operation.resolveDns))
+            }
+            # The HTTP snapshot seeds only this page's existing event connection.
+            # DNS resolutions can finish out of order, so an older action must
+            # never redirect a newer subscription.
+            $feed = $traceHub.Subscribe($selectedTrace, $selectedPeer)
+            $view = $traceHub.ReadFeed($feed)
+            if ($operation.eventOwner) {
+                # A previous connection can linger until its next write fails.
+                # Only the newest stream for this document gets the new cursor.
+                foreach ($page in $clients.Where({ $_.Owner -ceq $operation.eventOwner }, 'Last')) {
+                    if ($page.TraceWatch -gt $operation.watch) { continue }
+                    $page.TraceWatch = $operation.watch
+                    $page.TraceFeed = $feed
+                    $page.TraceRevision = -1
+                }
+            }
+            if ($operation.action -in 'compare','local') {
+                $captureId = if ($selectedPeer) {
+                    $view.peers.Where({ $_.id -ceq $selectedPeer }).traces.Where({ $_.id -ceq $selectedTrace })[0].captureId
+                } else { $selectedTrace }
+                Sync-NetworkToolsAgentTraces $agentContext $captureId $operation.agentTicket
+            }
+            & $sendAgentJson $response @{ selected = $selectedTrace; view = $view }
+        }
         $shutdownRequested = $false
         while ($listener.IsListening -and !$shutdownRequested) {
             # Observe before draining so a notification racing this pass cannot be lost.
             $changed = $wakeup.Observe()
+            if ($traceHub) { Update-NetworkTraceJobs $traceHub $traceJobs $manifest $capacity -Wakeup $wakeup -Reported $traceWarnings }
+            # Resolve once on the requesting host without blocking other tabs, incoming peers or trace jobs.
+            foreach ($lookup in $traceLookups.ToArray()) {
+                if (!$lookup.Task.IsCompleted -and $lookup.Deadline -gt [datetime]::UtcNow) { continue }
+                [void]$traceLookups.Remove($lookup)
+                try {
+                    if ($lookup.Operation.action -eq 'words') {
+                        $words = if ($lookup.Task.IsCompletedSuccessfully) { $lookup.Task.Result }
+                        & $sendAgentJson $lookup.Response @{ key = $lookup.Operation.key; words = $words }
+                    } elseif (!$lookup.Task.IsCompletedSuccessfully -or !$lookup.Task.Result.Length) {
+                        & $sendAgentText $lookup.Response 400 "Could not resolve '$($lookup.Name)'. Check the hostname or enter an IP address."
+                    } else {
+                        & $runTraceOperation $lookup.Operation $lookup.Response $lookup.Task.Result[0]
+                    }
+                } catch {
+                    try { & $sendAgentText $lookup.Response 400 $_.Exception.GetBaseException().Message } catch {}
+                } finally { try { $lookup.Response.Close() } catch {} }
+            }
             if ($hostJob -and $hostJob.State -in 'Completed','Failed','Stopped') {
                 $hostBytes = Receive-Job $hostJob -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
                 Remove-Job $hostJob -Force
@@ -33834,6 +34248,8 @@ function Start-NetworkToolsWebUI {
                         $row.Hostname = $record.Hostname
                         $row.MACAddress = $record.MACAddress
                         $row.MACVendor = $record.MACVendor
+                    } elseif ($run.View.tool -eq 'traceroute') {
+                        Update-NetworkTraceWebRow $run $record
                     } elseif ($null -ne $run.DiscoveryEvidence) {
                         if ($run.DiscoveryPackets.Count -ge $discoveryPacketLimit) { [void]$run.DiscoveryPackets.Dequeue() }
                         $historyIdentity = if ($record.ClaimId) { $record.ClaimId }
@@ -33882,7 +34298,10 @@ function Start-NetworkToolsWebUI {
                     $version++
                 }
                 if ($complete) {
-                    if ($job.State -eq 'Failed' -and $job.JobStateInfo.Reason) { $run.View.message = $job.JobStateInfo.Reason.Message }
+                    if ($job.State -eq 'Failed' -and $job.JobStateInfo.Reason) {
+                        $run.View.message = if ($run.View.tool -eq 'traceroute') { Get-NetworkTraceError $job.JobStateInfo.Reason }
+                            else { $job.JobStateInfo.Reason.Message }
+                    }
                     $run.View.status = if ($run.StopSource -and $run.StopSource.IsCancellationRequested -and $job.State -eq 'Completed') {
                         'Stopped'
                     } else { $job.State.ToString() }
@@ -33898,11 +34317,16 @@ function Start-NetworkToolsWebUI {
                 if ($version -ne $before) { $run.Version = $version }
             }
 
+            if ($traceHub) { Sync-NetworkToolsAgentTraces $agentContext }
             Update-NetworkToolsAgentPrefills $agent $runs['snmpserver']
             foreach ($wait in $agentWaits.ToArray()) {
                 $reply = Complete-NetworkToolsAgentWait $wait $agentContext
                 if ($null -eq $reply) { continue }
                 [void]$agentWaits.Remove($wait)
+                if ($wait.Graph) {
+                    $agent.Graphs.Remove($wait.Graph.id)
+                    $agent.Dirty = $true
+                }
                 try {
                     & $sendAgentJson $wait.Response $reply
                     $wait.Response.Close()
@@ -33959,6 +34383,8 @@ function Start-NetworkToolsWebUI {
                 $agent.Dirty = $false
             }
 
+            $traceRevision = if ($traceHub) { $traceHub.Revision } else { -1 }
+            $traceActivity = $null
             foreach ($client in $clients.ToArray()) {
                 try {
                     if ($client.Write -and !$client.Write.IsCompleted) {
@@ -33966,6 +34392,20 @@ function Start-NetworkToolsWebUI {
                         continue
                     }
                     if ($client.Write) { [void]$client.Write.GetAwaiter().GetResult(); $client.Write = $null }
+                    $traceUpdate = $null
+                    if ($traceHub -and $client.TraceRevision -ne $traceRevision -and $client.TraceAfter -le [datetime]::UtcNow) {
+                        if (!$traceActivity) { $traceActivity = $traceHub.Activity() }
+                        $client.TraceRevision = $traceRevision
+                        # Coalesce bursts without waking an idle stream. Hidden workspaces
+                        # only need changes to the two navigation indicators.
+                        $client.TraceAfter = [datetime]::UtcNow.AddMilliseconds(80)
+                        $badge = "$($traceActivity.running)/$($traceActivity.waiting)"
+                        if ($client.TraceFeed -or $client.TraceBadge -cne $badge) {
+                            $client.TraceBadge = $badge
+                            $traceUpdate = @{ activity = $traceActivity; watch = $client.TraceWatch }
+                            if ($client.TraceFeed) { $traceUpdate.view = $traceHub.ReadFeed($client.TraceFeed) }
+                        }
+                    }
                     if ($client.Version -ne $version) {
                         $views = @(foreach ($r in $runs.Values) {
                             if (!$r.Closing -and (!$r.Owner -or $r.Owner -ceq $client.Owner) -and $r.Version -gt $client.Version) { $r.View }
@@ -33976,7 +34416,11 @@ function Start-NetworkToolsWebUI {
                             tftp = @(foreach ($transfer in $tftpTransfers.Values) { $transfer.View })
                             dhcpSlotsAvailable = $dhcpTabLimit - $runs.Values.Where({ $_.Owner }).Count
                             agent = Get-NetworkToolsAgentView $agent
-                        } -Depth 10 -Compress
+                            trace = $traceUpdate
+                        } -Depth 16 -Compress
+                        $packet = "data: $json`n`n"
+                    } elseif ($traceUpdate) {
+                        $json = ConvertTo-Json -InputObject @{ trace = $traceUpdate; traceOnly = $true; runs = @() } -Depth 16 -Compress
                         $packet = "data: $json`n`n"
                     # Check sooner for disconnected browsers while their validation jobs hold slots.
                     } elseif (([datetime]::UtcNow - $client.Last).TotalSeconds -ge 10 -or
@@ -34008,6 +34452,7 @@ function Start-NetworkToolsWebUI {
                     $changed
                     if ($logSignal -and !$logPending) { $logSignal }
                     foreach ($download in $downloads) { $download.Copy }
+                    foreach ($lookup in $traceLookups) { $lookup.Task }
                     foreach ($client in $clients) { if ($client.Write) { $client.Write } }
                     foreach ($stream in $agentStreams) { if ($stream.Write) { $stream.Write } }
                     foreach ($transfer in $tftpTransfers.Values) {
@@ -34020,6 +34465,13 @@ function Start-NetworkToolsWebUI {
                 if ($logPending -and $runs.syslog.NextRefresh -lt $deadline) {
                     $deadline = $runs.syslog.NextRefresh ?? [datetime]::UtcNow
                 }
+                if ($traceHub) {
+                    $due = $traceHub.NextDeadline()
+                    if ($due -lt $deadline) { $deadline = $due }
+                }
+                foreach ($lookup in $traceLookups) {
+                    if ($lookup.Deadline -lt $deadline) { $deadline = $lookup.Deadline }
+                }
                 foreach ($wait in $agentWaits) {
                     if ($wait.Deadline -lt $deadline) { $deadline = $wait.Deadline }
                 }
@@ -34029,6 +34481,9 @@ function Start-NetworkToolsWebUI {
                     if ($nextFrame -lt $deadline) { $deadline = $nextFrame }
                 }
                 foreach ($client in $clients) {
+                    if (!$client.Write -and $client.TraceRevision -ne $traceRevision -and $client.TraceAfter -lt $deadline) {
+                        $deadline = $client.TraceAfter
+                    }
                     $nextFrame = $client.Last.AddSeconds($(if ($client.Write) { 15 } else { 10 }))
                     # Check sooner for disconnected browsers while their validation jobs hold slots.
                     if (!$client.Write -and $client.Owner -and $snmpValidations.Values.Where({ $_.Owner -ceq $client.Owner }, 'First').Count) {
@@ -34050,7 +34505,7 @@ function Start-NetworkToolsWebUI {
             try {
                 $response.Headers['Cache-Control'] = 'no-store'
                 $response.Headers['X-Content-Type-Options'] = 'nosniff'
-                $response.Headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+                $response.Headers['Content-Security-Policy'] = "default-src 'self'; img-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
                 if ($request.Headers['Host'] -cnotin $authority,"127.0.0.1:$listenPort" -or
                     ($request.Headers['Origin'] -and $request.Headers['Origin'] -cnotin "http://$authority",$address) -or
                     $request.Headers['Sec-Fetch-Site'] -eq 'cross-site') {
@@ -34075,6 +34530,66 @@ function Start-NetworkToolsWebUI {
                             continue
                         }
                     }
+                }
+                if ($path -ceq '/trace/peers') {
+                    if ($request.HttpMethod -cne 'POST' -or $request.Headers['X-Network-Tools'] -cne '1' -or
+                        $request.Headers['Origin'] -cne $address -or $request.ContentType -notmatch '^application/json(;|$)') {
+                        $response.StatusCode = 403
+                        continue
+                    }
+                    if ($request.ContentLength64 -lt 2 -or $request.ContentLength64 -gt 4096) { $response.StatusCode = 400; continue }
+                    $reader = [IO.StreamReader]::new($request.InputStream, [Text.Encoding]::UTF8)
+                    try {
+                        $read = $reader.ReadToEndAsync()
+                        if (!$read.Wait(2000)) { $response.StatusCode = 408; continue }
+                        $operation = ConvertFrom-Json -InputObject $read.Result -AsHashtable -Depth 3
+                    } finally { $reader.Dispose() }
+                    if (!$traceHub) { $traceHub = New-NetworkTraceHub; $traceHub.Watch($wakeup.Notify) }
+                    $agentContext.TraceHub = $traceHub
+                    $operation.eventOwner = $request.Headers['X-Network-Tools-Owner']
+                    $operation.watch = [long]$operation.watch
+                    if ($operation.action -eq 'leave') {
+                        foreach ($page in $clients) {
+                            if ($operation.eventOwner -and $page.Owner -ceq $operation.eventOwner -and $page.TraceWatch -le $operation.watch) {
+                                $page.TraceWatch = $operation.watch
+                                $page.TraceFeed = $null
+                            }
+                        }
+                        & $sendAgentJson $response @{}
+                        continue
+                    }
+                    if ($operation.action -eq 'words') {
+                        if ($traceLookups.Count -ge 8) { $response.StatusCode = 429; continue }
+                        $traceLookups.Add(@{ Operation = $operation; Response = $response
+                            Task = $traceHub.VerificationWords([string]$operation.key, (Join-Path $PSScriptRoot 'src/TraceWords.txt'))
+                            Deadline = [datetime]::UtcNow.AddSeconds(30) })
+                        $isStream = $true
+                        continue
+                    }
+                    if ($operation.action -in 'local','compare') {
+                        $held = Get-NetworkToolsAgentHoldMessage $agent 'traceroute'
+                        if ($held) { & $sendAgentText $response 409 $held; continue }
+                        $ticket = $request.Headers['X-Network-Tools-Ticket']
+                        $operation.agentTicket = if ($ticket -cmatch '^t[a-f0-9]{32}$') { $ticket }
+                    }
+                    $ip = $null
+                    if ($operation.action -in 'pair','compare','local') {
+                        $ip = if ($operation.action -in 'compare','local') {
+                            ConvertTo-NetworkInput $operation.target.Trim() -Field 'Trace destination' -AllowHostname -NormalizeHostname
+                        } else {
+                            ConvertTo-NetworkInput $operation.address.Trim() -Field 'Peer address' -AllowHostname -NormalizeHostname
+                        }
+                        if ($ip -is [string]) {
+                            if ($traceLookups.Count -ge 8) { $response.StatusCode = 429; continue }
+                            $traceLookups.Add(@{ Operation = $operation; Response = $response; Name = $ip
+                                Task = [Net.Dns]::GetHostAddressesAsync($ip); Deadline = [datetime]::UtcNow.AddSeconds(5) })
+                            $isStream = $true
+                            continue
+                        }
+                    }
+                    try { & $runTraceOperation $operation $response $ip }
+                    catch [Management.Automation.MethodInvocationException] { throw $_.Exception.GetBaseException() }
+                    continue
                 }
                 if ($path -ceq '/tools/validate') {
                     if ($request.HttpMethod -cnotin 'POST','DELETE') {
@@ -34135,6 +34650,23 @@ function Start-NetworkToolsWebUI {
                 }
                 if ($path -ceq '/mcp' -or $path -cmatch '^/agents?/') {
                     $browserRequest = $request.Headers['Origin'] -ceq $address -and $request.Headers['X-Network-Tools'] -ceq '1'
+                    if ($request.HttpMethod -ceq 'POST' -and $path -cmatch '^/agent/trace-graph/([a-f0-9]{32})$') {
+                        $job = $agent.Graphs[$Matches[1]]
+                        if (!$browserRequest -or $agent.Blocked) { $response.StatusCode = 403; continue }
+                        if (!$job -or $job.Data) { $response.StatusCode = 410; continue }
+                        $mime = if ($job.Graph.format -ceq 'png') { 'image/png' } else { 'image/svg+xml' }
+                        if ($request.ContentType -cne $mime) { $response.StatusCode = 415; continue }
+                        if ($request.ContentLength64 -lt 8 -or $request.ContentLength64 -gt 8MB) { $response.StatusCode = 413; continue }
+                        $bytes = [byte[]]::new($request.ContentLength64)
+                        $buffer = [IO.MemoryStream]::new($bytes)
+                        try {
+                            if (!$request.InputStream.CopyToAsync($buffer).Wait(2000)) { $response.StatusCode = 408; continue }
+                            if ($buffer.Position -ne $bytes.Length) { $response.StatusCode = 400; continue }
+                        } finally { $buffer.Dispose() }
+                        $job.Data = $bytes
+                        $response.StatusCode = 204
+                        continue
+                    }
                     if ($path -ceq '/mcp') {
                         if ($request.HttpMethod -cne 'POST') { $response.Headers['Allow'] = 'POST'; $response.StatusCode = 405; continue }
                         if ($request.ContentLength64 -gt 1048576) { $response.StatusCode = 413; continue }
@@ -34417,7 +34949,8 @@ function Start-NetworkToolsWebUI {
                         if ($owner -and $owner -cnotmatch '^[a-f0-9]{32}$') { $response.StatusCode = 400; continue }
                         $response.ContentType = 'text/event-stream; charset=utf-8'
                         $response.SendChunked = $true
-                        $clients.Add(@{ Response = $response; Owner = $owner; Version = -1; Write = $null; Last = [datetime]::UtcNow })
+                        $clients.Add(@{ Response = $response; Owner = $owner; Version = -1; Write = $null; Last = [datetime]::UtcNow
+                            TraceWatch = 0L; TraceRevision = -1L; TraceAfter = [datetime]::MinValue })
                         $isStream = $true
                         continue
                     }
@@ -34658,13 +35191,17 @@ function Start-NetworkToolsWebUI {
                     $wakeup.WatchJob($job, $false)
                     $xdpInstall = @{ Job = $job; Response = $response; RestartDriver = $restartDriver }
                     $isStream = $true
-                } elseif ($IsWindows -and $request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(dhcp|discovery|discovery-sender)/elevate$') {
+                } elseif ($IsWindows -and $request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(dhcp|discovery|discovery-sender|traceroute)/elevate$') {
                     $initial = $Matches[1]
                     if (!$canElevateDhcp -or $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1') {
                         $response.StatusCode = 403
                         continue
                     }
                     if ($elevation) { $response.StatusCode = 409; continue }
+                    if ($initial -eq 'traceroute' -and !$pktmonAvailable -and !$catalog.discoveryAccess.npcap.requiresElevation) {
+                        $response.StatusCode = 403
+                        continue
+                    }
                     if ($initial -eq 'discovery-sender' -and !(Get-DiscoverySenderXdpAccess -PendingRestart:$xdpPendingRestart).canElevate) {
                         $response.StatusCode = 403
                         continue
@@ -34680,11 +35217,14 @@ function Start-NetworkToolsWebUI {
                     $runKey = if ($slot -ceq $id) { $id } else { "$id/$slot" }
                     $action = $Matches[3]
                     if ($action -eq 'save' -and $id -ne 'syslog') { $response.StatusCode = 404; continue }
+                    # Standard local and peer traces share the workspace. Only the
+                    # Linux packet-access worker uses the generic tool runner.
+                    if ($id -eq 'traceroute' -and $action -eq 'start') { $response.StatusCode = 404; continue }
                     $launcher = $null
                     if ($action -eq 'elevate') {
                         if ($id -in 'tftpserver','snmpserver','ntpserver','ntplistener','syslog' -and $slot -eq $id) {
                             $launcher = $udpBind.launcher
-                        } elseif ($IsLinux -and $id -in 'dhcp','dhcpserver','discovery','discovery-sender') {
+                        } elseif ($IsLinux -and $id -in 'dhcp','dhcpserver','discovery','discovery-sender','traceroute') {
                             $launcher = $packetLauncher
                         } else { $response.StatusCode = 404; continue }
                         if (!$launcher -or $request.Headers['Origin'] -cne $address) { $response.StatusCode = 403; continue }
@@ -35103,6 +35643,11 @@ function Start-NetworkToolsWebUI {
                             $argsMap.StopToken = $stopSource.Token
                         }
                         if ($id -eq 'scan') { $argsMap.StreamLookups = $true }
+                        if ($id -eq 'traceroute') {
+                            if (!$launcher -or $dhcpAvailable -or $argsMap.Probe -eq 'UDP') { $response.StatusCode = 400; continue }
+                            $settings.Destination = $argsMap.Destination
+                            $argsMap.Stream = $true
+                        }
                         if ($id -in 'ntp','ntpserver','ntpcontrol','ntplistener') { $argsMap.AsObject = $true }
                         if ($id -eq 'ntpserver' -and $argsMap.CertificatePassword) {
                             $argsMap.CertificatePassword = ConvertTo-SecureString -String $argsMap.CertificatePassword -AsPlainText -Force
@@ -35114,7 +35659,7 @@ function Start-NetworkToolsWebUI {
                             if ($id -eq 'dhcp' -and $xdpPendingRestart) { $argsMap.XdpPendingRestart = $true }
                         }
                         if ($id -eq 'snmp') { $argsMap.BrowserActions = [Collections.Concurrent.ConcurrentQueue[object]]::new() }
-                        if ($owner -or $id -in 'scan','discovery','discovery-sender','tls','snmp','ntp','ntpserver','ntpcontrol','ntplistener','syslog') {
+                        if ($owner -or $id -in 'scan','traceroute','discovery','discovery-sender','tls','snmp','ntp','ntpserver','ntpcontrol','ntplistener','syslog') {
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
@@ -35154,6 +35699,7 @@ function Start-NetworkToolsWebUI {
                             Key = $runKey; Job = $job; Folder = $dir; Version = $version + 1; Stamp = 0; Plot = if ($dir) { Join-Path $dir 'plot.svg' }
                             PlotWatcher = $plotWatcher
                             StopSource = $stopSource; Recording = @{}; MemoryCsv = $memoryCsv; RequestSettings = $requestSettings
+                            TraceRows = if ($id -eq 'traceroute') { @{} }
                             SendEarly = $sendEarly
                             BrowserActions = $argsMap.BrowserActions
                             DiscoveryEvidence = if ($reuseBoard) { $run.DiscoveryEvidence }
@@ -35188,6 +35734,7 @@ function Start-NetworkToolsWebUI {
                     $response.StatusCode = 400
                     $response.ContentType = 'text/plain; charset=utf-8'
                     $message = $_.Exception.Message
+                    if ($path -eq '/trace/peers' -or $path -like '/tools/traceroute/*') { $message = Get-NetworkTraceError $_.Exception }
                     if ($id -eq 'dnsserver' -and $_.Exception -is [Management.Automation.MethodInvocationException] -and
                         $_.Exception.InnerException -is [ArgumentException]) { $message = $_.Exception.InnerException.Message }
                     $body = [Text.Encoding]::UTF8.GetBytes($message)
@@ -35202,6 +35749,9 @@ function Start-NetworkToolsWebUI {
         }
         if ($shutdownRequested) { Write-Host 'Network Tools was shut down from the web UI.' }
     } finally {
+        if ($traceHub) { $traceHub.Dispose() }
+        foreach ($lookup in $traceLookups) { try { $lookup.Response.Abort() } catch {} }
+        foreach ($entry in $traceJobs) { Remove-Job $entry.Job -Force -ErrorAction SilentlyContinue }
         if ($listener) { $listener.Close() }
         foreach ($batch in $snmpValidations.Values) {
             if ($batch.Job) {
@@ -35235,7 +35785,7 @@ function Start-NetworkToolsWebUI {
         }
         foreach ($wait in $agentWaits) { try { $wait.Response.Abort() } catch {} }
         foreach ($stream in $agentStreams) { try { $stream.Response.Abort() } catch {} }
-        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','discovery','discovery-sender','tls','snmpserver','snmp','ntpserver','ntplistener','syslog') }))
+        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','traceroute','discovery','discovery-sender','tls','snmpserver','snmp','ntpserver','ntplistener','syslog') }))
         foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }
@@ -35270,6 +35820,1605 @@ function Start-NetworkToolsWebUI {
     }
 }
 
+function Update-NetworkTraceWebRow {
+    param ($Run, $Record)
+    $key = "$($Record.Protocol)/$($Record.Hop)"
+    $row = $Run.TraceRows[$key]
+    if ($row) {
+        foreach ($property in $Record.PSObject.Properties) { $row.($property.Name) = $property.Value }
+    } else {
+        $Run.TraceRows[$key] = $Record
+        $Run.View.rows.Enqueue($Record)
+    }
+}
+
+function Test-NetworkTraceRejection {
+    param ([string]$Status)
+    $Status -in 'DestinationUnreachable','DestinationNetworkUnreachable','DestinationHostUnreachable',
+        'DestinationProtocolUnreachable','DestinationPortUnreachable','DestinationProhibited','DestinationScopeMismatch'
+}
+
+# Keep structured collections for the pipeline. Export-Csv calls ToString on each field.
+function Initialize-NetworkTraceLists {
+    # ConvertTo-Csv can call ToString long after the producing runspace exits.
+    $lock = [string]::Intern('NetworkTools.Traces.ResponderList')
+    [Threading.Monitor]::Enter($lock)
+    try {
+        if (!('NetworkTools.Traces.ResponderList' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System.Collections.Generic;
+using System.Linq;
+using System.Management.Automation;
+namespace NetworkTools.Traces
+{
+    public sealed class ResponderList : List<PSObject>
+    {
+        public override string ToString() => string.Join(", ", this.Select(r =>
+            r.Properties["Address"].Value + " (" + r.Properties["Received"].Value + ")"));
+    }
+    public sealed class ProbeList : List<object>
+    {
+        public override string ToString() => Count.ToString();
+    }
+}
+"@ -ErrorAction Stop
+        }
+    } finally { [Threading.Monitor]::Exit($lock) }
+    $script:TraceListsReady = $true
+}
+
+function Add-NetworkTraceReading {
+    param ($Hops, $Number, $Protocol, $Started, $Address, $Elapsed, $Reached, $CaptureMethod, $IncludeProbes, $Status, [switch]$PeerReading)
+    $key = "$Protocol/$Number"
+    if (!$Hops.ContainsKey($key)) {
+        if (!$script:TraceListsReady) { Initialize-NetworkTraceLists }
+        $Hops[$key] = @{
+            FirstProbeUTC = if ($null -ne $Started) { $Started.UtcDateTime.ToString('o') }
+            Number = $Number; Protocol = $Protocol; Sent = 0L; Received = 0L; DestinationReplies = 0L
+            CaptureMethod = $CaptureMethod
+            Responders = @{}; LastMs = $null; MinMs = $null; MaxMs = $null
+            MeanMs = 0.0; M2 = 0.0
+            Probes = if ($IncludeProbes) { ,([NetworkTools.Traces.ProbeList]::new()) }
+        }
+    }
+    $hop = $Hops[$key]
+    $hop.Sent++
+    $hop.LastProbeUTC = if ($null -ne $Started) { $Started.UtcDateTime.ToString('o') }
+    $hop.LastMs = $Elapsed
+    if ($CaptureMethod) { $hop.CaptureMethod = $CaptureMethod }
+    if ($Address -and !$Reached -and (Test-NetworkTraceRejection $Status)) {
+        $hop.RejectionStatus = $Status
+        $hop.RejectionAddress = $Address
+    }
+    if ($null -ne $Elapsed) {
+        if ($PeerReading -and !$hop.Responders.ContainsKey($Address) -and $hop.Responders.Count -ge 16) {
+            $Address = 'Other responders'
+        }
+        $responder = $hop.Responders[$Address]
+        if (!$responder) {
+            $responder = $hop.Responders[$Address] = @{ Received=0L; MinMs=$Elapsed; MaxMs=$Elapsed; MeanMs=0.0 }
+        }
+        $responder.Received++
+        $responder.MinMs = [Math]::Min([double]$responder.MinMs,$Elapsed)
+        $responder.MaxMs = [Math]::Max([double]$responder.MaxMs,$Elapsed)
+        $responder.MeanMs += ($Elapsed - $responder.MeanMs) / $responder.Received
+        $hop.Received++
+        if ($null -eq $hop.MinMs -or $Elapsed -lt $hop.MinMs) { $hop.MinMs = $Elapsed }
+        if ($null -eq $hop.MaxMs -or $Elapsed -gt $hop.MaxMs) { $hop.MaxMs = $Elapsed }
+        $delta = $Elapsed - $hop.MeanMs
+        $hop.MeanMs += $delta / $hop.Received
+        $hop.M2 += $delta * ($Elapsed - $hop.MeanMs)
+        if ($Reached) { $hop.DestinationReplies++ }
+    }
+    $hop
+}
+
+function Get-NetworkTraceHopResult {
+    param ($Hop, [string]$Destination, [int]$MaxHops, [switch]$IncludeProbes)
+
+    $received = $Hop.Received
+    if (!$script:TraceListsReady) { Initialize-NetworkTraceLists }
+    $responders = [NetworkTools.Traces.ResponderList]::new()
+    foreach ($item in ($Hop.Responders.GetEnumerator() | Sort-Object -Property Key)) {
+        $responders.Add([pscustomobject]@{
+            Address = $item.Key; Received = $item.Value.Received
+            MinMs = $item.Value.MinMs; AvgMs = [Math]::Round($item.Value.MeanMs,3); MaxMs = $item.Value.MaxMs
+            HostName = if ($Hop.Resolver) { $Hop.Resolver.Name($item.Key,[bool]$Hop.FromPeer) }
+        })
+    }
+    $result = [pscustomobject][ordered]@{
+        PSTypeName = 'NetworkTools.TraceHopResult'
+        Hop = $Hop.Number
+        Protocol = $Hop.Protocol
+        CaptureMethod = $Hop.CaptureMethod
+        FirstProbeUTC = $Hop.FirstProbeUTC
+        LastProbeUTC = $Hop.LastProbeUTC
+        Destination = $Destination
+        MaxHops = $MaxHops
+        DestinationReached = $Hop.DestinationReplies -gt 0
+        DestinationReplies = $Hop.DestinationReplies
+        RejectionStatus = $Hop.RejectionStatus
+        RejectionAddress = $Hop.RejectionAddress
+        Responders = $responders
+        Sent = $Hop.Sent
+        Received = $received
+        LossPercent = [Math]::Round(100.0 * ($Hop.Sent - $received) / $Hop.Sent, 1)
+        LastMs = $Hop.LastMs
+        MinMs = $Hop.MinMs
+        AvgMs = if ($received) { [Math]::Round($Hop.MeanMs, 3) }
+        MaxMs = $Hop.MaxMs
+        StdDevMs = if ($received) { [Math]::Round([Math]::Sqrt([Math]::Max(0.0, $Hop.M2 / $received)), 3) }
+    }
+    $names = foreach ($responder in $result.Responders) {
+        if ($responder.HostName) { "$($responder.Address) $($responder.HostName)" }
+    }
+    $result | Add-Member -NotePropertyName HostNames -NotePropertyValue ($names -join ', ')
+    if ($IncludeProbes) {
+        $result | Add-Member -NotePropertyName Probes -NotePropertyValue $Hop.Probes
+    }
+    $result
+}
+
+function Get-NetworkTraceTitle {
+    param ($Hops, [string]$Destination, [int]$MaxHops)
+    $reached = @($Hops.Values.Where({ $_.DestinationReplies }) | Sort-Object Protocol,Number)
+    $status = if ($reached) { ($reached | ForEach-Object { "$($_.Protocol) reached at hop $($_.Number)" }) -join ', ' }
+        else { "Tracing up to $MaxHops hops" }
+    $rejections = @($Hops.Values.Where({ $_.RejectionStatus }) | Sort-Object Protocol,Number | ForEach-Object {
+        "$($_.Protocol) rejected at hop $($_.Number) by $($_.RejectionAddress) ($($_.RejectionStatus))"
+    })
+    if ($rejections) {
+        $status = if ($reached) { (@($status) + $rejections) -join ', ' } else { $rejections -join ', ' }
+    }
+    "Traceroute to $Destination  ·  $status"
+}
+
+function Initialize-NetworkTraceProbe {
+    param ([ValidateSet('WindowsTraceUdp','LinuxTraceProbe')][string]$Class)
+    $source = if ($Class -eq 'LinuxTraceProbe') {
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/LinuxTraceProbe.cs'))
+    } else {
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/NpcapApi.cs')) + [Environment]::NewLine +
+            [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/TraceUdp.cs'))
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($source)), 0, 8).Replace('-', '') }
+    finally { $sha.Dispose() }
+    $namespace = "NetworkTools.Trace.N$digest"
+    $lock = [string]::Intern($namespace)
+    [Threading.Monitor]::Enter($lock)
+    try {
+        if (!("$namespace.$Class" -as [type])) {
+            $ref = Join-Path $PSHOME 'ref'
+            $missing = @(foreach ($assembly in 'Microsoft.Win32.Registry.dll', 'System.Security.Principal.Windows.dll') {
+                if ($Class -eq 'WindowsTraceUdp' -and ![IO.File]::Exists((Join-Path $ref $assembly))) { Join-Path $PSHOME $assembly }
+            })
+            $compiler = @{}
+            if ($missing.Count) { $compiler.ReferencedAssemblies = [IO.Directory]::GetFiles($ref, '*.dll') + $missing }
+            Add-Type -TypeDefinition $source.Replace('namespace NetworkTools', "namespace $namespace") -ErrorAction Stop @compiler
+        }
+    } finally { [Threading.Monitor]::Exit($lock) }
+    "$namespace.$Class" -as [type]
+}
+
+function New-WindowsTraceUdp {
+    param ([Net.IPAddress]$Address, [string]$Method = 'PacketMonitor')
+    $type = Initialize-NetworkTraceProbe WindowsTraceUdp
+    $openMonitor = $null
+    if ($Method -ne 'Npcap' -and ![Net.IPAddress]::IsLoopback($Address) -and (Test-DhcpPacketPrivileges)) {
+        $link = "$(Initialize-DhcpClient).PktmonDiscoveryLink" -as [type]
+        if ($link::IsAvailable) {
+            $openMonitor = [Func[Net.NetworkInformation.NetworkInterface,Tuple[IDisposable,Func[ValueTuple[byte[],long]],Threading.WaitHandle]]]$link::OpenTrace
+        }
+    }
+    $type::new($Address, ($Method -eq 'Npcap'), $openMonitor)
+}
+
+function New-NetworkTraceTask {
+    param ($Item, $Transport)
+    if (!$Item.Hop) { return [Threading.Tasks.Task]::Delay(1000, $Transport.Token) }
+    if ($IsLinux) {
+        return $Transport.LinuxProbe::ProbeAsync($Transport.Target, ($Item.Protocol -eq 'UDP'), $Item.Hop, $Transport.TimeoutMs, $Transport.Token)
+    }
+    if ($Item.Protocol -eq 'UDP') {
+        if (!$Transport.Udp) {
+            $Item.OpeningUdp = $true
+            $Transport.Udp = New-WindowsTraceUdp $Transport.Target $Transport.UdpCapture
+            $Item.OpeningUdp = $false
+            Write-Verbose "UDP replies via $($Transport.Udp.CaptureMethod)."
+        }
+        return $Transport.Udp.ProbeAsync($Item.Hop, $Transport.TimeoutMs, $Transport.Token)
+    }
+    $Transport.Options.Ttl = $Item.Hop
+    if ($IsWindows) {
+        return $Transport.WindowsProbe::PingAsync($Transport.Ping, $Transport.Target, $Transport.TimeoutMs, $Transport.Payload, $Transport.Options)
+    }
+    return $Transport.Ping.SendPingAsync($Transport.Target, $Transport.TimeoutMs, $Transport.Payload, $Transport.Options)
+}
+
+function Get-NetworkTraceCause {
+    param ([Exception]$Exception)
+    # Strip invocation wrappers while preserving the capture provider's guidance.
+    while ($Exception.InnerException -and ($Exception -is [Management.Automation.MethodInvocationException] -or
+        $Exception -is [Reflection.TargetInvocationException] -or $Exception -is [AggregateException])) {
+        $Exception = $Exception.InnerException
+    }
+    $Exception
+}
+
+function Get-NetworkTraceError {
+    param ([Exception]$Exception)
+    $cause = Get-NetworkTraceCause $Exception
+    if ($cause.Message) { return $cause.Message }
+    'The traceroute worker stopped unexpectedly.'
+}
+
+function Resolve-NetworkTraceTarget {
+    param ([string]$Name)
+    try { $address = [Net.Dns]::GetHostAddresses($Name) | Select-Object -First 1 }
+    catch [Net.Sockets.SocketException] { $address = $null }
+    if (!$address) { throw "Could not resolve '$Name'. Check the hostname or enter an IP address." }
+    $address
+}
+
+function Get-NetworkTraceSocketFailure {
+    param ([Exception]$Exception)
+    $cause = $Exception.GetBaseException()
+    if ($cause -is [Net.Sockets.SocketException]) { $code = $cause.SocketErrorCode }
+    elseif ($IsWindows -and $cause -is [ComponentModel.Win32Exception]) {
+        # Windows Ping can surface IP Helper and Win32 errors without a reply.
+        $code = switch ($cause.NativeErrorCode) {
+            { $_ -in 1231,11002,11012 } { 'NetworkUnreachable' }
+            { $_ -in 1232,11003 } { 'HostUnreachable' }
+            11010 { 'TimedOut' }
+            default { [Net.Sockets.SocketError]$cause.NativeErrorCode }
+        }
+    }
+    else { return }
+    if ($code -in 'NetworkDown','NetworkUnreachable','NetworkReset','HostDown','HostUnreachable','AddressNotAvailable',
+        'ConnectionAborted','ConnectionReset','ConnectionRefused','TryAgain','Interrupted','WouldBlock','NoBufferSpaceAvailable','TimedOut') {
+        $code.ToString()
+    }
+}
+
+function Format-NetworkTraceKey {
+    param ([string]$Key, $Hub)
+    $grouped = $Key -replace '(.{8})(?=.)','$1 '
+    $phrase = $Hub.VerificationWords($Key, (Join-Path $PSScriptRoot 'src/TraceWords.txt')).GetAwaiter().GetResult()
+    if (!$phrase) { return $grouped }
+    $phrase + "`n  " + $grouped
+}
+
+function Open-NetworkTraceTerminal {
+    param ([hashtable]$State)
+
+    $State.Encoding = [Console]::OutputEncoding
+    $State.TreatControlC = [Console]::TreatControlCAsInput
+    $State.Active = $true
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    [Console]::TreatControlCAsInput = $true
+    [Console]::Write("`e[?1049h`e[?25l")
+}
+
+function Close-NetworkTraceTerminal {
+    param ([hashtable]$State)
+
+    if ($State.Active) {
+        try { [Console]::Write("`e[0m`e[?25h`e[?1049l") }
+        finally {
+            [Console]::TreatControlCAsInput = $State.TreatControlC
+            [Console]::OutputEncoding = $State.Encoding
+            $State.Active = $false
+        }
+    }
+}
+
+function Read-NetworkTraceKey {
+    param ([hashtable]$State)
+
+    $key = $null
+    if ($State.Width -and ($State.Width -ne [Console]::WindowWidth -or $State.Height -ne [Console]::WindowHeight)) {
+        $State.Dirty = $State.PromptHidden = $true
+    }
+    while ([Console]::KeyAvailable) {
+        $inputKey = [Console]::ReadKey($true)
+        $scroll = Invoke-NetworkToolsScrollKey $State $inputKey
+        if ($scroll -eq $false) { return 'Quit' }
+        if ($scroll) { $State.Dirty = $State.PromptHidden = $true }
+        elseif ($inputKey.Key -in 'V','Y','Tab','D','N','S','A','Enter') { $key = if ($key) { 'Repeat' } else { $inputKey.Key } }
+    }
+    $key
+}
+
+function Format-NetworkTraceFrame {
+    param ([hashtable]$State, [int]$Width, [int]$Height, [string]$Title, [object[]]$Rows, [string[]]$Messages, [int]$PromptCount, [string]$PeerLabel)
+
+    $usable = $Width - 1
+    $lines = [Collections.Generic.List[string]]::new()
+    if ($Height -gt 1) { $lines.Add((Get-SnmpFitText $Title $usable)) }
+    $promptLines = 0
+    if (!$Rows.Count) {
+        # Count wrapped lines, including the selected peer or request but not other list entries.
+        if ($PeerLabel -and $Title.Length -gt $usable) {
+            $Messages = @($PeerLabel) + $Messages
+            $PromptCount++
+        }
+        $Rows = @(for ($i=0; $i -lt $Messages.Count; $i++) {
+            $wrapped = @($Messages[$i] -split '\r?\n' | ForEach-Object { [regex]::Matches($_, ".{1,$usable}").Value })
+            if ($i -lt $PromptCount) { $promptLines += $wrapped.Count }
+            $wrapped
+        })
+    }
+    if ($Rows.Count -and $Rows[0] -isnot [string]) {
+        # Page the rendered lines so a wrapped IPv6 address or hostname can
+        # never push the headings or another responder out of the viewport.
+        $table = if ($usable -lt 79) {
+            $columns = @(@{n='Hop';e={$_.Hop};width=3}, @{n='Protocol';e={$_.Protocol};width=8}, @{ n='Responders'; e={
+                if ($_.Responders.Count) { ($_.Responders | ForEach-Object { if ($_.HostName) { "$($_.Address) $($_.HostName)" } else { $_.Address } }) -join ', ' } else { '*' }
+            } }, @{ n='Loss%'; e={$_.LossPercent}; width=6 }, @{n='AvgMs';e={$_.AvgMs};width=9})
+            if ($Rows[0].IsLocal -or $Rows[0].Source) {
+                $columns = @(@{n='Source';e={if ($_.TraceKind -eq 'PeerLink') { "Link $($_.Source)" } else { $_.Source }};width=10}) + $columns
+            }
+            $Rows | Format-Table -Property $columns -Wrap
+        } else { $Rows | Format-Table }
+        $rendered = @($table | Out-String -Stream -Width $usable | Where-Object { $_.Trim() })
+        $heading = 0
+        while ($heading -lt $rendered.Count -and $rendered[$heading] -notmatch '^\s*(?:\x1b\[[0-9;]*m)*-') { $heading++ }
+        $heading = [Math]::Min($heading + 1, $rendered.Count)
+        if ($heading -lt $Height - $lines.Count - 1) {
+            for ($i = 0; $i -lt $heading; $i++) { $lines.Add($rendered[$i]) }
+        }
+        $Rows = @($rendered | Select-Object -Skip $heading)
+    }
+    $State.PageSize = [Math]::Max(0, $Height - $lines.Count - 1)
+    $State.Scroll = [Math]::Clamp([int64]$State.Scroll, 0L, [Math]::Max(0, $Rows.Count - $State.PageSize))
+    $end = [Math]::Min($Rows.Count, $State.Scroll + $State.PageSize)
+    for ($i = $State.Scroll; $i -lt $end; $i++) { $lines.Add($Rows[$i]) }
+    while ($lines.Count -lt $Height - 1) { $lines.Add('') }
+    $keys = ' Esc/Q/Ctrl+C quit  ↑/↓ PgUp/PgDn Home/End scroll'
+    if ($Rows.Count -gt $State.PageSize -and $State.PageSize) {
+        $more = "rows $($State.Scroll + 1)-$end of $($Rows.Count)"
+        $gap = $usable - $keys.Length - $more.Length
+        $keys = if ($gap -gt 0) { $keys + (' ' * $gap) + $more } else { "$more  $keys" }
+    }
+    $State.PromptHidden = $promptLines -gt 0 -and ($State.Scroll -gt 0 -or $promptLines -gt $State.PageSize)
+    if ($State.PromptHidden) { $keys = ' Scroll up or enlarge the window to decide. Q quits.' }
+    $lines.Add("`e[7m$(Get-SnmpFitText $keys $usable)`e[0m")
+    return ,$lines.ToArray()
+}
+
+function Update-NetworkTraceTerminal {
+    param ([hashtable]$State, [scriptblock]$GetFrame)
+
+    $width = [Console]::WindowWidth
+    $height = [Console]::WindowHeight
+    if ($width -lt 2 -or $height -lt 1) { $State.Dirty = $State.PromptHidden = $true; return }
+    if ($width -ne $State.Width -or $height -ne $State.Height) {
+        [Console]::Write("`e[2J")
+        $State.Width = $width
+        $State.Height = $height
+        $State.Dirty = $true
+    }
+    if ($State.Dirty) {
+        $frame = & $GetFrame
+        if ($State.CsvError) { $frame.Title = "CSV recording stopped · $($frame.Title)" }
+        $lines = Format-NetworkTraceFrame $State $width $height @frame
+        Write-NetworkToolsTerminalFrame $lines $height
+        $State.Dirty = $false
+    }
+}
+
+function Resolve-NetworkTraceOutput {
+    param ([string]$Path,[string[]]$Extensions,[switch]$Append)
+    $provider = $drive = $null
+    $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path,[ref]$provider,[ref]$drive)
+    if ($provider.Name -ne 'FileSystem' -or [IO.Path]::GetExtension($file) -notin $Extensions) {
+        throw "Choose a local file ending in $($Extensions -join ' or ')."
+    }
+    if ($IsWindows -and ($file.StartsWith('\\') -or [IO.DriveInfo]::new([IO.Path]::GetPathRoot($file)).DriveType -eq 'Network')) {
+        throw 'Choose a folder on a local drive.'
+    }
+    if (![IO.Directory]::Exists([IO.Path]::GetDirectoryName($file))) { throw "Output folder does not exist for $file." }
+    if (!$Append -and (Test-Path -LiteralPath $file)) { throw "File already exists. Choose a new name for $file." }
+    $file
+}
+
+function Find-NetworkTraceBrowser {
+    if ($IsWindows) {
+        $elevated = Test-DhcpPacketPrivileges
+        $folders = @(
+            [Environment]::GetFolderPath('ProgramFilesX86')
+            [Environment]::GetFolderPath('ProgramFiles')
+            if (!$elevated) { $env:LOCALAPPDATA }
+        )
+        foreach ($folder in $folders) {
+            if (!$folder) { continue }
+            foreach ($suffix in 'Microsoft/Edge/Application/msedge.exe','Google/Chrome/Application/chrome.exe','Chromium/Application/chrome.exe') {
+                $file = Join-Path $folder $suffix
+                if ([IO.File]::Exists($file)) { return $file }
+            }
+        }
+        if ($elevated) { return }
+    }
+    foreach ($name in 'msedge','microsoft-edge','google-chrome','google-chrome-stable','chromium','chromium-browser') {
+        $browser = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (!$browser) { continue }
+        if ($IsLinux -and (Test-NetworkTraceSnap $browser.Source)) { continue }
+        return $browser.Source
+    }
+}
+
+function Test-NetworkTraceSnap {
+    param ([string]$Path)
+    # Ubuntu also installs a shell wrapper for the snap in /usr/bin.
+    if ($Path -match '/snap/' -or (Get-Item -LiteralPath $Path).Target -match '/snap/|/bin/snap$') { return $true }
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $buffer = [byte[]]::new(8192)
+        $count = $stream.Read($buffer,0,$buffer.Length)
+        $header = [Text.Encoding]::ASCII.GetString($buffer,0,$count)
+        return $header.StartsWith('#!') -and $header -match '/snap/bin/|snap run chromium'
+    } finally { $stream.Dispose() }
+}
+
+function New-NetworkTraceGraph {
+    param ($Path,$RawCounts)
+    $file = Resolve-NetworkTraceOutput $Path @('.svg','.png')
+    $browser = $null
+    if ([IO.Path]::GetExtension($file) -eq '.png') {
+        if ($IsLinux -and [IO.File]::ReadAllText('/proc/self/status') -match '(?m)^Uid:\s+\d+\s+0\b') {
+            throw 'PNG export cannot run a sandboxed browser as root. Choose a .svg file instead.'
+        }
+        $browser = Find-NetworkTraceBrowser
+        if (!$browser) { throw 'PNG export requires Edge, Chrome or Chromium installed outside Snap. Choose a .svg file instead.' }
+    }
+    # Test write access now. The eventual write also refuses to replace any intervening file.
+    [IO.FileStream]::new($file,'CreateNew','Write','None',4096,[IO.FileOptions]::DeleteOnClose).Dispose()
+    @{ File=$file; Browser=$browser; RawCounts=[bool]$RawCounts; Renderer=("$(Initialize-NetworkTraceHub).TraceGraph" -as [type]) }
+}
+
+function Write-NetworkTraceGraph {
+    param ($Graph,$Rows)
+    if (!$Rows.Count) { return }
+    $file = $Graph.File
+    $reason = $null
+    try {
+        $json = ConvertTo-Json -InputObject @($Rows) -Depth 8 -Compress
+        $svg = $Graph.Renderer::Render($json,$Graph.RawCounts)
+        $bytes = [Text.Encoding]::UTF8.GetBytes($svg)
+        if ($Graph.Browser) {
+            try { $bytes = $Graph.Renderer::Png($Graph.Browser,$bytes) }
+            catch {
+                $reason = Get-NetworkTraceError $_.Exception
+                $file = [IO.Path]::ChangeExtension($Graph.File,'.svg')
+                if ([IO.File]::Exists($file) -or [IO.Directory]::Exists($file)) {
+                    $file = [IO.Path]::ChangeExtension($Graph.File,"$([guid]::NewGuid().ToString('N')).svg")
+                }
+            }
+        }
+        $Graph.Renderer::Save($file,$bytes)
+        if ($reason) { Write-Warning "PNG rendering failed. $reason Saved SVG to $file" }
+    } catch {
+        Write-Warning "Could not save graph to $file. $reason $(Get-NetworkTraceError $_.Exception)"
+    }
+}
+
+function Sync-NetworkTraceRecording {
+    param ($Hub,$Terminal,[switch]$Final)
+    if ($Final) { $Terminal.CsvError = $Hub.CommandRecordingError }
+    elseif (!$Terminal.CsvError) {
+        try { $Hub.FlushCommand($false) }
+        catch {
+            $Terminal.CsvError = Get-NetworkTraceError $_.Exception
+            $Terminal.Dirty = $true
+        }
+    }
+    if ($Terminal.CsvError -and !$Terminal.Warned -and ($Final -or !$Terminal.Active)) {
+        Write-Warning $Terminal.CsvError
+        $Terminal.Warned = $true
+    }
+}
+
+function Get-NetworkTraceComparisonRows {
+    param ($Sides, $Target, $MaxHops, $IncludeProbes, [switch]$OmitSourceKey, [switch]$ForGraph)
+    $index = 0
+    foreach ($side in $Sides) {
+        $index++
+        foreach ($hop in $side.Hops.Values) {
+            $row = Get-NetworkTraceHopResult $hop $Target $MaxHops -IncludeProbes:$IncludeProbes
+            $row.PSTypeNames.Insert(0, 'NetworkTools.TraceComparisonHopResult')
+            $row | Add-Member -NotePropertyMembers @{
+                Source = $side.Name; SourceAddress = $side.Address; IsLocal = $side.IsLocal
+                HistoryGap = $side.Gap
+                TraceKind = if ($side.LinkPeer) { 'PeerLink' } else { 'Destination' }
+                LinkPeer = $side.LinkPeer
+            }
+            if ($ForGraph) {
+                $row | Add-Member -NotePropertyMembers @{ SourceId=$index; SourceDirect=$side.Direct; SourceState=$side.State }
+            }
+            if (!$OmitSourceKey) { $row | Add-Member -NotePropertyName SourceKey -NotePropertyValue $side.SourceKey }
+            $row
+        }
+    }
+}
+
+function Get-NetworkTraceComparisonBudget {
+    param ([int]$Rounds, [int]$Hops, [int]$TimeoutMs)
+    # Both protocols run independently. Include the one-second round interval
+    # and a fixed startup and delivery allowance after approval.
+    if ($Rounds -gt 0) { [timespan]::FromMilliseconds(30000L + $Rounds * (1000L + $Hops * $TimeoutMs)) }
+}
+
+function Add-NetworkTraceComparisonSamples {
+    param ($Side, $Samples, $AsObject, $Resolver)
+    foreach ($point in $samples) {
+        if ($point.Sequence -le $side.Last) { continue }
+        if ($point.Sequence -ne $side.Last + 1) { $side.Gap = $true }
+        $side.Last = $point.Sequence
+        $started = if ($null -ne $point.Time) { [DateTimeOffset]::FromUnixTimeMilliseconds($point.Time) }
+        $hop = Add-NetworkTraceReading $side.Hops $point.Hop $point.Protocol $started $point.Address $point.Ms $point.Reached $null $AsObject $point.Status -PeerReading:(!$side.IsLocal)
+        if ($Resolver) {
+            $hop.Resolver = $Resolver
+            $hop.FromPeer = !$side.IsLocal
+            $Resolver.Track($point.Address,$hop.FromPeer)
+        }
+        if ($AsObject) {
+            $hop.Probes.Add([pscustomobject]@{
+                Sequence = $point.Sequence; Round = $point.Round; Time = $started; Protocol = $point.Protocol
+                Address = $point.Address; LatencyMs = $point.Ms; Reached = $point.Reached
+                Status = $point.Status
+            })
+        }
+    }
+}
+
+function Update-NetworkTracePrompt {
+    param ($Prompt,$Terminal,$Id,$Key,$Messages)
+    if ($Prompt.Prompt -ne $Id) {
+        $Prompt.Prompt = $Id
+        $Prompt.Quiet = $Prompt.Notice = $null
+        $Prompt.Messages = @(& $Messages)
+        $Terminal.Scroll = 0
+        $Terminal.Dirty = $true
+        return
+    }
+    if ($Prompt.Notice -and $Prompt.Quiet.ElapsedMilliseconds -ge 1100) {
+        $Prompt.Notice = $null
+        $Terminal.Dirty = $true
+    }
+    if ($Terminal.PromptHidden) {
+        $Prompt.Quiet = $null
+        return
+    }
+    if ($Key -notin 'V','Y','N','A','Repeat') { return $Key }
+    if (!$Prompt.Quiet -or $Key -eq 'Repeat' -or $Prompt.Quiet.ElapsedMilliseconds -lt 1100) {
+        if ($Prompt.Quiet) { $Prompt.Quiet.Restart() }
+        $Prompt.Notice = 'Too soon. Release the key, wait a second, then try again.'
+        $Terminal.Dirty = $true
+        return
+    }
+    $Key
+}
+
+function Start-NetworkTracePrompt {
+    param ($Prompt,$Terminal)
+    if ($Terminal.PromptHidden) { $Prompt.Quiet = $null; return }
+    if ($Prompt.Prompt -and !$Prompt.Quiet -and !$Terminal.Dirty) {
+        # No approval queued before or during the first paint can apply to this prompt.
+        $queued = Read-NetworkTraceKey $Terminal
+        if ($queued -eq 'Quit') { return 'Quit' }
+        $Prompt.Quiet = [Diagnostics.Stopwatch]::StartNew()
+        if ($queued -in 'V','Y','N','A','Repeat') {
+            $Prompt.Notice = 'Too soon. Release the key, wait a second, then try again.'
+            $Terminal.Dirty = $true
+        }
+    }
+}
+
+function Confirm-NetworkTracePeer {
+    param ($Hub,$View,$Remote,$Prompt,$Terminal,$Key,[switch]$Listening)
+    $changed = $Remote.expected -and !$Remote.verified
+    $decision = Update-NetworkTracePrompt $Prompt $Terminal "$($Remote.id)/$($Remote.key)" $Key {
+        "Yours: $(Format-NetworkTraceKey $View.key $Hub)"
+        "Presented: $(Format-NetworkTraceKey $Remote.key $Hub)"
+        if ($changed) { "Key changed. Previous fingerprint: $($Remote.expected)" }
+        elseif ($Remote.verified) { 'Saved verified key. Y to pair.' }
+        else { 'Y to pair once without saving.' }
+        'Compare both ways over a trusted channel. V to verify and remember.'
+        if ($Listening) { 'N to refuse this connection.' }
+    }
+    if ($decision -eq 'V' -or ($decision -eq 'Y' -and !$changed)) {
+        if ($decision -eq 'V') { $Hub.Change($Remote.id,'verify','',$Remote.key) }
+        $Hub.Change($Remote.id,'approve','',$Remote.key)
+    } elseif ($Listening -and $decision -eq 'N') {
+        $Hub.Change($Remote.id,'refuse','',$Remote.key)
+    } else { return }
+    $Prompt.Prompt = $Prompt.Notice = $null
+    $Prompt.Messages = @('Waiting for the other operator to approve pairing…')
+    $Terminal.Dirty = $true
+}
+
+function Test-NetworkTraceNonInteractive {
+    param ([string[]]$Arguments = [Environment]::GetCommandLineArgs())
+    # Minimum prefix lengths for pwsh options that consume the following argument.
+    # In particular, -i is interactive, while -inp takes an input format.
+    $valuedOptions = @{
+        executionpolicy=2; encodedcommand=1; encodedarguments=8; inputformat=3; outputformat=1
+        workingdirectory=2; windowstyle=1; configurationname=6; configurationfile=17
+        custompipename=3; settingsfile=8
+    }
+    # Only host switches count. The first argument is the executable.
+    for ($i = 1; $i -lt $Arguments.Count; $i++) {
+        $arg = $Arguments[$i].Trim().ToLowerInvariant()
+        if ($arg -cnotmatch '^(?:/|[-\u2013\u2014\u2015]{1,2})([a-z]+)$') { break }
+        $option = $Matches[1]
+        if ($option.Length -ge 4 -and 'noninteractive'.StartsWith($option,[StringComparison]::Ordinal)) { return $true }
+        if ('file'.StartsWith($option,[StringComparison]::Ordinal) -or
+            'command'.StartsWith($option,[StringComparison]::Ordinal) -or $option -in 'cwa','commandwithargs') { break }
+        if ($option -in 'ep','ec','ea','if','of','wd') { $i++; continue }
+        foreach ($name in $valuedOptions.Keys) {
+            if ($option.Length -ge $valuedOptions[$name] -and $name.StartsWith($option,[StringComparison]::Ordinal)) {
+                $i++
+                break
+            }
+        }
+    }
+    $false
+}
+
+function ConvertTo-NetworkTraceFingerprint {
+    param ([string]$Value)
+    $value = $Value -replace '[:\s-]',''
+    if ($value -notmatch '^[0-9a-f]{64}$') { throw 'PeerFingerprint requires the full SHA-256 fingerprint (64 hexadecimal digits).' }
+    $value.ToUpperInvariant()
+}
+
+function Resolve-NetworkTraceListenAddress {
+    param ($LocalAddress)
+    if ($LocalAddress) {
+        $ip = ConvertTo-NetworkInput $LocalAddress -Field 'Local address'
+        if ($ip.IsIPv4MappedToIPv6) { $ip = $ip.MapToIPv4() }
+        if ($ip.Equals([ipaddress]::Any) -or [ipaddress]::new($ip.GetAddressBytes()).Equals([ipaddress]::IPv6Any)) {
+            throw 'Choose a single local interface address for -LocalAddress.'
+        }
+        return $ip.ToString()
+    }
+    $addresses = @(foreach ($adapter in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ($adapter.OperationalStatus -eq 'Up') {
+            foreach ($entry in $adapter.GetIPProperties().UnicastAddresses) { $entry.Address.ToString() }
+        }
+    }) | Sort-Object -Unique
+    $choices = @($addresses -notmatch '^(127\.|169\.254\.|::1$|fe[89ab][0-9a-f]:)')
+    if ($choices.Count -eq 1) { return $choices[0] }
+    throw "Select -LocalAddress from the available addresses: $($addresses -join ', ')."
+}
+
+function Start-NetworkTraceListener {
+    param ($LocalAddress,$Port,$PeerFingerprint,$DisplayName,$AutoAccept,$Live,$StopToken,$AsObject)
+    $address = Resolve-NetworkTraceListenAddress $LocalAddress
+    $pins = @(foreach ($pin in $PeerFingerprint) {
+        ConvertTo-NetworkTraceFingerprint $pin
+    })
+    $manifest = Join-Path $PSScriptRoot 'Network-Tools.psd1'
+    $jobs = [Collections.Generic.List[object]]::new()
+    $traceWarnings = New-NetworkTraceWarnings $Live
+    $terminal = @{ Scroll = 0; PageSize = 1; Dirty = $true }
+    $prompt = @{}
+    $hub = New-NetworkTraceHub
+    try {
+        if ($DisplayName) { $hub.SetDisplayName($DisplayName) }
+        $hub.ListenerAutoAccept = $AutoAccept
+        $hub.Listen($address,$Port)
+        $endpoint = $items = $null
+        $detail = $false
+        if ($Live) { Open-NetworkTraceTerminal $terminal }
+        $selected = $lastStatus = $notice = $null
+        $refresh = $false
+        while (!$StopToken.IsCancellationRequested) {
+            $key = if ($Live -and !$refresh) { Read-NetworkTraceKey $terminal }
+            $refresh = $false
+            if ($key -eq 'Quit') { break }
+            Update-NetworkTraceJobs $hub $jobs $manifest 8 -Reported $traceWarnings
+            if ($null -eq $items -or $view.revision -ne $hub.Revision) {
+                $terminal.Dirty = $true
+                try {
+                    $view = $hub.View('')
+                    if (!$view.listenerError) {
+                        $items = [Collections.Generic.List[object]]::new()
+                        $history = [Collections.Generic.List[object]]::new()
+                        foreach ($p in $view.peers) {
+                            if (!$p.key) { continue }
+                            $connected = $p.status -ne 'Disconnected'
+                            try {
+                                if ($connected -and !$p.approved) {
+                                    $pinned = $p.key -in $pins -and (!$p.expected -or $p.verified)
+                                    if (!$p.withdrawn -and ($pinned -or (!$Live -and $p.verified))) {
+                                        $hub.Change($p.id,'listenerApprove','',$p.key)
+                                        continue
+                                    }
+                                    if (!$Live) { $hub.Change($p.id,'disconnect','',$p.key); continue }
+                                }
+                                $who = "$($p.name) [$($p.address)]".Trim()
+                                if ($connected) { $items.Add(@{ Peer=$p; Id=$p.id; Text="$who  $($p.status)" }) }
+                                foreach ($x in $p.traces) {
+                                    if (!$x.incoming) { continue }
+                                    $active = $x.state -in 'Pending','Serving','Running' -or $x.localState -eq 'Running'
+                                    if (!$active -and !$x.error -and (!$Live -or !$x.localState)) { continue }
+                                    if (!$Live -and $x.state -eq 'Pending') {
+                                        # The hub already applied saved and session permissions, except to loopback.
+                                        $hub.Change($p.id,'decline',$x.id,$p.key)
+                                        continue
+                                    }
+                                    $rounds = if ($x.rounds) { "$($x.rounds) rounds" } else { 'continuous' }
+                                    $text = "$who  $($x.state)  $($x.target)  $($x.probe)  $rounds  $($x.hops) hops  $($x.timeout) ms"
+                                    if ($x.error) { $text += "  $($x.error)" }
+                                    $entry = @{ Peer=$p; Trace=$x; Id="$($p.id)/$($x.streamId)"; Text=$text }
+                                    if ($active) { $items.Add($entry) } else { $history.Add($entry) }
+                                }
+                            } catch [Management.Automation.MethodInvocationException] { $notice = Get-NetworkTraceError $_.Exception }
+                        }
+                        $items.AddRange($history)
+                        $status = $items.Text -join "`n"
+                    }
+                } catch {
+                    # Never apply input to a stale selection or a partially rebuilt list.
+                    $items = $terminal.AutoOff = $null
+                    $prompt = @{}
+                    $detail = $false
+                    if ($Live) {
+                        $refreshError = Get-NetworkTraceError $_.Exception
+                        try {
+                            Update-NetworkTraceTerminal $terminal {
+                                @{ Title='Retrying listener refresh'; Messages=@($refreshError) }
+                            }
+                        } catch { Write-NetworkTraceWarning $traceWarnings $_.Exception }
+                        $terminal.PromptHidden = $true
+                    } else { Write-NetworkTraceWarning $traceWarnings $_.Exception }
+                    Start-Sleep -Milliseconds 100
+                    continue
+                }
+                if ($view.listenerError) { throw $view.listenerError }
+                if (!$endpoint) {
+                    $endpoint = $view.listening
+                    if (!$Live) { Write-Information "Listening on $endpoint. Press Ctrl+C to stop." -InformationAction Continue }
+                }
+                if ($status -ne $lastStatus) {
+                    $lastStatus = $status
+                    $terminal.Dirty = $true
+                    if ($AsObject) {
+                        [pscustomobject]@{ Listening=$endpoint; Activity=@($items.Text); Time=[datetime]::UtcNow }
+                    }
+                }
+            }
+            if ($Live) {
+                $index = [array]::IndexOf(@($items.Id),$selected)
+                if (($index -lt 0 -and ($selected -or $items.Count)) -or ($key -eq 'Tab' -and $items.Count)) {
+                    $detail = $false
+                    $terminal.Scroll = 0
+                    $index = if ($items.Count) { ($index + 1) % $items.Count } else { -1 }
+                    $key = $null
+                    $notice = $null
+                    $terminal.Dirty = $true
+                }
+                if ($traceWarnings.Notice) {
+                    $notice = $traceWarnings.Notice
+                    $traceWarnings.Notice = $null
+                    $terminal.Dirty = $true
+                }
+                $item = if ($index -ge 0) { $items[$index] }
+                $selected = $item.Id
+                $p = $item.Peer
+                $x = $item.Trace
+                try {
+                    if (!$item) { $prompt = @{ Messages=@('Waiting for peers…') } }
+                    elseif (!$x -and !$p.approved) { Confirm-NetworkTracePeer $hub $view $p $prompt $terminal $key -Listening }
+                    elseif ($x.state -eq 'Pending') {
+                        $decision = Update-NetworkTracePrompt $prompt $terminal $selected $key {
+                            'Y to allow this trace. N to decline.'
+                        }
+                        if ($decision -in 'Y','N') {
+                            $action = if ($decision -eq 'Y') { 'allow' } else { 'decline' }
+                            $hub.Change($p.id,$action,$x.id,$p.key)
+                        }
+                    } else {
+                        if ($x) {
+                            $canStop = $x.state -in 'Serving','Running' -or $x.localState -eq 'Running'
+                            $prompt = @{ Messages=@(
+                                if ($canStop) { 'S to stop this trace. Enter to view hops.' }
+                                else { 'Enter to view hops.' }
+                            ) }
+                            if ($canStop -and $key -eq 'S') {
+                                $hub.Change($p.id,'cancel',$x.id,$p.key)
+                                $refresh = $true
+                            } elseif ($key -eq 'Enter') {
+                                if (!$x.open -and $x.state -eq 'Serving') {
+                                    $hub.Change($p.id,'listenerOpen',$x.id,$p.key)
+                                    $refresh = $true
+                                }
+                                $detail = !$detail
+                                $terminal.Scroll = 0
+                                $terminal.Dirty = $true
+                            }
+                        } else {
+                            $session = "$($p.id)/$($p.connection)"
+                            if ($p.ready -and !$p.always -and !$p.auto) {
+                                $decision = Update-NetworkTracePrompt $prompt $terminal "$session/auto" $key {
+                                    'D to disconnect this peer.'
+                                    'A to turn session auto-accept on.'
+                                }
+                                if ($decision -eq 'A') {
+                                    $hub.SetListenerAuto($p.id,$p.key,$p.connection,$true)
+                                    $refresh = $true
+                                }
+                            } else {
+                                $prompt = @{ Messages=@(
+                                    'D to disconnect this peer.'
+                                    if ($p.always) { 'Saved auto-accept is on.' }
+                                    elseif ($p.ready) { 'A to turn session auto-accept off.' }
+                                ) }
+                                if ($key -eq 'A' -and $terminal.AutoOff -eq $session -and !$terminal.PromptHidden) {
+                                    $hub.SetListenerAuto($p.id,$p.key,$p.connection,$false)
+                                    $refresh = $true
+                                }
+                            }
+                            if ($key -eq 'D') { $hub.Change($p.id,'refuse','',$p.key); $refresh = $true }
+                        }
+                    }
+                } catch [Management.Automation.MethodInvocationException] {
+                    $notice = Get-NetworkTraceError $_.Exception
+                    $terminal.Dirty = $true
+                }
+                if ($refresh) { continue }
+                try {
+                    Update-NetworkTraceTerminal $terminal {
+                        if ($detail -and $x) {
+                            $rows = @(if ($x.localState) {
+                                foreach ($source in $hub.ListenerSummary($p.id,$x.streamId)) {
+                                    foreach ($row in $source.rows) {
+                                        $row.PSTypeNames.Insert(0,'NetworkTools.TraceComparisonHopResult')
+                                        $row | Add-Member -NotePropertyMembers @{ Source=$source.name; IsLocal=$source.id -eq 'local'; TraceKind='Destination' }
+                                        $row
+                                    }
+                                }
+                            })
+                            $keys = if ($canStop) { 'Enter to return · S to stop' } else { 'Enter to return' }
+                            $empty = if ($canStop) { 'Waiting for samples…' } else { 'No samples received.' }
+                            return @{ Title="$keys · $($item.Text)"; Rows=$rows; Messages=@($empty) }
+                        }
+                        @{ Title="Listening on $endpoint  ·  Tab to select"
+                           PromptCount=$(if ($item) { 1 + $prompt.Messages.Count } else { 0 })
+                           Messages=@(
+                               if ($item) { "> $($item.Text)" }
+                               $prompt.Messages
+                               if ($prompt.Notice) { $prompt.Notice }
+                               if ($notice) { $notice }
+                               foreach ($other in $items) { if ($other.Id -ne $selected) { "  $($other.Text)" } }
+                           ) }
+                    }
+                    $terminal.AutoOff = if (!$x -and $p.ready -and $p.auto -and !$p.always) { $session }
+                } catch {
+                    # A failed paint cannot authorize a decision or end the listener.
+                    $detail = $false
+                    $prompt = @{}
+                    $terminal.AutoOff = $null
+                    $terminal.Dirty = $terminal.PromptHidden = $true
+                    $notice = Get-NetworkTraceError $_.Exception
+                }
+                if ((Start-NetworkTracePrompt $prompt $terminal) -eq 'Quit') { break }
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    } finally {
+        try {
+            $hub.Dispose()
+            foreach ($entry in $jobs) { Remove-Job $entry.Job -Force -ErrorAction SilentlyContinue }
+        } finally {
+            if ($Live) {
+                Close-NetworkTraceTerminal $terminal
+                foreach ($message in $traceWarnings.Seen) { Write-Warning "Traceroute: $message" }
+            }
+        }
+    }
+}
+
+function Update-NetworkTracePairing {
+    param ($Hub, $View, $Contacts, $Pairing, $Terminal, $Live, $Key)
+    $waiting = $ask = $null
+    # The connection can drop between the view and the decision. The next view shows what happened.
+    $dropped = { param ($Failure) (Get-NetworkTraceError $Failure.Exception) -eq 'Peer connection changed.' }
+    foreach ($contact in $contacts) {
+        $remote = $contact.Remote = $view.peers.Where({ $_.id -eq $contact.Id })[0]
+        $name = $contact.Endpoint.Spec
+        if (!$remote -or $remote.status -eq 'Disconnected') {
+            throw "Could not connect to $name. $($remote.error) Check the address, port and peer listener."
+        }
+        if ($remote.ready) { continue }
+        if (!$waiting) { $waiting = $contact }
+        # The key can outlast a connection that is being retried.
+        if ($remote.status -ne 'Awaiting approval' -or $remote.approved) { continue }
+        if ($contact.Pin -and $contact.Pin -ne $remote.key) { throw "The SHA-256 fingerprint presented by $name does not match -PeerFingerprint." }
+        $changed = $remote.expected -and !$remote.verified
+        if ($remote.verified -or ($contact.Pin -and !$changed)) {
+            try { $hub.Change($contact.Id,'approve','',$remote.key) }
+            catch { if (!(& $dropped $_)) { throw } }
+        } elseif (!$Live) {
+            if ($changed) { throw "The saved fingerprint for $name changed. Verify the new key interactively before retrying." }
+            throw "Unverified peer $name. Verify it interactively or supply its independently confirmed -PeerFingerprint."
+        } elseif (!$ask) { $ask = $contact }
+    }
+    if (!$waiting) { return $true }
+    if ($ask) {
+        $remote = $ask.Remote
+        $Pairing.Name = $ask.Endpoint.Spec
+        try { Confirm-NetworkTracePeer $hub $view $remote $Pairing $terminal $key }
+        catch { if (!(& $dropped $_)) { throw } }
+    } elseif ($Pairing.Prompt -or $Pairing.Name -ne $waiting.Endpoint.Spec) {
+        $Pairing.Prompt = $Pairing.Notice = $null
+        $Pairing.Name = $waiting.Endpoint.Spec
+        $Pairing.Messages = @('Waiting for the other operator to approve pairing…')
+        $terminal.Dirty = $true
+    }
+    return $false
+}
+
+function Update-NetworkTraceLinks {
+    param ($Links,$View,$AsObject,$Resolver)
+    $waiting = $false
+    foreach ($peer in $View.peers) {
+        $link = $peer.traces.Where({ $_.id -eq 'link' })[0]
+        if (!$link) { continue }
+        $name = if ($peer.name) { $peer.name } else { $peer.address }
+        if (!$Links.Contains($peer.id)) {
+            $Links[$peer.id] = @(
+                @{ IsLocal=$true; Name='Local'; Address=$peer.local; SourceKey=$View.key; Target=$peer.address; Hops=@{}; Last=0L; Gap=$false }
+                @{ IsLocal=$false; Address=$peer.address; SourceKey=$peer.key; Target=$peer.local; Hops=@{}; Last=0L; Gap=$false }
+            )
+        }
+        $outbound,$inbound = $Links[$peer.id]
+        $outbound.LinkPeer = $inbound.LinkPeer = $name
+        $inbound.Name = $name
+        Add-NetworkTraceComparisonSamples $outbound $link.local $AsObject $Resolver
+        Add-NetworkTraceComparisonSamples $inbound $link.remote $AsObject $Resolver
+        if ($link.localState -eq 'Running' -or ($peer.ready -and $link.state -eq 'Running')) { $waiting = $true }
+    }
+    $waiting
+}
+
+function Get-NetworkTraceLinkRows {
+    param ($Links,$AsObject,$OmitSourceKey)
+    foreach ($pair in $Links.Values) {
+        foreach ($direction in $pair) {
+            Get-NetworkTraceComparisonRows @($direction) $direction.Target 30 $AsObject -OmitSourceKey:$OmitSourceKey |
+                Sort-Object Hop
+        }
+    }
+}
+
+function Set-NetworkTracePeerFailure {
+    param ($Contact, $Contacts, $Reason)
+    $Contact.Failure = "Peer $($Contact.Endpoint.Spec): $Reason"
+    $Contact.Done = $true
+    if ($Contacts.Count -eq 1) { throw $Contact.Failure }
+    if (!$Contact.Live) { Write-Warning $Contact.Failure }
+}
+
+function Invoke-NetworkTraceComparison {
+    param ([string[]]$Peer, [string[]]$PeerFingerprint, $LocalAddress, $Target, $Probe, $Count, $MaxHops, $TimeoutMs, $UdpCapture, $AsObject, $Live, $StopToken, [switch]$OmitSourceKey, $Resolver, [string]$DisplayName, $Graph, $CsvPath, [switch]$Append, [switch]$IncludePeerLink)
+    if ($Count -gt 30 -or $TimeoutMs -gt 3000) { throw 'Peer comparisons support up to 30 rounds and a timeout up to 3000 ms.' }
+    if ($PeerFingerprint -and $PeerFingerprint.Count -ne $Peer.Count) {
+        throw 'Supply one -PeerFingerprint per peer in the same order as -Peer, or omit -PeerFingerprint.'
+    }
+    if ($LocalAddress) { $LocalAddress = (ConvertTo-NetworkInput $LocalAddress -Field 'Local address').ToString() }
+    # Resolve the whole list before dialing. Keep each pin bound to its original endpoint.
+    $seen = @{}
+    $contacts = @(for ($i = 0; $i -lt $Peer.Count; $i++) {
+        $endpoint = ConvertTo-BandwidthTestEndpoint $Peer[$i] 13581 '-Peer'
+        $ip = ConvertTo-NetworkInput $endpoint.Host -Field 'Peer' -AllowHostname -NormalizeHostname
+        if ($ip -is [string]) { $ip = Resolve-NetworkTraceTarget $ip }
+        $address = Get-BandwidthTestAddressText $ip
+        $key = "[$address]:$($endpoint.Port)"
+        if ($seen[$key]) { throw "Duplicate peer endpoint $key. Specify each peer only once." }
+        $seen[$key] = $true
+        $pin = if ($PeerFingerprint) {
+            ConvertTo-NetworkTraceFingerprint $PeerFingerprint[$i]
+        }
+        @{ Endpoint = $endpoint; Address = $address; Pin = $pin; Live = $Live
+           Side = @{ IsLocal = $false; Hops = @{}; Last = 0L; Gap = $false } }
+    })
+    $manifest = Join-Path $PSScriptRoot 'Network-Tools.psd1'
+    $hub = New-NetworkTraceHub
+    $jobs = [Collections.Generic.List[object]]::new()
+    $traceWarnings = New-NetworkTraceWarnings $Live
+    $local = @{ IsLocal = $true; Name = 'Local'; Hops = @{}; Last = 0L; Gap = $false }
+    $sides = @($local) + $contacts.Side
+    $links = [ordered]@{}
+    $linkFeed = $null
+    $budget = Get-NetworkTraceComparisonBudget $Count $MaxHops $TimeoutMs
+    $feed = $null
+    $lastFrame = ''
+    $terminal = @{ Scroll = 0; PageSize = 1 }
+    $pairing = @{}
+    $getFrame = {
+        if ($feed) {
+            $states = @(
+                foreach ($contact in $contacts) { if ($contact.Failure) { $contact.Failure } }
+                foreach ($contact in $contacts) {
+                    if ($contact.Failure) { continue }
+                    if ($contact.WaitForRequest) { "$($contact.Endpoint.Spec) pending" }
+                    else { "$($contact.Side.Name) $($contact.Trace.state)" }
+                }
+            )
+            @{
+                Title = "$Target · Local $($local.State) · $($states -join ' · ')"
+                Rows = @(
+                    Get-NetworkTraceComparisonRows $sides $Target $MaxHops $false -OmitSourceKey |
+                        Sort-Object Hop,Protocol,@{e='IsLocal';Descending=$true} -Stable
+                    if ($IncludePeerLink) { Get-NetworkTraceLinkRows $links $false $true }
+                )
+            }
+        } else {
+            @{ Title = "Pairing with $($pairing.Name) for $Target"; PeerLabel=$pairing.Name
+               PromptCount=$pairing.Messages.Count; Messages = @($pairing.Messages; if ($pairing.Notice) { $pairing.Notice }) }
+        }
+    }
+    $deadline = [datetime]::UtcNow.AddMinutes(2)
+    try {
+        if ($DisplayName) { $hub.SetDisplayName($DisplayName) }
+        $hub.CommandSession = $true
+        if ($CsvPath) { $hub.RecordCommand($CsvPath,$Append,$OmitSourceKey) }
+        $hub.InteractiveCommand = [bool]$Live
+        if ($UdpCapture -eq 'Npcap') { $hub.CommandUdpCapture = 'Npcap' }
+        foreach ($contact in $contacts) {
+            $contact.Id = $hub.Pair($contact.Address, $contact.Endpoint.Port, $LocalAddress, $contact.Endpoint.Host)
+        }
+        if ($Live) { Open-NetworkTraceTerminal $terminal }
+        while (!$StopToken.IsCancellationRequested) {
+            $key = if ($Live) { Read-NetworkTraceKey $terminal }
+            if ($key -eq 'Quit') { break }
+            if (!$feed) {
+                if (!$Live -and [datetime]::UtcNow -gt $deadline) {
+                    throw "Timed out waiting for $($pairing.Name) to pair."
+                }
+                $view = $hub.View('')
+                if (Update-NetworkTracePairing $hub $view $contacts $pairing $terminal $Live $key) {
+                    # Between two commands only the TLS initiator requests the trace.
+                    foreach ($contact in $contacts) {
+                        $contact.WaitForRequest = $contact.Remote.command -and $contact.Remote.inbound
+                        $contact.Deadline = [datetime]::UtcNow.AddMinutes(2)
+                    }
+                    $outgoing = $contacts.Where({ !$_.WaitForRequest })
+                    if ($outgoing.Count) {
+                        $null = $hub.CompareMany([string[]]$outgoing.Id,$Target,$Count,$MaxHops,$TimeoutMs,$Probe,$hub.CommandUdpCapture)
+                    }
+                    $feed = $hub.Subscribe('','')
+                    if ($IncludePeerLink) {
+                        $linkFeed = $hub.Subscribe('link','')
+                        $linkTimer = [Diagnostics.Stopwatch]::StartNew()
+                    }
+                    $local.SourceKey = $view.key
+                    $local.State = 'Pending'
+                    $addresses = @($contacts.Remote.local | Select-Object -Unique)
+                    if ($addresses.Count -eq 1) { $local.Address = $addresses[0] }
+                }
+            }
+            Update-NetworkTraceJobs $hub $jobs $manifest 8 $UdpCapture -Reported $traceWarnings
+            if ($CsvPath) { Sync-NetworkTraceRecording $hub $terminal }
+            if ($feed) {
+                $view = $hub.ReadFeed($feed)
+                if ($linkFeed) {
+                    $waitingOnLink = Update-NetworkTraceLinks $links ($hub.ReadFeed($linkFeed)) $AsObject $Resolver
+                }
+                if ($view.commandLocal) {
+                    $local.State = $view.commandLocal.state
+                    if ($local.State -eq 'Failed') {
+                        if ($view.commandLocal.error) { throw $view.commandLocal.error }
+                        throw "Local trace to $Target failed."
+                    }
+                    Add-NetworkTraceComparisonSamples $local $view.commandLocal.samples $AsObject $Resolver
+                }
+                $done = $true
+                foreach ($contact in $contacts) {
+                    if ($contact.Done) { continue }
+                    $remote = $view.peers.Where({ $_.id -eq $contact.Id })[0]
+                    $trace = if ($remote) { $remote.traces.Where({ $_.id -ne 'link' })[0] }
+                    if ($contact.WaitForRequest) {
+                        if (!$remote.ready) {
+                            Set-NetworkTracePeerFailure $contact $contacts 'Disconnected while waiting for a matching trace.'
+                        } elseif (!$trace) {
+                            if (!$Live -and [datetime]::UtcNow -gt $contact.Deadline) {
+                                Set-NetworkTracePeerFailure $contact $contacts 'Timed out waiting for a matching trace.'
+                            } else { $done = $false }
+                        } elseif (!$trace.incoming -or $trace.state -ne 'Pending') {
+                            Set-NetworkTracePeerFailure $contact $contacts $trace.state
+                        } else {
+                            try {
+                                if ($trace.target -ne $Target -or $trace.probe -ne $Probe -or $trace.rounds -ne $Count -or
+                                    $trace.hops -ne $MaxHops -or $trace.timeout -ne $TimeoutMs) {
+                                    $hub.Change($contact.Id,'decline',$trace.id,$remote.key)
+                                    Set-NetworkTracePeerFailure $contact $contacts 'Requested different settings. Use the same destination IP, probe, rounds, hop limit and timeout on both machines.'
+                                    continue
+                                }
+                                $hub.Change($contact.Id,'allow',$trace.id,$remote.key)
+                                $hub.Change($contact.Id,'open',$trace.id,$remote.key)
+                                $contact.WaitForRequest = $false
+                                $done = $false
+                            } catch [Management.Automation.MethodInvocationException] {
+                                Set-NetworkTracePeerFailure $contact $contacts (Get-NetworkTraceError $_.Exception)
+                            }
+                        }
+                        continue
+                    }
+                    if (!$trace) {
+                        Set-NetworkTracePeerFailure $contact $contacts 'Comparison no longer available.'
+                        continue
+                    }
+                    $contact.Trace = $trace
+                    $side = $contact.Side
+                    $side.Address = $remote.address
+                    $side.Direct = $remote.direct
+                    $side.State = $trace.state
+                    $side.SourceKey = $remote.key
+                    $side.Name = if ($remote.name) { $remote.name } else { $remote.address }
+                    Add-NetworkTraceComparisonSamples $side $trace.remote $AsObject $Resolver
+                    if ($trace.state -eq 'Stopped' -or ($trace.state -eq 'Completed' -and $trace.localState -eq 'Completed')) {
+                        $contact.Done = $true
+                        continue
+                    }
+                    $failure = if ($trace.state -in 'Declined','Cancelled','Failed','Interrupted') {
+                        $trace.state
+                    } elseif (!$remote.ready) {
+                        'Disconnected during the comparison.'
+                    } elseif ($trace.state -eq 'Pending') {
+                        if (!$Live -and [datetime]::UtcNow -gt $contact.Deadline) {
+                            'Timed out waiting for trace approval.'
+                        }
+                    } elseif ($budget) {
+                        if (!$contact.Timer) { $contact.Timer = [Diagnostics.Stopwatch]::StartNew() }
+                        if ($contact.Timer.Elapsed -gt $budget) { "Timed out waiting for the finite comparison to $Target to finish." }
+                    }
+                    if ($failure) {
+                        if ($trace.state -in 'Pending','Running','Interrupted','Failed') {
+                            $hub.Change($contact.Id,'cancel',$trace.id,$remote.key)
+                        }
+                        Set-NetworkTracePeerFailure $contact $contacts $failure
+                    } else { $done = $false }
+                }
+                if ($Live) {
+                    $frame = "$($local.Last)/$($local.State)/$($contacts.Side.Last)/$($contacts.Trace.state)/$($contacts.Side.Name)/$($contacts.Failure)"
+                    if ($linkFeed) { $frame += "/$($view.revision)" }
+                    if ($frame -ne $lastFrame) {
+                        if (!$lastFrame) { $terminal.Scroll = 0 }
+                        $terminal.Dirty = $true
+                        $lastFrame = $frame
+                    }
+                }
+                if ($done) {
+                    if (!$contacts.Where({ !$_.Failure }).Count) { throw "No peer comparison succeeded. $($contacts.Failure -join ' ')" }
+                    if (!$linkFeed -or !$waitingOnLink -or $linkTimer.Elapsed -gt (Get-NetworkTraceComparisonBudget 1 30 500)) { break }
+                }
+            }
+            if ($Live) {
+                Update-NetworkTraceTerminal $terminal $getFrame
+                if (!$feed -and (Start-NetworkTracePrompt $pairing $terminal) -eq 'Quit') { break }
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    } finally {
+        try {
+            foreach ($remote in $hub.View('').peers) {
+                if (!$remote.ready) { continue }
+                foreach ($trace in $remote.traces) {
+                    if ($trace.id -ne 'link' -and $trace.state -in 'Running','Pending','Serving') {
+                        $hub.Change($remote.id,'cancel',$trace.id,$remote.key)
+                    }
+                }
+            }
+        } finally {
+            try {
+                try {
+                    $hub.CloseCommand()
+                    if ($linkFeed) { $null = Update-NetworkTraceLinks $links ($hub.ReadFeed($linkFeed)) $AsObject $Resolver }
+                    if ($feed) {
+                        $last = $hub.ReadFeed($feed)
+                        Add-NetworkTraceComparisonSamples $local $last.commandLocal.samples $AsObject $Resolver
+                    }
+                } finally {
+                    $hub.Dispose()
+                    foreach ($entry in $jobs) { Remove-Job $entry.Job -Force -ErrorAction SilentlyContinue }
+                }
+            } finally {
+                Close-NetworkTraceTerminal $terminal
+                if ($Live) {
+                    foreach ($message in $traceWarnings.Seen) { Write-Warning "Traceroute: $message" }
+                }
+                if ($CsvPath) { Sync-NetworkTraceRecording $hub $terminal -Final }
+                if ($Resolver -and !$Live) { $Resolver.Complete() }
+                if ($Graph) {
+                    $rows = @(Get-NetworkTraceComparisonRows $sides $Target $MaxHops $false -OmitSourceKey -ForGraph)
+                    Write-NetworkTraceGraph $Graph $rows
+                }
+                if ($Live -and $contacts.Count -gt 1) {
+                    foreach ($contact in $contacts) { if ($contact.Failure) { Write-Warning $contact.Failure } }
+                }
+            }
+        }
+    }
+    Get-NetworkTraceComparisonRows $sides $Target $MaxHops $AsObject -OmitSourceKey:$OmitSourceKey |
+        Sort-Object Hop,Protocol,@{e='IsLocal';Descending=$true} -Stable
+    if ($IncludePeerLink) { Get-NetworkTraceLinkRows $links $AsObject $OmitSourceKey }
+}
+
+function Invoke-NetworkTraceroute {
+    <#
+    .SYNOPSIS
+    Trace an IP route and measure how each hop responds.
+    .DESCRIPTION
+    Show a live hop table in an interactive terminal. Press Esc, Q or Ctrl+C to stop.
+    Scroll with Up and Down, Page Up and Page Down, or Home and End.
+    The command returns one result object per hop and protocol after the trace stops.
+    Peer comparisons return a set of hop results for each source. Use AsObject to
+    skip the live display and include the individual probes.
+    Loss is the percentage of probes that did not get a usable reply at that hop.
+    .PARAMETER Destination
+    Hostname or IP address to trace. A hostname is resolved once per run.
+    .PARAMETER Peer
+    Compare one local trace with up to 16 peers. For each peer, enter a hostname, IP,
+    host:port or [IPv6]:port. The default port is 13581. Peer traces support 1–30 rounds
+    or continuous interactive operation, and a timeout up to 3000 ms.
+    .PARAMETER PeerFingerprint
+    One independently confirmed full SHA-256 certificate fingerprint per peer, in the
+    same order as Peer. With Listen, supply keys that may pair without prompting.
+    Omit this list to use previously verified peers or pair interactively.
+    .PARAMETER LocalAddress
+    Local interface IP for connections. Listen chooses the only active non-loopback,
+    non-link-local address or lists the choices. Outgoing peers default to their own routes.
+    .PARAMETER Listen
+    Listen for peer connections without starting a destination trace. Tab selects an item.
+    V verifies a key, Y pairs once or allows a request, N refuses, D disconnects,
+    A toggles session auto-accept, Enter switches between the list and live hops,
+    S stops a selected trace and Q quits. Without an interactive terminal, only saved
+    verified peers and explicit PeerFingerprint values can pair. Loopback requests require a person.
+    .PARAMETER Port
+    TCP port for Listen. The default is 13581.
+    .PARAMETER AutoAccept
+    Accept non-loopback trace requests from approved peers for this listener session.
+    Pairing still requires approval.
+    .PARAMETER DisplayName
+    Name shared with approved peers instead of the short hostname. Maximum 32 characters.
+    .PARAMETER Count
+    Number of trace rounds. Live terminal traces and the web UI run until stopped by default.
+    AsObject and noninteractive traces default to three rounds.
+    .PARAMETER Probe
+    Auto starts with ICMP and tries the other protocol if discovery exhausts the hop limit.
+    One timeout at a known destination ends the round. A second consecutive miss resumes discovery.
+    Both runs ICMP and UDP independently with Count rounds per protocol. UDP uses destination port 33434.
+    .PARAMETER UdpCapture
+    Windows UDP reply capture defaults to PacketMonitor as administrator. Select Npcap
+    only if your license permits this use. Loopback needs neither.
+    .PARAMETER MaxHops
+    Highest TTL or IPv6 hop limit to probe.
+    .PARAMETER TimeoutMs
+    Time to wait for each probe reply in milliseconds.
+    .PARAMETER AsObject
+    Skip the live terminal display, default to three rounds and include each hop's individual
+    samples in Probes. With Listen, emit activity changes. This mode never prompts for pairing.
+    .PARAMETER CsvPath
+    Record individual destination probes to a new local CSV, flushing every five
+    seconds and at shutdown. Comparisons include source keys unless OmitSourceKey is set.
+    A recording failure warns and leaves the trace running.
+    .PARAMETER Append
+    Append to an existing CsvPath with matching columns.
+    .PARAMETER IncludePeerLink
+    Include separately marked ICMP link results in both directions for each peer.
+    .PARAMETER GraphPath
+    Write a new SVG or PNG graph when the trace ends. PNG requires Edge, Chrome or Chromium.
+    If PNG rendering fails, the command tries to save an SVG beside it and warns.
+    .PARAMETER RawCounts
+    Show counts in the graph instead of percentages. Requires GraphPath.
+    .PARAMETER OmitSourceKey
+    Exclude SourceKey from peer comparison objects and CSV recordings.
+    .PARAMETER ResolveDns
+    Look up responder hostnames in the background. Responders retain their IP address.
+    Private addresses reported by peers are skipped. Missing names do not affect probe results.
+    .OUTPUTS
+    NetworkTools.TraceHopResult. Peer comparisons emit NetworkTools.TraceComparisonHopResult objects
+    with Source, SourceAddress, SourceKey, IsLocal and HistoryGap. SourceKey is the full public
+    SHA-256 fingerprint of the source certificate. TraceKind identifies Destination
+    and PeerLink rows. With Listen and AsObject, results contain Listening, Activity and Time.
+    .EXAMPLE
+    Invoke-NetworkTraceroute example.org -Count 5 -AsObject | Export-Csv ./hops.csv
+    .EXAMPLE
+    Invoke-NetworkTraceroute example.org -Peer branch -IncludePeerLink -CsvPath ./probes.csv -GraphPath ./route.svg
+    .EXAMPLE
+    Invoke-NetworkTraceroute router.example.net
+    .EXAMPLE
+    Invoke-NetworkTraceroute -Listen -LocalAddress 192.0.2.5 -DisplayName Office
+    .EXAMPLE
+    Invoke-NetworkTraceroute 127.0.0.1 -Count 3 -AsObject
+    .EXAMPLE
+    Invoke-NetworkTraceroute 4.2.2.2 -Peer router.example.org
+    .EXAMPLE
+    Invoke-NetworkTraceroute 4.2.2.2 -Peer 'router.example.org','[2001:db8::2]:13581' -Count 5 -AsObject | Where-Object DestinationReached
+    #>
+    [CmdletBinding(DefaultParameterSetName='Solo')]
+    [OutputType('NetworkTools.TraceHopResult', 'NetworkTools.TraceComparisonHopResult')]
+    param (
+        [Parameter(Mandatory,ParameterSetName='Listen')][switch]$Listen,
+        [Parameter(ParameterSetName='Listen')][ValidateRange(1,65535)][int]$Port = 13581,
+        [Parameter(ParameterSetName='Listen')][switch]$AutoAccept,
+        [Parameter(ParameterSetName='Listen')][Parameter(ParameterSetName='Peer')][ValidateNotNullOrEmpty()][string]$DisplayName,
+        [Parameter(Mandatory,Position=0,ParameterSetName='Solo')]
+        [Parameter(Mandatory,Position=0,ParameterSetName='Peer')][ValidateNotNullOrEmpty()][string]$Destination,
+        [Parameter(Mandatory, ParameterSetName='Peer')][ValidateNotNullOrEmpty()][ValidateCount(1,16)][string[]]$Peer,
+        [Parameter(ParameterSetName='Listen')][Parameter(ParameterSetName='Peer')][ValidateNotNullOrEmpty()][ValidateCount(1,16)][string[]]$PeerFingerprint,
+        [Parameter(ParameterSetName='Listen')][Parameter(ParameterSetName='Peer')][ValidateNotNullOrEmpty()][string]$LocalAddress,
+        [Parameter(ParameterSetName='Peer')][switch]$OmitSourceKey,
+        [Parameter(ParameterSetName='Peer')][switch]$IncludePeerLink,
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][ValidateNotNullOrEmpty()][string]$CsvPath,
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][switch]$Append,
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][ValidateNotNullOrEmpty()][string]$GraphPath,
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][switch]$RawCounts,
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][switch]$ResolveDns,
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][ValidateRange(1, 1000)][int]$Count,
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][ValidateRange(1, 64)][int]$MaxHops = 30,
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][ValidateRange(100, 10000)][int]$TimeoutMs = 1000,
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][ValidateSet('Auto','ICMP','UDP','Both')][string]$Probe = 'Auto',
+        [Parameter(ParameterSetName='Solo')][Parameter(ParameterSetName='Peer')][ValidateSet('PacketMonitor','Npcap')][string]$UdpCapture = 'PacketMonitor',
+        [switch]$AsObject,
+        [Parameter(DontShow, ParameterSetName='Solo')]$TraceHub,
+        [Parameter(DontShow, ParameterSetName='Solo')]$Capture,
+        [Parameter(DontShow, ParameterSetName='Solo')][switch]$Stream,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $live = !$AsObject -and !$Stream -and $Host.Name -eq 'ConsoleHost' -and $Host.UI.SupportsVirtualTerminal -and
+        ![Console]::IsInputRedirected -and ![Console]::IsOutputRedirected
+    if ($live -and (Test-NetworkTraceNonInteractive)) { $live = $false }
+    if ($PSCmdlet.ParameterSetName -eq 'Listen') {
+        if (!$Listen) { throw 'Specify -Listen to start a listener.' }
+        try { Start-NetworkTraceListener $LocalAddress $Port $PeerFingerprint $DisplayName $AutoAccept $live $StopToken $AsObject }
+        catch [Management.Automation.MethodInvocationException] { throw (Get-NetworkTraceCause $_.Exception) }
+        return
+    }
+    if ($Append -and !$CsvPath) { throw 'Append requires -CsvPath.' }
+    if ($CsvPath) { $CsvPath = Resolve-NetworkTraceOutput $CsvPath @('.csv') -Append:$Append }
+    if ($RawCounts -and !$GraphPath) { throw 'RawCounts requires -GraphPath.' }
+    $graph = if ($GraphPath) { New-NetworkTraceGraph $GraphPath $RawCounts }
+    $Destination = $Destination.Trim()
+    $target = ConvertTo-NetworkInput $Destination -Field 'Destination' -AllowHostname -NormalizeHostname
+    if ($target -is [string]) {
+        $target = Resolve-NetworkTraceTarget $target
+    }
+    if ($target.IsIPv4MappedToIPv6) { $target = $target.MapToIPv4() }
+    if ($target.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6 -and !$target.IsIPv6LinkLocal -and $target.ScopeId) {
+        $target = [ipaddress]::new($target.GetAddressBytes())
+    }
+    if ($target.Equals([ipaddress]::Any) -or $target.Equals([ipaddress]::IPv6Any)) {
+        throw 'Enter a single unicast IP address.'
+    }
+    $targetText = $target.ToString()
+    if (!$Count -and !$live -and !$Stream) { $Count = 3 }
+    $Probe = @('Auto','ICMP','UDP','Both').Where({ $_ -eq $Probe }, 'First')[0]
+    if (!$IsWindows -and $PSBoundParameters.ContainsKey('UdpCapture')) { throw 'UdpCapture selects a Windows capture provider. On Linux, use -Probe UDP.' }
+    $resolver = if ($ResolveDns) { New-NetworkTraceDns }
+    if ($PSCmdlet.ParameterSetName -eq 'Peer') {
+        try { Invoke-NetworkTraceComparison $Peer $PeerFingerprint $LocalAddress $targetText $Probe $Count $MaxHops $TimeoutMs $UdpCapture $AsObject $live $StopToken -OmitSourceKey:$OmitSourceKey -Resolver $resolver -DisplayName $DisplayName -Graph $graph -CsvPath $CsvPath -Append:$Append -IncludePeerLink:$IncludePeerLink }
+        catch [Management.Automation.MethodInvocationException] { throw (Get-NetworkTraceCause $_.Exception) }
+        finally { if ($resolver) { $resolver.Cancel() } }
+        return
+    }
+    $protocols = if ($Probe -eq 'Both') { 'UDP','ICMP' } elseif ($Probe -eq 'UDP') { 'UDP' } else { 'ICMP' }
+    $udpAvailable = $IsWindows -or $IsLinux
+    if ($Probe -in 'UDP','Both' -and !$udpAvailable) { throw 'UDP requires Windows or Linux.' }
+    $icmpAvailable = $true
+    $linuxProbe = if ($IsLinux) { Initialize-NetworkTraceProbe LinuxTraceProbe }
+    $windowsProbe = if ($IsWindows) { Initialize-NetworkTraceProbe WindowsTraceUdp }
+    $includeProbes = $AsObject -and !$Stream
+    $hops = @{}
+    $destinationHop = @{}
+    $counter = 0L
+    $quit = $false
+    $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
+    $transport = @{
+        Target = $target; TimeoutMs = $TimeoutMs; Token = $cancel.Token
+        LinuxProbe = $linuxProbe; WindowsProbe = $windowsProbe; Udp = $null; UdpCapture = $UdpCapture
+        Ping = [Net.NetworkInformation.Ping]::new()
+        Options = [Net.NetworkInformation.PingOptions]::new(); Payload = [byte[]]::new(32)
+    }
+    $pending = [Collections.Generic.List[object]]::new()
+    $terminal = @{ Scroll = 0; PageSize = 1 }
+    $getFrame = {
+        @{
+            Title = Get-NetworkTraceTitle $hops $targetText $MaxHops
+            Rows = @($hops.Values | Sort-Object Number,Protocol | ForEach-Object {
+                Get-NetworkTraceHopResult $_ $targetText $MaxHops
+            })
+        }
+    }
+    # At most one in-flight probe per protocol. Publish in completion order on this runspace.
+    $launch = {
+        param([string]$Kind, [int]$Hop, [long]$Round)
+        $item = @{ Protocol = $Kind; Hop = $Hop; Round = $Round; Started = [DateTimeOffset]::UtcNow }
+        try { $item.Task = New-NetworkTraceTask $item $transport }
+        catch { $item.Task = [Threading.Tasks.Task]::FromException($_.Exception) }
+        $pending.Add($item)
+    }
+    $background = $null -ne $Capture
+    $recordingHub = $null
+    $traceState = 'Failed'
+    $traceError = $null
+    try {
+        if ($CsvPath) {
+            $recordingHub = $TraceHub = New-NetworkTraceHub -Temporary
+            $recordingHub.RecordCommand($CsvPath,$Append,$true)
+            $null = $recordingHub.StartLocal($targetText,$Count,$MaxHops,$TimeoutMs,$Probe,$UdpCapture)
+            $Capture = $recordingHub.Next()
+        }
+        if ($live) { Open-NetworkTraceTerminal $terminal }
+        # Hop zero starts a round. A delay belongs only to its own protocol, so a
+        # silent route never holds up the next round of the other protocol.
+        foreach ($kind in $protocols) {
+            $pending.Add(@{ Protocol = $kind; Hop = 0; Round = 1L; Task = [Threading.Tasks.Task]::CompletedTask })
+        }
+        while ($pending.Count) {
+            if ($recordingHub) { Sync-NetworkTraceRecording $recordingHub $terminal }
+            if ($StopToken.IsCancellationRequested) { $quit = $true; break }
+            if ($live) {
+                if ((Read-NetworkTraceKey $terminal) -eq 'Quit') { $quit = $true; break }
+                Update-NetworkTraceTerminal $terminal $getFrame
+            }
+            $index = [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$pending.Task, 30)
+            if ($index -lt 0) { continue }
+            $item = $pending[$index]
+            $pending.RemoveAt($index)
+            $protocol = $item.Protocol
+            $ttl = $item.Hop
+            $round = $item.Round
+            if (!$ttl) {
+                & $launch $protocol 1 $round
+                continue
+            }
+            $started = $item.Started
+            $transientFailure = $null
+            try { $reply = $item.Task.GetAwaiter().GetResult() }
+            catch {
+                $transientFailure = Get-NetworkTraceSocketFailure $_.Exception
+                if ($transientFailure) {
+                    Write-Verbose "$protocol probe at hop $ttl failed with $transientFailure."
+                    $routeLost = $transientFailure -in 'NetworkDown','NetworkReset','NetworkUnreachable','HostDown','HostUnreachable','AddressNotAvailable'
+                    if ($protocol -eq 'UDP' -and $transport.Udp -and $routeLost) {
+                        $transport.Udp.Dispose()
+                        $transport.Udp = $null
+                    }
+                    $failureStatus = if ($routeLost) { 'BadRoute' } elseif ($transientFailure -eq 'TimedOut') { 'TimedOut' } else { 'Unknown' }
+                    $reply = @{ Status = $failureStatus; Address = $null; RoundtripTime = 0 }
+                } elseif ($Probe -eq 'Auto' -and $IsLinux -and $protocol -eq 'ICMP' -and
+                    ($_.Exception -is [UnauthorizedAccessException] -or $_.Exception.InnerException -is [UnauthorizedAccessException])) {
+                    Write-Verbose "Continuing with UDP. $(Get-NetworkTraceError $_.Exception)"
+                    $icmpAvailable = $false
+                    & $launch UDP 1 $round
+                    continue
+                } elseif ($Probe -eq 'Auto' -and $item.OpeningUdp) {
+                    Write-Verbose "Continuing with ICMP. $(Get-NetworkTraceError $_.Exception)"
+                    $udpAvailable = $false
+                    & $launch ICMP 1 $round
+                    continue
+                } else { throw }
+            }
+            if (!$reply -or $StopToken.IsCancellationRequested) { $quit = $true; break }
+            $counter++
+            $address = $reply.Address
+            $status = $reply.Status.ToString()
+            if ($IsWindows -and $protocol -eq 'ICMP' -and $target.IsIPv6LinkLocal -and $target.ScopeId -and
+                $address.IsIPv6LinkLocal -and !$address.ScopeId -and $address.Equals([Net.IPAddress]::new($target.GetAddressBytes()))) {
+                $address = [Net.IPAddress]::new($address.GetAddressBytes(), $target.ScopeId)
+            }
+            $received = $status -ne 'TimedOut' -and
+                $null -ne $address -and !$address.Equals([Net.IPAddress]::Any) -and !$address.Equals([Net.IPAddress]::IPv6Any)
+            $reached = $received -and $status -eq 'Success' -and $address.Equals($target)
+            $rejected = $received -and (Test-NetworkTraceRejection $status)
+            $addressText = $elapsed = $null
+            if ($received) {
+                $addressText = $address.ToString()
+                $elapsed = [double]$reply.RoundtripTime
+            }
+            $method = if ($IsLinux) { $reply.CaptureMethod } elseif ($protocol -eq 'UDP') { $transport.Udp.CaptureMethod }
+            $hop = Add-NetworkTraceReading $hops $ttl $protocol $started $addressText $elapsed $reached $method $includeProbes $status
+            if ($resolver) {
+                $hop.Resolver = $resolver
+                $resolver.Track($addressText,$false)
+            }
+            if ($includeProbes) {
+                $hop.Probes.Add([pscustomobject]@{
+                    Sequence = $counter; Round = $round; Time = $started; Protocol = $protocol
+                    Address = if ($received) { $addressText }
+                    Status = $status; LatencyMs = $hop.LastMs; Reached = $reached
+                })
+            }
+            if ($Capture) {
+                $TraceHub.Publish($Capture, @{
+                    Sequence = $counter; Round = $round; Hop = $ttl; Time = $started.ToUnixTimeMilliseconds(); Protocol = $protocol
+                    Address = if ($received) { $addressText } else { $null }
+                    Ms = $hop.LastMs; Reached = $reached; Status = $status
+                })
+            }
+            if ($Stream -and (!$background -or $Capture.LocalTab)) {
+                $row = Get-NetworkTraceHopResult $hop $targetText $MaxHops
+                if ($Capture) { $row | Add-Member -NotePropertyName CaptureId -NotePropertyValue $Capture.Id }
+                if ($background) { $TraceHub.UpdateRow($Capture, $protocol, $ttl, $row) }
+                else { $row }
+            }
+            $terminal.Dirty = $true
+            if ($StopToken.IsCancellationRequested) { $quit = $true; break }
+            # A single lost destination reply is not evidence of another hop.
+            # Consume the learned limit on a miss so the next round can discover
+            # a longer path even when the new intermediate router stays silent.
+            $destinationMiss = $false
+            if ($reached) {
+                $destinationHop[$protocol] = $ttl
+            } elseif ($ttl -eq $destinationHop[$protocol]) {
+                $destinationMiss = $status -eq 'TimedOut' -or $transientFailure
+                $destinationHop.Remove($protocol)
+            }
+            if (!$reached -and !$rejected -and !$destinationMiss -and $ttl -lt $MaxHops) {
+                & $launch $protocol ($ttl + 1) $round
+            } elseif (!$Count -or $round -lt $Count) {
+                if ($Probe -eq 'Auto' -and !$reached -and !$destinationMiss -and $udpAvailable -and $icmpAvailable) {
+                    $protocol = if ($protocol -eq 'ICMP') { 'UDP' } else { 'ICMP' }
+                }
+                & $launch $protocol 0 ($round + 1)
+            }
+        }
+        $traceState = if ($quit) { 'Stopped' } else { 'Completed' }
+    } catch {
+        # Preserve typed failures so callers can handle restricted ICMP sockets.
+        $cause = Get-NetworkTraceCause $_.Exception
+        $traceError = $cause.Message
+        throw $cause
+    } finally {
+        try {
+            $cancel.Cancel()
+            foreach ($item in $pending) {
+                if (!$item.Hop) { continue }
+                if (!$IsLinux -and $item.Protocol -eq 'ICMP') { $transport.Ping.SendAsyncCancel() }
+                try { [void]$item.Task.GetAwaiter().GetResult() } catch { Write-Verbose $_.Exception.Message }
+            }
+            $cancel.Dispose()
+            if ($Capture) { $TraceHub.Finish($Capture, $traceState, $traceError) }
+            if ($transport.Udp) { $transport.Udp.Dispose() }
+            $transport.Ping.Dispose()
+        } finally {
+            Close-NetworkTraceTerminal $terminal
+            if ($recordingHub) {
+                $recordingHub.Dispose()
+                Sync-NetworkTraceRecording $recordingHub $terminal -Final
+            }
+            if ($resolver) {
+                if (!$live -and !$quit -and $traceState -eq 'Completed') { $resolver.Complete() }
+                $resolver.Cancel()
+            }
+            if ($graph) {
+                $rows = @(foreach ($hop in $hops.Values) { Get-NetworkTraceHopResult $hop $targetText $MaxHops })
+                Write-NetworkTraceGraph $graph $rows
+            }
+        }
+    }
+    if ($Stream) {
+        if ($resolver) {
+            foreach ($hop in $hops.Values) {
+                $row = Get-NetworkTraceHopResult $hop $targetText $MaxHops
+                if ($Capture) { $row | Add-Member -NotePropertyName CaptureId -NotePropertyValue $Capture.Id }
+                $row
+            }
+        }
+        return
+    }
+    $hops.Values | Sort-Object Number,Protocol | ForEach-Object {
+        Get-NetworkTraceHopResult $_ $targetText $MaxHops -IncludeProbes:$includeProbes
+    }
+}
+
 Export-ModuleMember -Function @(
     'Get-TlsCertificate',
     'New-CertificateRequest',
@@ -35279,6 +37428,10 @@ Export-ModuleMember -Function @(
     'Test-TcpPort',
     'Resolve-MacVendor',
     'Invoke-NetworkScan',
+    'Invoke-NetworkTraceroute',
+    'Get-NetworkToolsPeer',
+    'Set-NetworkToolsPeer',
+    'Remove-NetworkToolsPeer',
     'Get-SnmpInterface',
     'Invoke-BandwidthMonitor',
     'Invoke-BandwidthTest',

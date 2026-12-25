@@ -167,6 +167,16 @@ async function run() {
         assert.equal(find('#help-preview').value,credentialSetter.replace("p@ss''word",'••••••') + '\n' + credentialCommand);
         await copyActions('.help-command-output .command-copy-actions',credentialSetter,credentialCommand);
 
+        set(search,'Invoke-NetworkTraceroute');
+        set(find('#help-topic select'),'Peer','change');
+        assert.equal(find('#help-parameter-Peer').tagName,'TEXTAREA');
+        set(find('#help-parameter-Peer'),'office.example.org\n[2001:db8::2]:13582');
+        const pins = ['A'.repeat(64),'B'.repeat(64)];
+        set(find('#help-parameter-PeerFingerprint'),pins.join('\n'));
+        assert.equal(find('#help-preview').value,
+            "Invoke-NetworkTraceroute -Peer @('office.example.org', '[2001:db8::2]:13582') -PeerFingerprint @('" +
+            pins.join("', '") + "')");
+
         set(search,'Test-TcpPort');
         assert.equal(find('#help-parameter-Port').tagName,'TEXTAREA');
         set(find('#help-parameter-Port'),'80\n443');
