@@ -12186,6 +12186,160 @@ Describe 'Bandwidth matrix profiles' {
     }
 }
 
+Describe 'Gallery package' -Tag 'GalleryPackage' {
+    BeforeAll {
+        $repositoryRoot = Split-Path -Parent (Resolve-Path -LiteralPath $modulePath).Path
+        $publishScript = Join-Path $repositoryRoot 'scripts/Publish-ModuleToPSGallery.ps1'
+
+        # A small module in its own git repository, with files that must stay out of the package.
+        function New-TestPackageSource([string]$Name, [hashtable]$TrackedFiles = @{}) {
+            $root = Join-Path $TestDrive $Name
+            $tracked = @{
+                'Network-Tools.psd1' = "@{ RootModule = 'Network-Tools.psm1'; ModuleVersion = '9.8.7'; FunctionsToExport = 'Get-PackageTest' }"
+                'Network-Tools.psm1' = ". `"`$PSScriptRoot/features/Test.ps1`""
+                'Network-Tools.Format.ps1xml' = '<Configuration />'
+                'README.md' = 'readme'; 'data/map.csv' = 'data'; 'docs/tools/page.md' = 'page'; 'src/Test.cs' = 'source'
+                'features/Test.ps1' = 'function Get-PackageTest { 1 }'; 'web/index.html' = 'page'
+                'tests/Test.Tests.ps1' = 'test'; '.github/workflows/ci.yml' = 'workflow'; '.gitignore' = '/tests/web/node_modules/'
+            }
+            foreach ($file in $TrackedFiles.Keys) { $tracked[$file] = $TrackedFiles[$file] }
+            $untracked = @{
+                'publish-local.ps1' = 'stray'; 'docs/notes.md' = 'stray'
+                'tests/web/node_modules/a/index.js' = 'stray'; 'web/node_modules/b/index.js' = 'stray'
+            }
+            foreach ($files in $tracked, $untracked) {
+                foreach ($file in $files.Keys) {
+                    $path = Join-Path $root $file
+                    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+                    [IO.File]::WriteAllText($path, $files[$file])
+                }
+            }
+            [void][IO.Directory]::CreateDirectory((Join-Path $root 'scripts'))
+            Copy-Item -LiteralPath $publishScript -Destination (Join-Path $root 'scripts')
+            & git -C $root init --quiet
+            & git -C $root -c core.autocrlf=false add --force -- @($tracked.Keys) scripts
+            if ($LASTEXITCODE -ne 0) { throw 'git could not prepare the test repository.' }
+            $root
+        }
+        function Get-RelativeFile([string]$Root) {
+            @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force |
+                ForEach-Object { [IO.Path]::GetRelativePath($Root, $_.FullName).Replace('\', '/') } | Sort-Object)
+        }
+        $packageFiles = 'data/map.csv', 'docs/tools/page.md', 'features/Test.ps1', 'Network-Tools.Format.ps1xml',
+            'Network-Tools.psd1', 'Network-Tools.psm1', 'README.md', 'src/Test.cs', 'web/index.html' | Sort-Object
+    }
+
+    Context 'from a folder with other files in it' {
+        BeforeAll { $sourceRoot = New-TestPackageSource 'package-source' }
+
+        It 'contains only the module''s tracked files and names the untracked ones' {
+            # PowerShell also reads a curly apostrophe as a quote.
+            $output = Join-Path $TestDrive "package$([char]0x2019)s build"
+            $package = & (Join-Path $sourceRoot 'scripts/Publish-ModuleToPSGallery.ps1') -OutputPath $output -WarningVariable warnings 3>$null
+            $package.FullName | Should -Be (Join-Path $output 'Network-Tools')
+            Get-RelativeFile $package.FullName | Should -Be $packageFiles
+            @($warnings.Message | Sort-Object) | Should -Be @(
+                "Not included because git doesn't track it: docs/notes.md"
+                "Not included because git doesn't track it: web/node_modules/b/index.js"
+            )
+        }
+
+        It 'publishes the package folder and then removes it' {
+            $credentialPath = Join-Path $TestDrive 'package-credential.xml'
+            [pscredential]::new('apikey', (ConvertTo-SecureString 'test-key' -AsPlainText -Force)) | Export-Clixml -Path $credentialPath
+            $calls = [Collections.Generic.List[object]]::new()
+            # These stand in for the real commands, so nothing leaves the test.
+            function Find-Module { param($Name, $Repository, $ErrorAction) [pscustomobject]@{ Version = $publishedVersion } }
+            function Set-PSResourceRepository { param($Name, [switch]$Trusted) }
+            function Publish-PSResource {
+                [CmdletBinding()]
+                param($Path, $Repository, $ApiKey)
+                $calls.Add(@{ Path = $Path; Repository = $Repository; ApiKey = $ApiKey; Files = Get-RelativeFile $Path })
+                if ($failPublish) { throw 'upload failed' }
+            }
+            $script = Join-Path $sourceRoot 'scripts/Publish-ModuleToPSGallery.ps1'
+
+            $publishedVersion = '9.8.7'
+            { & $script test-repository $credentialPath } | Should -Throw '*must be greater than published version 9.8.7*'
+            $calls.Count | Should -Be 0
+
+            $publishedVersion = '9.8.6'
+            foreach ($failPublish in $false, $true) {
+                $calls.Clear()
+                $publish = { & $script test-repository $credentialPath 3>$null 6>$null }
+                if ($failPublish) { $publish | Should -Throw 'upload failed' } else { & $publish }
+                $calls.Count | Should -Be 1
+                $calls[0].Repository | Should -Be 'test-repository'
+                $calls[0].ApiKey | Should -Be 'test-key'
+                $calls[0].Files | Should -Be $packageFiles
+                Split-Path -Parent $calls[0].Path | Should -Not -Exist
+            }
+        }
+
+        It 'explains that git is required' {
+            $savedPath = $env:PATH
+            try {
+                $env:PATH = $TestDrive
+                { & (Join-Path $sourceRoot 'scripts/Publish-ModuleToPSGallery.ps1') -OutputPath (Join-Path $TestDrive 'package-no-git') } |
+                    Should -Throw 'git is required*'
+            } finally { $env:PATH = $savedPath }
+        }
+    }
+
+    It 'stops when <Name>' -ForEach @(
+        @{ Name = 'a tracked file is in node_modules'; File = 'web/node_modules/b/index.js'; Text = 'tracked'; Message = '*must not be published*node_modules*' }
+        @{ Name = 'the module cannot be imported'; File = 'features/Test.ps1'; Text = "throw 'broken feature'"; Message = "*can't be imported*broken feature*" }
+    ) {
+        $root = New-TestPackageSource "package-$([guid]::NewGuid().ToString('N'))" @{ $File = $Text }
+        $output = Join-Path $root 'build'
+        { & (Join-Path $root 'scripts/Publish-ModuleToPSGallery.ps1') -OutputPath $output 3>$null } | Should -Throw $Message
+        Join-Path $output 'Network-Tools' | Should -Not -Exist
+    }
+
+    Context 'from this repository' {
+        BeforeAll {
+            $package = (& $publishScript -OutputPath (Join-Path $TestDrive 'package-real') 3>$null).FullName
+        }
+
+        It 'includes every tracked file except the ones only maintainers use' {
+            # A new top-level file or folder belongs in this list or in $packagePaths in the publishing script.
+            $maintainerOnly = '.github', '.gitignore', 'Network-Tools.ps1', 'scripts', 'tests'
+            $expected = @(& git -C $repositoryRoot ls-files | Where-Object { ($_ -split '/')[0] -cnotin $maintainerOnly } | Sort-Object)
+            $expected | Should -Contain 'docs/contributing.md'
+            Get-RelativeFile $package | Should -Be $expected
+        }
+
+        It 'includes every bundled path the module code names' {
+            # A path built from a variable is checked up to its last fixed folder.
+            $names = @(Get-ChildItem -LiteralPath (Join-Path $repositoryRoot 'features') -Filter '*.ps1' |
+                Select-String -Pattern '\$script:NetworkToolsRoot\s+(?:-ChildPath\s+)?["'']([^"''$]+?)(?=["'']|/[^/"'']*\$)' -AllMatches |
+                ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+            $names | Should -Contain 'web'
+            $names | Should -Contain 'src/TraceWords.txt'
+            foreach ($name in $names) { Join-Path $package $name | Should -Exist }
+        }
+
+        It 'exports the manifest''s commands and has every file the web UI serves' {
+            $packageManifest = (Join-Path $package 'Network-Tools.psd1').Replace("'", "''")
+            $command = "`$ErrorActionPreference = 'Stop'; `$module = Import-Module '$packageManifest' -PassThru; " +
+                "@{ Root = `$module.ModuleBase; Functions = @(`$module.ExportedFunctions.Keys); Aliases = @(`$module.ExportedAliases.Keys) } | ConvertTo-Json -Compress"
+            $loaded = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command $command | ConvertFrom-Json
+            $loaded.Root | Should -Be $package
+            $manifest = Import-PowerShellDataFile -LiteralPath $modulePath
+            @($loaded.Functions | Sort-Object) | Should -Be @($manifest.FunctionsToExport | Sort-Object)
+            @($loaded.Aliases | Sort-Object) | Should -Be @($manifest.AliasesToExport | Sort-Object)
+
+            $tokens = $errors = $null
+            $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repositoryRoot 'features/WebUI.ps1'), [ref]$tokens, [ref]$errors)
+            $assets = $ast.Find({ param($node)
+                $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$static' }, $true)
+            $served = @($assets.Right.Expression.SafeGetValue().Values) + 'tools.json' + 'help-topics.json'
+            $served | Should -Contain 'index.html'
+            foreach ($file in $served) { Join-Path $package "web/$file" | Should -Exist }
+        }
+    }
+}
+
 Describe 'DNS TXT verification provider data file' -Tag 'Dns' {
     BeforeAll {
         InModuleScope Network-Tools {
