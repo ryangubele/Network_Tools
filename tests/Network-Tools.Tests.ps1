@@ -4191,10 +4191,11 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             }
             $events = [IO.StreamReader]::new($client.GetStreamAsync("$base/events").GetAwaiter().GetResult())
             $httpJob = Start-TlsIssuerFixture
-            $handshake = Complete-TlsReport @{ ComputerName = "127.0.0.1:$($peer.Port)"; ServerName = 'tls-fixture.test'; FetchIssuers = $true }
+            $handshake = Complete-TlsReport @{ ComputerName = "127.0.0.1:$($peer.Port)"; ServerName = 'tls-fixture.test'; FetchIssuers = $true; ExpiryWarningDays = 30 }
             $local = $handshake.tls.Local
             $handshake.tls.LocalError | Should -BeNullOrEmpty
             $local.PresentedCount | Should -Be 3
+            $local.Leaf.ValidityStatus | Should -Be 'ExpiresSoon'
             $local.Certificates.Source | Should -Contain 'Missing from handshake'
             # The fixture answers every ClientHello with a TLS 1.2 ServerHello.
             $handshake.tls.PostQuantum.KeyExchange.Status | Should -Be 'NoTls13'
@@ -4217,6 +4218,19 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             $file = Complete-TlsReport @{ TlsSource = 'Local file'; FileName = 'chain.pem'
                 CertificateData = [Convert]::ToBase64String([IO.File]::ReadAllBytes($chain)) }
             $file.tls.File.Certificates.Count | Should -Be 2
+            $file.tls.File.Certificates[0].ExpiryWarning | Should -Be '6.8 days before expiry (a third of its lifetime)'
+            $oldId = $file.id
+            $file = Complete-TlsReport @{ TlsSource = 'Local file'; FileName = 'chain.pem'; ExpiryWarningDays = 90
+                CertificateData = [Convert]::ToBase64String([IO.File]::ReadAllBytes($chain)) }
+            $file.settings.ExpiryWarningDays | Should -Be 90
+            @($file.tls.File.Certificates.ValidityStatus) | Should -Be @('ExpiresSoon', 'ExpiresSoon')
+            foreach ($body in @{ TlsSource = 'Local file'; FileName = 'chain.pem'; ExpiryWarningDays = 366; CertificateData = 'MA==' },
+                @{ TlsSource = 'Server'; ComputerName = '127.0.0.1'; ExpiryWarningDays = 0.5 }) {
+                $invalid = Invoke-WebRequest "$base/tools/tls/start" -Method Post -Headers @{'X-Network-Tools'='1'} -ContentType application/json `
+                    -Body (ConvertTo-Json $body) -SkipHttpErrorCheck
+                $invalid.StatusCode | Should -Be 400
+                $invalid.Content | Should -Match 'whole days, from 0 to 365'
+            }
             $file.tls.PostQuantum.Summary | Should -Be 'Certificate chain: classical only (deprecated after 2030, disallowed after 2035)'
             $fileExport = "$base/tools/tls/export/$($file.id)"
             $client.GetStringAsync("$fileExport/all/pem").GetAwaiter().GetResult() | Should -BeExactly ($file.tls.File.Certificates.Pem -join '')
@@ -4256,13 +4270,64 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         ($sent.PresentedPosition -join ',') | Should -Be ((1..$report.Local.PresentedCount) -join ',')
         $report.Local.Leaf.SubjectAltNames | Should -Match 'tls-fixture\.test'
         $report.Local.Leaf.ValidFrom | Should -BeLessThan $report.Local.Leaf.ValidTo
-        $report.Local.Leaf.ValidityStatus | Should -Be 'ExpiresSoon'
-        $report.Local.Leaf.Issues.Message | Should -Match '^Certificate expires in \d+ days\.$'
+        $report.Local.Leaf.ValidityStatus | Should -BeNullOrEmpty
+        $report.Local.Leaf.Issues | Should -BeNullOrEmpty
+        $report.Local.Leaf.ExpiryWarning | Should -Be '2.6 days before expiry (half of its lifetime)'
+        $report | Out-String -Width 200 | Should -Match '(?m)^Expiry warning\s+: 2\.6 days before expiry \(half of its lifetime\)'
         foreach ($certificate in $report.Local.Certificates) {
             $certificate.CertificateText | Should -Match 'Certificate:'
             $certificate.CertificateText | Should -Match 'Signature value:'
             $certificate.Fingerprint | Should -Match '^[0-9A-F]{64}$'
         }
+    }
+
+    It 'starts the expiry warning <Warning> for a certificate valid for <Lifetime> days' -TestCases @(
+        @{ Lifetime = 90; Warning = '30 days before expiry (the maximum)' }
+        @{ Lifetime = 47; Warning = '15.7 days before expiry (a third of its lifetime)' }
+        @{ Lifetime = 10; Warning = '3.3 days before expiry (a third of its lifetime)' }
+        @{ Lifetime = 6; Warning = '3 days before expiry (half of its lifetime)' }
+        @{ Lifetime = 1; Warning = '12 hours before expiry (half of its lifetime)' }
+        @{ Lifetime = 3650; Warning = '30 days before expiry (the maximum)' }
+        @{ Lifetime = 100; Requested = 45; Warning = '45 days before expiry (as requested)' }
+        @{ Lifetime = 6; Requested = 1; Warning = '1 day before expiry (as requested)' }
+        @{ Lifetime = 6; Requested = 0; Warning = 'Off' }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Lifetime = $Lifetime; Requested = $Requested; Warning = $Warning } {
+            $now = [datetime]::new(2026, 6, 1, 0, 0, 0, [DateTimeKind]::Utc)
+            $start = if ($null -ne $Requested) { [double]$Requested } elseif ($Lifetime -lt 10) { $Lifetime / 2 } else { [math]::Min(30.0, $Lifetime / 3) }
+            foreach ($case in @{ Remaining = $start + 0.01; Status = $null }, @{ Remaining = $start - 0.01; Status = if ($start) { 'ExpiresSoon' } else { 'Expired' } }) {
+                $until = $now.AddDays($case.Remaining)
+                $validity = Get-TlsInspectorValidity $now $until.AddDays(-$Lifetime) $until $Requested
+                $validity.Status | Should -Be $case.Status -Because "$($case.Remaining) days remain"
+                [math]::Abs($validity.ExpiryWarningDays - $start) | Should -BeLessThan 1e-10
+                $validity.ExpiryWarning | Should -Be $Warning
+            }
+        }
+    }
+
+    It 'reports a sub-minute expiry warning in seconds' {
+        InModuleScope Network-Tools {
+            $now = [datetime]::new(2026, 6, 1, 0, 0, 0, [DateTimeKind]::Utc)
+            $validity = Get-TlsInspectorValidity $now $now.AddSeconds(-6) $now.AddSeconds(4)
+            $validity.Status | Should -Be 'ExpiresSoon'
+            $validity.ExpiryWarningDays | Should -BeGreaterThan 0
+            $validity.ExpiryWarning | Should -Be '5 seconds before expiry (half of its lifetime)'
+        }
+    }
+
+    It 'applies -ExpiryWarningDays to servers and files' {
+        { Get-TlsCertificate -LiteralPath $chain -ExpiryWarningDays 0.5 } | Should -Throw '*whole days, from 0 to 365*'
+        $server = Get-TlsCertificate 127.0.0.1 -Port $completePort -ServerName tls-fixture.test -ExpiryWarningDays 30 -SkipKeyExchangeProbe
+        $server.Local.Leaf.ValidityStatus | Should -Be 'ExpiresSoon'
+        $server.Local.Leaf.Issues.Message | Should -Match '^Certificate expires in \d+ days\.$'
+        $server.Local.Leaf.ExpiryWarning | Should -Be '30 days before expiry (as requested)'
+
+        (Get-TlsCertificate -LiteralPath $chain).File.Certificates.ValidityStatus | Should -BeNullOrEmpty
+        $file = Get-TlsCertificate -LiteralPath $chain -ExpiryWarningDays 90
+        @($file.File.Certificates.ValidityStatus) | Should -Be @('ExpiresSoon', 'ExpiresSoon')
+        $file | Out-String -Width 200 | Should -Match 'Expiry warning\s+: .+ - 90 days before expiry \(as requested\)'
+        $off = Get-TlsCertificate -InputText ([IO.File]::ReadAllText($chain)) -ExpiryWarningDays 0
+        @($off.File.Certificates.ExpiryWarning) | Should -Be @('Off', 'Off')
     }
 
     It 'accepts a TLS URL with an inline port and ignores the URL path' {
@@ -4414,13 +4479,15 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             @{ ok = $true; data = @{ host = 'public.example.org'; port = $port; authorized = $true
                 fingerprint256 = 'AB' * 32; protocol = 'TLSv1.3'; subject = @{ CN = 'public.example.org' }
                 issuer = @{ CN = 'Public issuer' }; chain = @()
-                validFrom = [datetime]::UtcNow.AddDays(-3).ToString('o')
+                validFrom = [datetime]::UtcNow.AddDays(-80).ToString('o')
                 validTo = [datetime]::UtcNow.AddDays(20).ToString('o') } }
         }
         $report = Get-TlsCertificate 127.0.0.1 -Port $completePort -ServerName public.example.org -External
         $report.Local.Leaf.Name | Should -Be 'tls-fixture.test'
         $report.External.IssuerName | Should -Be 'Public issuer'
         $report.External.ValidityStatus | Should -Be 'ExpiresSoon'
+        $report.External.ExpiryWarning | Should -Be '30 days before expiry (the maximum)'
+        $report | Out-String -Width 200 | Should -Match '(?m)^External expiry warning\s+: 30 days before expiry \(the maximum\)'
         $report.Comparison | Should -Be 'Different'
         Should -Invoke Invoke-RestMethod -ModuleName Network-Tools -Exactly 1 -ParameterFilter { $Uri -match 'host=public\.example\.org%3A\d+$' }
     }
@@ -4439,8 +4506,29 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
                 @{ ok = $true; data = @{ host = 'public.example.org'; port = 443
                     fingerprint256 = 'AB' * 32; expired = $true; daysUntilExpiry = $null } }
             }
-            $view = Get-TlsInspectorExternalView 'public.example.org' 443 500 30
+            $view = Get-TlsInspectorExternalView 'public.example.org' 443 500 $null
             $view.ValidityStatus | Should -Be 'Expired'
+        }
+    }
+
+    It 'reports <Status> for an external certificate with only <Remaining> days remaining and a warning of <Requested>' -TestCases @(
+        @{ Remaining = 29; Status = 'ExpiresSoon' }
+        @{ Remaining = 30; Status = $null }
+        @{ Remaining = 0; Status = 'ExpiresSoon' }
+        @{ Remaining = -1; Status = 'Expired' }
+        @{ Remaining = 29; Requested = 10; Status = $null }
+        @{ Remaining = 5; Requested = 0; Status = $null }
+        @{ Remaining = $null; Status = $null }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Remaining = $Remaining; Requested = $Requested; Status = $Status } {
+            Mock Invoke-RestMethod {
+                @{ ok = $true; data = @{ host = 'public.example.org'; port = 443
+                    fingerprint256 = 'AB' * 32; expired = $false; daysUntilExpiry = $Remaining } }
+            }
+            $view = Get-TlsInspectorExternalView 'public.example.org' 443 500 $Requested
+            $view.ValidityStatus | Should -Be $Status
+            $view.DaysUntilExpiry | Should -Be $Remaining
+            if ($null -eq $Requested) { $view.ExpiryWarning | Should -Be '30 days before expiry (the default for an unknown lifetime)' }
         }
     }
 

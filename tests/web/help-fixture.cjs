@@ -264,14 +264,27 @@ async function run() {
         Object.defineProperty(tls.CertificateData,'files',{value:[new window.File(['fixture'],'sample.pfx')]});
         tls.CertificateData.dispatchEvent(new window.Event('change',{bubbles:true}));
         set(tls.Password,'fixture-passphrase');
+        set(tls.ExpiryWarningDays,'0');
         assert.equal(find('#tool-copy-secrets').hidden,false);
         find('#settings').dispatchEvent(new window.Event('submit',{cancelable:true}));
         await flush();
         assert.equal(tlsRequest.Password,'fixture-passphrase');
+        assert.equal(tlsRequest.ExpiryWarningDays,0);
         assert.equal(tls.Password.value,'');
         assert.equal(find('#tool-copy-secrets').hidden,true,'Submitting a TLS file hides Copy variables after clearing the password');
         assert.equal(toolCopy.hidden,false);
-        assert.doesNotMatch(await copyTool(),/-Password|fixture-passphrase/);
+        const tlsCommand = await copyTool();
+        assert.doesNotMatch(tlsCommand,/-Password|fixture-passphrase/);
+        assert.match(tlsCommand,/-ExpiryWarningDays 0/);
+        set(tls.TlsSource,'Pasted text','change');
+        set(tls.CertificateText,'-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----');
+        assert.match(await copyTool(),/^Get-TlsCertificate -InputText '-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----' -ExpiryWarningDays 0$/);
+        set(tls.ExpiryWarningDays,'0.5');
+        clipboard = undefined;
+        toolCopy.click();
+        await flush();
+        assert.equal(clipboard,undefined);
+        assert.match(find('#problem').textContent,/whole days, from 0 to 365/);
 
         const tftp = await openTool('tftpclient');
         const uploadCopy = find('#tool-copy-upload');

@@ -2291,8 +2291,13 @@ function Start-NetworkToolsWebUI {
                         $tlsFile = $false
                         if ($id -eq 'tls') {
                             $tlsFile = $argsMap.TlsSource -cin 'Local file', 'Pasted text'
+                            $warningDays = $argsMap.ExpiryWarningDays
+                            if ($null -ne $warningDays -and ($warningDays -lt 0 -or $warningDays -gt 365 -or
+                                $warningDays -ne [math]::Truncate([double]$warningDays))) {
+                                throw 'Enter an expiry warning in whole days, from 0 to 365.'
+                            }
                             if ($tlsFile) {
-                                if ($argsMap.Keys.Where({ $_ -notin 'TlsSource','CertificateData','FileName','Password' }).Count -or
+                                if ($argsMap.Keys.Where({ $_ -notin 'TlsSource','CertificateData','FileName','Password','ExpiryWarningDays' }).Count -or
                                     !$argsMap.CertificateData -or $argsMap.CertificateData.Length -gt 2796204 -or
                                     !$argsMap.FileName -or $argsMap.FileName.Length -gt 255 -or $argsMap.Password.Length -gt 1024) {
                                     throw 'Choose a certificate file up to 2 MiB and enter its password if needed.'
@@ -2454,7 +2459,10 @@ function Start-NetworkToolsWebUI {
                             $settings.ListenAddress = $argsMap.ListenAddress
                             $settings.Port = $requestPort
                             $settings.Version = $argsMap.Version ?? $(if ($argsMap.UserName) { '3' } else { '1/2c' })
-                        } elseif ($tlsFile) { $settings.TlsSource = $requestSettings.TlsSource }
+                        } elseif ($tlsFile) {
+                            $settings.TlsSource = $requestSettings.TlsSource
+                            if ($argsMap.Contains('ExpiryWarningDays')) { $settings.ExpiryWarningDays = $argsMap.ExpiryWarningDays }
+                        }
                         elseif ($null -ne $tabs -or $owner -or $id -in 'discovery','discovery-sender','tls','syslog') {
                             foreach ($key in $argsMap.Keys) {
                                 $definition = if ($tool.overrides -and $tool.overrides[$key]) { $tool.overrides[$key] } else { $catalog.fields[$key] }

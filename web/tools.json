@@ -661,7 +661,7 @@
       "description": "Inspect TLS certificates, certificate signing requests, and server trust paths.",
       "group": "Discover",
       "action": "Inspect",
-      "fields": ["TlsSource", "ComputerName", "External", "CertificateData", "CertificateText", "Password", "ServerName", "FetchIssuers", "TimeoutMs"],
+      "fields": ["TlsSource", "ComputerName", "External", "CertificateData", "CertificateText", "Password", "ServerName", "FetchIssuers", "TimeoutMs", "ExpiryWarningDays", "SkipKeyExchangeProbe"],
       "required": [],
       "advanced": 6,
       "overrides": {
@@ -673,7 +673,9 @@
         "Password": {"label": "PKCS#12 password", "type": "password", "placeholder": "If required"},
         "ServerName": {"label": "TLS server name (SNI)", "type": "text", "placeholder": "Defaults to the hostname", "help": "Overrides the name used for the TLS handshake and hostname check while connecting to the address above."},
         "FetchIssuers": {"label": "Download missing issuer certificates", "type": "switch", "help": "Lets the operating system contact issuer URLs listed in the certificates."},
-        "TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 100, "max": 60000, "placeholder": "10000"}
+        "TimeoutMs": {"label": "Timeout (ms)", "type": "number", "min": 100, "max": 60000, "placeholder": "10000"},
+        "ExpiryWarningDays": {"label": "Expiry warning (days)", "type": "number", "min": 0, "max": 365, "placeholder": "Automatic", "help": "Automatic warns when a third of the certificate’s lifetime remains, or half for a lifetime under 10 days, and never more than 30 days before expiry. Use 0 to turn the warning off."},
+        "SkipKeyExchangeProbe": {"label": "Skip the post-quantum key exchange probe", "type": "switch", "help": "The probe opens six more TLS connections to the server to check for hybrid post-quantum key exchange."}
       }
     },
     {
