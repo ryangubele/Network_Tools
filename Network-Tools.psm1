@@ -1,4 +1,8 @@
-$script:NetworkInputSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/StrictNetworkInput.cs'))
+# The module's folder. Code that needs a bundled file starts from here, because $PSScriptRoot is
+# the folder of the file that uses it.
+$script:NetworkToolsRoot = $PSScriptRoot
+
+$script:NetworkInputSource = [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/StrictNetworkInput.cs'))
 
 function ConvertTo-NetworkInput {
     param ([string]$Value, [string]$Field = 'Address', [switch]$AllowHostname,
@@ -54,7 +58,7 @@ function Get-ArpTable {
     } elseif ($IsLinux) {
         try {
             if (!('NetworkTools.LinuxNeighborCache' -as [type])) {
-                if (!$LinuxSourcePath) { $LinuxSourcePath = Join-Path $PSScriptRoot 'src/LinuxNeighborCache.cs' }
+                if (!$LinuxSourcePath) { $LinuxSourcePath = Join-Path $script:NetworkToolsRoot 'src/LinuxNeighborCache.cs' }
                 $compileLock = [string]::Intern('NetworkTools.LinuxNeighborCache')
                 [Threading.Monitor]::Enter($compileLock)
                 try {
@@ -405,7 +409,7 @@ function Resolve-MacVendor {
     )
 
     begin {
-        $defaultMapPath = Join-Path -Path $PSScriptRoot -ChildPath 'data\\oui-map.csv'
+        $defaultMapPath = Join-Path -Path $script:NetworkToolsRoot -ChildPath 'data\\oui-map.csv'
         $selectedMapPath = if ($OuiMapPath) { $OuiMapPath } else { $defaultMapPath }
 
         try {
@@ -1191,7 +1195,7 @@ function New-NetworkScanLookupReader {
                 $table
             }.ToString()).AddParameter('LocalSource', (Get-Item Function:Get-NetworkScanLocalMacTable).Definition).
                 AddParameter('NeighborSource', (Get-Item Function:Get-ArpTable).Definition).
-                AddParameter('LinuxSourcePath', (Join-Path $PSScriptRoot 'src/LinuxNeighborCache.cs'))
+                AddParameter('LinuxSourcePath', (Join-Path $script:NetworkToolsRoot 'src/LinuxNeighborCache.cs'))
         } else {
             [void]$shell.AddScript('$script:OuiLookupCache = @{}').AddStatement()
             [void]$shell.AddScript((Get-Item Function:Get-OuiLookupData).Definition).
@@ -1455,7 +1459,7 @@ function Invoke-NetworkScan {
         DnsTimeoutMs = [Math]::Max(0L, [long]$DnsTimeout * 1000)
         StreamLookups = [bool]$StreamLookups
         Vendors = @{}
-        OuiPath = Join-Path $PSScriptRoot 'data/oui-map.csv'
+        OuiPath = Join-Path $script:NetworkToolsRoot 'data/oui-map.csv'
         OuiReader = $null
         OuiRead = $null
         OuiReady = $false
@@ -5453,7 +5457,7 @@ function Get-SnmpMibSources {
 
 function Get-SnmpMibCatalogType {
     if ($script:SnmpMibCatalogType) { return $script:SnmpMibCatalogType }
-    $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/SnmpMibCatalog.cs'))
+    $source = [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/SnmpMibCatalog.cs'))
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($source))).Replace('-', '') }
     finally { $sha.Dispose() }
@@ -5701,7 +5705,7 @@ function Invoke-SnmpBrowserAction {
             if ($State.Updater) { return }
             $worker = [powershell]::Create()
             try {
-                [void]$worker.AddCommand('Import-Module').AddParameter('Name',(Join-Path $PSScriptRoot 'Network-Tools.psd1')).AddStatement()
+                [void]$worker.AddCommand('Import-Module').AddParameter('Name',(Join-Path $script:NetworkToolsRoot 'Network-Tools.psd1')).AddStatement()
                 [void]$worker.AddCommand('Update-SnmpMib').AddParameter('StopToken',$State.StopToken).
                     AddParameter('IncludeVendorMibs',[bool]$Action.vendors)
                 $State.Updater = @{ Worker = $worker; Result = $worker.BeginInvoke() }
@@ -12318,7 +12322,7 @@ $script:BandwidthTestCsvHeader = 'Time,IntervalSeconds,Peer,InBpsMin,InBpsAvg,In
 
 function Initialize-BandwidthTestEngine {
     $engineSource = $script:BandwidthTestEngineSource + [Environment]::NewLine +
-        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/NpcapApi.cs')).Replace('namespace NetworkTools', 'namespace NetworkTools.BandwidthTest') + [Environment]::NewLine +
+        [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/NpcapApi.cs')).Replace('namespace NetworkTools', 'namespace NetworkTools.BandwidthTest') + [Environment]::NewLine +
         $script:NetworkInputSource.Replace('namespace NetworkTools', 'namespace NetworkTools.BandwidthTest')
 
     if ($script:BandwidthTestEngine) {
@@ -20558,7 +20562,7 @@ function Get-DnsQuestions {
 # Domain-verification TXT providers live in data/txt-verification-providers.v<N>.json. The copy shipped with the
 # module is only an initial cache: lookups refresh a per-user cache from the repository when it is older than the TTL.
 $script:DnsTxtProviderSchemaVersion = 1
-$script:DnsTxtProviderBundledPath = Join-Path -Path $PSScriptRoot -ChildPath "data/txt-verification-providers.v$($script:DnsTxtProviderSchemaVersion).json"
+$script:DnsTxtProviderBundledPath = Join-Path -Path $script:NetworkToolsRoot -ChildPath "data/txt-verification-providers.v$($script:DnsTxtProviderSchemaVersion).json"
 $script:DnsTxtProviderUri = "https://raw.githubusercontent.com/stevenservo-hub/Network_Tools/main/data/txt-verification-providers.v$($script:DnsTxtProviderSchemaVersion).json"
 $script:DnsTxtProviderMemo = $null
 $script:DnsTxtProviderAttemptedAt = [datetime]::MinValue
@@ -21804,7 +21808,7 @@ function Invoke-SnmpServer {
 #region Syslog server
 function Initialize-Syslog {
     if ($script:SyslogNamespace) { return $script:SyslogNamespace }
-    $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/Syslog.cs'))
+    $source = [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/Syslog.cs'))
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $hash = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($source)) }
     finally { $sha.Dispose() }
@@ -22083,7 +22087,7 @@ $script:NtpSource = & {
     # Merge the NTP sources into one compilation unit, with every using directive at the top.
     $usings = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     $bodies = foreach ($file in 'Ntp.cs', 'NtpSecurity.cs', 'Nts.cs', 'NtpExtras.cs') {
-        $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$file"))
+        $text = [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot "src/$file"))
         $start = $text.IndexOf('namespace NetworkTools.Ntp')
         foreach ($line in $text.Substring(0, $start) -split "`r?`n") { if ($line.Trim()) { [void]$usings.Add($line.Trim()) } }
         $text.Substring($start)
@@ -26498,7 +26502,7 @@ namespace __NAMESPACE__ {
 '@
 
 foreach ($file in 'DiscoveryAddresses.cs','DiscoveryTopology.cs','DiscoveryServices.cs') {
-    $script:DhcpClientSource += "`n" + [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$file"))
+    $script:DhcpClientSource += "`n" + [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot "src/$file"))
 }
 
 function Initialize-DhcpClient {
@@ -27219,7 +27223,7 @@ function Read-DiscoverySignatureCatalog {
 
 function Get-DiscoverySignatureCatalog {
     $path = Get-NetworkToolsCachePath $script:DiscoverySignatureName
-    $bundled = Read-DiscoverySignatureCatalog (Join-Path $PSScriptRoot "data/$($script:DiscoverySignatureName)")
+    $bundled = Read-DiscoverySignatureCatalog (Join-Path $script:NetworkToolsRoot "data/$($script:DiscoverySignatureName)")
     $cached = Read-DiscoverySignatureCatalog $path
     $catalog = if ($cached -and (!$bundled -or $cached.updated -cge $bundled.updated)) { $cached } else { $bundled }
     if (!(Test-DnsTxtProviderAutoUpdateDisabled)) {
@@ -28022,7 +28026,7 @@ function New-NetworkToolsEthernetTransmitter {
     throw 'Ethernet transmission is available on Windows and Linux.'
 }
 
-$script:NetworkToolsXdpRuntimePath = Join-Path $PSScriptRoot 'data/xdp/microsoft-xdp-runtime-x64-1.4.0.zip'
+$script:NetworkToolsXdpRuntimePath = Join-Path $script:NetworkToolsRoot 'data/xdp/microsoft-xdp-runtime-x64-1.4.0.zip'
 
 function Test-NetworkToolsXdpUserAccessSupport {
     $path = Join-Path ([Environment]::SystemDirectory) 'drivers/xdp.sys'
@@ -28852,7 +28856,7 @@ function Get-NetworkHostRoutes {
                     [Threading.Monitor]::Enter($compileLock)
                     try {
                         if (!('NetworkTools.WindowsRouteTable' -as [type])) {
-                            Add-Type -Path (Join-Path $PSScriptRoot 'src/WindowsRouteTable.cs') -ErrorAction Stop
+                            Add-Type -Path (Join-Path $script:NetworkToolsRoot 'src/WindowsRouteTable.cs') -ErrorAction Stop
                         }
                     } finally {
                         [Threading.Monitor]::Exit($compileLock)
@@ -30669,7 +30673,7 @@ function Initialize-TlsInspector {
     if ($script:TlsInspectorNamespace) { return $script:TlsInspectorNamespace }
     $source = @(
         foreach ($file in 'TlsInspector.cs','TlsInspectorTls13.cs','TlsInspectorCertificate.cs','TlsInspectorPostQuantum.cs') {
-            [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$file"))
+            [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot "src/$file"))
         }
         $script:NetworkInputSource.Replace('namespace NetworkTools', 'namespace __NAMESPACE__')
     )
@@ -31557,7 +31561,7 @@ function Initialize-CertificateTools {
     $names = if ($legacy) { 'CertificateTools', 'CertificateTools.Legacy' }
         else { 'CertificateTools', 'CertificateRequests', 'CertificateRequestTemplates', 'CertificateRequestInspection', 'CertificateRequestProfiles', 'StrictNetworkInput' }
     $sources = foreach ($name in $names) {
-        [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$name.cs"))
+        [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot "src/$name.cs"))
     }
     $hash = [Security.Cryptography.SHA256]::Create()
     try { $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($sources -join "`n"))).Replace('-', '') }
@@ -31920,12 +31924,12 @@ function Get-NetworkToolsAgentInstructions {
 }
 
 function Get-NetworkToolsAgentImportCommand {
-    $manifest = Join-Path $PSScriptRoot 'Network-Tools.psd1'
+    $manifest = Join-Path $script:NetworkToolsRoot 'Network-Tools.psd1'
     $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
     foreach ($entry in $env:PSModulePath -split [IO.Path]::PathSeparator) {
         if (!$entry) { continue }
         $root = [IO.Path]::GetFullPath($entry).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
-        if ($PSScriptRoot.StartsWith($root + [IO.Path]::DirectorySeparatorChar, $comparison)) { return 'Import-Module Network-Tools' }
+        if ($script:NetworkToolsRoot.StartsWith($root + [IO.Path]::DirectorySeparatorChar, $comparison)) { return 'Import-Module Network-Tools' }
     }
     "Import-Module '" + $manifest.Replace('\', '/').Replace("'", "''") + "'"
 }
@@ -31936,12 +31940,12 @@ function Get-NetworkToolsAgentCommandLine {
 }
 
 function Get-NetworkToolsAgentDocuments {
-    $documents = [ordered]@{ skill = Join-Path $PSScriptRoot 'web/agent-skill.md' }
+    $documents = [ordered]@{ skill = Join-Path $script:NetworkToolsRoot 'web/agent-skill.md' }
     foreach ($name in 'overview', 'setup', 'web-ui', 'bandwidth-test-interoperability') {
-        $path = Join-Path $PSScriptRoot "docs/$name.md"
+        $path = Join-Path $script:NetworkToolsRoot "docs/$name.md"
         if ([IO.File]::Exists($path)) { $documents[$name] = $path }
     }
-    $toolDocs = Join-Path $PSScriptRoot 'docs/tools'
+    $toolDocs = Join-Path $script:NetworkToolsRoot 'docs/tools'
     if ([IO.Directory]::Exists($toolDocs)) {
         foreach ($file in [IO.Directory]::GetFiles($toolDocs, '*.md') | Sort-Object) {
             $documents['tools/' + [IO.Path]::GetFileNameWithoutExtension($file)] = $file
@@ -31971,7 +31975,7 @@ function Get-NetworkToolsWebHelp {
     param ($Catalog, $ToolTopics)
 
     $module = $ExecutionContext.SessionState.Module
-    $manifest = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'Network-Tools.psd1')
+    $manifest = Import-PowerShellDataFile (Join-Path $script:NetworkToolsRoot 'Network-Tools.psd1')
     $documents = Get-NetworkToolsAgentDocuments
     # All public functions are in one script. Share the token cache so PowerShell reads its help comments in one pass.
     $tokenCache = [Collections.Generic.Dictionary[Management.Automation.Language.Ast,Management.Automation.Language.Token[]]]::new()
@@ -33341,7 +33345,7 @@ function Get-NetworkTraceProfilePath {
 
 function Initialize-NetworkTraceHub {
     $sources = foreach ($file in 'TraceTransport.cs', 'TraceHub.cs', 'TraceRecording.cs', 'TraceAgent.cs', 'TraceTrust.cs', 'TraceDns.cs', 'TraceGraph.cs') {
-        [IO.File]::ReadAllText((Join-Path $PSScriptRoot "src/$file"))
+        [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot "src/$file"))
     }
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($sources -join "`n"))), 0, 8).Replace('-', '') }
@@ -33409,7 +33413,7 @@ function Get-NetworkToolsPeer {
                 $key = $hub.LocalFingerprint()
                 [pscustomobject]@{
                     Fingerprint = $key
-                    Words = $hub.VerificationWords($key,(Join-Path $PSScriptRoot 'src/TraceWords.txt')).GetAwaiter().GetResult()
+                    Words = $hub.VerificationWords($key,(Join-Path $script:NetworkToolsRoot 'src/TraceWords.txt')).GetAwaiter().GetResult()
                 }
                 $peers = @()
             } else { $peers = $hub.SavedPeers() }
@@ -33586,10 +33590,10 @@ function Start-NetworkToolsWebUI {
     # HTTP.sys reports a duplicate registration or a sharing violation. On Linux,
     # HttpListener reports 400 for a duplicate prefix or EADDRINUSE for a busy socket.
     $portConflictCodes = if ($IsWindows) { 183, 32, 10048 } else { 400, 98 }
-    $assets = Join-Path $PSScriptRoot 'web'
+    $assets = Join-Path $script:NetworkToolsRoot 'web'
     Initialize-NetworkToolsWebWakeup
     $wakeup = [NetworkTools.WebWakeup]::new()
-    $manifest = Join-Path $PSScriptRoot 'Network-Tools.psd1'
+    $manifest = Join-Path $script:NetworkToolsRoot 'Network-Tools.psd1'
     $catalog = Get-Content (Join-Path $assets 'tools.json') -Raw | ConvertFrom-Json -AsHashtable
     $dhcpServerTool = $catalog.tools.Where({ $_.id -ceq 'dhcpserver' }, 'First')[0]
     $discoverySenderTool = $catalog.tools.Where({ $_.id -ceq 'discovery-sender' }, 'First')[0]
@@ -33642,7 +33646,7 @@ function Start-NetworkToolsWebUI {
     $helpDocuments = Get-NetworkToolsAgentDocuments
     $helpDocuments.Remove('skill')
     foreach ($docName in 'ci-and-testing', 'contributing') {
-        $docPath = Join-Path $PSScriptRoot "docs/$docName.md"
+        $docPath = Join-Path $script:NetworkToolsRoot "docs/$docName.md"
         if ([IO.File]::Exists($docPath)) { $helpDocuments[$docName] = $docPath }
     }
     $clients = [Collections.Generic.List[object]]::new()
@@ -34561,7 +34565,7 @@ function Start-NetworkToolsWebUI {
                     if ($operation.action -eq 'words') {
                         if ($traceLookups.Count -ge 8) { $response.StatusCode = 429; continue }
                         $traceLookups.Add(@{ Operation = $operation; Response = $response
-                            Task = $traceHub.VerificationWords([string]$operation.key, (Join-Path $PSScriptRoot 'src/TraceWords.txt'))
+                            Task = $traceHub.VerificationWords([string]$operation.key, (Join-Path $script:NetworkToolsRoot 'src/TraceWords.txt'))
                             Deadline = [datetime]::UtcNow.AddSeconds(30) })
                         $isStream = $true
                         continue
@@ -35976,10 +35980,10 @@ function Get-NetworkTraceTitle {
 function Initialize-NetworkTraceProbe {
     param ([ValidateSet('WindowsTraceUdp','LinuxTraceProbe')][string]$Class)
     $source = if ($Class -eq 'LinuxTraceProbe') {
-        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/LinuxTraceProbe.cs'))
+        [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/LinuxTraceProbe.cs'))
     } else {
-        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/NpcapApi.cs')) + [Environment]::NewLine +
-            [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src/TraceUdp.cs'))
+        [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/NpcapApi.cs')) + [Environment]::NewLine +
+            [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/TraceUdp.cs'))
     }
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($source)), 0, 8).Replace('-', '') }
@@ -36084,7 +36088,7 @@ function Get-NetworkTraceSocketFailure {
 function Format-NetworkTraceKey {
     param ([string]$Key, $Hub)
     $grouped = $Key -replace '(.{8})(?=.)','$1 '
-    $phrase = $Hub.VerificationWords($Key, (Join-Path $PSScriptRoot 'src/TraceWords.txt')).GetAwaiter().GetResult()
+    $phrase = $Hub.VerificationWords($Key, (Join-Path $script:NetworkToolsRoot 'src/TraceWords.txt')).GetAwaiter().GetResult()
     if (!$phrase) { return $grouped }
     $phrase + "`n  " + $grouped
 }
@@ -36499,7 +36503,7 @@ function Start-NetworkTraceListener {
     $pins = @(foreach ($pin in $PeerFingerprint) {
         ConvertTo-NetworkTraceFingerprint $pin
     })
-    $manifest = Join-Path $PSScriptRoot 'Network-Tools.psd1'
+    $manifest = Join-Path $script:NetworkToolsRoot 'Network-Tools.psd1'
     $jobs = [Collections.Generic.List[object]]::new()
     $traceWarnings = New-NetworkTraceWarnings $Live
     $terminal = @{ Scroll = 0; PageSize = 1; Dirty = $true }
@@ -36825,7 +36829,7 @@ function Invoke-NetworkTraceComparison {
         @{ Endpoint = $endpoint; Address = $address; Pin = $pin; Live = $Live
            Side = @{ IsLocal = $false; Hops = @{}; Last = 0L; Gap = $false } }
     })
-    $manifest = Join-Path $PSScriptRoot 'Network-Tools.psd1'
+    $manifest = Join-Path $script:NetworkToolsRoot 'Network-Tools.psd1'
     $hub = New-NetworkTraceHub
     $jobs = [Collections.Generic.List[object]]::new()
     $traceWarnings = New-NetworkTraceWarnings $Live
