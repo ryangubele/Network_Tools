@@ -41,6 +41,27 @@ AfterAll {
     foreach ($name in $script:savedAutoUpdateEnv.Keys) { Set-Item -Path "Env:$name" -Value $script:savedAutoUpdateEnv[$name] -ErrorAction SilentlyContinue }
 }
 
+Describe 'Network endpoint parsing' {
+    It 'keeps an unbracketed IPv6 address intact and reads ports on bracketed addresses' {
+        InModuleScope Network-Tools {
+            (ConvertTo-BandwidthTestEndpoint '2001:db8::1:5302' 5301).Host | Should -Be '2001:db8::1:5302'
+            (Split-NtpServerText '[2001:db8::1]:8123' 123).Port | Should -Be 8123
+            (Get-DnsSources '[2001:db8::1]' -SyntaxOnly).Endpoint.Port | Should -Be 53
+            (Resolve-TlsInspectorEndpoint 'ldaps://[2001:db8::1]/').Port | Should -Be 636
+        }
+    }
+
+    It 'keeps the explicit port rules for each caller' {
+        InModuleScope Network-Tools {
+            { ConvertTo-BandwidthTestEndpoint 'example.test:000053' 5301 } | Should -Throw '*needs a host*'
+            { Split-NtpServerText 'example.test:000053' 123 } | Should -Throw '*invalid port*'
+            (Get-DnsSources '192.0.2.1:000053' -SyntaxOnly).Endpoint.Port | Should -Be 53
+            (Resolve-TlsInspectorEndpoint 'example.test:000443').Port | Should -Be 443
+            { Resolve-TlsInspectorEndpoint 'example.test:443' 444 } | Should -Throw '*different ports*'
+        }
+    }
+}
+
 Describe 'Module import' -Tag 'ModuleImport' {
     BeforeAll {
         # Copy the module to a new path before timing its first import.

@@ -40,6 +40,19 @@ function ConvertTo-NetworkInput {
     }
 }
 
+function Split-NetworkEndpoint {
+    # Split only the endpoint syntax. Callers own whitespace, host validation,
+    # default ports and the error for an invalid explicit port.
+    param ([string]$Text, [switch]$AllowBracketsInHost, [switch]$UnicodePortDigits)
+
+    $hostPattern = if ($AllowBracketsInHost) { '[^:]+' } else { '[^:\[\]]+' }
+    $digits = if ($UnicodePortDigits) { '\d+' } else { '[0-9]+' }
+    if ($Text -match ('^(?:\[(?<bracketed>[^\]]+)\](?::(?<port>{0}))?|(?<plain>{1}):(?<port>{0}))$' -f $digits, $hostPattern)) {
+        return @{ Host = $Matches.bracketed ?? $Matches.plain; PortText = $Matches.port; Bracketed = $Matches.ContainsKey('bracketed') }
+    }
+    @{ Host = $Text; PortText = $null; Bracketed = $false }
+}
+
 function Test-NetworkAdapterUp {
     param ($Adapter)
 

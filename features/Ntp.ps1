@@ -62,11 +62,9 @@ function Test-NtpIPv4Literal {
 
 function Split-NtpServerText {
     param ([string]$Text, [int]$DefaultPort)
-    $value = $Text.Trim()
-    $hostName = $value
-    $portText = $null
-    if ($value -match '^\[([^\]]+)\](?::([0-9]+))?$') { $hostName = $Matches[1]; $portText = $Matches[2] }
-    elseif ($value -match '^([^:]+):([0-9]+)$') { $hostName = $Matches[1]; $portText = $Matches[2] }
+    $parts = Split-NetworkEndpoint $Text.Trim() -AllowBracketsInHost
+    $hostName = $parts.Host
+    $portText = $parts.PortText
     $port = $DefaultPort
     if ($portText) {
         if ($portText.Length -gt 5 -or [int]$portText -lt 1 -or [int]$portText -gt 65535) { throw "'$Text' has an invalid port. Use 1 to 65535." }
