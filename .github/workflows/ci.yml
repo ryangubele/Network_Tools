@@ -42,18 +42,6 @@ jobs:
         shell: pwsh
         run: Install-Module Pester -RequiredVersion 5.9.1 -Scope CurrentUser -Force -SkipPublisherCheck
 
-      - name: Find Chrome for web layout tests
-        shell: pwsh
-        run: |
-          $chrome = if ($IsWindows) {
-            Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
-          } else {
-            (Get-Command google-chrome -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-          }
-          if ($chrome -and (Test-Path -LiteralPath $chrome -PathType Leaf)) {
-            "NETWORK_TOOLS_TEST_BROWSER=$chrome" >> $env:GITHUB_ENV
-          }
-
       - name: Install PowerShell 7.0.0
         if: matrix.powershell == '7.0.0'
         shell: pwsh

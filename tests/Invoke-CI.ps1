@@ -33,6 +33,7 @@ $pwshName = if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' }
 $runningPwsh = Join-Path $PSHOME $pwshName
 $pesterVersion = '5.9.1'
 $compatibilityVersion = '7.0.0'
+$receiptSchema = 2
 
 # This plan also supplies the workflow matrices and the publication check.
 $testJobs = foreach ($os in 'Linux', 'Windows') {
@@ -68,6 +69,8 @@ if ($ListJobs) {
     ConvertTo-Json -InputObject @($matrix) -Compress
     return
 }
+
+. (Join-Path $PSScriptRoot 'CIInventory.ps1')
 
 function Invoke-Git {
     param([string[]]$Arguments)
@@ -146,19 +149,14 @@ function Initialize-PesterHost {
     }
 }
 
-function Get-CaseKeys {
-    param($Tests)
-    foreach ($test in $Tests) {
-        $source = [IO.Path]::GetRelativePath($root, $test.ScriptBlock.File)
-        "$source|$($test.ScriptBlock.StartPosition.StartLine)|$($test.Path -join '.')"
-    }
-}
-
 function Get-PesterTotals {
-    param($Result, [int]$Discovered)
+    param($Result, $Expected, [switch]$Interop)
     if ($Result.FailedCount -or $Result.FailedBlocksCount -or $Result.FailedContainersCount -or $Result.InconclusiveCount) {
         throw "Pester failed ($($Result.FailedCount) tests, $($Result.FailedBlocksCount) blocks, $($Result.FailedContainersCount) containers, $($Result.InconclusiveCount) inconclusive)."
     }
+    $cases = Get-CaseInventory $Result.Tests -Interop:$Interop
+    Assert-CaseInventory $Expected $cases 'Pester execution inventory'
+    $discovered = $Expected.Count
     $selected = $Result.PassedCount + $Result.SkippedCount
     if (!$Result.PassedCount -or $selected + $Result.NotRunCount -ne $Discovered -or (!$Partial -and $Result.NotRunCount)) {
         throw "Incomplete Pester results ($selected selected of $Discovered discovered)."
@@ -166,14 +164,17 @@ function Get-PesterTotals {
     [pscustomobject]@{
         Discovered = $Discovered; Selected = $selected; Passed = $Result.PassedCount
         Failed = $Result.FailedCount; Skipped = $Result.SkippedCount; NotRun = $Result.NotRunCount
+        Cases = @($cases.Keys | Sort-Object | ForEach-Object {
+            [pscustomobject]@{ Id = $_; Result = [string]$cases[$_].Result }
+        })
         SkipDetails = @($Result.Skipped | ForEach-Object {
             [pscustomobject]@{ Name = $_.ExpandedPath; Reason = ($_.ErrorRecord.Exception.Message -join '; ') }
         })
     }
 }
 
-function Invoke-OrdinaryPester {
-    param([string[]]$Paths, [string]$NUnitOutput)
+function Get-OrdinaryInventory {
+    param([string[]]$Paths)
     Import-Module Pester -RequiredVersion $pesterVersion
     # Pester can write to the pipeline while discovering script containers.
     # Only the configuration result is used for the inventory.
@@ -187,15 +188,30 @@ function Invoke-OrdinaryPester {
         throw 'Pester discovery failed or found zero tests.'
     }
     $containers = @($expected.Containers | ForEach-Object { $_.Item.FullName })
-    $include = Join-Path $PSScriptRoot 'TraceRevocation.ps1'
-    $filesWithCases = @($expected.Tests.ScriptBlock.File | ForEach-Object {
-        if ($_ -ceq $include) { Join-Path $PSScriptRoot 'Network-Tools.Tests.ps1' } else { $_ }
-    } | Sort-Object -Unique -CaseSensitive)
-    if ((Compare-Object $Paths $containers -CaseSensitive) -or
-        (Compare-Object $Paths $filesWithCases -CaseSensitive)) {
-        throw 'Pester did not discover cases in exactly the assigned containers.'
+    $sources = $Paths + (Join-Path $PSScriptRoot 'TraceRevocation.ps1')
+    $filesWithCases = @($expected.Tests.ScriptBlock.File | Sort-Object -Unique -CaseSensitive)
+    if (Compare-Object $Paths $containers -CaseSensitive) {
+        throw 'Pester discovery loaded different containers than expected.'
     }
+    $sourceChanges = @(Compare-Object $sources $filesWithCases -CaseSensitive)
+    if ($sourceChanges) {
+        throw "Pester discovery source mismatch: $($sourceChanges.InputObject -join ', ')."
+    }
+    return ,(Get-CaseInventory $expected.Tests)
+}
 
+function Get-InteropInventory {
+    param([string]$Profile)
+    $discovery = ./tests/interop/Invoke-BandwidthInterop.ps1 -Profile $Profile -DiscoveryOnly | Select-Object -Last 1
+    if (!$discovery.Tests.Count -or $discovery.FailedContainersCount -or $discovery.FailedBlocksCount) {
+        throw "Pester discovery failed or found zero tests for $Profile."
+    }
+    return ,(Get-CaseInventory $discovery.Tests -Interop)
+}
+
+function Invoke-OrdinaryPester {
+    param([string[]]$Paths, [string]$NUnitOutput)
+    $expected = Get-OrdinaryInventory $Paths
     $config = New-PesterConfiguration
     $config.Run.Path = $Paths
     $config.Run.PassThru = $true
@@ -206,10 +222,7 @@ function Invoke-OrdinaryPester {
     }
     if ($Partial) { $config.Filter.Tag = $Tag }
     $result = Invoke-Pester -Configuration $config | Select-Object -Last 1
-    if (!$result.Tests.Count -or (Compare-Object @(Get-CaseKeys $expected.Tests) @(Get-CaseKeys $result.Tests) -CaseSensitive)) {
-        throw 'Pester execution inventory differs from discovery.'
-    }
-    Get-PesterTotals $result $expected.Tests.Count
+    Get-PesterTotals $result $expected
 }
 
 function Invoke-Native {
@@ -259,11 +272,12 @@ function Invoke-Job {
                 'tests/Test-BandwidthLinks.ps1', '-Scenario', $Definition.Input, '-FailureDirectory', $output)
         }
         Interop {
+            $expected = Get-InteropInventory $Definition.Input
             $reference = Join-Path $Directory $Definition.Id
             Invoke-Native bash @('tests/interop/Install-BandwidthReference.sh', $Definition.Input, $reference)
-            $result = ./tests/interop/Invoke-BandwidthInterop.ps1 -Profile $Definition.Input -ReferenceDirectory $reference -PassThru
+            $result = ./tests/interop/Invoke-BandwidthInterop.ps1 -Profile $Definition.Input -ReferenceDirectory $reference -PassThru | Select-Object -Last 1
             if ($result.SkippedCount) { throw 'Reference interoperability must execute every discovered case.' }
-            Get-PesterTotals $result $result.TotalCount
+            Get-PesterTotals $result $expected -Interop
         }
         Matrix {
             $output = if ($MatrixOutput) { [IO.Path]::GetFullPath($MatrixOutput) } else { Join-Path $Directory 'bwtest-ci' }
@@ -276,9 +290,10 @@ function Invoke-Job {
     if ($after.Commit -cne $Before.Commit -or $after.Tree -cne $Before.Tree -or (!$Before.Dirty -and $after.Dirty)) {
         throw 'The checkout changed during the job. Run again from a clean checkout.'
     }
+    $receiptDisplay = 'none'
     if (!$Before.Dirty -and !$after.Dirty) {
         $receipt = [ordered]@{
-            Schema = 1; Job = $Definition.Id; Commit = $Before.Commit; Tree = $Before.Tree
+            Schema = $receiptSchema; Job = $Definition.Id; Commit = $Before.Commit; Tree = $Before.Tree
             Platform = $platform; Distribution = $distribution; PowerShell = $PSVersionTable.PSVersion.ToString()
             Architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
             Passed = $true; Dirty = $false; Started = $started.ToString('o'); Finished = [DateTime]::UtcNow.ToString('o')
@@ -287,21 +302,41 @@ function Invoke-Job {
         $temporary = "$receiptPath.$([guid]::NewGuid()).tmp"
         [IO.File]::WriteAllText($temporary, (ConvertTo-Json $receipt -Depth 6))
         [IO.File]::Move($temporary, $receiptPath)
+        $receiptDisplay = $receiptPath
     }
     $counts = if ($totals) { " passed=$($totals.Passed) failed=0 skipped=$($totals.Skipped) discovered=$($totals.Discovered)" }
     $pesterCell = [int]($Definition.Kind -eq 'Pester')
-    "JOB PASS job=$($Definition.Id) commit=$($Before.Commit) tree=$($Before.Tree) os=$distribution pwsh=$($PSVersionTable.PSVersion) dirty=$($Before.Dirty) Pester=$pesterCell/$($testJobs.Count) smoke=$(1 - $pesterCell)/$($smokeJobs.Count)$counts"
+    "JOB PASS job=$($Definition.Id) commit=$($Before.Commit) tree=$($Before.Tree) os=$distribution pwsh=$($PSVersionTable.PSVersion) dirty=$($Before.Dirty) Pester=$pesterCell/$($testJobs.Count) smoke=$(1 - $pesterCell)/$($smokeJobs.Count)$counts receipt=$receiptDisplay"
+}
+
+function Confirm-TestCoverage {
+    param($Tests, $Expected, [string]$JobId)
+    $actual = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $passed = $skipped = 0
+    foreach ($case in $Tests.Cases) {
+        if ($case.Id -isnot [string] -or !$actual.TryAdd($case.Id, $case)) {
+            throw "Invalid or duplicate case in the receipt for $JobId."
+        }
+        if ($case.Result -ceq 'Passed') { $passed++ }
+        elseif ($case.Result -ceq 'Skipped') { $skipped++ }
+        else { throw "Unaccounted case result in the receipt for $JobId." }
+    }
+    Assert-CaseInventory $Expected $actual "Receipt for $JobId"
+    if ($Tests.Discovered -ne $Expected.Count -or $Tests.Passed -ne $passed -or $Tests.Skipped -ne $skipped) {
+        throw "Receipt case totals do not match for $JobId."
+    }
 }
 
 function Confirm-Results {
     param([string]$Directory, $Checkout)
     if ($Checkout.Dirty) { throw 'Use a clean checkout of the exact commit to publish.' }
     $receipts = @{}
+    $inventories = @{}
     foreach ($file in Get-ChildItem -LiteralPath $Directory -Filter '*.json' -File) {
         $item = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
         $definition = $plan | Where-Object Id -CEQ $item.Job
         if (!$definition -or $receipts.ContainsKey($item.Job)) { throw "Unknown or duplicate job in $($file.Name)." }
-        if ($item.Schema -cne 1 -or $item.Commit -cne $Checkout.Commit -or $item.Tree -cne $Checkout.Tree -or
+        if ($item.Schema -cne $receiptSchema -or $item.Commit -cne $Checkout.Commit -or $item.Tree -cne $Checkout.Tree -or
             $item.Passed -isnot [bool] -or !$item.Passed -or $item.Dirty -isnot [bool] -or $item.Dirty -or
             $item.Platform -cne $definition.Platform -or !(Test-JobRuntime $definition $item.PowerShell) -or
             ($definition.Kind -eq 'Interop' -and $item.Distribution -ne 'ubuntu-24.04')) {
@@ -315,6 +350,15 @@ function Confirm-Results {
                 ($definition.Kind -eq 'Interop' -and $tests.Skipped -ne 0)) {
                 throw "Incomplete test counts for $($item.Job)."
             }
+            # The ordinary suite discovers the same cases on each OS and runtime.
+            # Platform-specific coverage is represented by skips during execution.
+            $inventoryKey = if ($definition.Kind -eq 'Pester') { 'Pester' } else { ($definition.Input -split '-')[0] }
+            if (!$inventories.ContainsKey($inventoryKey)) {
+                $inventory = if ($definition.Kind -eq 'Pester') { Get-OrdinaryInventory @(Get-PesterPaths) }
+                    else { Get-InteropInventory $definition.Input }
+                $inventories.Add($inventoryKey, $inventory)
+            }
+            Confirm-TestCoverage $tests $inventories[$inventoryKey] $item.Job
         }
         $receipts.Add($item.Job, $item)
     }

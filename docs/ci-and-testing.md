@@ -19,17 +19,17 @@ Install-Module Pester -RequiredVersion 5.9.1 -Scope CurrentUser -SkipPublisherCh
 npm ci --prefix tests/web --ignore-scripts
 ```
 
-Use Ubuntu 24.04 for reference interoperability. Provision Git, Bash, `ethtool`, `iproute2`, `iptables`, passwordless `sudo` for the network fixtures, and build tools and Cargo for the reference installer. If a Boat firewall filters local multicast, temporarily allow local UDP to `239.255.77.77/32` while running the Pester job.
+Use Ubuntu 24.04 for reference interoperability. Provision Git, Bash, `ethtool`, `iproute2`, `iptables`, passwordless `sudo` for the network fixtures, and build tools and Cargo for the reference installer. If a Boat firewall filters local multicast, temporarily allow local UDP to `239.255.77.77/32` during the ordinary Pester and iperf2 reference jobs.
 
 ## Verifying results before push
 
-The runner prints its result directory. Use `-ResultDirectory <path>` to select a fresh directory outside the checkout. Collect the JSON receipts for the four Pester jobs and ten smoke jobs into one directory. From a clean checkout of the exact commit to publish, run:
+The runner prints the receipt path for each successful job on a clean checkout. Use `-ResultDirectory <path>` to select a fresh directory outside the checkout. Collect the JSON receipts for the four Pester jobs and ten smoke jobs into one directory. From a clean checkout of the exact commit to publish with Pester 5.9.1 installed, run:
 
 ```powershell
 pwsh -NoProfile -File ./tests/Invoke-CI.ps1 -VerifyResults <directory>
 ```
 
-Require a successful exit and `FULL CI PASS` with the commit and tree you intend to push. A dirty checkout can run tests for development. Only successful jobs on a clean committed checkout issue receipts. Use a fresh directory for retries. Any change to the commit requires new receipts.
+Require a successful exit and `FULL CI PASS` with the commit and tree you intend to push. The verifier rediscovers the ordinary and reference cases from that checkout and checks each receipt's case identities and outcomes. Ordinary case discovery is shared across platforms and runtimes. Use Pester skips for cases that cannot run on a particular platform or runtime. A dirty checkout can run tests for development. Only successful jobs on a clean committed checkout issue receipts. Use a fresh directory for retries. Any change to the commit requires new receipts.
 
 For a focused edit-time check, use `pwsh -NoProfile -File ./tests/Invoke-CI.ps1 -Partial -Tag Dns`. The result shows the selected count against full discovery and issues no receipt.
 
