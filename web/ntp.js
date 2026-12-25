@@ -18,7 +18,8 @@ function ntpToggle(form,keys,shown) {
 function setupNtpClientForm(form) {
     const update = () => {
         const nts = form.elements.Nts.checked;
-        ntpToggle(form,['NtsPort','CertificateFingerprint','SkipCertificateCheck'],nts);
+        if (!nts) form.elements.FetchIssuers.checked = false;
+        ntpToggle(form,['NtsPort','CertificateFingerprint','SkipCertificateCheck','FetchIssuers'],nts);
         ntpToggle(form,['Key','KeyId'],!nts);
         form.elements.Count.placeholder = form.elements.Sntp.checked ? '1' : 'Until stopped';
         form.elements.IntervalSeconds.placeholder = form.elements.Sntp.checked ? '16' : 'Automatic';
@@ -160,6 +161,11 @@ function ntpKeExchange(item) {
         fingerprint.append(createCopyValue(nts.CertificateFingerprint,'certificate fingerprint'));
         wrapper.append(fingerprint);
     }
+    if (nts?.PresentedCertificates?.length) wrapper.append(el('p','Presented certificates','dhcp-meta'),ntpList(nts.PresentedCertificates,'ntp-notes'));
+    if (nts?.MissingIssuer) wrapper.append(el('p','Missing issuer: ' + nts.MissingIssuer,'dhcp-meta'));
+    if (nts?.CaIssuerUris?.length) wrapper.append(el('p','Issuer locations','dhcp-meta'),ntpList(nts.CaIssuerUris,'ntp-notes'));
+    if (nts?.OfflineChainStatus) wrapper.append(el('p','Presented/local chain: ' + nts.OfflineChainStatus,'dhcp-meta'));
+    if (nts?.FetchedChainStatus) wrapper.append(el('p','After issuer retrieval: ' + nts.FetchedChainStatus,'dhcp-meta'));
     const request = nts?.Request || item.KeRequest, response = nts?.Response || item.KeResponse;
     if (request?.length) wrapper.append(el('p','Request records','dhcp-meta'),ntpList(request,'ntp-notes'));
     if (response?.length) wrapper.append(el('p','Response records','dhcp-meta'),ntpList(response,'ntp-notes'));

@@ -1320,6 +1320,46 @@ namespace NetworkTools.Ntp
             }
             return names;
         }
+
+        // Only the caIssuers URI is relevant here; OCSP locations are not issuer certificates.
+        public static List<string> CaIssuerUris(X509Certificate2 certificate)
+        {
+            var uris = new List<string>();
+            foreach (var extension in certificate.Extensions)
+            {
+                if (extension.Oid.Value != "1.3.6.1.5.5.7.1.1") continue;
+                try
+                {
+                    var data = extension.RawData;
+                    int position = 0;
+                    if (data[position++] != 0x30) continue;
+                    int outerLength = ReadLength(data, ref position);
+                    int end = position + outerLength;
+                    if (end > data.Length) continue;
+                    while (position < end)
+                    {
+                        if (data[position++] != 0x30) break;
+                        int itemLength = ReadLength(data, ref position);
+                        int itemEnd = position + itemLength;
+                        if (itemEnd > end || data[position++] != 0x06) break;
+                        int oidLength = ReadLength(data, ref position);
+                        bool caIssuers = oidLength == 8 && position + oidLength <= itemEnd &&
+                            Bytes.Slice(data, position, oidLength).SequenceEqual(new byte[] { 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x02 });
+                        position += oidLength;
+                        if (caIssuers && position < itemEnd && data[position++] == 0x86)
+                        {
+                            int length = ReadLength(data, ref position);
+                            if (length > 0 && length <= 2048 && position + length <= itemEnd &&
+                                Bytes.Slice(data, position, length).All(value => value >= 0x20 && value <= 0x7e))
+                                uris.Add(Encoding.ASCII.GetString(data, position, length));
+                        }
+                        position = itemEnd;
+                    }
+                }
+                catch (Exception ex) when (ex is IndexOutOfRangeException || ex is ArgumentException || ex is OverflowException) { }
+            }
+            return uris;
+        }
     }
 
     public static class NtsCertificates
@@ -1350,37 +1390,70 @@ namespace NetworkTools.Ntp
         }
 
         // Validates a server certificate for an NTS-KE client. Returns an error message, or null when trusted.
-        public static string Validate(X509Certificate2[] chain, string host, string pinnedFingerprint, bool skip, List<string> notes)
+        public static string Validate(X509Certificate2[] chain, string host, string pinnedFingerprint, bool skip, bool fetchIssuers,
+            int timeoutMs, NtsKeResult report, List<string> notes)
         {
             var leaf = chain[0];
             string fingerprint = Fingerprint(leaf);
+            report.PresentedCertificates = chain.Select(cert => cert.Subject + " (SHA-256 " + Fingerprint(cert) + ")").ToArray();
+            report.CaIssuerUris = chain.SelectMany(Der.CaIssuerUris).Distinct().ToArray();
             if (!string.IsNullOrEmpty(pinnedFingerprint))
             {
                 string pin = pinnedFingerprint.Replace(":", "").Replace(" ", "").ToUpperInvariant();
                 if (pin == fingerprint) { notes.Add("The certificate matches the pinned SHA-256 fingerprint."); return null; }
                 return "The certificate's SHA-256 fingerprint " + fingerprint + " doesn't match the pinned fingerprint.";
             }
+            if (skip)
+            {
+                notes.Add("Certificate checks were skipped; chain trust was not evaluated.");
+                return null;
+            }
             var problems = new List<string>();
             if (!NameMatches(leaf, host)) problems.Add("The certificate isn't issued for " + host + ".");
             var usage = leaf.Extensions.OfType<X509KeyUsageExtension>().FirstOrDefault();
             if (usage != null && (usage.KeyUsages & X509KeyUsageFlags.DigitalSignature) == 0) problems.Add("The certificate's key usage doesn't allow signing a TLS handshake.");
-            using (var builder = new X509Chain())
+            var downloadSwitch = typeof(X509ChainPolicy).GetProperty("DisableCertificateDownloads");
+            if (downloadSwitch == null && !fetchIssuers)
             {
-                builder.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-                // A TLS server certificate must allow server authentication (RFC 5280 section 4.2.1.12), as SslStream requires.
-                builder.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
-                for (int i = 1; i < chain.Length; i++) builder.ChainPolicy.ExtraStore.Add(chain[i]);
-                if (!builder.Build(leaf))
-                    problems.Add("The certificate isn't trusted: " + string.Join(" ", builder.ChainStatus.Select(status => status.StatusInformation.Trim()).Distinct()));
+                report.OfflineChainStatus = "Unverified: this PowerShell runtime cannot prevent issuer downloads during chain validation.";
+                if (!chain.Skip(1).Any(cert => cert.SubjectName.RawData.SequenceEqual(leaf.IssuerName.RawData)) &&
+                    !leaf.SubjectName.RawData.SequenceEqual(leaf.IssuerName.RawData))
+                    report.MissingIssuer = leaf.Issuer;
+                problems.Add(report.OfflineChainStatus + " Use -FetchIssuers to allow platform validation, or -CertificateFingerprint to pin this server.");
+            }
+            else
+            {
+                using (var builder = new X509Chain())
+                {
+                    builder.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                    builder.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromMilliseconds(timeoutMs);
+                    // A TLS server certificate must allow server authentication (RFC 5280 section 4.2.1.12), as SslStream requires.
+                    builder.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
+                    for (int i = 1; i < chain.Length; i++) builder.ChainPolicy.ExtraStore.Add(chain[i]);
+                    if (downloadSwitch != null) downloadSwitch.SetValue(builder.ChainPolicy, true);
+                    bool offline = downloadSwitch != null && builder.Build(leaf);
+                    report.OfflineChainStatus = downloadSwitch == null ? "Unverified on this PowerShell runtime" :
+                        offline ? "Trusted without issuer downloads" : "Not trusted without issuer downloads: " + ChainErrors(builder);
+                    if (downloadSwitch != null && builder.ChainStatus.Any(status => (status.Status & X509ChainStatusFlags.PartialChain) != 0))
+                        report.MissingIssuer = builder.ChainElements.Count > 0 ? builder.ChainElements[builder.ChainElements.Count - 1].Certificate.Issuer : leaf.Issuer;
+                    bool trusted = offline;
+                    if (fetchIssuers && !offline)
+                    {
+                        if (downloadSwitch != null) downloadSwitch.SetValue(builder.ChainPolicy, false);
+                        trusted = builder.Build(leaf);
+                        report.FetchedChainStatus = trusted ? "Trusted after issuer retrieval" : "Not trusted after issuer retrieval: " + ChainErrors(builder);
+                    }
+                    if (!trusted) problems.Add("The certificate isn't trusted: " + (fetchIssuers ? report.FetchedChainStatus : report.OfflineChainStatus));
+                }
             }
             if (problems.Count == 0) return null;
-            if (skip)
-            {
-                notes.Add("Certificate checks were skipped. " + string.Join(" ", problems));
-                return null;
-            }
+            if (report.MissingIssuer != null) problems.Add("Missing issuer: " + report.MissingIssuer + ".");
+            if (report.CaIssuerUris.Length > 0) problems.Add("CA Issuers: " + string.Join(", ", report.CaIssuerUris) + ".");
             return string.Join(" ", problems) + " Pin it with -CertificateFingerprint " + fingerprint + ", or use -SkipCertificateCheck for a lab server.";
         }
+
+        private static string ChainErrors(X509Chain chain) => string.Join(" ", chain.ChainStatus
+            .Select(status => status.Status + ": " + status.StatusInformation.Trim()).Distinct());
 
         public static X509Certificate2 CreateEphemeral(string[] names, out ECDsa key)
         {

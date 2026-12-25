@@ -4093,14 +4093,17 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         $report.LocalError | Should -BeNullOrEmpty
         $report.Local.NameMatches | Should -BeTrue
         $report.Local.PresentedCount | Should -Be 1
-        if ($offlineTrust) {
+        if ($report.Local.HandshakeMayFetchIssuers) {
+            $report.Local.Trusted | Should -BeNullOrEmpty
+            $report.Local.Findings.Message -join ' ' | Should -Match 'offline trust validation is unavailable'
+        } elseif ($offlineTrust) {
             $report.Local.ChainStatus | Should -Contain 'PartialChain'
             $report.Local.Findings.Message -join ' ' | Should -Match 'Could not find the issuer'
         } else {
             $report.Local.Trusted | Should -BeNullOrEmpty
             $report.Local.Findings.Message -join ' ' | Should -Match 'Offline trust validation requires PowerShell 7\.1'
         }
-        $http.Pending() | Should -BeFalse
+        if (!$report.Local.HandshakeMayFetchIssuers) { $http.Pending() | Should -BeFalse }
     }
 
     It 'keeps sent order, duplicates, and unrelated certificates apart from the trust path' {
@@ -17561,6 +17564,47 @@ public static class NtpDhcpTestRequest$PID {
         } finally { Stop-NtpTestServer $server }
     }
 
+    It 'reports the presented chain and issuer URL without an implicit AIA request' {
+        if (!('AiaIssuerPeer' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/AiaIssuerPeer.cs') }
+        $namespace = & (Get-Module Network-Tools) { Initialize-Ntp }
+        $certificates = "$namespace.NtsCertificates" -as [type]
+        $reportType = "$namespace.NtsKeResult" -as [type]
+        $rootKey = [Security.Cryptography.RSA]::Create(2048)
+        $leafKey = [Security.Cryptography.RSA]::Create(2048)
+        $rootRequest = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=AIA test root', $rootKey, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $rootRequest.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true, $false, 0, $true))
+        $root = $rootRequest.CreateSelfSigned([datetimeoffset]::UtcNow.AddDays(-1), [datetimeoffset]::UtcNow.AddDays(2))
+        $issuer = [AiaIssuerPeer]::new($root.RawData)
+        try {
+            $url = "http://127.0.0.1:$($issuer.Port)/issuer.cer"
+            $urlBytes = [Text.Encoding]::ASCII.GetBytes($url)
+            $oid = [byte[]]@(0x06,8,0x2b,6,1,5,5,7,0x30,2)
+            $item = [byte[]]@(0x30,($oid.Length + 2 + $urlBytes.Length)) + $oid + [byte[]]@(0x86,$urlBytes.Length) + $urlBytes
+            $aia = [byte[]]@(0x30,$item.Length) + $item
+            $leafRequest = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=aia-fixture.test', $leafKey, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            $leafRequest.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509Extension]::new([Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.1.1'), $aia, $false))
+            $leaf = $leafRequest.Create($root, [datetimeoffset]::UtcNow.AddDays(-1), [datetimeoffset]::UtcNow.AddDays(1), [byte[]]@(1,2,3,4))
+            try {
+                $presented = [Security.Cryptography.X509Certificates.X509Certificate2[]]@($leaf)
+                $offline = [Activator]::CreateInstance($reportType)
+                $notes = [Collections.Generic.List[string]]::new()
+                $problem = $certificates::Validate($presented, 'aia-fixture.test', '', $false, $false, 1000, $offline, $notes)
+                $offline.PresentedCertificates.Count | Should -Be 1
+                $offline.CaIssuerUris | Should -Contain $url
+                $offline.OfflineChainStatus | Should -Match 'PartialChain|Unverified'
+                $problem | Should -Not -BeNullOrEmpty
+                $issuer.Requests | Should -Be 0
+                $skipped = [Activator]::CreateInstance($reportType)
+                $certificates::Validate($presented, 'aia-fixture.test', '', $true, $false, 1000, $skipped, [Collections.Generic.List[string]]::new()) | Should -BeNullOrEmpty
+                $issuer.Requests | Should -Be 0
+                $fetched = [Activator]::CreateInstance($reportType)
+                $certificates::Validate($presented, 'aia-fixture.test', '', $false, $true, 3000, $fetched, [Collections.Generic.List[string]]::new()) | Out-Null
+                $fetched.FetchedChainStatus | Should -Not -BeNullOrEmpty
+                $issuer.Requests | Should -BeGreaterThan 0
+            } finally { $leaf.Dispose() }
+        } finally { $issuer.Dispose(); $root.Dispose(); $leafKey.Dispose(); $rootKey.Dispose() }
+    }
+
     It 'retries the TLS handshake when the client opens with a key share the server can''t use' {
         $server = Start-NtpTestServer @{ Nts = $true; NtsPort = 0 }
         $field = $null
@@ -17672,6 +17716,7 @@ public static class NtpDhcpTestRequest$PID {
         { Invoke-NtpServer -Port 0 -Fault 'nts nak' -FaultClient 192.0.2.50 } | Should -Throw '*Add -Nts*'
         { Invoke-NtpServer -Port 0 -Fault 'mac bad' -FaultClient 192.0.2.50 } | Should -Throw '*Add -Key or -KeyFile*'
         { Invoke-NtpQuery 127.0.0.1 -Nts -Key '1 MD5 secret' } | Should -Throw '*Choose -Nts or a symmetric key*'
+        { Invoke-NtpQuery 127.0.0.1 -Nts -FetchIssuers -SkipCertificateCheck } | Should -Throw '*Remove -CertificateFingerprint or -SkipCertificateCheck*'
         { Invoke-NtpQuery 127.0.0.1 -Key '1 MD5 a; 2 MD5 b' } | Should -Throw '*Choose one with -KeyId*'
         { Invoke-NtpQuery 127.0.0.1 -Fault 'nts auth bad' } | Should -Throw '*Add -Nts*'
         { Invoke-NtpQuery 127.0.0.1 -Fault 'nts nak' } | Should -Throw '*Invoke-NtpServer -Fault*'

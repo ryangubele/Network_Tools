@@ -1166,6 +1166,7 @@ namespace NetworkTools.Ntp
         public int NtsPort = 4460;
         public string CertificateFingerprint;
         public bool SkipCertificateCheck;
+        public bool FetchIssuers;
         public int Round;
         internal int? AssociationPoll;
         // NTS sessions by server, so later rounds spend cookies instead of repeating key exchange.
@@ -1211,7 +1212,7 @@ namespace NetworkTools.Ntp
                 else
                 {
                     ke = NtsKe.Exchange(host, new IPEndPoint(endpoint.Address, options.NtsPort), Math.Max(options.TimeoutMs, 5000),
-                        options.CertificateFingerprint, options.SkipCertificateCheck, fault,
+                        options.CertificateFingerprint, options.SkipCertificateCheck, options.FetchIssuers, fault,
                         options.LocalAddress != null && options.LocalAddress.AddressFamily == endpoint.AddressFamily ? options.LocalAddress : null, token);
                     if (ke.Succeeded) options.NtsSessions[name] = ke;
                     preface.AddRange(ke.Warnings);

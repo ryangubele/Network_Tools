@@ -345,7 +345,10 @@ function Get-TlsInspectorLocalView {
         }
 
         $trusted = $null
-        if ($policy.PSObject.Properties['DisableCertificateDownloads']) {
+        if ($handshake.HandshakeMayFetchIssuers) {
+            $findings.Add(@{ Severity = 'Warning'; Message = 'This PowerShell runtime cannot suppress issuer downloads during the TLS handshake. The presented certificate list is shown, but offline trust validation is unavailable.' })
+            if ($FetchIssuers) { $trusted = $chain.Build($leaf) }
+        } elseif ($policy.PSObject.Properties['DisableCertificateDownloads']) {
             $policy.DisableCertificateDownloads = $true
             $trusted = $chain.Build($leaf)
             if ($FetchIssuers -and @($chain.ChainStatus | Where-Object { $_.Status -band [Security.Cryptography.X509Certificates.X509ChainStatusFlags]::PartialChain }).Count) {
@@ -419,6 +422,7 @@ function Get-TlsInspectorLocalView {
             Endpoint = $endpoint; Address = $handshake.Address; ServerName = $ServerName
             Protocol = $handshake.Protocol; CipherSuite = $handshake.CipherSuite; HandshakeSucceeded = $handshake.Succeeded
             NameMatches = $nameMatches; Trusted = $trusted; ChainStatus = $chainStatus
+            HandshakeMayFetchIssuers = $handshake.HandshakeMayFetchIssuers
             PresentedCount = if ($presented) { $handshake.Presented.Length }
             Certificates = $rows.ToArray(); Leaf = $leafRow; Findings = $findings.ToArray()
         }

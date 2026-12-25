@@ -435,6 +435,8 @@ function Invoke-NtpQuery {
     Trust the NTS-KE server certificate with this SHA-256 fingerprint instead of checking its chain and name.
     .PARAMETER SkipCertificateCheck
     Accept any NTS-KE server certificate. Use only for lab servers.
+    .PARAMETER FetchIssuers
+    Allow the operating system to download missing issuer certificates during NTS validation. The report also shows whether the server's own chain was incomplete.
     .PARAMETER Count
     Number of reports. Full NTP defaults to 0 in an interactive terminal. The default is 1 with -AsObject,
     -Sntp, a downstream pipeline command, redirected console input or output, or a noninteractive host.
@@ -478,6 +480,7 @@ function Invoke-NtpQuery {
         [ValidateRange(1, 65535)][int]$NtsPort = 4460,
         [string]$CertificateFingerprint,
         [switch]$SkipCertificateCheck,
+        [switch]$FetchIssuers,
         [ValidateRange(0, [int]::MaxValue)][int]$Count = 0,
         [ValidateRange(1, 86400)][double]$IntervalSeconds = 16,
         [switch]$AsObject,
@@ -503,9 +506,13 @@ function Invoke-NtpQuery {
     $options.NtsPort = $NtsPort
     $options.CertificateFingerprint = $CertificateFingerprint
     $options.SkipCertificateCheck = $SkipCertificateCheck.IsPresent
+    $options.FetchIssuers = $FetchIssuers.IsPresent
     if (($Key -or $KeyFile) -and $Nts) { throw 'Choose -Nts or a symmetric key. NTS replaces the MAC with its own authentication.' }
+    if ($FetchIssuers -and ($CertificateFingerprint -or $SkipCertificateCheck)) {
+        throw '-FetchIssuers checks the certificate chain. Remove -CertificateFingerprint or -SkipCertificateCheck to use it.'
+    }
     $options.Key = Select-NtpKey -Key $Key -KeyFile $KeyFile -KeyId $KeyId
-    if (!$Nts -and ($CertificateFingerprint -or $SkipCertificateCheck -or $PSBoundParameters.ContainsKey('NtsPort'))) {
+    if (!$Nts -and ($CertificateFingerprint -or $SkipCertificateCheck -or $FetchIssuers -or $PSBoundParameters.ContainsKey('NtsPort'))) {
         throw 'Certificate and NTS port settings apply to NTS. Add -Nts.'
     }
     if ($plan) {
@@ -548,6 +555,9 @@ function Invoke-NtpQuery {
         if ($item.ResultKind -eq 'Association') { $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpAssociationResult') }
         if (!$AsObject) {
             if ($item.Error) { Write-Warning "$($item.Server): $($item.Error)" }
+            if ($item.Nts -and $item.Nts.FetchedChainStatus -and $item.Nts.OfflineChainStatus -match 'PartialChain') {
+                Write-Warning "$($item.Server): the server omitted issuer $($item.Nts.MissingIssuer). $($item.Nts.OfflineChainStatus). $($item.Nts.FetchedChainStatus). CA Issuers: $($item.Nts.CaIssuerUris -join ', ')"
+            }
             foreach ($warning in $item.Warnings) { Write-Warning "$($item.Server): $warning" }
         }
         $output

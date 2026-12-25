@@ -89,6 +89,11 @@ namespace NetworkTools.Ntp
         public string CertificateSubject { get; set; }
         public string CertificateFingerprint { get; set; }
         public DateTime? CertificateExpires { get; set; }
+        public string[] PresentedCertificates { get; set; }
+        public string[] CaIssuerUris { get; set; }
+        public string MissingIssuer { get; set; }
+        public string OfflineChainStatus { get; set; }
+        public string FetchedChainStatus { get; set; }
         public string[] Request { get; set; }
         public string[] Response { get; set; }
         public int CookieCount { get; set; }
@@ -108,12 +113,12 @@ namespace NetworkTools.Ntp
             return tls.Export(ExporterLabel, Bytes.Join(Bytes.U16(protocol, aead), new[] { (byte)(serverToClient ? 1 : 0) }), AesSiv.KeyLength);
         }
 
-        public static NtsKeResult Exchange(string host, IPEndPoint endpoint, int timeoutMs, string pinnedFingerprint, bool skipCertificateCheck, FaultPlan fault, CancellationToken token)
+        public static NtsKeResult Exchange(string host, IPEndPoint endpoint, int timeoutMs, string pinnedFingerprint, bool skipCertificateCheck, bool fetchIssuers, FaultPlan fault, CancellationToken token)
         {
-            return Exchange(host, endpoint, timeoutMs, pinnedFingerprint, skipCertificateCheck, fault, null, token);
+            return Exchange(host, endpoint, timeoutMs, pinnedFingerprint, skipCertificateCheck, fetchIssuers, fault, null, token);
         }
 
-        public static NtsKeResult Exchange(string host, IPEndPoint endpoint, int timeoutMs, string pinnedFingerprint, bool skipCertificateCheck, FaultPlan fault, IPAddress localAddress, CancellationToken token)
+        public static NtsKeResult Exchange(string host, IPEndPoint endpoint, int timeoutMs, string pinnedFingerprint, bool skipCertificateCheck, bool fetchIssuers, FaultPlan fault, IPAddress localAddress, CancellationToken token)
         {
             var result = new NtsKeResult { Host = host, Address = endpoint.Address.ToString(), Port = endpoint.Port };
             var warnings = new List<string>();
@@ -121,7 +126,7 @@ namespace NetworkTools.Ntp
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
                 timeout.CancelAfter(timeoutMs);
-                try { ExchangeAsync(result, host, endpoint, pinnedFingerprint, skipCertificateCheck, fault, localAddress, warnings, notes, timeout.Token).GetAwaiter().GetResult(); }
+                try { ExchangeAsync(result, host, endpoint, pinnedFingerprint, skipCertificateCheck, fetchIssuers, timeoutMs, fault, localAddress, warnings, notes, timeout.Token).GetAwaiter().GetResult(); }
                 catch (OperationCanceledException) when (!token.IsCancellationRequested)
                 {
                     result.Error = "NTS key exchange with " + endpoint + " didn't finish within " + timeoutMs + " ms.";
@@ -141,7 +146,7 @@ namespace NetworkTools.Ntp
             return result;
         }
 
-        private static async Task ExchangeAsync(NtsKeResult result, string host, IPEndPoint endpoint, string pin, bool skip, FaultPlan fault, IPAddress localAddress,
+        private static async Task ExchangeAsync(NtsKeResult result, string host, IPEndPoint endpoint, string pin, bool skip, bool fetchIssuers, int timeoutMs, FaultPlan fault, IPAddress localAddress,
             List<string> warnings, List<string> notes, CancellationToken token)
         {
             using (var client = new TcpClient(endpoint.AddressFamily))
@@ -158,7 +163,7 @@ namespace NetworkTools.Ntp
                 Func<X509Certificate2[], string> validate = chain =>
                 {
                     presented = chain;
-                    return NtsCertificates.Validate(chain, host, pin, skip, notes);
+                    return NtsCertificates.Validate(chain, host, pin, skip, fetchIssuers, timeoutMs, result, notes);
                 };
                 Tls13 tls;
                 try { tls = await Tls13.ConnectAsync(stream, host, offerAlpn ? new[] { Alpn } : null, validate, token).ConfigureAwait(false); }

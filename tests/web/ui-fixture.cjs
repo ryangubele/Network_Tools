@@ -2573,6 +2573,20 @@ async function exerciseUi(fixture, catalogSnapshot) {
             }
         }
 
+        await navigate('ntp');
+        const ntpClient = find('#settings');
+        const fetchIssuers = ntpClient.elements.FetchIssuers;
+        assert.ok(fetchIssuers,'NTS issuer opt-in is available in the web form');
+        ntpClient.elements.Nts.checked = false;
+        ntpClient.elements.Nts.dispatchEvent(new window.Event('change',{bubbles:true}));
+        assert.equal(fetchIssuers.closest('.field, .check').hidden,true);
+        ntpClient.elements.Nts.click();
+        assert.equal(fetchIssuers.closest('.field, .check').hidden,false);
+        fetchIssuers.click();
+        assert.equal(fetchIssuers.checked,true);
+        ntpClient.elements.Nts.click();
+        assert.equal(fetchIssuers.checked,false,'A hidden issuer option cannot accompany a plain NTP request');
+
         await navigate('certificate-tools');
         const input = find('#certificate-input');
         const format = find('#certificate-format');
