@@ -4106,6 +4106,14 @@ namespace NetworkTools.BandwidthTest
         {
             _socket = socket;
             _socket.NoDelay = true;
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                // The first asynchronous call makes the handle non-blocking before .NET records the change.
+                // A Receive in between fails with TimedOut. Switch before the threads start. .NET keeps the handle
+                // non-blocking and still waits in Receive.
+                _socket.Blocking = false;
+                _socket.Blocking = true;
+            }
             _transportFlow = meter?.Attach(socket);
             _observation = observer?.RegisterTcp(owner, socket);
         }
