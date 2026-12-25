@@ -13529,6 +13529,8 @@ Describe 'Get-NetworkHostInfo' -Tag 'HostInfo' {
         $hostInfo.PSObject.TypeNames | Should -Contain 'NetworkTools.HostInfo'
         $hostInfo.Hostname | Should -Be ([Net.Dns]::GetHostName())
         $hostInfo.System.LogicalProcessors | Should -BeGreaterThan 0
+        $hostInfo.System.NetworkToolsVersion | Should -Be (Get-Module Network-Tools).Version.ToString()
+        $hostInfo.System.OSName | Should -Match $(if ($IsWindows) { '^Windows (Server|1\d)' } else { '\w' })
         $hostInfo.System.PowerShellVersion | Should -Be $PSVersionTable.PSVersion.ToString()
         ($hostInfo.System.DotNetVersion -split '-')[0] | Should -Be ([Environment]::Version.ToString())
         $hostInfo.Interfaces.Count | Should -BeGreaterThan 0
@@ -13541,6 +13543,19 @@ Describe 'Get-NetworkHostInfo' -Tag 'HostInfo' {
         @($filtered.Interfaces[0].Addresses.Where({ $_.AddressFamily -ne 'IPv4' })).Count | Should -Be 0
         @($filtered.Routes.Where({ $_.AddressFamily -ne 'IPv4' -or $_.InterfaceName -ne $filtered.Interfaces[0].InterfaceName })).Count | Should -Be 0
         (Get-NetworkHostInfo -InterfaceName 'missing-adapter-for-test-*').Primary | Should -BeNullOrEmpty
+    }
+
+    It 'recognizes Windows 11 from the registry build when its product name says Windows 10' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            Mock Get-ItemProperty {
+                [pscustomobject]@{ ProductName = 'Windows 10 Home'; CurrentBuildNumber = '22000' }
+            } -ParameterFilter {
+                $LiteralPath -eq 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -and $Name -contains 'CurrentBuildNumber'
+            }
+
+            Get-NetworkHostOSName | Should -Be 'Windows 11 Home'
+            Should -Invoke Get-ItemProperty -Times 1 -Exactly
+        }
     }
 
     It 'reads active Windows loopback routes with PATH cleared' -Skip:(!$IsWindows) {

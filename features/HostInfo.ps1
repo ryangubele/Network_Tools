@@ -309,6 +309,32 @@ function Get-NetworkToolsMemoryLimit {
     [Math]::Max([long]64MB, [long][Math]::Floor($SystemBytes / 100.0))
 }
 
+function Get-NetworkHostOSName {
+    # Returns a name people recognize, such as "Windows 11 Home" or "Ubuntu 26.04 LTS".
+    if ($IsWindows) {
+        try {
+            $version = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name ProductName, CurrentBuildNumber -ErrorAction Stop
+            $name = $version.ProductName
+            # Windows 11 still calls itself Windows 10 here. Older .NET versions can report a compatibility build.
+            $build = 0
+            if ([int]::TryParse($version.CurrentBuildNumber, [ref]$build) -and $build -ge 22000) {
+                $name = $name -replace '^Windows 10\b', 'Windows 11'
+            }
+            $name
+        } catch { Write-Verbose "Could not read the Windows product name: $_" }
+    } elseif ($IsLinux) {
+        $release = Read-NetworkHostFile '/etc/os-release'
+        if (!$release) { $release = Read-NetworkHostFile '/usr/lib/os-release' }
+        if ($release -match '(?m)^PRETTY_NAME=(["'']?)([^\r\n]*?)\1[ \t]*\r?$' -and $Matches[2]) {
+            switch ($Matches[1]) {
+                "'" { $Matches[2] }
+                '"' { $Matches[2] -replace '\\([\\"$`])', '$1' }
+                default { $Matches[2] -replace '\\(.)', '$1' }
+            }
+        }
+    }
+}
+
 function Get-NetworkHostSystem {
     $cpu = $null
     $total = $available = $null
@@ -351,7 +377,9 @@ namespace NetworkTools {
         }
     }
     [pscustomobject]@{
+        OSName = Get-NetworkHostOSName
         OS = [Runtime.InteropServices.RuntimeInformation]::OSDescription
+        NetworkToolsVersion = $ExecutionContext.SessionState.Module.Version.ToString()
         PowerShellVersion = $PSVersionTable.PSVersion.ToString()
         DotNetVersion = [Runtime.InteropServices.RuntimeInformation]::FrameworkDescription -replace '^\D+'
         CpuModel = if ($cpu) { $cpu.Trim() }

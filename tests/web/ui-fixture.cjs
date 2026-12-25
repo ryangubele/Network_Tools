@@ -1704,7 +1704,8 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 return {ok:true,json:async () => ({
                     Hostname:'Fixture host', CapturedAt:'2026-01-01T00:00:00Z', Interfaces:[],
                     Routes:[{Destination:'192.0.2.0/24',InterfaceIndex:13579,EffectiveMetric:24680}],
-                    Dns:{}, Dhcp:[], System:{PowerShellVersion:'7.6.0',DotNetVersion:'10.0.1',Disks:[]}
+                    Dns:{}, Dhcp:[], System:{OSName:'Windows 11 Pro',OS:'Microsoft Windows 10.0.26300',
+                        NetworkToolsVersion:'1.5.0',PowerShellVersion:'7.6.0',DotNetVersion:'10.0.1',Disks:[]}
                 })};
             }
             if (path === '/certificate-tools/convert') return {ok:false,status:400,text:async () => truncationError};
@@ -2025,7 +2026,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 sockets:await renderRow('sockets',{LocalPort:13579,RemotePort:24680,ProcessId:12345},[3,5,7]),
                 interfaces:await renderRow('interfaces',{Index:13579,SpeedMbps:10000},[0,4]),
                 route:cells('#host-details tbody tr',[2,3]),
-                versions:['PowerShell','.NET'].map(label => [...window.document.querySelectorAll('#host-details dt')]
+                versions:['Operating system','OS build','Network Tools','PowerShell','.NET'].map(label => [...window.document.querySelectorAll('#host-details dt')]
                     .find(term => term.textContent === label)?.nextElementSibling.textContent)
             },{
                 tcp:['13579',(1234.5).toLocaleString()],
@@ -2033,7 +2034,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 sockets:['13579','24680','12345'],
                 interfaces:['13579',(10000).toLocaleString()],
                 route:['13579',(24680).toLocaleString()],
-                versions:['7.6.0','10.0.1']
+                versions:['Windows 11 Pro','Microsoft Windows 10.0.26300','1.5.0','7.6.0','10.0.1']
             });
             return;
         }

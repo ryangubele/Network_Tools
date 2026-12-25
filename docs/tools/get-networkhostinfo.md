@@ -1,6 +1,6 @@
 # Local host information
 
-`Get-NetworkHostInfo` reports the local computer's interface addresses, link state, MAC addresses, error and discard counters, routes, DNS configuration, DHCP leases, PowerShell and .NET versions, and basic system capacity.
+`Get-NetworkHostInfo` reports the local computer's interface addresses, link state, MAC addresses, error and discard counters, routes, DNS configuration, DHCP leases, software versions, and basic system capacity.
 
 ```powershell
 Get-NetworkHostInfo
@@ -16,7 +16,7 @@ The snapshot has `Hostname`, `CapturedAt`, `Primary`, `Interfaces`, `Routes`, `D
 
 Windows reads per-interface DNS from the OS and IPv4 DHCP lease data from TCP/IP configuration. Linux reads the system resolver from `/etc/resolv.conf`, which may name a local stub. Where available, `resolvectl` and NetworkManager supply per-interface DNS, and NetworkManager and systemd-networkd supply DHCP lease data. DHCP fields vary by OS, network manager, address family, and permissions.
 
-`System` has the operating system, processor, memory, and disks. `PowerShellVersion` and `DotNetVersion` are the versions running the command, or the web UI's server when you open the details there.
+`System` has the operating system, software versions, processor, memory, and disks. `OSName` is a familiar name such as `Windows 11 Pro` or `Ubuntu 26.04 LTS`, and `OS` is .NET's description, which has the exact build on Windows. `NetworkToolsVersion`, `PowerShellVersion`, and `DotNetVersion` are the versions running the command, or the web UI's server when you open the details there.
 
 ## Web UI
 
