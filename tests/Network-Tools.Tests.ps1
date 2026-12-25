@@ -1695,6 +1695,22 @@ public sealed class TraceTestLookup {
         $row.DestinationReached | Should -BeTrue
     }
 
+    It 'accepts a UDP reply longer than its buffer from this machine' -Skip:(!$IsWindows) {
+        $type = & (Get-Module Network-Tools) { Initialize-NetworkTraceProbe WindowsTraceUdp }
+        $service = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]'127.0.0.11',33434))
+        $udp = $null
+        try {
+            $udp = $type::new([ipaddress]'127.0.0.11',$false,$null)
+            $request = $service.ReceiveAsync()
+            $probe = $udp.ProbeAsync(1,5000,[Threading.CancellationToken]::None)
+            $request.Wait(5000) | Should -BeTrue
+            $null = $service.Send([byte[]]::new(300),300,$request.Result.RemoteEndPoint)
+            $probe.Wait(6000) | Should -BeTrue
+            $probe.Result.Status | Should -Be 'Success'
+            "$($probe.Result.Address)" | Should -Be '127.0.0.11'
+        } finally { if ($udp) { $udp.Dispose() }; $service.Dispose() }
+    }
+
     It 'matches only the current UDP probe in tagged Ethernet and Wi-Fi Packet Monitor errors' {
         $linkType = & (Get-Module Network-Tools) { "$(Initialize-DhcpClient).PktmonDiscoveryLink" -as [type] }
         $udp = & (Get-Module Network-Tools) { Initialize-NetworkTraceProbe WindowsTraceUdp }

@@ -133,7 +133,9 @@ namespace NetworkTools
                     if (remaining <= 0 || !udp.Poll((int)Math.Min(20000, remaining * 1000), SelectMode.SelectRead)) continue;
                     double elapsed = ElapsedMs(sent, Stopwatch.GetTimestamp());
                     try { udp.Receive(packet); }
-                    catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset) { }
+                    // A reply longer than the buffer is still a reply.
+                    catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset ||
+                        e.SocketErrorCode == SocketError.MessageSize) { }
                     return new Reply { Status = nameof(IPStatus.Success), Address = target, RoundtripTime = elapsed };
                 }
                 var frame = ReadFrame(sent, out double receivedMs);
