@@ -96,3 +96,66 @@ Describe 'Web UI live results' -Tag 'WebUi' {
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
     }
 }
+
+Describe 'Web UI CSV cell protection' -Tag 'WebUi' {
+    BeforeAll {
+        # The browser and packet writer get the same typed inputs. Read both outputs with Import-Csv.
+        $cases = @(
+            @{ Value = 'east; west, "main"'; Expected = 'east; west, "main"' }
+            @{ Value = '=marker'; Expected = "'=marker" }
+            @{ Value = '  "@marker'; Expected = "'" + '  "@marker' }
+            @{ Value = ';+marker'; Expected = ";'+marker" }
+            @{ Value = 'east; -marker'; Expected = "east;' -marker" }
+            @{ Value = "east`t@marker"; Expected = "east`t'@marker" }
+            @{ Value = "east`r`n+marker"; Expected = "east`r'`n'+marker" }
+            @{ Value = "`t-marker"; Expected = "'`t'-marker" }
+            @{ Value = "`rmarker"; Expected = "'`rmarker" }
+            @{ Value = "`nmarker"; Expected = "'`nmarker" }
+            @{ Value = "`u{FEFF}@marker"; Expected = "'`u{FEFF}@marker" }
+            @{ Value = "east;`u{0085}@marker"; Expected = "east;'`u{0085}@marker" }
+            @{ Value = -42.5; Expected = '-42.5' }
+            @{ Value = '-42.5'; Expected = "'-42.5" }
+            @{ Value = ''; Expected = '' }
+        )
+        $rows = foreach ($case in $cases) {
+            [pscustomobject]@{ Name = $case.Value; Details = @{ Label = 'east;@marker'; Reading = -42.5 } }
+        }
+        $fixturePath = Join-Path $TestDrive 'csv-cells.json'
+        ConvertTo-Json -InputObject @($rows) -Depth 4 | Set-Content -LiteralPath $fixturePath -Encoding utf8NoBOM
+    }
+
+    It 'round-trips guarded text and numbers from the <Writer> writer' -ForEach @(
+        @{ Writer = 'browser' }
+        @{ Writer = 'packet' }
+    ) {
+        $csvPath = Join-Path $TestDrive "$Writer.csv"
+        if ($Writer -eq 'browser') {
+            $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') csv-cells $fixturePath $csvPath 2>&1
+            if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+        } else {
+            # Run the existing download job body in isolation without a listener or captured packets.
+            $sourcePath = Join-Path $PSScriptRoot '../../features/WebUI.ps1'
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($sourcePath, [ref]$null, [ref]$null)
+            $writerBody = $ast.Find({ param ($node)
+                $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                    $node.Left.Extent.Text -eq '$packetWriter'
+            }, $true).Right.Expression.ScriptBlock.GetScriptBlock()
+            $stream = [IO.File]::Create($csvPath)
+            try {
+                $response = [pscustomobject]@{ OutputStream = $stream }
+                $response | Add-Member -MemberType ScriptMethod -Name Close -Value { $this.OutputStream.Close() }
+                & $writerBody $response $rows
+            } finally { $stream.Dispose() }
+        }
+
+        $imported = @(Import-Csv -LiteralPath $csvPath)
+        $imported.Count | Should -Be $cases.Count
+        for ($index = 0; $index -lt $cases.Count; $index++) {
+            $imported[$index].Name | Should -BeExactly $cases[$index].Expected -Because "fixture $index must round-trip"
+            $details = ConvertFrom-Json -InputObject $imported[$index].Details
+            $details.Label | Should -BeExactly "east;'@marker"
+            $details.Reading | Should -BeOfType [double]
+            $details.Reading | Should -Be -42.5
+        }
+    }
+}

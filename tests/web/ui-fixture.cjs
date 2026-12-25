@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
+const { readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { JSDOM } = require('jsdom');
 
@@ -1781,7 +1781,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
             close() {}
         };
         window.eval(['host-info.js','discovery.js','snmp.js','certificate-tools.js','certificate-requests.js','traceroute.js','trace-peers.js','ntp.js','help.js','app.js'].map(readAsset).join('\n') +
-            '\nwindow.refreshTrace = () => setTraceWorkspace(true);\nwindow.traceLayout = {traceComparisonGraph,traceSourceStyle,trimSilentHops,createTraceHopTable};\nwindow.timestampedName = timestampedName;');
+            '\nwindow.refreshTrace = () => setTraceWorkspace(true);\nwindow.traceLayout = {traceComparisonGraph,traceSourceStyle,trimSilentHops,createTraceHopTable};\nwindow.timestampedName = timestampedName;\nwindow.downloadTable = downloadTable;');
         await flush();
         const find = selector => window.document.querySelector(selector);
         assert.ok(events?.onopen,'The web app did not initialize: ' + find('#problem').textContent);
@@ -2273,6 +2273,18 @@ async function exerciseUi(fixture, catalogSnapshot) {
             await flush();
             assert.equal(find('#results tbody').rows.length,1);
             assert.equal(compact() || Boolean(toggle()),false,'A filtered table has nothing more to show');
+            return;
+        }
+        if (fixture === 'csv-cells') {
+            const [input,output] = process.argv.slice(3);
+            const rows = JSON.parse(readFileSync(input,'utf8'));
+            let blob;
+            window.Blob = Blob;
+            window.URL.createObjectURL = value => { blob = value; return 'blob:test'; };
+            window.URL.revokeObjectURL = () => {};
+            window.HTMLAnchorElement.prototype.click = () => {};
+            window.downloadTable(['Name','Details'],rows,'csv-cells');
+            writeFileSync(output,Buffer.from(await blob.arrayBuffer()));
             return;
         }
         if (fixture === 'downloads') {
