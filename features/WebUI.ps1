@@ -105,10 +105,34 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Management.Automation;
+using System.Net.NetworkInformation;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace NetworkTools
 {
+    public sealed class WebNetworkWatch : IDisposable
+    {
+        private readonly Action notify;
+        private int revision;
+
+        public WebNetworkWatch(Action notify)
+        {
+            this.notify = notify;
+            NetworkChange.NetworkAddressChanged += Changed;
+        }
+
+        public int Revision { get { return Volatile.Read(ref revision); } }
+
+        private void Changed(object sender, EventArgs args)
+        {
+            Interlocked.Increment(ref revision);
+            notify();
+        }
+
+        public void Dispose() { NetworkChange.NetworkAddressChanged -= Changed; }
+    }
+
     public sealed class WebWakeup
     {
         private readonly object gate = new object();
@@ -477,20 +501,20 @@ function Start-NetworkToolsWebUI {
     }
 
     $startNtpDhcpLookup = {
-        $ntpDhcp.Job = Start-ThreadJob -ThrottleLimit ($capacity + 8) -ArgumentList $manifest,$ntpDhcp.Watch,$wakeup.Notify -ScriptBlock {
-            param ($ModulePath, $Watch, $Notify)
+        # The web server owns the subscription from before the first lookup
+        # and can dispose it even if the worker is still waiting for DHCP.
+        if (!$ntpDhcp.Watch) { $ntpDhcp.Watch = [NetworkTools.WebNetworkWatch]::new($wakeup.Notify) }
+        $ntpDhcp.Job = Start-ThreadJob -ThrottleLimit ($capacity + 8) -ArgumentList $manifest,$ntpDhcp.Watch.Revision -ScriptBlock {
+            param ($ModulePath, $Revision)
             $ErrorActionPreference = 'Stop'
             $module = Import-Module $ModulePath -PassThru
             & $module {
-                param ($Watch, $Notify)
-                # Watch from before the first lookup, so a change during it isn't missed.
-                if (!$Watch) { $Watch = ("$(Initialize-Ntp).NtpNetworkWatch" -as [type])::new($Notify) }
-                $revision = $Watch.Revision
+                param ($Revision)
                 $found = try { Get-NtpDhcpServers } catch {
                     @{ Servers = @(); Problem = "Could not check DHCP for NTP servers. $($_.Exception.GetBaseException().Message)" }
                 }
-                @{ Watch = $Watch; Revision = $revision; View = @{ servers = @($found.Servers); problem = $found.Problem } }
-            } $Watch $Notify
+                @{ Revision = $Revision; View = @{ servers = @($found.Servers); problem = $found.Problem } }
+            } $Revision
         }
         $wakeup.WatchJob($ntpDhcp.Job, $false)
     }
@@ -663,9 +687,8 @@ function Start-NetworkToolsWebUI {
                 $found = Receive-Job $ntpDhcp.Job -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
                 Remove-Job $ntpDhcp.Job -Force
                 $ntpDhcp.Job = $null
-                if ($found.Watch) { $ntpDhcp.Watch = $found.Watch }
                 # The network changed during the lookup, so its answer may describe the old one.
-                if ($found -and $found.Revision -ne $found.Watch.Revision) { & $startNtpDhcpLookup }
+                if ($found -and $found.Revision -ne $ntpDhcp.Watch.Revision) { & $startNtpDhcpLookup }
                 else {
                     foreach ($ntpResponse in $ntpDhcp.Requests) {
                         try {
@@ -2437,13 +2460,9 @@ function Start-NetworkToolsWebUI {
         }
         if ($hostJob) { Remove-Job $hostJob -Force -ErrorAction SilentlyContinue }
         foreach ($hostResponse in $hostRequests) { try { $hostResponse.Abort() } catch {} }
-        if ($ntpDhcp.Job) {
-            # A stopped lookup never hands over the network watch it started.
-            if (!$ntpDhcp.Watch) { $ntpDhcp.Watch = (Wait-Job $ntpDhcp.Job -Timeout 1 | Receive-Job -ErrorAction SilentlyContinue).Watch }
-            Remove-Job $ntpDhcp.Job -Force -ErrorAction SilentlyContinue
-        }
-        foreach ($ntpResponse in $ntpDhcp.Requests) { try { $ntpResponse.Abort() } catch {} }
         if ($ntpDhcp.Watch) { $ntpDhcp.Watch.Dispose() }
+        if ($ntpDhcp.Job) { Remove-Job $ntpDhcp.Job -Force -ErrorAction SilentlyContinue }
+        foreach ($ntpResponse in $ntpDhcp.Requests) { try { $ntpResponse.Abort() } catch {} }
         foreach ($capabilityRequest in $capabilityRequests) {
             foreach ($reply in $capabilityRequest.Replies) { try { $reply.Response.Abort() } catch {} }
             Remove-Job $capabilityRequest.Job -Force -ErrorAction SilentlyContinue

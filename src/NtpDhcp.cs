@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -50,26 +49,27 @@ namespace NetworkTools.Ntp
         private static extern uint DhcpRequestParams(uint flags, IntPtr reserved, string adapterName, IntPtr classId, ParameterArray send,
             ParameterArray receive, IntPtr buffer, ref uint size, string requestId);
 
-        public static Task<NtpDhcpAnswer[]> Ask(string[] adapterIds, int timeoutMs)
+        public static Task<NtpDhcpAnswer[]> Ask(string[] adapterIds, string[] leases, int timeoutMs)
         {
-            return Task.WhenAll(adapterIds.Select(id => Ask(id, timeoutMs, Request)));
+            return Task.WhenAll(adapterIds.Select((id, index) => Ask(id, leases[index], timeoutMs, Request)));
         }
 
         // Windows can take two minutes to give up on a silent DHCP server. The request keeps its own thread until then,
-        // and later calls for the same adapter wait for it instead of starting another.
-        internal static async Task<NtpDhcpAnswer> Ask(string adapterId, int timeoutMs, Func<string, NtpDhcpAnswer> request)
+        // and later calls for the same lease wait for it instead of starting another.
+        internal static async Task<NtpDhcpAnswer> Ask(string adapterId, string lease, int timeoutMs, Func<string, NtpDhcpAnswer> request)
         {
+            string key = adapterId + "|" + lease;
             Task<NtpDhcpAnswer> task;
             lock (pending)
             {
-                if (!pending.TryGetValue(adapterId, out task))
+                if (!pending.TryGetValue(key, out task))
                 {
                     task = Task.Factory.StartNew(() =>
                     {
                         try { return request(adapterId); }
-                        finally { lock (pending) pending.Remove(adapterId); }
+                        finally { lock (pending) pending.Remove(key); }
                     }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-                    pending[adapterId] = task;
+                    pending[key] = task;
                 }
             }
             if (await Task.WhenAny(task, Task.Delay(timeoutMs)).ConfigureAwait(false) == task) return await task.ConfigureAwait(false);
@@ -112,26 +112,4 @@ namespace NetworkTools.Ntp
         }
     }
 
-    // Counts address changes on this computer and calls notify after each one.
-    public sealed class NtpNetworkWatch : IDisposable
-    {
-        private readonly Action notify;
-        private int revision;
-
-        public int Revision { get { return Volatile.Read(ref revision); } }
-
-        public NtpNetworkWatch(Action notify)
-        {
-            this.notify = notify;
-            NetworkChange.NetworkAddressChanged += Changed;
-        }
-
-        private void Changed(object sender, EventArgs args)
-        {
-            Interlocked.Increment(ref revision);
-            notify();
-        }
-
-        public void Dispose() { NetworkChange.NetworkAddressChanged -= Changed; }
-    }
 }

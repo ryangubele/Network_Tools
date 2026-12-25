@@ -138,11 +138,18 @@ function Get-NtpDhcpAdapters {
         if (!$properties) { continue }
         $ipv4 = try { $properties.GetIPv4Properties() } catch { $null }
         $ipv6Index = try { $properties.GetIPv6Properties().Index } catch { $null }
+        $hasLease = $IsWindows -and $ipv4 -and $ipv4.IsDhcpEnabled -and $properties.DhcpServerAddresses.Count -gt 0
+        $leaseIdentity = if ($hasLease) {
+            $leaseKey = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($adapter.Id)"
+            $obtained = Get-ItemPropertyValue -LiteralPath $leaseKey -Name LeaseObtainedTime -ErrorAction SilentlyContinue
+            $addresses = @($properties.UnicastAddresses.Where({ $_.Address.AddressFamily -eq 'InterNetwork' }).Address | Sort-Object { $_.ToString() })
+            "$obtained|$($properties.DhcpServerAddresses -join ',')|$($addresses -join ',')"
+        }
         [pscustomobject]@{
             Id = $adapter.Id; InterfaceName = $adapter.Name; IPv4Index = $ipv4.Index; IPv6Index = $ipv6Index
             Addresses = @($properties.UnicastAddresses | ForEach-Object { $_.Address.ToString() })
             # Without a DHCP server address, Windows has no lease and nobody to ask.
-            HasLease = $IsWindows -and $ipv4 -and $ipv4.IsDhcpEnabled -and $properties.DhcpServerAddresses.Count -gt 0
+            HasLease = $hasLease; LeaseIdentity = [string]$leaseIdentity
         }
     })
     $defaults = @(Get-NetworkHostRoutes $adapters @('IPv4', 'IPv6') | Where-Object {
@@ -179,7 +186,7 @@ function Get-NtpDhcpAnswers {
         $leased = @($Adapters.Where({ $_.HasLease }))
         if (!$leased.Count) { return }
         $dhcpType = "$(Initialize-Ntp).NtpDhcp" -as [type]
-        $task = $dhcpType::Ask([string[]]$leased.Id, $TimeoutMs)
+        $task = $dhcpType::Ask([string[]]$leased.Id, [string[]]@($leased.ForEach({ [string]$_.LeaseIdentity })), $TimeoutMs)
         while (!$task.Wait(100)) {}
         foreach ($answer in $task.Result) {
             $name = $leased.Where({ $_.Id -eq $answer.AdapterId }, 'First')[0].InterfaceName
@@ -207,17 +214,35 @@ function Get-NtpDhcpAnswers {
     }
 }
 
-function Test-NtpDhcpServer {
-    # Values come from whoever runs DHCP on the network. Keep only a usable unicast address or a plain host name.
-    param ([string]$Value)
-    if ($Value -notmatch '^[A-Za-z0-9:.-]{1,253}$') { return $false }
-    $address = $null
-    if (![Net.IPAddress]::TryParse($Value, [ref]$address)) { return $Value -notmatch ':|^[0-9.]+$' }
+function Test-NtpDhcpAddress {
+    param ([Net.IPAddress]$Address)
     if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
     if ([Net.IPAddress]::IsLoopback($address) -or $address.IsIPv6Multicast) { return $false }
     if ($address.AddressFamily -eq 'InterNetworkV6') { return !$address.Equals([Net.IPAddress]::IPv6Any) }
     $first = $address.GetAddressBytes()[0]
     $first -ne 0 -and $first -lt 224
+}
+
+function ConvertTo-NtpDhcpServer {
+    # DHCP options contain plain addresses and host names. An IPv6 link-local
+    # address needs the scope of the adapter that supplied it.
+    param ([string]$Value, [int]$InterfaceIndex)
+    if ($Value -notmatch '^[A-Za-z0-9:.-]{1,254}$') { return }
+    $address = $null
+    if ([Net.IPAddress]::TryParse($Value, [ref]$address)) {
+        if (!(Test-NtpDhcpAddress $address)) { return }
+        if ($address.AddressFamily -eq 'InterNetwork') {
+            try { if (!(Test-NtpIPv4Literal $Value)) { return } } catch { return }
+        }
+        if ($address.IsIPv6LinkLocal) {
+            if (!$InterfaceIndex) { return }
+            $address.ScopeId = $InterfaceIndex
+        }
+        return $address.ToString()
+    }
+    $hostName = $Value.TrimEnd('.')
+    if ($hostName.Length -gt 253 -or $Value.EndsWith('..') -or $hostName -match '(^|\.)localhost$|^[0-9.]+$') { return }
+    if ($hostName -match '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$') { $Value }
 }
 
 function Get-NtpDhcpServers {
@@ -226,10 +251,13 @@ function Get-NtpDhcpServers {
     $sources = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::OrdinalIgnoreCase)
     $problems = [Collections.Generic.List[string]]::new()
     $pool = $false
-    foreach ($answer in Get-NtpDhcpAnswers @(Get-NtpDhcpAdapters) $TimeoutMs) {
+    $adapters = @(Get-NtpDhcpAdapters)
+    foreach ($answer in Get-NtpDhcpAnswers $adapters $TimeoutMs) {
         if ($answer.Problem) { $problems.Add($answer.Problem) }
-        foreach ($server in $answer.Servers) {
-            if (!(Test-NtpDhcpServer $server)) { continue }
+        $index = $adapters.Where({ $_.InterfaceName -ceq $answer.InterfaceName }, 'First')[0].IPv6Index
+        foreach ($value in $answer.Servers) {
+            $server = ConvertTo-NtpDhcpServer $value $index
+            if (!$server) { continue }
             if (Test-NtpPoolName $server) { $pool = $true; continue }
             if (!$sources.Contains($server)) { $sources[$server] = [Collections.Generic.List[string]]::new() }
             if (!$sources[$server].Contains($answer.InterfaceName)) { $sources[$server].Add($answer.InterfaceName) }
@@ -257,21 +285,28 @@ function Resolve-NtpServerList {
         return $dhcp.Servers
     }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($name in $names) {
+    $localProblem = $null
+    $resolved = @(foreach ($name in $names) {
         if ($name -ne 'local') {
             if ($seen.Add($name)) { [pscustomobject]@{ Server = $name; Source = $null } }
             continue
         }
         $configured = @(Get-NtpLocalServers)
-        if (!$configured.Count) { throw "This computer's time service has no NTP servers configured. Enter a server such as 192.0.2.123." }
+        if (!$configured.Count) {
+            $localProblem = "This computer's time service has no NTP servers configured. Enter a server such as 192.0.2.123."
+            continue
+        }
         $usable = @($configured.Where({ !(Test-NtpPoolName $_) }))
         $skipped = $configured.Count - $usable.Count
         if (!$usable.Count) {
-            throw "This computer's time service uses only the public NTP pool ($($configured -join ', ')). Pool servers are queried only when you enter their names. Enter a server such as 192.0.2.123."
+            $localProblem = "This computer's time service uses only the public NTP pool ($($configured -join ', ')). Pool servers are queried only when you enter their names. Enter a server such as 192.0.2.123."
+            continue
         }
         $source = 'time service' + $(if ($skipped) { ", skipped $skipped pool $(if ($skipped -eq 1) { 'name' } else { 'names' })" })
         foreach ($item in $usable) { if ($seen.Add($item)) { [pscustomobject]@{ Server = $item; Source = $source } } }
-    }
+    })
+    if (!$resolved.Count) { throw $localProblem }
+    $resolved
 }
 
 function Get-NtpPortOwnerMessage {
@@ -462,7 +497,14 @@ function Invoke-NtpQuery {
     $failed = @{}
     $targets = [Collections.Generic.List[object]]::new()
     foreach ($name in $unique) {
-        try { $targets.Add(@{ Name = $name; Endpoint = Resolve-NtpEndpoint $name $Port }) }
+        try {
+            $endpoint = Resolve-NtpEndpoint $name $Port
+            if ($sources[$name] -like 'DHCP on *' -and (!(Test-NtpDhcpAddress $endpoint.Address) -or
+                ($endpoint.Address.IsIPv6LinkLocal -and !$endpoint.Address.ScopeId))) {
+                throw "DHCP's NTP server '$name' did not resolve to a usable unicast address."
+            }
+            $targets.Add(@{ Name = $name; Endpoint = $endpoint })
+        }
         catch { $failed[$name] = $_.Exception.Message }
     }
     $resultType = "$namespace.NtpQueryResult" -as [type]

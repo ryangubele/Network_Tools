@@ -1910,7 +1910,7 @@ function readToolForm(t,form) {
         } else if (key === 'InteropPassword' && form.elements.InteropUsername.value.trim()) args[key] = input.value;
         else if (type === 'textarea') args[key] = input.value;
         else if (input.value.trim()) {
-            if (type === 'list') args[key] = input.value.trim().split(/[\s,]+/).filter(Boolean);
+            if (type === 'list') args[key] = readListField(input.value);
             else if (type === 'number') args[key] = Number(input.value);
             else args[key] = type === 'password' ? input.value : input.value.trim();
         }
@@ -1920,6 +1920,9 @@ function readToolForm(t,form) {
         if (args.Mode === 'Custom') args.OidJson = form.readSnmpRecords();
     }
     return {args};
+}
+function readListField(value) {
+    return value.trim().split(/[\s,]+/).filter(Boolean);
 }
 async function submitTlsFile(t,slot,form) {
     if (pending || running(runs[slot])) return;

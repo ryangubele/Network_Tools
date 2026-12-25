@@ -2090,6 +2090,9 @@ async function exerciseUi(fixture, catalogSnapshot) {
             input(UseDhcp,false);
             assert.match(note.textContent,/^Enter a server, or local/);
             assert.equal(start.disabled,true);
+            input(Server,', ,');
+            assert.equal(UseDhcp.disabled,false,'List separators are not a server');
+            assert.equal(start.disabled,true,'List separators do not override DHCP opt-out');
             update(3);
             await flush();
             assert.equal(ntpLookups.length,4,'Turning DHCP off stops the checks');
@@ -2108,6 +2111,15 @@ async function exerciseUi(fixture, catalogSnapshot) {
             await flush();
             assert.equal(ntpStarts.length,1);
             assert.equal(ntpStarts[0].UseDhcp,true);
+
+            update(4);
+            await flush();
+            assert.equal(ntpLookups.length,7);
+            update(5);
+            input(UseDhcp,false);
+            ntpLookups[6](found('192.0.2.7'));
+            await flush();
+            assert.equal(ntpLookups.length,7,'A queued network refresh respects DHCP opt-out');
 
             update(3,[{id:'a'.repeat(32),slot:'ntp',tool:'ntp',status:'Completed',omitted:0,
                 rows:[{Server:'192.0.2.6',Source:'DHCP on eth0',Status:'No reply',Round:1,Findings:[]}]}]);

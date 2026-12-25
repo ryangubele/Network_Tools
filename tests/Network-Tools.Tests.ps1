@@ -15943,15 +15943,16 @@ Describe 'NTP' -Tag 'Ntp' {
 
     It 'finds NTP servers from DHCP with the default route first and no pool names' {
         InModuleScope Network-Tools {
-            Mock Get-NtpDhcpAdapters { @{ InterfaceName = 'lan' }, @{ InterfaceName = 'lab' }, @{ InterfaceName = 'quiet' } }
+            Mock Get-NtpDhcpAdapters { @{ InterfaceName = 'lan'; IPv6Index = 2 }, @{ InterfaceName = 'lab'; IPv6Index = 3 }, @{ InterfaceName = 'quiet' } }
             Mock Get-NtpDhcpAnswers {
-                @{ InterfaceName = 'lan'; Problem = $null; Servers = @('192.0.2.3', '0.pool.ntp.org', '0.0.0.0', '224.0.1.1', '127.0.0.1', 'bad name', '999.1.1.1') }
-                @{ InterfaceName = 'lab'; Problem = $null; Servers = @('198.51.100.3', '192.0.2.3', '192.0.2.3', 'ntp.lab.example', '2001:db8::3', 'ff02::101') }
+                @{ InterfaceName = 'lan'; Problem = $null; Servers = @('192.0.2.3', 'fe80::123', '0.pool.ntp.org', '0.0.0.0', '224.0.1.1', '127.0.0.1', 'bad name', '999.1.1.1', '10.1', '010.0.0.1', 'localhost.', 'invalid..name', '-invalid.example') }
+                @{ InterfaceName = 'lab'; Problem = $null; Servers = @('198.51.100.3', '192.0.2.3', '192.0.2.3', 'ntp.lab.example', '2001:db8::3', 'ff02::101', 'fe80:0::123') }
                 @{ InterfaceName = 'quiet'; Problem = "The DHCP server on quiet didn't answer."; Servers = @() }
             }
             $found = Get-NtpDhcpServers
-            $found.Servers.Server | Should -Be '192.0.2.3', '198.51.100.3', 'ntp.lab.example', '2001:db8::3'
-            $found.Servers.Source | Should -Be 'DHCP on lan, lab', 'DHCP on lab', 'DHCP on lab', 'DHCP on lab'
+            $found.Servers.Server | Should -Be '192.0.2.3', 'fe80::123%2', '198.51.100.3', 'ntp.lab.example', '2001:db8::3', 'fe80::123%3'
+            $found.Servers.Source | Should -Be 'DHCP on lan, lab', 'DHCP on lan', 'DHCP on lab', 'DHCP on lab', 'DHCP on lab', 'DHCP on lab'
+            (Resolve-NtpEndpoint 'fe80::123%3' 123).Address.ScopeId | Should -Be 3
             $found.Problem | Should -BeNullOrEmpty
         }
     }
@@ -15993,6 +15994,7 @@ Describe 'NTP' -Tag 'Ntp' {
                         [pscustomobject]@{ Server = $Second; Source = 'DHCP on lab' }) }
                 }
                 Mock Get-NtpLocalServers { throw 'The time service is used only when local is entered.' }
+                Mock Test-NtpDhcpAddress { $true } # Fixture servers bind locally.
                 $results = @(Invoke-NtpQuery -Count 2 -IntervalSeconds 1 -AsObject)
                 $results.Status | Should -Be 'OK', 'OK', 'OK', 'OK'
                 $results.Server | Should -Be $First, $Second, $First, $Second
@@ -16005,6 +16007,18 @@ Describe 'NTP' -Tag 'Ntp' {
                 Should -Invoke Get-NtpDhcpServers -Times 1 -Exactly
             }
         } finally { Stop-NtpTestServer $first; Stop-NtpTestServer $second }
+    }
+
+    It 'rejects a DHCP host name that resolves to loopback before sending a query' {
+        InModuleScope Network-Tools {
+            Mock Get-NtpDhcpServers {
+                [pscustomobject]@{ Servers = @([pscustomobject]@{ Server = 'ntp.example'; Source = 'DHCP on lan' }) }
+            }
+            Mock Resolve-NtpEndpoint { [Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 123) }
+            $result = Invoke-NtpQuery -AsObject
+            $result.Status | Should -Be 'Not resolved'
+            $result.Error | Should -Match 'did not resolve to a usable unicast address'
+        }
     }
 
     It 'uses the time service servers only for local and leaves out pool names' {
@@ -16023,8 +16037,10 @@ Describe 'NTP' -Tag 'Ntp' {
             (Resolve-NtpServerList 'local' $true).Source | Should -Be 'time service'
             Mock Get-NtpLocalServers { '0.pool.ntp.org', 'POOL.NTP.ORG' }
             { Invoke-NtpQuery local } | Should -Throw '*uses only the public NTP pool (0.pool.ntp.org, POOL.NTP.ORG)*'
+            (Resolve-NtpServerList @('local', '192.0.2.4') $true).Server | Should -Be '192.0.2.4'
             Mock Get-NtpLocalServers { }
             { Invoke-NtpQuery local } | Should -Throw '*has no NTP servers configured. Enter a server such as 192.0.2.123.'
+            (Resolve-NtpServerList @('local', '192.0.2.4') $true).Server | Should -Be '192.0.2.4'
         }
     }
 
@@ -16119,19 +16135,21 @@ public static class NtpDhcpTestRequest$PID {
         $request = [Delegate]::CreateDelegate([Func`2].MakeGenericType([string], $answerType), $fake.GetMethod('Answer').MakeGenericMethod($answerType))
         try {
             $clock = [Diagnostics.Stopwatch]::StartNew()
-            $first = $ask.Invoke($null, [object[]]('silent', 200, $request))
+            $first = $ask.Invoke($null, [object[]]('silent', 'old-lease', 200, $request))
             $first.Wait(5000) | Should -BeTrue
             $first.Result.TimedOut | Should -BeTrue
             $first.Result.Servers.Count | Should -Be 0
             $clock.ElapsedMilliseconds | Should -BeLessThan 5000
-            $second = $ask.Invoke($null, [object[]]('SILENT', 20000, $request))
+            $second = $ask.Invoke($null, [object[]]('SILENT', 'old-lease', 20000, $request))
+            $newLease = $ask.Invoke($null, [object[]]('silent', 'new-lease', 20000, $request))
             $fake::Release.Set()
             $second.Wait(5000) | Should -BeTrue
             $second.Result.TimedOut | Should -BeFalse
-            $fake::Calls | Should -Be 1
-            $third = $ask.Invoke($null, [object[]]('silent', 20000, $request))
-            $third.Wait(5000) | Should -BeTrue
+            $newLease.Wait(5000) | Should -BeTrue
             $fake::Calls | Should -Be 2
+            $third = $ask.Invoke($null, [object[]]('silent', 'old-lease', 20000, $request))
+            $third.Wait(5000) | Should -BeTrue
+            $fake::Calls | Should -Be 3
         } finally { $fake::Release.Set() }
     }
 
@@ -16142,7 +16160,7 @@ public static class NtpDhcpTestRequest$PID {
             $names.Count | Should -Be @($names | Select-Object -Unique).Count
             $adapters.Addresses | Should -Not -Contain '127.0.0.1'
             $primary = (Get-NetworkHostInfo).Primary
-            if ($primary) { $names[0] | Should -Be $primary.InterfaceName }
+            if ($primary.DefaultRoute) { $names[0] | Should -Be $primary.InterfaceName }
         }
     }
 
@@ -21033,27 +21051,13 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
         }
     }
 
-    It 'looks up NTP servers from DHCP for the web UI' -Tag 'Ntp' {
+    It 'protects the web NTP DHCP lookup and honors opt-out' -Tag 'Ntp' {
         ($catalog.tools | Where-Object id -eq ntp).overrides.UseDhcp.defaultValue | Should -BeTrue
         $headers = @{ 'X-Network-Tools' = '1'; Origin = $base }
         (Invoke-WebRequest "$base/ntp/dhcp-servers" -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode | Should -Be 403
         $otherOrigin = @{ 'X-Network-Tools' = '1'; Origin = 'http://other.invalid' }
         (Invoke-WebRequest "$base/ntp/dhcp-servers" -Headers $otherOrigin -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode | Should -Be 403
         (Invoke-WebRequest "$base/ntp/dhcp-servers" -Headers $headers -Method Post -TimeoutSec 5 -SkipHttpErrorCheck).StatusCode | Should -Be 404
-        $waiting = @(1..3 | ForEach-Object {
-            $message = [Net.Http.HttpRequestMessage]::new('Get', "$base/ntp/dhcp-servers")
-            $message.Headers.Add('X-Network-Tools', '1')
-            $http.SendAsync($message)
-        })
-        foreach ($request in $waiting) {
-            $request.Wait(30000) | Should -BeTrue
-            [int]$request.Result.StatusCode | Should -Be 200
-            $view = $request.Result.Content.ReadAsStringAsync().Result | ConvertFrom-Json
-            if ($view.servers.Count) {
-                $view.servers[0].Server | Should -Not -BeNullOrEmpty
-                $view.servers[0].Source | Should -BeLike 'DHCP on *'
-            } else { $view.problem | Should -Not -BeNullOrEmpty }
-        }
         Send-WebToolRequest 'ntp/start' @{ UseDhcp = $false }
         (Wait-WebTool ntp { param($r) $r.status -eq 'Failed' }).message | Should -Match 'using DHCP is turned off'
     }

@@ -39,9 +39,10 @@ function setupNtpDhcp(form) {
     again.type = 'button';
     // stale: the network changed during a check, so its answer may describe the old one.
     let found = null, checking = false, stale = false;
-    const wanted = () => !Server.value.trim() && UseDhcp.checked;
+    const hasServer = () => readListField(Server.value).length > 0;
+    const wanted = () => !hasServer() && UseDhcp.checked;
     const render = () => {
-        const typed = Boolean(Server.value.trim());
+        const typed = hasServer();
         UseDhcp.disabled = typed;
         UseDhcp.closest('.check').classList.toggle('unavailable',typed);
         const advice = 'Enter a server, or local for the servers this computer’s time service uses.';
@@ -66,12 +67,13 @@ function setupNtpDhcp(form) {
                 if (!response.ok) throw Error();
                 found = await response.json();
             } catch { found = {servers:[],problem:'Could not check DHCP for NTP servers.'}; }
-        } while (stale && online);
+        } while (stale && online && wanted());
+        if (stale || !wanted()) found = null;
         checking = false;
         render();
     };
     // The command looks the servers up again when it starts, so it can run while a check is still going.
-    form.ntpServerMissing = () => !Server.value.trim() && (!UseDhcp.checked || !checking && found?.servers.length === 0);
+    form.ntpServerMissing = () => !hasServer() && (!UseDhcp.checked || !checking && found?.servers.length === 0);
     again.onclick = () => form.refreshNtpDhcp();
     const changed = () => { if (wanted() && !found && !checking) form.refreshNtpDhcp(); else render(); };
     form.addEventListener('input',changed);
