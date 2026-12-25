@@ -78,4 +78,4 @@ jobs:
             throw "These tests are running on PowerShell $($PSVersionTable.PSVersion)."
           }
           Import-Module Pester -RequiredVersion 5.9.1
-          Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/Trace*.Tests.ps1, ./tests/web -CI
+          Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/Trace*.Tests.ps1, ./tests/web, ./tests/StartupSpeed.Tests.ps1 -CI
