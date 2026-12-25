@@ -199,7 +199,9 @@ Open **Servers → DNS server**. Use **+** to create a listener tab with its own
 
 ### NTP
 
-Open **Discover → NTP client** to compare servers and check their replies. With no server entered, it uses the [NTP servers from DHCP](tools/ntp.md#servers-from-dhcp). Set **Rounds** to chart the results over time. **NTP control query** reads a device's NTP state, and **NTP broadcast listener** receives broadcast NTP. Open **Servers → NTP server** to serve time. Use **+** to create a server tab with its own address, port, time source, and faults. Faults apply only to the clients listed in **Clients that get faults**. If Linux requires permission for the port, use **Start as administrator** when available, or enter a higher port for local tests. [NTP examples and fault settings](tools/ntp.md)
+Open **Discover → NTP client** to collect samples and compare the servers. The result shows the combined offset and why each server was selected or rejected. Expand a server to see individual samples. Use **Keep running** to watch the combined offset over time, or **SNTP** for a single exchange per server. An empty server list uses the servers from DHCP. [NTP servers from DHCP](tools/ntp.md#servers-from-dhcp)
+
+**NTP control query** reads a device's NTP state, and **NTP broadcast listener** receives broadcast NTP. Open **Servers → NTP server** to serve time. Use **+** to create a server tab with its own address, port, time source, and faults. Faults apply only to the clients listed in **Clients that get faults**. If Linux requires permission for the port, use **Start as administrator** when available, or enter a higher port for local tests. [NTP examples and fault settings](tools/ntp.md)
 
 ### Local sockets
 

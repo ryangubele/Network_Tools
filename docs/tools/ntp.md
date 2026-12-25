@@ -10,9 +10,15 @@ Invoke-NtpQuery 192.0.2.123, 198.51.100.123
 Invoke-NtpQuery 192.0.2.123, '[2001:db8::123]:1123' -TimeoutMs 500
 ```
 
-With no server, the command queries the servers that DHCP supplied. See [Servers from DHCP](#servers-from-dhcp). Each server receives one client request. The results show the offset of this computer's clock from the server, the round-trip delay, the stratum, and the reference ID.
+With no server, the command queries the servers that DHCP supplied. See [Servers from DHCP](#servers-from-dhcp).
 
-Each reply is checked the way an [RFC 5905](https://www.rfc-editor.org/rfc/rfc5905.html) client checks it. The results flag a reply that a client would discard: an origin timestamp that doesn't echo the request, a zero transmit timestamp, a kiss-o'-death, the unsynchronized leap indicator, or a root distance over 1.5 seconds. The command still reports the offset and delay so you can see what the server sent. The status column shows values such as `OK`, `OK with warnings`, `Rejected`, `Unsynchronized`, `Kiss RATE`, or `No reply`. Warnings go to the warning stream. Use `-AsObject` to keep them in the result only, and `Format-List *` to see the decoded request and reply.
+The client starts with a burst of up to eight requests per server about two seconds apart. Four usable replies typically provide enough samples to make a first report in six to eight seconds. It stops the startup burst for a silent server after four attempts. A longer reply timeout or NTS key exchange can extend startup.
+
+Each association keeps an eight-stage clock filter and an octal reach register. The [RFC 5905](https://www.rfc-editor.org/rfc/rfc5905.html) selection process requires a majority among eligible associations, rejects falsetickers, removes cluster outliers and combines the remaining offsets. A single eligible server produces a result marked **Not cross-checked**. When two eligible servers disagree and no majority is possible, both appear in the report with no combined result. The maximum peer distance is one second plus the dispersion allowance for one poll interval.
+
+The terminal shows samples as they arrive, followed by the combined result and one association row per server. Scripts get these same association rows in the pipeline. Each row keeps the query result fields and adds `Selection`, `SelectionReason`, `Reach`, `JitterMs`, `Samples` and the shared `System` result. The system offset is measured against this computer's clock. The reported clock action and frequency correction apply to an in-memory clock. An offset beyond the panic threshold is reported with the reason the simulated clock declines the adjustment.
+
+Use `-Sntp` for the quick single-request behavior. Each reply reports offset, round-trip delay, stratum, reference ID and checks for invalid timestamps, authentication, kiss-o'-death and synchronization state. Use `-AsObject` to suppress terminal progress and warnings. Use `Format-List *` to inspect decoded request and reply fields.
 
 Timestamps are placed in the NTP era closest to this computer's clock. A reply from after 2036-02-07 06:28:16 UTC (era 1) gets a warning that shows the date a client without era handling would read.
 
@@ -37,16 +43,19 @@ Invoke-NtpQuery local
 Invoke-NtpQuery local, 192.0.2.123
 ```
 
-`local` stands for the servers this computer's time service uses: W32Time on Windows, or chrony, systemd-timesyncd, or ntpd on Linux. Names in the public NTP pool are left out, and the `Source` property says how many were skipped. If that leaves no servers, the command stops with an error. Pool servers are queried only when you enter their names.
+`local` stands for the servers this computer's time service uses, including W32Time on Windows and chrony, systemd-timesyncd or ntpd on Linux. Names in the public NTP pool are left out, and the `Source` property says how many were skipped. If that leaves no servers, the command stops with an error. You can enter a pool server explicitly.
 
 ### Monitor over time
 
 ```powershell
-Invoke-NtpQuery 192.0.2.123, 198.51.100.123 -Count 30 -IntervalSeconds 2
+Invoke-NtpQuery 192.0.2.123, 198.51.100.123 -Count 30
 Invoke-NtpQuery 192.0.2.123 -Count 0
+Invoke-NtpQuery 192.0.2.123 -Sntp -Count 3 -IntervalSeconds 16
 ```
 
-`-Count` sets the number of rounds, and `0` keeps querying until you press Ctrl+C. Each result carries its `Round`. `-IntervalSeconds` defaults to 16, the shortest poll interval NTP allows. A shorter interval is fine for lab devices, but public servers may answer with kiss-o'-death `RATE`, so the command warns when it polls one faster. With `-Nts`, later rounds spend the cookies from earlier replies instead of repeating key exchange.
+`-Count` sets the number of reports, and `0` keeps querying until you press Ctrl+C. After startup, the poll interval starts at 64 seconds and adapts as the simulated clock settles. Set `-IntervalSeconds` to use a fixed interval after the burst. A server that returns `RATE` is polled less often. `DENY` and `RSTR` stop the association. With `-Sntp`, `-Count` sets the number of single-request rounds and `-IntervalSeconds` defaults to 16.
+
+Fault and authentication settings apply to each request in either mode. Full NTP excludes authentication failures from the clock filter. With `-Nts`, each association reuses the cookies from earlier replies and renews its session when needed.
 
 ## Read a device's NTP state
 

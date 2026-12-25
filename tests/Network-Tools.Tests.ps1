@@ -16221,6 +16221,97 @@ Describe 'Invoke-SyslogServer' -Tag Syslog {
     }
 }
 
+Describe 'NTP clock algorithms' -Tag 'Ntp' {
+    BeforeAll {
+        $namespace = InModuleScope Network-Tools { Initialize-Ntp }
+        $algorithms = "$namespace.NtpClockAlgorithms" -as [type]
+        $candidate = "$namespace.NtpClockCandidate" -as [type]
+        $sample = "$namespace.NtpClockSample" -as [type]
+    }
+
+    It 'filters by minimum delay and weights the empty stages and sample age' {
+        $samples = @(
+            $sample::new(0.013, 0.025, 0, 4)
+            $sample::new(0.012, 0.023, 0, 3)
+            $sample::new(0.011, 0.021, 0, 2)
+            $sample::new(0.010, 0.020, 0, 1)
+        )
+        $first = $algorithms::Filter(@($samples[3]), 1, 1e-6)
+        $first.Dispersion | Should -Be 7.9375
+        $first.Jitter | Should -Be 1e-6
+
+        $filtered = $algorithms::Filter($samples, 4, 1e-6)
+        $filtered.Sample.Offset | Should -Be 0.010
+        $filtered.Sample.Delay | Should -Be 0.020
+        $filtered.Sample.Epoch | Should -Be 1
+        [Math]::Round($filtered.Dispersion, 9) | Should -Be 0.937531875
+        [Math]::Round($filtered.Jitter, 9) | Should -Be 0.002160247
+        [Math]::Round($algorithms::PeerDistance($filtered, 0.010, 0.002, 5), 9) | Should -Be 0.956752122
+    }
+
+    It 'finds a majority intersection and excludes the falseticker' {
+        $peers = @(
+            $candidate::new(0, 2, 0.010, 0.020, 0.001)
+            $candidate::new(1, 2, 0.012, 0.020, 0.001)
+            $candidate::new(2, 2, 0.008, 0.020, 0.001)
+            $candidate::new(3, 1, 0.500, 0.020, 0.001)
+        )
+        $selection = $algorithms::Select($peers)
+        $selection.Low | Should -Be -0.008
+        $selection.High | Should -Be 0.028
+        $selection.Truechimers.Association | Should -Be @(0, 1, 2)
+        $algorithms::Select(@($peers[0], $peers[3])) | Should -BeNullOrEmpty
+        $algorithms::Select(@($peers[0], $peers[1])).Truechimers.Count | Should -Be 2
+        $algorithms::Select(@($peers[0])).Truechimers.Count | Should -Be 1
+    }
+
+    It 'drops a cluster outlier only when it reduces jitter and leaves three survivors' {
+        $peers = @(
+            $candidate::new(0, 2, 0.010, 0.020, 0.001)
+            $candidate::new(1, 2, 0.011, 0.020, 0.001)
+            $candidate::new(2, 2, 0.0095, 0.020, 0.001)
+            $candidate::new(3, 2, 0.018, 0.020, 0.001)
+        )
+        $algorithms::Cluster($peers).Survivors.Association | Should -Be @(0, 1, 2)
+        $noisy = @($peers | ForEach-Object {
+            $candidate::new($_.Association, $_.Stratum, $_.Offset, $_.RootDistance, 0.020)
+        })
+        $algorithms::Cluster($noisy).Survivors.Count | Should -Be 4
+    }
+
+    It 'combines offsets by inverse distance and retains the previous peer when eligible' {
+        $peers = @(
+            $candidate::new(0, 2, 0.010, 0.010, 0.001)
+            $candidate::new(1, 2, 0.012, 0.020, 0.001)
+            $candidate::new(2, 2, 0.008, 0.040, 0.001)
+        )
+        $cluster = $algorithms::Cluster($peers)
+        $combined = $algorithms::Combine($cluster, -1)
+        $combined.Peer.Association | Should -Be 0
+        [Math]::Round($combined.Offset, 9) | Should -Be 0.010285714
+        [Math]::Round($combined.PeerJitter, 9) | Should -Be 0.001309307
+        [Math]::Round($combined.Jitter, 9) | Should -Be 0.003422614
+        $algorithms::Combine($cluster, 1).Peer.Association | Should -Be 1
+
+        $filtered = $algorithms::Filter(@($sample::new(0, 0.020, 0, 1)) * 8, 1, 1e-6)
+        $algorithms::SystemDispersion($filtered, 0.002, 0, 4) | Should -Be 0.007
+    }
+
+    It 'uses monotonic sample epochs to simulate frequency acquisition, a spike and a sustained clock step' {
+        $clock = ("$namespace.NtpSimulatedClock" -as [type])::new()
+        $clock.Observe(0, 0.01) | Should -Be 'Measuring frequency'
+        $clock.Observe(899, 0.01) | Should -Be 'Measuring frequency'
+        $clock.Observe(900, 0.01) | Should -Be 'Slew'
+        $clock.Frequency | Should -Be 0
+        $clock.Observe(964, 0.3) | Should -Be 'Spike ignored'
+        [Math]::Abs($clock.Correction) | Should -BeLessThan 0.01
+        $clock.Observe(1865, 0.3) | Should -Be 'Step'
+        [Math]::Round($clock.Correction, 9) | Should -Be 0.3
+        $clock.PollExponent | Should -Be 6
+        $clock.Observe(1900, 1200) | Should -Be 'Panic threshold exceeded'
+    }
+}
+
 Describe 'NTP' -Tag 'Ntp' {
     BeforeAll {
         $ntpManifest = (Resolve-Path $modulePath).Path
@@ -16316,14 +16407,14 @@ Describe 'NTP' -Tag 'Ntp' {
                 }
                 Mock Get-NtpLocalServers { throw 'The time service is used only when local is entered.' }
                 Mock Test-NtpDhcpAddress { $true } # Fixture servers bind locally.
-                $results = @(Invoke-NtpQuery -Count 2 -IntervalSeconds 1 -AsObject)
+                $results = @(Invoke-NtpQuery -Sntp -Count 2 -IntervalSeconds 1 -AsObject)
                 $results.Status | Should -Be 'OK', 'OK', 'OK', 'OK'
                 $results.Server | Should -Be $First, $Second, $First, $Second
                 $results.Source | Should -Be 'DHCP on lan', 'DHCP on lab', 'DHCP on lan', 'DHCP on lab'
                 ($results | Format-Table | Out-String -Width 300) | Should -Match "$([regex]::Escape($First)) \(DHCP on lan\)"
                 Should -Invoke Get-NtpDhcpServers -Times 1 -Exactly
 
-                $typed = Invoke-NtpQuery $First -AsObject
+                $typed = Invoke-NtpQuery -Sntp $First -AsObject
                 $typed.Source | Should -BeNullOrEmpty
                 Should -Invoke Get-NtpDhcpServers -Times 1 -Exactly
             }
@@ -16521,10 +16612,65 @@ public static class NtpDhcpTestRequest$PID {
         }
     }
 
+    It 'reports the full NTP majority, falseticker and disagreement among two servers' {
+        $first = $second = $bad = $null
+        $key = '7 SHA1 HEX:00112233445566778899AABBCCDDEEFF00112233'
+        try {
+            $first = Start-NtpTestServer @{ Key = $key }
+            $second = Start-NtpTestServer @{ Key = $key; ClockOffsetSeconds = 0.01 }
+            $bad = Start-NtpTestServer @{ Key = $key; ClockOffsetSeconds = 5 }
+            $results = @(Invoke-NtpQuery $first.Endpoint, $second.Endpoint, $bad.Endpoint -Key $key -AsObject -TimeoutMs 500)
+            $results.Count | Should -Be 3
+            $results.ResultKind | Select-Object -Unique | Should -Be 'Association'
+            $results[0].System.CrossChecked | Should -BeTrue
+            $results[0].System.Survivors | Should -Be 2
+            $results[0].Authentication | Should -Be 'Key 7 (SHA1) verified'
+            [Math]::Abs($results[0].System.OffsetMs) | Should -BeLessThan 100
+            $results[2].Selection | Should -Be 'falsetick'
+            $results[2].SelectionReason | Should -Match 'majority correctness interval'
+            $results[0].Samples.Count | Should -BeGreaterOrEqual 4
+            $results[0].Reach | Should -Match '^(017|037|077|177|377)$'
+
+            $disagree = @(Invoke-NtpQuery $first.Endpoint, $bad.Endpoint -Key $key -AsObject -TimeoutMs 500)
+            $disagree.Count | Should -Be 2
+            $disagree.SystemStatus | Should -Be 'No majority', 'No majority'
+            @($disagree.Where({ $_.System })).Count | Should -Be 0
+        } finally {
+            foreach ($started in $first, $second, $bad) { if ($started) { Stop-NtpTestServer $started } }
+        }
+    }
+
+    It 'keeps a single authenticated NTP association and reuses its NTS session' {
+        $server = Start-NtpTestServer @{ Nts = $true; NtsPort = 0 }
+        try {
+            $ntsPort = ([Net.IPEndPoint]::Parse($server.Listening.NtsEndpoint)).Port
+            $result = Invoke-NtpQuery $server.Endpoint -Nts -NtsPort $ntsPort -CertificateFingerprint $server.Listening.CertificateFingerprint -AsObject
+            $result.Tally | Should -Be '*'
+            $result.SystemStatus | Should -Be 'Not cross-checked'
+            $result.System.CrossChecked | Should -BeFalse
+            $result.Authentication | Should -Match '^NTS verified'
+            $logged = Read-NtpTestEvents $server ($result.Samples.Count + 1)
+            @($logged | Where-Object Event -eq 'NTS-KE').Count | Should -Be 1
+            @($logged | Where-Object Event -eq 'Replied').Count | Should -BeGreaterOrEqual 4
+        } finally { Stop-NtpTestServer $server }
+    }
+
+    It 'honors a rate kiss without continuing the startup burst' {
+        $server = Start-NtpTestServer @{ Fault = 'kiss RATE'; FaultClient = '127.0.0.1' }
+        try {
+            $result = Invoke-NtpQuery $server.Endpoint -AsObject
+            $result.System | Should -BeNullOrEmpty
+            $result.Status | Should -Be 'Kiss RATE'
+            $result.SelectionReason | Should -Match 'slow down'
+            $result.PollIntervalSeconds | Should -BeGreaterOrEqual 128
+            $result.Samples.Count | Should -Be 1
+        } finally { Stop-NtpTestServer $server }
+    }
+
     It 'serves this computer''s clock and checks the reply like a client' {
         $server = Start-NtpTestServer @{}
         try {
-            $result = Invoke-NtpQuery $server.Endpoint -AsObject
+            $result = Invoke-NtpQuery -Sntp $server.Endpoint -AsObject
             $result.PSObject.TypeNames | Should -Contain 'NetworkTools.NtpQueryResult'
             $result.Status | Should -Be 'OK'
             $result.Usable | Should -BeTrue
@@ -16544,7 +16690,7 @@ public static class NtpDhcpTestRequest$PID {
         $server = Start-NtpTestServer @{ ListenAddress = [Net.IPAddress]::Any }
         try {
             $port = ([Net.IPEndPoint]::Parse($server.Endpoint)).Port
-            (Invoke-NtpQuery "127.0.0.1:$port" -AsObject).Status | Should -Be 'OK'
+            (Invoke-NtpQuery -Sntp "127.0.0.1:$port" -AsObject).Status | Should -Be 'OK'
         } finally { Stop-NtpTestServer $server }
     }
 
@@ -16552,10 +16698,10 @@ public static class NtpDhcpTestRequest$PID {
         $server = Start-NtpTestServer @{ Fault = @('origin random', 'duplicate 1', 'sourceport other'); FaultClient = '127.0.0.2' }
         try {
             $server.Listening.Warnings -join "`n" | Should -Match '^Fault for 127\.0\.0\.2'
-            $clean = Invoke-NtpQuery $server.Endpoint -AsObject
+            $clean = Invoke-NtpQuery -Sntp $server.Endpoint -AsObject
             $clean.Status | Should -Be 'OK'
             $clean.Duplicates | Should -Be 0
-            $faulted = Invoke-NtpQuery $server.Endpoint -LocalAddress 127.0.0.2 -AsObject
+            $faulted = Invoke-NtpQuery -Sntp $server.Endpoint -LocalAddress 127.0.0.2 -AsObject
             $faulted.Usable | Should -BeFalse
             $faulted.Status | Should -Be 'Rejected'
             $faulted.Duplicates | Should -Be 1
@@ -16571,7 +16717,7 @@ public static class NtpDhcpTestRequest$PID {
         $server = Start-NtpTestServer @{ StartTime = '2036-02-07T07:00:00Z'; Frozen = $true }
         try {
             ($server.Listening.Warnings -join "`n") | Should -Match 'NTP era 1'
-            $result = Invoke-NtpQuery $server.Endpoint -AsObject
+            $result = Invoke-NtpQuery -Sntp $server.Endpoint -AsObject
             $result.ServerTime | Should -Be ([datetime]::new(2036, 2, 7, 7, 0, 0, [DateTimeKind]::Utc))
             ($result.Warnings -join "`n") | Should -Match 'era 1\. Clients without era handling read 1900-01-01T00:31:44'
         } finally { Stop-NtpTestServer $server }
@@ -16587,7 +16733,7 @@ public static class NtpDhcpTestRequest$PID {
                 $synced = (Read-NtpTestEvents $server 1) | Where-Object Event -eq 'Synchronized'
             }
             $synced | Should -Not -BeNullOrEmpty
-            $result = Invoke-NtpQuery $server.Endpoint -AsObject
+            $result = Invoke-NtpQuery -Sntp $server.Endpoint -AsObject
             $result.Stratum | Should -Be 3
             $result.ReferenceId | Should -Be '127.0.0.1'
             [Math]::Abs($result.OffsetMs - 3600000) | Should -BeLessThan 500
@@ -16603,7 +16749,7 @@ public static class NtpDhcpTestRequest$PID {
         $server = $null
         try {
             $server = Start-NtpTestServer @{ Upstream = "127.0.0.1:$($silent.Client.LocalEndPoint.Port)" }
-            $result = Invoke-NtpQuery $server.Endpoint -AsObject
+            $result = Invoke-NtpQuery -Sntp $server.Endpoint -AsObject
             $result.Status | Should -Be 'Kiss INIT'
             $result.Leap | Should -Be 3
             $result.Usable | Should -BeFalse
@@ -16620,7 +16766,7 @@ public static class NtpDhcpTestRequest$PID {
         { Invoke-NtpServer -Port 0 -TimeSource System -StartTime 2030-01-01T00:00:00Z } | Should -Throw '*-TimeSource Custom*'
         { Invoke-NtpServer -Port 0 -StartTime 2030-01-01T00:00:00Z -ClockOffsetSeconds 5 } | Should -Throw '*Choose -StartTime or -ClockOffsetSeconds*'
         { Invoke-NtpServer -Port 0 -FaultClient 10.1 -Fault 'drop 10%' } | Should -Throw '*isn''t an IP address*'
-        (Invoke-NtpQuery 10.1 -AsObject).Error | Should -Match 'four decimal octets'
+        (Invoke-NtpQuery -Sntp 10.1 -AsObject).Error | Should -Match 'four decimal octets'
     }
 
     It 'computes the AES-CMAC and AES-SIV test vectors from RFC 4493 and RFC 5297' {
@@ -16667,15 +16813,15 @@ public static class NtpDhcpTestRequest$PID {
         $key = '7 AES128CMAC HEX:00112233445566778899AABBCCDDEEFF'
         $server = Start-NtpTestServer @{ Key = @($key, '3 SHA1 HEX:00112233445566778899AABBCCDDEEFF00112233'); RequireAuthentication = $true }
         try {
-            $signed = Invoke-NtpQuery $server.Endpoint -Key $key -AsObject
+            $signed = Invoke-NtpQuery -Sntp $server.Endpoint -Key $key -AsObject
             $signed.Status | Should -Be 'OK'
             $signed.Authentication | Should -Be 'Key 7 (AES128CMAC) verified'
             ($signed.Reply.Fields | Where-Object Name -eq 'MAC').Value | Should -Match '^Key ID 7, 16-byte digest'
-            $wrong = Invoke-NtpQuery $server.Endpoint -Key '7 AES128CMAC HEX:00112233445566778899AABBCCDDEEF0' -AsObject
+            $wrong = Invoke-NtpQuery -Sntp $server.Endpoint -Key '7 AES128CMAC HEX:00112233445566778899AABBCCDDEEF0' -AsObject
             $wrong.Status | Should -Be 'Not authenticated'
             $wrong.Authentication | Should -Be 'Key 7: crypto-NAK'
             $wrong.Usable | Should -BeFalse
-            (Invoke-NtpQuery $server.Endpoint -TimeoutMs 400 -AsObject).Status | Should -Be 'No reply'
+            (Invoke-NtpQuery -Sntp $server.Endpoint -TimeoutMs 400 -AsObject).Status | Should -Be 'No reply'
             $logged = Read-NtpTestEvents $server 3
             ($logged | Where-Object Event -eq 'Ignored').Summary | Should -Match 'unauthenticated'
             ($logged | Where-Object Authentication -eq 'Key 7: MAC failed').Notes | Should -Match 'crypto-NAK'
@@ -16688,18 +16834,18 @@ public static class NtpDhcpTestRequest$PID {
             $server.Listening.CertificateFingerprint | Should -Match '^[0-9A-F]{64}$'
             $server.Listening.CertificatePem | Should -Match 'BEGIN CERTIFICATE'
             $ntsPort = ([Net.IPEndPoint]::Parse($server.Listening.NtsEndpoint)).Port
-            $result = Invoke-NtpQuery $server.Endpoint -Nts -NtsPort $ntsPort -CertificateFingerprint $server.Listening.CertificateFingerprint -AsObject
+            $result = Invoke-NtpQuery -Sntp $server.Endpoint -Nts -NtsPort $ntsPort -CertificateFingerprint $server.Listening.CertificateFingerprint -AsObject
             $result.Status | Should -Be 'OK'
             $result.Authentication | Should -Be 'NTS verified, 1 new cookie'
             $result.Nts.CookieCount | Should -Be 8
             $result.Nts.Alpn | Should -Be 'ntske/1'
             $result.Nts.NtpPort | Should -Be ([Net.IPEndPoint]::Parse($server.Endpoint)).Port
             $result.Reply.Fields.Name | Should -Contain 'NTS Authenticator and Encrypted Extension Fields'
-            $untrusted = Invoke-NtpQuery $server.Endpoint -Nts -NtsPort $ntsPort -AsObject
+            $untrusted = Invoke-NtpQuery -Sntp $server.Endpoint -Nts -NtsPort $ntsPort -AsObject
             $untrusted.Status | Should -Be 'NTS-KE failed'
             $untrusted.Error | Should -Match "CertificateFingerprint $($server.Listening.CertificateFingerprint)"
-            (Invoke-NtpQuery $server.Endpoint -Nts -NtsPort $ntsPort -SkipCertificateCheck -AsObject).Status | Should -Be 'OK'
-            $badCookie = Invoke-NtpQuery $server.Endpoint -Nts -NtsPort $ntsPort -SkipCertificateCheck -Fault 'nts cookie bad' -AsObject
+            (Invoke-NtpQuery -Sntp $server.Endpoint -Nts -NtsPort $ntsPort -SkipCertificateCheck -AsObject).Status | Should -Be 'OK'
+            $badCookie = Invoke-NtpQuery -Sntp $server.Endpoint -Nts -NtsPort $ntsPort -SkipCertificateCheck -Fault 'nts cookie bad' -AsObject
             $badCookie.Status | Should -Be 'Kiss NTSN'
             $logged = Read-NtpTestEvents $server 6
             @($logged | Where-Object Event -eq 'NTS-KE').Count | Should -Be 3
@@ -16715,7 +16861,7 @@ public static class NtpDhcpTestRequest$PID {
             $field = $tls.GetField('FirstShareGroup', [Reflection.BindingFlags]'NonPublic, Static')
             $field.SetValue($null, 29)
             $ntsPort = ([Net.IPEndPoint]::Parse($server.Listening.NtsEndpoint)).Port
-            $result = Invoke-NtpQuery $server.Endpoint -Nts -NtsPort $ntsPort -CertificateFingerprint $server.Listening.CertificateFingerprint -AsObject
+            $result = Invoke-NtpQuery -Sntp $server.Endpoint -Nts -NtsPort $ntsPort -CertificateFingerprint $server.Listening.CertificateFingerprint -AsObject
             $result.Status | Should -Be 'OK'
             $result.Nts.Tls | Should -Match 'P-256 after a HelloRetryRequest'
         } finally {
@@ -16729,10 +16875,10 @@ public static class NtpDhcpTestRequest$PID {
         try {
             $ntsPort = ([Net.IPEndPoint]::Parse($server.Listening.NtsEndpoint)).Port
             $settings = @{ Nts = $true; NtsPort = $ntsPort; SkipCertificateCheck = $true; AsObject = $true }
-            $clean = Invoke-NtpQuery $server.Endpoint @settings
+            $clean = Invoke-NtpQuery -Sntp $server.Endpoint @settings
             $clean.Status | Should -Be 'OK'
             $clean.Nts.CookieCount | Should -Be 8
-            $faulted = Invoke-NtpQuery $server.Endpoint @settings -LocalAddress 127.0.0.2
+            $faulted = Invoke-NtpQuery -Sntp $server.Endpoint @settings -LocalAddress 127.0.0.2
             $faulted.Status | Should -Be 'Kiss NTSN'
             $faulted.Nts.CookieCount | Should -Be 2
             ($faulted.Warnings -join "`n") | Should -Match 'sent 2 cookies'
@@ -16744,17 +16890,17 @@ public static class NtpDhcpTestRequest$PID {
         try {
             $ntsPort = ([Net.IPEndPoint]::Parse($server.Listening.NtsEndpoint)).Port
             $settings = @{ Nts = $true; NtsPort = $ntsPort; SkipCertificateCheck = $true; AsObject = $true }
-            $error1 = Invoke-NtpQuery $server.Endpoint @settings -LocalAddress 127.0.0.2
+            $error1 = Invoke-NtpQuery -Sntp $server.Endpoint @settings -LocalAddress 127.0.0.2
             $error1.Status | Should -Be 'NTS-KE failed'
             $error1.Error | Should -Match 'Bad Request'
-            $noAlpn = Invoke-NtpQuery $server.Endpoint @settings -Fault 'ke alpn none'
+            $noAlpn = Invoke-NtpQuery -Sntp $server.Endpoint @settings -Fault 'ke alpn none'
             $noAlpn.Status | Should -Be 'NTS-KE failed'
             $noAlpn.Error | Should -Match 'no_application_protocol'
         } finally { Stop-NtpTestServer $server }
         $silent = Start-NtpTestServer @{ Nts = $true; NtsPort = 0; Fault = 'ke alpn none'; FaultClient = '127.0.0.1' }
         try {
             $ntsPort = ([Net.IPEndPoint]::Parse($silent.Listening.NtsEndpoint)).Port
-            $result = Invoke-NtpQuery $silent.Endpoint -Nts -NtsPort $ntsPort -SkipCertificateCheck -AsObject
+            $result = Invoke-NtpQuery -Sntp $silent.Endpoint -Nts -NtsPort $ntsPort -SkipCertificateCheck -AsObject
             $result.Error | Should -Match 'without selecting the ntske/1'
         } finally { Stop-NtpTestServer $silent }
     }
@@ -16786,7 +16932,7 @@ public static class NtpDhcpTestRequest$PID {
             try {
                 $server.Listening.CertificateFingerprint | Should -Be $expected.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256)
                 $ntsPort = ([Net.IPEndPoint]::Parse($server.Listening.NtsEndpoint)).Port
-                $result = Invoke-NtpQuery $server.Endpoint -Nts -NtsPort $ntsPort -CertificateFingerprint $server.Listening.CertificateFingerprint -AsObject
+                $result = Invoke-NtpQuery -Sntp $server.Endpoint -Nts -NtsPort $ntsPort -CertificateFingerprint $server.Listening.CertificateFingerprint -AsObject
                 $result.Authentication | Should -Be 'NTS verified, 1 new cookie'
             } finally { Stop-NtpTestServer $server }
         }
@@ -16827,7 +16973,7 @@ public static class NtpDhcpTestRequest$PID {
         $server = Start-NtpTestServer @{ Nts = $true; NtsPort = 0 }
         try {
             $ntsPort = ([Net.IPEndPoint]::Parse($server.Listening.NtsEndpoint)).Port
-            $rounds = @(Invoke-NtpQuery $server.Endpoint -Count 3 -IntervalSeconds 1 -Nts -NtsPort $ntsPort -CertificateFingerprint $server.Listening.CertificateFingerprint -AsObject)
+            $rounds = @(Invoke-NtpQuery -Sntp $server.Endpoint -Count 3 -IntervalSeconds 1 -Nts -NtsPort $ntsPort -CertificateFingerprint $server.Listening.CertificateFingerprint -AsObject)
             $rounds.Count | Should -Be 3
             $rounds.Round | Should -Be @(1, 2, 3)
             @($rounds | Where-Object Status -eq 'OK').Count | Should -Be 3
@@ -16840,7 +16986,7 @@ public static class NtpDhcpTestRequest$PID {
     It 'delays faulted replies precisely even below the system timer interval' {
         $server = Start-NtpTestServer @{ Fault = 'delay 40ms'; FaultClient = '127.0.0.1' }
         try {
-            $delays = @(Invoke-NtpQuery $server.Endpoint -Count 3 -IntervalSeconds 1 -AsObject | Select-Object -Skip 1 | ForEach-Object DelayMs)
+            $delays = @(Invoke-NtpQuery -Sntp $server.Endpoint -Count 3 -IntervalSeconds 1 -AsObject | Select-Object -Skip 1 | ForEach-Object DelayMs)
             foreach ($delay in $delays) { $delay | Should -BeGreaterOrEqual 40 }
             # A late system timer delays every reply, so the fastest one shows it without failing on one slow sample.
             ($delays | Measure-Object -Minimum).Minimum | Should -BeLessThan 52
@@ -16995,10 +17141,10 @@ public static class NtpDhcpTestRequest$PID {
     It 'sends nonconforming requests and reports how the server treats them' {
         $server = Start-NtpTestServer @{}
         try {
-            $ignored = Invoke-NtpQuery $server.Endpoint -Fault 'version 7' -TimeoutMs 400 -AsObject
+            $ignored = Invoke-NtpQuery -Sntp $server.Endpoint -Fault 'version 7' -TimeoutMs 400 -AsObject
             $ignored.Status | Should -Be 'No reply'
             $ignored.Request.Version | Should -Be 7
-            $zero = Invoke-NtpQuery $server.Endpoint -Fault 'transmit zero' -AsObject
+            $zero = Invoke-NtpQuery -Sntp $server.Endpoint -Fault 'transmit zero' -AsObject
             $zero.Reply.OriginTime | Should -BeNullOrEmpty
             $zero.Status | Should -Be 'OK'
             $logged = Read-NtpTestEvents $server 2
@@ -21211,10 +21357,10 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             $run = Wait-WebTool $slot {param($r) $r.status -eq 'Running' -and $r.listening}
             $endpoint = $run.listening.Endpoint
             $run.listening.Warnings -join "`n" | Should -Match 'kiss-o''-death RATE'
-            $clean = Invoke-NtpQuery $endpoint -AsObject
+            $clean = Invoke-NtpQuery -Sntp $endpoint -AsObject
             $clean.Status | Should -Be 'OK'
             [Math]::Abs($clean.OffsetMs - 30000) | Should -BeLessThan 1000
-            (Invoke-NtpQuery $endpoint -LocalAddress 127.0.0.2 -AsObject).KissCode | Should -Be 'RATE'
+            (Invoke-NtpQuery -Sntp $endpoint -LocalAddress 127.0.0.2 -AsObject).KissCode | Should -Be 'RATE'
             $log = Wait-WebTool $slot {param($r) @($r.rows.Where({ $_.Event -eq 'Faulted reply' })).Count -eq 1 -and @($r.rows.Where({ $_.Event -eq 'Replied' })).Count -eq 1}
             $log.rows.Where({ $_.Event -eq 'Faulted reply' })[0].Client | Should -Match '^127\.0\.0\.2:'
             $log.rows.Where({ $_.Event -eq 'Faulted reply' })[0].Reply.KissCode | Should -Be 'RATE'
@@ -21239,9 +21385,9 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             $run.settings.PSObject.Properties.Name | Should -Not -Contain 'Key'
             $run.listening.CertificateFingerprint | Should -Match '^[0-9A-F]{64}$'
             $ntsPort = ([Net.IPEndPoint]::Parse($run.listening.NtsEndpoint)).Port
-            $result = Invoke-NtpQuery $run.listening.Endpoint -Nts -NtsPort $ntsPort -CertificateFingerprint $run.listening.CertificateFingerprint -AsObject
+            $result = Invoke-NtpQuery -Sntp $run.listening.Endpoint -Nts -NtsPort $ntsPort -CertificateFingerprint $run.listening.CertificateFingerprint -AsObject
             $result.Authentication | Should -Be 'NTS verified, 1 new cookie'
-            (Invoke-NtpQuery $run.listening.Endpoint -Key '7 SHA1 HEX:00112233445566778899AABBCCDDEEFF00112233' -AsObject).Authentication | Should -Be 'Key 7 (SHA1) verified'
+            (Invoke-NtpQuery -Sntp $run.listening.Endpoint -Key '7 SHA1 HEX:00112233445566778899AABBCCDDEEFF00112233' -AsObject).Authentication | Should -Be 'Key 7 (SHA1) verified'
         } finally {
             Send-WebToolRequest "ntpserver/$slot/stop" @{}
             [void](Wait-WebTool $slot {param($r) $r.status -in 'Stopped','Completed'})

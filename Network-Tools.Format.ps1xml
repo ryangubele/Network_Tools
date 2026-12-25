@@ -108,6 +108,34 @@
       </TableControl>
     </View>
     <View>
+      <Name>NetworkToolsNtpAssociationResult</Name>
+      <ViewSelectedBy><TypeName>NetworkTools.NtpAssociationResult</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Server</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Selection</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Reach</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Poll (s)</Label><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Offset (ms)</Label><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Jitter (ms)</Label><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Reason</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+              <TableColumnItem><ScriptBlock>if ($_.Source) { "$($_.Server) ($($_.Source))" } else { $_.Server }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><ScriptBlock>"$($_.Tally) $($_.Selection)"</ScriptBlock></TableColumnItem>
+              <TableColumnItem><PropertyName>Reach</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>PollIntervalSeconds</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($null -ne $_.OffsetMs) { $_.OffsetMs.ToString('0.000') }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($null -ne $_.JitterMs) { $_.JitterMs.ToString('0.000') }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><PropertyName>SelectionReason</PropertyName></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+    <View>
       <Name>NetworkToolsNtpServerEvent</Name>
       <ViewSelectedBy><TypeName>NetworkTools.NtpServerEvent</TypeName></ViewSelectedBy>
       <TableControl>

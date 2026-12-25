@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Net;
@@ -474,7 +475,7 @@ namespace NetworkTools.Ntp
                 warnings.Add("The root delay has its top bit set. Some clients read it as negative.");
             double distance = delay / 2 + dispersion;
             if (distance > MaxDistance)
-                warnings.Add("Root distance " + NtpTime.Duration(distance) + " exceeds the 1.5 s limit. RFC 5905 clients reject this server.");
+                warnings.Add("Root distance " + NtpTime.Duration(distance) + " exceeds the 1.5 s limit for single-reply checks.");
             if (reply.Poll != 0 && (reply.Poll < 4 || reply.Poll > 17))
                 warnings.Add("Poll " + reply.Poll + " is outside the usual 4 to 17 (16 s to 36 h).");
             if (reply.Precision > 0 || reply.Precision < -32)
@@ -1129,12 +1130,27 @@ namespace NetworkTools.Ntp
         public NtsKeResult Nts { get; set; }
         public int Round { get; set; }
         public DateTime Time { get; set; }
+        public string ResultKind { get; set; }
+        public string Selection { get; set; }
+        public string Tally { get; set; }
+        public string SelectionReason { get; set; }
+        public string Reach { get; set; }
+        public double? PollIntervalSeconds { get; set; }
+        public double? JitterMs { get; set; }
+        public NtpClientSample[] Samples { get; set; }
+        public NtpSystemResult System { get; set; }
+        public string SystemStatus { get; set; }
 
         internal NtpPacket ReplyPacket;
         // The reply came from the queried port and echoes the request, so it isn't a spoofed kiss-o'-death.
         internal bool Genuine;
+        internal bool Authenticated;
+        internal long ReceivedStamp;
+        internal IPAddress LocalAddress;
         internal double OffsetSeconds;
         internal double DelaySeconds;
+
+        internal NtpQueryResult Copy() { return (NtpQueryResult)MemberwiseClone(); }
     }
 
     public sealed class NtpQueryOptions
@@ -1149,8 +1165,17 @@ namespace NetworkTools.Ntp
         public string CertificateFingerprint;
         public bool SkipCertificateCheck;
         public int Round;
+        internal int? AssociationPoll;
         // NTS sessions by server, so later rounds spend cookies instead of repeating key exchange.
         public ConcurrentDictionary<string, NtsKeResult> NtsSessions = new ConcurrentDictionary<string, NtsKeResult>(StringComparer.OrdinalIgnoreCase);
+
+        internal NtpQueryOptions ForAssociationPoll(int exponent, int round)
+        {
+            var options = (NtpQueryOptions)MemberwiseClone();
+            options.Round = round;
+            options.AssociationPoll = exponent;
+            return options;
+        }
     }
 
     public static class NtpClient
@@ -1234,6 +1259,15 @@ namespace NetworkTools.Ntp
                 }
                 socket.Bind(new IPEndPoint(options.LocalAddress ?? (endpoint.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any), 0));
                 var request = new NtpPacket { Version = options.Version, Mode = 3 };
+                bool association = options.AssociationPoll.HasValue;
+                if (association)
+                {
+                    request.Poll = options.AssociationPoll.Value;
+                    request.Precision = -20;
+                    socket.Connect(endpoint);
+                    result.LocalAddress = ((IPEndPoint)socket.LocalEndPoint).Address;
+                }
+                long sentStamp = Stopwatch.GetTimestamp();
                 DateTime sent = DateTime.UtcNow;
                 ulong t1 = NtpTime.Encode(sent);
                 request.TransmitTime = t1;
@@ -1249,7 +1283,8 @@ namespace NetworkTools.Ntp
                 result.Sent = sent;
                 try
                 {
-                    socket.SendTo(wire, endpoint);
+                    if (association) socket.Send(wire);
+                    else socket.SendTo(wire, endpoint);
                 }
                 catch (SocketException error)
                 {
@@ -1258,34 +1293,40 @@ namespace NetworkTools.Ntp
                     return result;
                 }
                 var buffer = new byte[4096];
-                var deadline = DateTime.UtcNow.AddMilliseconds(options.TimeoutMs);
-                DateTime? lingerUntil = null;
+                var wait = Stopwatch.StartNew();
+                double deadline = options.TimeoutMs;
+                double? lingerUntil = null;
                 var expected = Normalize(endpoint.Address);
                 while (true)
                 {
                     var limit = lingerUntil ?? deadline;
-                    var remaining = limit - DateTime.UtcNow;
-                    if (remaining <= TimeSpan.Zero) break;
+                    double remaining = limit - wait.Elapsed.TotalMilliseconds;
+                    if (remaining <= 0) break;
                     try
                     {
-                        if (!socket.Poll((int)Math.Min(remaining.TotalMilliseconds * 1000, 100000), SelectMode.SelectRead)) continue;
+                        if (!socket.Poll((int)Math.Min(remaining * 1000, 100000), SelectMode.SelectRead)) continue;
                         EndPoint from = new IPEndPoint(endpoint.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
-                        int length = socket.ReceiveFrom(buffer, ref from);
+                        int length = association ? socket.Receive(buffer) : socket.ReceiveFrom(buffer, ref from);
+                        long receivedStamp = Stopwatch.GetTimestamp();
                         DateTime received = DateTime.UtcNow;
-                        var source = (IPEndPoint)from;
+                        var source = association ? endpoint : (IPEndPoint)from;
                         if (!Normalize(source.Address).Equals(expected)) continue;
                         if (result.Responded) { result.Duplicates++; continue; }
                         var data = new byte[length];
                         Array.Copy(buffer, data, length);
                         result.Responded = true;
                         result.Received = received;
+                        result.ReceivedStamp = receivedStamp;
                         result.ReplyFrom = source.ToString();
-                        lingerUntil = received.AddMilliseconds(Math.Min(150, Math.Max(0, (deadline - received).TotalMilliseconds)));
-                        Evaluate(result, data, t1, NtpTime.Encode(received), expectedOrigin, options, received, endpoint, source, ke, uniqueId);
+                        lingerUntil = Math.Min(deadline, wait.Elapsed.TotalMilliseconds + 150);
+                        ulong t4 = association ?
+                            NtpTime.Add(t1, (receivedStamp - sentStamp) / (double)Stopwatch.Frequency) : NtpTime.Encode(received);
+                        Evaluate(result, data, t1, t4, expectedOrigin, options, received, endpoint, source, ke, uniqueId);
                     }
-                    catch (SocketException error) when (error.SocketErrorCode == SocketError.ConnectionReset || error.SocketErrorCode == SocketError.MessageSize)
+                    catch (SocketException error) when (error.SocketErrorCode == SocketError.ConnectionReset ||
+                        error.SocketErrorCode == SocketError.ConnectionRefused || error.SocketErrorCode == SocketError.MessageSize)
                     {
-                        if (error.SocketErrorCode == SocketError.ConnectionReset && !result.Responded)
+                        if (error.SocketErrorCode != SocketError.MessageSize && !result.Responded)
                         {
                             result.Status = "Port unreachable";
                             result.Error = endpoint + " reported that nothing is listening on UDP port " + endpoint.Port + ".";
@@ -1343,6 +1384,13 @@ namespace NetworkTools.Ntp
             return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
         }
 
+        internal static byte[] AddressReferenceId(IPAddress address)
+        {
+            byte[] bytes = Normalize(address).GetAddressBytes();
+            if (bytes.Length == 4) return bytes;
+            using (var md5 = MD5.Create()) return md5.ComputeHash(bytes).Take(4).ToArray();
+        }
+
         private static void Evaluate(NtpQueryResult result, byte[] data, ulong t1, ulong t4, ulong expectedOrigin, NtpQueryOptions options, DateTime received,
             IPEndPoint endpoint, IPEndPoint source, NtsKeResult ke, byte[] uniqueId)
         {
@@ -1363,12 +1411,15 @@ namespace NetworkTools.Ntp
             bool authenticated = true;
             if (ke != null) authenticated = CheckNts(result, data, reply, ke, uniqueId, warnings);
             else if (options.Key != null) authenticated = CheckMac(result, data, options.Key, warnings);
+            result.Authenticated = authenticated;
             result.Stratum = reply.Stratum;
             result.Leap = reply.Leap;
             result.ReferenceId = result.Reply.ReferenceId;
             result.KissCode = result.Reply.KissCode;
             result.ServerTime = result.Reply.TransmitTime;
-            double rootDistance = NtpTime.ShortToSeconds(reply.RootDelay) / 2 + NtpTime.ShortToSeconds(reply.RootDispersion);
+            double rootDelay = options.AssociationPoll.HasValue ?
+                unchecked((int)reply.RootDelay) / 65536.0 : NtpTime.ShortToSeconds(reply.RootDelay);
+            double rootDistance = rootDelay / 2 + NtpTime.ShortToSeconds(reply.RootDispersion);
             result.RootDistanceMs = rootDistance * 1000;
             if (reply.ReceiveTime != 0 && reply.TransmitTime != 0)
             {
@@ -1383,8 +1434,8 @@ namespace NetworkTools.Ntp
             result.Warnings = warnings.ToArray();
             bool kiss = reply.Stratum == 0;
             result.Usable = authenticated && !kiss && reply.Mode == 4 && reply.Version >= 1 && reply.Version <= 4 && reply.Leap != 3 && reply.Stratum <= 15 &&
-                reply.OriginTime == expectedOrigin && reply.TransmitTime != 0 && reply.ReceiveTime != 0 && rootDistance <= NtpChecks.MaxDistance &&
-                result.DelaySeconds >= 0;
+                reply.OriginTime == expectedOrigin && reply.TransmitTime != 0 && reply.ReceiveTime != 0 &&
+                (options.AssociationPoll.HasValue ? result.Genuine : rootDistance <= NtpChecks.MaxDistance && result.DelaySeconds >= 0);
             if (kiss) result.Status = "Kiss " + (result.KissCode ?? "(stratum 0)");
             else if (!authenticated) result.Status = "Not authenticated";
             else if (reply.Leap == 3 || reply.Stratum == 16) result.Status = "Unsynchronized";

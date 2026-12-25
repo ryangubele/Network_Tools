@@ -116,6 +116,11 @@ namespace NetworkTools.Ntp
         private static readonly string[] ClockSources = { "unspecified", "PPS", "LF radio", "HF radio", "UHF radio", "local", "NTP", "other", "wristwatch", "telephone modem" };
         // Peer selection codes, as ntpd's ntp_control.h and ntpq's tally characters define them.
         private static readonly string[] Selections = { "reject", "falsetick", "excess", "outlier", "candidate", "backup", "system peer", "PPS peer" };
+        private const string TallyCharacters = " x.-+#*o";
+
+        internal static string SelectionName(int code) { return Selections[code]; }
+
+        internal static string Tally(int code) { return TallyCharacters[code].ToString(); }
 
         public static string SystemStatus(int word)
         {
@@ -127,7 +132,7 @@ namespace NetworkTools.Ntp
         public static string PeerStatus(int word, out string selection)
         {
             int bits = word >> 11, select = (word >> 8) & 7, count = (word >> 4) & 0xF, code = word & 0xF;
-            selection = select < Selections.Length ? Selections[select] : select.ToString(CultureInfo.InvariantCulture);
+            selection = SelectionName(select);
             var flags = new List<string>();
             if ((bits & 0x10) != 0) flags.Add("configured");
             if ((bits & 0x08) != 0) flags.Add("authenticated");

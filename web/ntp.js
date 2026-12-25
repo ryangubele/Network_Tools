@@ -16,10 +16,23 @@ function ntpToggle(form,keys,shown) {
 }
 
 function setupNtpClientForm(form) {
+    const count = form.elements.Count;
+    const continuous = el('label',undefined,'check');
+    const keepRunning = el('input');
+    keepRunning.type = 'checkbox';
+    continuous.append(keepRunning,el('span','Keep running'));
+    const sntpField = form.elements.Sntp.closest('.switch-option') || form.elements.Sntp.closest('.check');
+    sntpField.after(continuous);
+    keepRunning.addEventListener('change',() => {
+        count.value = keepRunning.checked ? '0' : '1';
+        count.dispatchEvent(new Event('input',{bubbles:true}));
+    });
     const update = () => {
         const nts = form.elements.Nts.checked;
         ntpToggle(form,['NtsPort','CertificateFingerprint','SkipCertificateCheck'],nts);
         ntpToggle(form,['Key','KeyId'],!nts);
+        keepRunning.checked = count.value !== '' && Number(count.value) === 0;
+        form.elements.IntervalSeconds.placeholder = form.elements.Sntp.checked ? '16' : 'Automatic';
     };
     form.addEventListener('input',update);
     form.addEventListener('change',update);
@@ -322,6 +335,7 @@ function ntpMonitorSummary(run) {
 }
 
 function ntpClientReadings(run,box) {
+    if (run.rows.some(row => row.ResultKind)) return ntpAssociationReadings(run,box);
     const section = el('section',undefined,'dhcp-packets ntp-results');
     const expanded = ntpExpanded(box);
     const lastRound = Math.max(...run.rows.map(row => row.Round || 1));
@@ -354,6 +368,67 @@ function ntpClientReadings(run,box) {
         entry.append(summary);
         if (row.ServerTime) entry.append(el('p','Server time ' + new Date(row.ServerTime).toISOString() + (row.ReplyFrom ? ' · from ' + row.ReplyFrom : ''),'dhcp-meta'));
         ntpEntryBody(entry,row);
+        section.append(entry);
+    }
+    return section;
+}
+
+function ntpAssociationReadings(run,box) {
+    ntpAddLabels();
+    const section = el('section',undefined,'dhcp-packets ntp-results');
+    const expanded = ntpExpanded(box);
+    const reports = run.rows.filter(row => row.ResultKind === 'Association');
+    const samples = run.rows.filter(row => row.ResultKind === 'Sample');
+    const latest = reports[reports.length - 1];
+    if (latest?.System) {
+        const system = latest.System;
+        section.append(tiles([
+            ['System offset',ntpDuration(system.OffsetMs)],
+            ['System jitter',ntpDuration(system.JitterMs)],
+            ['Root distance',ntpDuration(system.RootDistanceMs)],
+            ['System peer',system.Peer],
+            ['Agreement',system.CrossChecked ? system.Survivors + ' of ' + system.Associations + ' combined' : 'Not cross-checked']
+        ]));
+        if (system.ClockAction) section.append(el('p',
+            'Simulated clock · ' + system.ClockAction + ' · Correction ' + ntpDuration(system.SimulatedCorrectionMs),'dhcp-meta'));
+    } else section.append(el('p',latest?.SystemStatus || 'Collecting NTP samples','dhcp-meta'));
+
+    const offsets = new Map(reports.filter(row => row.System).map(row =>
+        [row.Round,{time:new Date(row.Time).getTime(),value:row.System.OffsetMs}]));
+    const chart = ntpChart('Combined offset',[{name:'System offset',color:ntpSeriesColors[0],points:[...offsets.values()]}]);
+    if (chart) section.append(chart);
+
+    const current = new Map(reports.filter(row => row.Round === latest?.Round).map(row => [row.Server,row]));
+    const recentSamples = new Map(samples.map(row => [row.Server,row]));
+    const servers = [...new Set([...current.keys(),...recentSamples.keys()])];
+    for (const server of servers) {
+        const row = current.get(server);
+        const sample = recentSamples.get(server);
+        const entry = el('details',undefined,'dhcp-packet');
+        entry.dataset.ntp = run.id + ':' + server;
+        entry.open = expanded.get(entry.dataset.ntp) ?? false;
+        const summary = el('summary');
+        const state = el('span',row?.Selection || sample?.Status,'result-state');
+        if (row?.Selection === 'system peer' || row?.Selection === 'candidate') state.dataset.tone = 'positive';
+        summary.append(el('strong',server),state);
+        if (row?.Source || sample?.Source) summary.append(el('span','From ' + (row?.Source || sample.Source)));
+        if (row?.OffsetMs != null) {
+            summary.append(el('span','Offset ' + ntpDuration(row.OffsetMs) + ' · Delay ' + ntpDuration(row.DelayMs) +
+                ' · Jitter ' + ntpDuration(row.JitterMs)));
+        }
+        if (row?.Reach) summary.append(el('span','Reach ' + row.Reach + ' · Poll ' + row.PollIntervalSeconds + ' s'));
+        entry.append(summary);
+        if (row?.SelectionReason) entry.append(el('p',row.SelectionReason,'dhcp-meta'));
+        if (sample && row && sample.Time > row.Time) {
+            entry.append(el('p','Latest sample ' + sample.Status + ' · Offset ' + ntpDuration(sample.OffsetMs),'dhcp-meta'));
+        }
+        const history = row?.Samples?.length ? row.Samples :
+            samples.filter(item => item.Server === server).slice(-8);
+        if (history.length) entry.append(table(['Time','Status','OffsetMs','DelayMs'],history.map(item => ({
+            Time:ntpTime.format(new Date(item.Time)), Status:item.Status,
+            OffsetMs:ntpDuration(item.OffsetMs), DelayMs:ntpDuration(item.DelayMs)
+        })),'ntp-monitor'));
+        ntpEntryBody(entry,sample || row);
         section.append(entry);
     }
     return section;

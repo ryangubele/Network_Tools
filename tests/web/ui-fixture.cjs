@@ -2107,10 +2107,17 @@ async function exerciseUi(fixture, catalogSnapshot) {
             note.querySelector('button').click();
             ntpLookups[5](found('192.0.2.6'));
             await flush();
+            const keepRunning = [...form.querySelectorAll('label.check')].find(field => field.textContent === 'Keep running').querySelector('input');
+            keepRunning.click();
+            assert.equal(form.elements.Count.value,'0');
+            input(form.elements.Sntp,true);
+            assert.equal(form.elements.IntervalSeconds.placeholder,'16');
             form.dispatchEvent(new window.Event('submit',{cancelable:true}));
             await flush();
             assert.equal(ntpStarts.length,1);
             assert.equal(ntpStarts[0].UseDhcp,true);
+            assert.equal(ntpStarts[0].Sntp,true);
+            assert.equal(ntpStarts[0].Count,0);
 
             update(4);
             await flush();
@@ -2125,6 +2132,25 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 rows:[{Server:'192.0.2.6',Source:'DHCP on eth0',Status:'No reply',Round:1,Findings:[]}]}]);
             await flush();
             assert.match(find('main').textContent,/From DHCP on eth0/);
+
+            const sample = {ResultKind:'Sample',Server:'192.0.2.6',Source:'DHCP on eth0',Status:'OK',
+                Round:1,Time:firstReading,OffsetMs:1.25,DelayMs:3,Usable:true};
+            const baseRun = {id:'b'.repeat(32),slot:'ntp',tool:'ntp',status:'Running',omitted:0};
+            update(3,[{...baseRun,rows:[sample]}]);
+            await flush();
+            assert.match(find('main').textContent,/Collecting NTP samples/);
+            const report = {...sample,ResultKind:'Association',Selection:'system peer',SelectionReason:'Preferred surviving association',
+                Reach:'017',PollIntervalSeconds:64,JitterMs:0.2,Samples:[sample],System:{
+                    Peer:sample.Server,OffsetMs:1.25,JitterMs:0.2,RootDistanceMs:2,Survivors:1,Associations:1,CrossChecked:false
+                }};
+            update(3,[{...baseRun,rows:[sample,report]}]);
+            await flush();
+            const result = find('main');
+            assert.match(result.textContent,/System offset.*1.25 ms/);
+            assert.match(result.textContent,/Not cross-checked/);
+            assert.match(result.textContent,/system peer/);
+            assert.match(result.textContent,/Reach 017 · Poll 64 s/);
+            assert.match(find('details[data-ntp] tbody').textContent,/1.25 ms/);
             return;
         }
         if (fixture === 'result-numbers') {
