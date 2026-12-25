@@ -3,7 +3,7 @@
 `Start-NetworkToolsWebUI` provides a browser alternative to the terminal for the network tools.
 
 ```powershell
-Import-Module ./Network-Tools.psd1
+Import-Module Network-Tools
 Start-NetworkToolsWebUI
 ```
 

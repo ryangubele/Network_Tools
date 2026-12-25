@@ -5,11 +5,12 @@ A PowerShell 7 module for everyday network checks and lab tasks on Windows and L
 ## Quick start
 
 ```powershell
-Import-Module ./Network-Tools.psd1
-Start-NetworkToolsWebUI   # or run any command, e.g. Invoke-BwMon 10.0.0.1 -Community public
+Install-Module Network-Tools
+Import-Module Network-Tools
+Start-NetworkToolsWebUI   # or run a command, such as Invoke-BandwidthTest
 ```
 
-See [Setup](docs/setup.md) for requirements and details.
+Needs PowerShell 7.2 or later. See [Setup](docs/setup.md) for requirements and details.
 
 ## Documentation
 

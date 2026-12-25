@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- PowerShell 7 or later (the manifest sets `PowerShellVersion = '7.0'`; `Invoke-NetworkScan` relies on `ForEach-Object -Parallel`).
+- PowerShell 7.2 or later.
 - Windows or Linux.
 
 Some tasks have additional requirements:
@@ -15,32 +15,23 @@ Some tasks have additional requirements:
 
 ## Get the module
 
-Clone the repository:
+Install it from the PowerShell Gallery:
 
 ```powershell
-git clone https://github.com/stevenservo-hub/Network_Tools.git
-cd Network_Tools
+Install-Module Network-Tools
 ```
 
-A `Network-Tools` package is also published to the PowerShell Gallery, but published versions can lag behind `main`. This manual describes the code on `main`.
+Run `Update-Module Network-Tools` to get a newer version.
+
+To work on the module itself, see [Contributing](contributing.md#local-development).
 
 ## Import the module
 
-Import the manifest from the repository folder:
-
 ```powershell
-Import-Module ./Network-Tools.psd1 -Force
+Import-Module Network-Tools
 ```
 
-Importing `Network-Tools.psm1` directly also works:
-
-```powershell
-Import-Module .\Network-Tools.psm1 -Force
-```
-
-Importing the manifest also loads the format file and exports only the public commands and aliases listed in [Overview](overview.md#commands).
-
-Check what was loaded:
+This loads the commands and aliases listed in [Overview](overview.md#commands). Check what was loaded:
 
 ```powershell
 Get-Command -Module Network-Tools
@@ -52,7 +43,6 @@ Every command has comment-based help, so `Get-Help <command> -Full` lists all pa
 ## Launch the web UI
 
 ```powershell
-Import-Module ./Network-Tools.psd1
 Start-NetworkToolsWebUI
 ```
 
