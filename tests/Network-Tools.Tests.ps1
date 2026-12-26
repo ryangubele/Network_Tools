@@ -82,6 +82,89 @@ Describe 'Module import' -Tag 'ModuleImport' {
     }
 }
 
+Describe 'PowerShell 7.0 compatibility' -Tag 'Compatibility' {
+    BeforeAll {
+        $root = Split-Path -Parent (Resolve-Path -LiteralPath $modulePath).Path
+        $sources = @(Get-Item -LiteralPath (Join-Path $root 'Network-Tools.psm1')) + @(Get-ChildItem -LiteralPath (Join-Path $root 'features') -Filter *.ps1)
+        $trees = @(foreach ($file in $sources) {
+            $tokens = $errors = $null
+            $tree = [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+            @{ Name = $file.Name; Tree = $tree }
+        })
+        function Find-ModuleSyntax([scriptblock]$Predicate) {
+            foreach ($item in $trees) {
+                foreach ($node in $item.Tree.FindAll($Predicate, $true)) {
+                    [pscustomobject]@{ Node = $node; Place = "$($item.Name):$($node.Extent.StartLineNumber) $($node.Extent.Text)" }
+                }
+            }
+        }
+    }
+
+    It 'has no hexadecimal literal that 7.0 reads as a negative number' {
+        # 7.0 reads 0xFFFFFFFFL as -1. Later versions read 4294967295.
+        (Find-ModuleSyntax {
+            param ($node)
+            $node -is [Management.Automation.Language.ConstantExpressionAst] -and $node.Extent.Text -match '^[+-]?0x[89a-f][0-9a-f]{7}l$'
+        }).Place | Should -BeNullOrEmpty -Because '[long][uint32]::MaxValue is the same on every version'
+    }
+
+    It 'has no command or method call on the left of ??' {
+        # 7.0 evaluates the left side twice, so a call that reads or changes something does it again.
+        (Find-ModuleSyntax {
+            param ($node)
+            $node -is [Management.Automation.Language.BinaryExpressionAst] -and $node.Operator -eq 'QuestionQuestion' -and
+                $node.Left.Find({
+                    param ($child)
+                    $child -is [Management.Automation.Language.CommandAst] -or $child -is [Management.Automation.Language.InvokeMemberExpressionAst]
+                }, $true)
+        }).Place | Should -BeNullOrEmpty -Because 'the result of a call belongs in a variable first'
+    }
+
+    It 'uses only static members and generic types that this version has' {
+        $missing = @(foreach ($item in Find-ModuleSyntax { param ($node) $node -is [Management.Automation.Language.TypeExpressionAst] }) {
+            $type = $item.Node.TypeName.GetReflectionType()
+            if ($item.Node.TypeName -is [Management.Automation.Language.GenericTypeName] -and !$type) { $item.Place; continue }
+            $parent = $item.Node.Parent
+            if (!$type -or $parent -isnot [Management.Automation.Language.MemberExpressionAst] -or !$parent.Static -or
+                $parent.Member -isnot [Management.Automation.Language.StringConstantExpressionAst] -or $parent.Member.Value -eq 'new') { continue }
+            if (!$type.GetMember($parent.Member.Value, [Reflection.BindingFlags]'Public, Static, FlattenHierarchy, IgnoreCase')) {
+                "$($item.Place)::$($parent.Member.Value)"
+            }
+        })
+        $missing | Should -BeNullOrEmpty
+    }
+
+    It 'reports the prefix length of every local address' {
+        $addresses = @((Get-NetworkHostInfo).Interfaces.Addresses)
+        ($addresses | Where-Object IPAddress -eq '127.0.0.1').PrefixLength | Should -Be 8
+        $addresses | Where-Object { $_.PrefixLength -isnot [int] } | Should -BeNullOrEmpty
+    }
+
+    It 'finds the prefix length another way when the runtime has none' {
+        $table = Join-Path $TestDrive 'if_inet6'
+        [IO.File]::WriteAllLines($table, [string[]]@(
+            'fe800000000000000000000000000001 02 40 20 80     eth0'
+            'fe800000000000000000000000000001 0b 80 20 80     eth1'
+            '20010db8000000000000000000000001 0b 30 00 80     eth1'))
+        InModuleScope Network-Tools -Parameters @{ Table = $table } {
+            foreach ($case in @(@('255.255.255.0', 24), @('255.255.255.254', 31), @('255.255.255.255', 32), @('128.0.0.0', 1))) {
+                Get-NetworkAddressPrefixLength @{ Address = [ipaddress]'192.0.2.1'; IPv4Mask = [ipaddress]$case[0] } | Should -Be $case[1]
+            }
+            foreach ($case in @(@('fe80::1%2', 64), @('fe80::1%11', 128), @('2001:db8::1', 48))) {
+                Get-NetworkAddressPrefixLength @{ Address = [ipaddress]$case[0] } -Ipv6Table $Table | Should -Be $case[1]
+            }
+        }
+    }
+
+    It 'treats a Linux loopback adapter as up' -Skip:(!$IsLinux) {
+        InModuleScope Network-Tools {
+            $loopback = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object NetworkInterfaceType -eq 'Loopback'
+            Test-NetworkAdapterUp $loopback | Should -BeTrue
+            Test-NetworkAdapterUp @{ OperationalStatus = 'Down' } | Should -BeFalse
+        }
+    }
+}
+
 Describe 'Strict network input' -Tag 'StrictNetworkInput' {
     It 'rejects <Value> in the shared parser' -ForEach @(
         @{ Value = '10'; Message = '*not a valid IPv4 address*' }
@@ -3481,8 +3564,12 @@ Describe 'Test-TcpPort' {
 
 Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
     BeforeAll {
-
-        Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/TlsInspectorPeer.cs')
+        # Earlier versions can't check trust without possible issuer downloads, so the report leaves trust out.
+        $offlineTrust = $PSVersionTable.PSVersion -ge [version]'7.1'
+        # .NET Core 3.1 has no way to give the test peer its issuer certificates, so it sends only the leaf.
+        $minimumSent = if ([Environment]::Version.Major -lt 5) { 1 } else { 2 }
+        $peerOptions = if ([Environment]::Version.Major -lt 5) { @{ CompilerOptions = '-define:NETCOREAPP3_1' } } else { @{} }
+        Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/TlsInspectorPeer.cs') @peerOptions
         $http = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
         $http.Start()
         $issuerPort = $http.LocalEndpoint.Port
@@ -3581,8 +3668,13 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         $report.LocalError | Should -BeNullOrEmpty
         $report.Local.NameMatches | Should -BeTrue
         $report.Local.PresentedCount | Should -Be 1
-        $report.Local.ChainStatus | Should -Contain 'PartialChain'
-        $report.Local.Findings.Message -join ' ' | Should -Match 'Could not find the issuer'
+        if ($offlineTrust) {
+            $report.Local.ChainStatus | Should -Contain 'PartialChain'
+            $report.Local.Findings.Message -join ' ' | Should -Match 'Could not find the issuer'
+        } else {
+            $report.Local.Trusted | Should -BeNullOrEmpty
+            $report.Local.Findings.Message -join ' ' | Should -Match 'Offline trust validation requires PowerShell 7\.1'
+        }
         $http.Pending() | Should -BeFalse
     }
 
@@ -3596,17 +3688,20 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         ($report.Local.Certificates.Fingerprint -join ',') | Should -Be ($expected -join ',')
         $report.Local.Certificates[1].Role | Should -Be 'Extra certificate'
         $report.Local.Certificates[4].Role | Should -Be 'Extra certificate'
-        ($report.Local.Certificates.PathPosition -join ',') | Should -Be '1,,3,2,'
-        $report.Local.ChainStatus | Should -Contain 'UntrustedRoot'
+        if ($offlineTrust) {
+            ($report.Local.Certificates.PathPosition -join ',') | Should -Be '1,,3,2,'
+            $report.Local.ChainStatus | Should -Contain 'UntrustedRoot'
+        }
     }
 
-    It 'negotiates ordinary TLS 1.3 and reports the same cipher and SNI as the server' {
+    # .NET Core 3.1 can't serve TLS 1.3 on Windows, so the test peer can't run there.
+    It 'negotiates ordinary TLS 1.3 and reports the same cipher and SNI as the server' -Skip:($IsWindows -and [Environment]::Version.Major -lt 5) {
         $report = Get-TlsCertificate 127.0.0.1 -Port $tls13Peer.Port -ServerName tls-fixture.test
         $report.LocalError | Should -BeNullOrEmpty
         $report.Local.Protocol | Should -Be 'TLSv1.3'
         $report.Local.HandshakeSucceeded | Should -BeTrue
         $report.Local.NameMatches | Should -BeTrue
-        $report.Local.PresentedCount | Should -BeGreaterOrEqual 2
+        $report.Local.PresentedCount | Should -BeGreaterOrEqual $minimumSent
         $tls13Peer.ServerName | Should -Be 'tls-fixture.test'
         $tls13Peer.CipherSuite | Should -Be $report.Local.CipherSuite
     }
@@ -3730,9 +3825,11 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         $report.LocalError | Should -BeNullOrEmpty
         $report.Local.NameMatches | Should -BeTrue
         $report.Local.Protocol | Should -Match '^TLSv1\.[23]$'
-        $report.Local.PresentedCount | Should -BeGreaterOrEqual 2
-        $report.Local.Trusted | Should -BeFalse
-        $report.Local.ChainStatus.Count | Should -BeGreaterThan 0
+        $report.Local.PresentedCount | Should -BeGreaterOrEqual $minimumSent
+        if ($offlineTrust) {
+            $report.Local.Trusted | Should -BeFalse
+            $report.Local.ChainStatus.Count | Should -BeGreaterThan 0
+        } else { $report.Local.Trusted | Should -BeNullOrEmpty }
         $sent = @($report.Local.Certificates | Where-Object Source -eq 'Presented')
         ($sent.PresentedPosition -join ',') | Should -Be ((1..$report.Local.PresentedCount) -join ',')
         $report.Local.Leaf.SubjectAltNames | Should -Match 'tls-fixture\.test'
@@ -3811,7 +3908,11 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
     It 'inspects a protected PKCS#12 file and keeps its key out of the report and downloads' {
         $inputFile = Join-Path $TestDrive 'protected.p12'
         $bundle = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
-        $bundle.AddRange([Security.Cryptography.X509Certificates.X509Certificate2[]]@($leafWithKey, $issuerPublic, $root))
+        # The leaf and root both have private keys, but .NET Core 3.1 on Linux exports only one per file.
+        $bundleRoot = if ($IsLinux -and [Environment]::Version.Major -lt 5) {
+            [Security.Cryptography.X509Certificates.X509Certificate2]::new($root.RawData)
+        } else { $root }
+        $bundle.AddRange([Security.Cryptography.X509Certificates.X509Certificate2[]]@($leafWithKey, $issuerPublic, $bundleRoot))
         [IO.File]::WriteAllBytes($inputFile, $bundle.Export('Pfx', 'local test password'))
         $password = ConvertTo-SecureString 'local test password' -AsPlainText -Force
         $report = Get-TlsCertificate -LiteralPath $inputFile -Password $password
@@ -3831,7 +3932,8 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         }
     }
 
-    It 'accepts piped file objects and displays the file name, format, and certificates' {
+    # PowerShell 7.0 on Linux fails to read the Target property of a file, so it can't bind a piped one.
+    It 'accepts piped file objects and displays the file name, format, and certificates' -Skip:($IsLinux -and [Environment]::Version.Major -lt 5) {
         $path = Join-Path $TestDrive '[chain].pem'
         Copy-Item -LiteralPath $chain -Destination $path
         $files = Get-Item -LiteralPath $path, $chain
@@ -3920,7 +4022,7 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
         }
     }
 
-    It 'adds a post-quantum readiness summary to the server report' {
+    It 'adds a post-quantum readiness summary to the server report' -Skip:($IsWindows -and [Environment]::Version.Major -lt 5) {
         $report = Get-TlsCertificate 127.0.0.1 -Port $tls13Peer.Port -ServerName tls-fixture.test
         # The fixture uses the platform TLS stack, so its hybrid support depends on the runtime and OS.
         $report.PostQuantum.KeyExchange.Status | Should -BeIn 'Preferred', 'NotPreferred', 'NotSupported', 'Supported'
@@ -10238,7 +10340,7 @@ Describe 'Bandwidth test plots and CSV' {
             if ($IsLinux) {
                 $target = Join-Path $folder 'absent'
                 $link = Join-Path $folder 'symbolic.csv'
-                $null = [IO.File]::CreateSymbolicLink($link, $target)
+                $null = New-Item -ItemType SymbolicLink -Path $link -Value $target
                 { Open-BandwidthTestCsv $link } | Should -Throw
                 [IO.File]::Exists($target) | Should -BeFalse
             }
@@ -14472,7 +14574,7 @@ ns.child IN A 192.0.2.30
             $soa.Retry | Should -Be ([uint32]3000000000)
             $soa.Expire | Should -Be ([uint32]4294967294)
             $soa.Minimum | Should -Be ([uint32]2147483649)
-            [Convert]::ToHexString([Convert]::FromBase64String($reply.WireBase64)) | Should -Be ([Convert]::ToHexString([byte[]](New-SoaPacket 0)))
+            [Convert]::FromBase64String($reply.WireBase64) | Should -Be ([byte[]](New-SoaPacket 0))
         }
 
         It 'keeps the SOA fields in the JSON the web page receives, in the same nesting the web server sends' {
@@ -14517,8 +14619,8 @@ ns.child IN A 192.0.2.30
             $names = [byte[]]@(3) + [Text.Encoding]::ASCII.GetBytes('ns1') + [byte[]]@(7) + [Text.Encoding]::ASCII.GetBytes('example') + [byte[]]@(4) + [Text.Encoding]::ASCII.GetBytes('test') + [byte[]]@(0) +
                 [byte[]]@(8) + [Text.Encoding]::ASCII.GetBytes('john.doe') + [byte[]]@(7) + [Text.Encoding]::ASCII.GetBytes('example') + [byte[]]@(4) + [Text.Encoding]::ASCII.GetBytes('test') + [byte[]]@(0)
             $wire.Length | Should -Be ($names.Length + 20)
-            [Convert]::ToHexString($wire[0..($names.Length - 1)]) | Should -Be ([Convert]::ToHexString($names))
-            [Convert]::ToHexString($wire[$names.Length..($wire.Length - 1)]) | Should -Be 'FFFFFFFF80000000B2D05E00FFFFFFFE80000001'
+            $wire[0..($names.Length - 1)] | Should -Be $names
+            [BitConverter]::ToString($wire, $names.Length) | Should -Be 'FF-FF-FF-FF-80-00-00-00-B2-D0-5E-00-FF-FF-FF-FE-80-00-00-01'
         }
 
         It 'serves a zone SOA whose mailbox has an escaped dot in its local part' {
@@ -15445,6 +15547,41 @@ Describe 'NTP' -Tag 'Ntp' {
             $stop.Cancel()
             Remove-Job $listener -Force
             Stop-NtpTestServer $server
+        }
+    }
+
+    It 'stops <Command> promptly while it waits for packets' -ForEach @(
+        @{ Command = 'Invoke-NtpServer'; Settings = @{} }
+        @{ Command = 'Invoke-NtpListener'; Settings = @{ ListenAddress = [Net.IPAddress]::Loopback } }
+    ) {
+        $stop = [Threading.CancellationTokenSource]::new()
+        $output = [Collections.Concurrent.ConcurrentQueue[object]]::new()
+        $wake = [Net.Sockets.UdpClient]::new()
+        $job = Start-ThreadJob -ArgumentList $ntpManifest, $Command, $Settings, $stop.Token, $output {
+            param ($manifest, $command, $settings, $token, $output)
+            Import-Module $manifest -ErrorAction Stop
+            & $command @settings -Port 0 -AsObject -StopToken $token | ForEach-Object { $output.Enqueue($_) }
+        }
+        $endpoint = $null
+        try {
+            $listening = $null
+            for ($i = 0; $i -lt 100 -and !$output.TryDequeue([ref]$listening); $i++) { Start-Sleep -Milliseconds 100 }
+            $listening.Summary | Should -Match '^Listening on (127\.0\.0\.1:\d+)'
+            $endpoint = [Net.IPEndPoint]::Parse(($listening.Summary -replace '^Listening on (127\.0\.0\.1:\d+).*', '$1'))
+            Start-Sleep -Milliseconds 300
+            $stop.Cancel()
+            $job.Finished.WaitOne(5000) | Should -BeTrue -Because 'stopping must not depend on another packet arriving'
+            $job.State | Should -Be 'Completed'
+        } finally {
+            $stop.Cancel()
+            # A packet releases a receive that is still blocked, so a failure here can't hang the suite.
+            if ($endpoint -and !$job.Finished.WaitOne(0)) {
+                [void]$wake.Send([byte[]]::new(48), 48, $endpoint)
+                [void]$job.Finished.WaitOne(5000)
+            }
+            Remove-Job $job -Force
+            $wake.Dispose()
+            $stop.Dispose()
         }
     }
 
@@ -17151,7 +17288,7 @@ namespace NetworkTools.Tests {
 
     It 'adds only the requesting account to the socket ACL and preserves existing entries' -Skip:(!$IsWindows) {
         InModuleScope Network-Tools {
-            if (!('NetworkToolsXdpSocketAccess' -as [type])) { Add-Type -TypeDefinition $script:XdpSocketAccessSource }
+            Initialize-NetworkToolsXdpSocketAccess
             $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new('D:P(D;;GW;;;BG)(A;;GA;;;SY)(A;;GA;;;BA)')
             $user = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1001')
             [NetworkToolsXdpSocketAccess]::HasSocketAccess($descriptor.DiscretionaryAcl,$user) | Should -BeFalse
@@ -17175,6 +17312,8 @@ namespace NetworkTools.Tests {
             $parseErrors | Should -BeNullOrEmpty
             $command | Should -Match ([regex]::Escape("C:\Setup\user''s runtime\xdp.inf"))
             $command | Should -Match ([regex]::Escape("Grant('S-1-5-21-1-2-3-1001')"))
+            $command | Should -Match 'Add-Type -TypeDefinition \$configSource @compiler'
+            $command | Should -Not -Match '__[A-Z_]+__'
             $launch = New-NetworkToolsXdpInstallStartInfo $null $sid
             $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($launch.ArgumentList[2]))
             $command | Should -Not -Match 'netcfg'

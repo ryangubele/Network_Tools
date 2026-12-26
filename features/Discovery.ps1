@@ -141,8 +141,8 @@ function Get-NpcapAccess {
     if (!$Elevated) {
         $key = 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\npcap'
         try {
-            $adminOnly = [Microsoft.Win32.Registry]::GetValue("$key\Parameters", 'AdminOnly', $null) ??
-                [Microsoft.Win32.Registry]::GetValue($key, 'AdminOnly', 0)
+            $adminOnly = [Microsoft.Win32.Registry]::GetValue("$key\Parameters", 'AdminOnly', $null)
+            if ($null -eq $adminOnly) { $adminOnly = [Microsoft.Win32.Registry]::GetValue($key, 'AdminOnly', 0) }
         } catch [UnauthorizedAccessException], [Security.SecurityException] { $adminOnly = $true }
         if ($adminOnly) {
             return @{ available = $false; requiresElevation = $true
@@ -303,7 +303,7 @@ function Test-DiscoveryOnLinkIpv4 {
     $mask = [BitConverter]::ToUInt32($Local.IPv4Mask.GetAddressBytes())
     $network = [BitConverter]::ToUInt32($Local.Address.GetAddressBytes()) -band $mask
     ($remote -band $mask) -eq $network -and
-        ($Local.PrefixLength -ge 31 -or ($remote -ne $network -and $Source -ne (Get-DiscoveryBroadcast $Local)))
+        ((Get-NetworkAddressPrefixLength $Local) -ge 31 -or ($remote -ne $network -and $Source -ne (Get-DiscoveryBroadcast $Local)))
 }
 
 function Test-DiscoveryOnLinkSource {
@@ -314,13 +314,14 @@ function Test-DiscoveryOnLinkSource {
 
     $bytes = $Source.GetAddressBytes()
     foreach ($local in $UnicastAddresses) {
-        if ($local.Address.AddressFamily -ne $Source.AddressFamily -or $local.PrefixLength -le 0) { continue }
+        if ($local.Address.AddressFamily -ne $Source.AddressFamily) { continue }
+        $bits = [int](Get-NetworkAddressPrefixLength $local)
+        if ($bits -le 0) { continue }
         if ($bytes.Length -eq 4) {
             if (Test-DiscoveryOnLinkIpv4 $Source $local) { return $true }
             continue
         }
         $localBytes = $local.Address.GetAddressBytes()
-        $bits = [int]$local.PrefixLength
         for ($i = 0; $bits -gt 0; $i++) {
             $mask = 0xff -shl [Math]::Max(0, 8 - $bits)
             if ((($bytes[$i] -bxor $localBytes[$i]) -band $mask) -ne 0) { break }
@@ -361,7 +362,7 @@ function ConvertFrom-DiscoverySsdpDescription {
 function Get-DiscoveryBroadcast {
     param ($Local)
 
-    if ($Local.PrefixLength -ge 31) { return [ipaddress]::Broadcast }
+    if ((Get-NetworkAddressPrefixLength $Local) -ge 31) { return [ipaddress]::Broadcast }
     $octets = $Local.Address.GetAddressBytes()
     $mask = $Local.IPv4Mask.GetAddressBytes()
     for ($i = 0; $i -lt 4; $i++) { $octets[$i] = $octets[$i] -bor (255 -bxor $mask[$i]) }
@@ -383,7 +384,7 @@ function New-DiscoveryProbeTransport {
             if ($v6) { $target.ScopeId = $Family.Index }
             [Net.IPEndPoint]::new($target, $Port)
         }
-        if (!$v6 -and $local.PrefixLength -lt 31 -and ($Protocol -in 'MNDP','UBNT' -or $Definition.Broadcast)) {
+        if (!$v6 -and (Get-NetworkAddressPrefixLength $local) -lt 31 -and ($Protocol -in 'MNDP','UBNT' -or $Definition.Broadcast)) {
             [Net.IPEndPoint]::new((Get-DiscoveryBroadcast $local), $Port)
         }
     )
@@ -1144,7 +1145,8 @@ function Send-DiscoveryAdvertisement {
             $elapsed = $clock.Elapsed.TotalSeconds
             if ($ubdpSender -and $elapsed -ge $nextReply) {
                 try {
-                    $probe = $ubdpSender.Receive() ?? $ubdpReceiver.Receive()
+                    $probe = $ubdpSender.Receive()
+                    if (!$probe) { $probe = $ubdpReceiver.Receive() }
                 } catch {
                     $replyStatus.AwaitingProbe = $false
                     $replyStatus.Summary = "Receiving stopped. $($_.Exception.GetBaseException().Message)"

@@ -1541,6 +1541,16 @@ namespace NetworkTools.Ntp
         public NtpQueryResult[] Upstream { get; set; }
     }
 
+    internal static class NtpSocket
+    {
+        // On Linux with .NET Core 3.1, disposing a UDP socket waits for a blocked ReceiveFrom until another packet arrives.
+        // Receive loops wait here instead, so they notice that the owner is stopping.
+        internal static bool WaitReadable(Socket socket)
+        {
+            return socket.Poll(100000, SelectMode.SelectRead);
+        }
+    }
+
     public sealed class NtpServer : IDisposable
     {
         private const int MaxEvents = 5000;
@@ -1782,6 +1792,7 @@ namespace NetworkTools.Ntp
                 DateTime receivedReal;
                 try
                 {
+                    if (!NtpSocket.WaitReadable(socket)) continue;
                     length = socket.ReceiveFrom(buffer, ref remote);
                     receivedReal = DateTime.UtcNow;
                 }

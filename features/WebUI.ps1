@@ -437,7 +437,7 @@ function Start-NetworkToolsWebUI {
 
                 $networkInterfaces = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
                 $allAdapters = @(Get-DhcpAdapters -IncludeDown -NetworkInterfaces $networkInterfaces | Sort-Object Name)
-                $adapters = @($allAdapters.Where({ $_.OperationalStatus -eq 'Up' }))
+                $adapters = @($allAdapters.Where({ Test-NetworkAdapterUp $_ }))
                 $result = @{
                     adapters = @($adapters | ForEach-Object Name)
                     serverAdapters = @($allAdapters | ForEach-Object Name)
@@ -446,7 +446,7 @@ function Start-NetworkToolsWebUI {
                     npcap = Get-NpcapAccess $DhcpAvailable
                     listenAddresses = @(
                         foreach ($adapter in $networkInterfaces) {
-                            if ($adapter.OperationalStatus -ne 'Up') { continue }
+                            if (!(Test-NetworkAdapterUp $adapter)) { continue }
                             foreach ($ip in $adapter.GetIPProperties().UnicastAddresses) {
                                 @{ value = $ip.Address.ToString(); label = $adapter.Name }
                             }

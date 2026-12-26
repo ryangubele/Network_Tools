@@ -26,17 +26,25 @@ public sealed class TlsInspectorPeer : IDisposable
         }
         else
         {
+#if NETCOREAPP3_1
+            options.ServerCertificateSelectionCallback = (_, name) => { ServerName = name; return leaf; };
+#else
             options.ServerCertificate = leaf;
+#endif
         }
         Listen(async stream =>
         {
             using (var ssl = new SslStream(stream))
             {
+#if NETCOREAPP3_1
+                await ssl.AuthenticateAsServerAsync(options, System.Threading.CancellationToken.None);
+#else
                 await ssl.AuthenticateAsServerAsync((_, hello, __, ___) =>
                 {
                     ServerName = hello.ServerName;
                     return new ValueTask<SslServerAuthenticationOptions>(options);
                 }, null);
+#endif
                 CipherSuite = ssl.NegotiatedCipherSuite.ToString();
             }
         });

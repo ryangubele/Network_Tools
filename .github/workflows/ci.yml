@@ -11,6 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        powershell: ['', '7.0.0'] # Empty means the version on the runner.
+    name: test (${{ matrix.os }}${{ matrix.powershell && format(', PowerShell {0}', matrix.powershell) }})
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -38,32 +40,42 @@ jobs:
             "NETWORK_TOOLS_TEST_BROWSER=$chrome" >> $env:GITHUB_ENV
           }
 
+      - name: Install PowerShell 7.0.0
+        if: matrix.powershell == '7.0.0'
+        shell: pwsh
+        run: |
+          function Get-VerifiedFile ($Uri, $Sha256) {
+            $path = Join-Path $env:RUNNER_TEMP (Split-Path $Uri -Leaf)
+            Invoke-WebRequest $Uri -OutFile $path
+            if ((Get-FileHash -LiteralPath $path).Hash -ne $Sha256) { throw "The checksum of $Uri does not match." }
+            $path
+          }
+          $release = 'https://github.com/PowerShell/PowerShell/releases/download/v7.0.0'
+          $destination = (New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'PowerShell-7.0.0')).FullName
+          if ($IsWindows) {
+            $archive = Get-VerifiedFile "$release/PowerShell-7.0.0-win-x64.zip" 'CDA2CA2227FBEC2C753AA760859667B02007D14646A831BD908B8F749CBCC687'
+            Expand-Archive -LiteralPath $archive -DestinationPath $destination
+          } else {
+            $archive = Get-VerifiedFile "$release/powershell-7.0.0-linux-x64.tar.gz" '3E80A662A5DEFB283185961330C4A44D5D5179F9EB2A2EE74AC7E1D3CAF16B2C'
+            tar -xzf $archive -C $destination
+            chmod +x "$destination/pwsh"
+            # PowerShell 7.0.0 needs OpenSSL 1.1 and an older ICU, which this Ubuntu release no longer has.
+            $ubuntu = 'https://snapshot.ubuntu.com/ubuntu/20240501T000000Z/pool/main'
+            $openssl = Get-VerifiedFile "$ubuntu/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb" '09EE28588A1FB5613DDC6C26A992D5A76931B3CF22C022930DA413A5E580599E'
+            $icu = Get-VerifiedFile "$ubuntu/i/icu/libicu66_66.1-2ubuntu2_amd64.deb" '8039B175AB95A5476C07850D8D30E0F21FF6935C030E0CC5483E1887EF64C798'
+            sudo dpkg -i $openssl $icu
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          # Later steps with "shell: pwsh" now use this version.
+          $destination >> $env:GITHUB_PATH
+
       - name: Run tests
         shell: pwsh
         env:
           NETWORK_TOOLS_TEST_LINUX_ETHERNET: '1'
         run: |
+          if ('${{ matrix.powershell }}' -and $PSVersionTable.PSVersion -ne '${{ matrix.powershell }}') {
+            throw "These tests are running on PowerShell $($PSVersionTable.PSVersion)."
+          }
           Import-Module Pester -RequiredVersion 5.9.1
           Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/Trace*.Tests.ps1, ./tests/web -CI
-
-      - name: Run HostInfo tests on PowerShell 7.0
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'PowerShell-7.0.0-win-x64.zip'
-          $destination = Join-Path $env:RUNNER_TEMP 'PowerShell-7.0.0'
-          Invoke-WebRequest 'https://github.com/PowerShell/PowerShell/releases/download/v7.0.0/PowerShell-7.0.0-win-x64.zip' -OutFile $archive
-          $sha256 = 'CDA2CA2227FBEC2C753AA760859667B02007D14646A831BD908B8F749CBCC687'
-          if ((Get-FileHash -LiteralPath $archive).Hash -ne $sha256) {
-            throw 'The PowerShell 7.0.0 archive checksum does not match the release.'
-          }
-          Expand-Archive -LiteralPath $archive -DestinationPath $destination
-          & (Join-Path $destination 'pwsh.exe') -NoLogo -NoProfile -Command {
-            Import-Module Pester -RequiredVersion 5.9.1 -ErrorAction Stop
-            $config = New-PesterConfiguration
-            $config.Run.Path = './tests/Network-Tools.Tests.ps1'
-            $config.Run.Exit = $true
-            $config.Filter.Tag = 'HostInfo'
-            Invoke-Pester -Configuration $config
-          }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

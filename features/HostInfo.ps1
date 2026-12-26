@@ -336,7 +336,7 @@ function Get-NetworkHostInfo {
         $statistics = try { $adapter.GetIPStatistics() } catch { $null }
         $mac = $adapter.GetPhysicalAddress().ToString()
         [pscustomobject]@{
-            Id = $adapter.Id; InterfaceName = $adapter.Name; Status = $adapter.OperationalStatus.ToString()
+            Id = $adapter.Id; InterfaceName = $adapter.Name; Status = if (Test-NetworkAdapterUp $adapter) { 'Up' } else { $adapter.OperationalStatus.ToString() }
             Type = $adapter.NetworkInterfaceType.ToString()
             MACAddress = if ($mac) { $mac -replace '(..)(?=.)', '$1:' }
             IPv4Index = $ipv4Index; IPv6Index = $ipv6Index
@@ -348,7 +348,7 @@ function Get-NetworkHostInfo {
                 $usable = ![ipaddress]::IsLoopback($ip) -and $ip -notin [ipaddress]::Any, [ipaddress]::IPv6Any
                 if ($IsWindows) { $usable = $usable -and $address.DuplicateAddressDetectionState -eq 'Preferred' }
                 [pscustomobject]@{
-                    IPAddress = $ip.ToString(); PrefixLength = $address.PrefixLength; AddressFamily = $family
+                    IPAddress = $ip.ToString(); PrefixLength = Get-NetworkAddressPrefixLength $address; AddressFamily = $family
                     LinkLocal = $linkLocal; Usable = $usable
                 }
             })

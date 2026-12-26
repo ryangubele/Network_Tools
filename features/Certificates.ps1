@@ -118,7 +118,8 @@ function Get-TlsInspectorCertificate {
     $key = $Certificate.PublicKey.Oid.FriendlyName ?? $Certificate.PublicKey.Oid.Value
     $bits = $DetailType::KeySize($Certificate)
 
-    $signature = $Certificate.SignatureAlgorithm.FriendlyName ?? $Certificate.SignatureAlgorithm.Value
+    $signatureOid = $DetailType::SignatureAlgorithm($Certificate)
+    $signature = $signatureOid.FriendlyName ?? $signatureOid.Value
     $issues = @(
         switch ($validity.Status) {
             'Expired' { @{ Validity = $true; Severity = 'Error'; Message = 'Certificate has expired.' } }
@@ -128,7 +129,7 @@ function Get-TlsInspectorCertificate {
                 @{ Validity = $true; Severity = 'Warning'; Message = "Certificate expires in $remaining." }
             }
         }
-        if ($signature -match 'md[245]|sha-?1(?!\d)' -or $Certificate.SignatureAlgorithm.Value -in '1.2.840.113549.1.1.4','1.2.840.113549.1.1.5','1.2.840.10045.4.1','1.2.840.10040.4.3') {
+        if ($signature -match 'md[245]|sha-?1(?!\d)' -or $signatureOid.Value -in '1.2.840.113549.1.1.4','1.2.840.113549.1.1.5','1.2.840.10045.4.1','1.2.840.10040.4.3') {
             @{ Severity = 'Warning'; Message = "Weak signature algorithm ($signature)." }
         }
         if ($bits -and (($Certificate.PublicKey.Oid.Value -in '1.2.840.113549.1.1.1','1.2.840.113549.1.1.10','1.2.840.10040.4.1' -and $bits -lt 2048) -or
@@ -156,7 +157,7 @@ function Get-TlsInspectorCertificate {
         ExtendedKeyUsage = $extensions['2.5.29.37']; BasicConstraints = $extensions['2.5.29.19']
         AuthorityInformationAccess = $extensions['1.3.6.1.5.5.7.1.1']
         ChainStatus = @($ChainStatus | Where-Object { $_ }); Issues = $issues
-        PostQuantum = Get-TlsInspectorQuantumAudit $Certificate $bits
+        PostQuantum = Get-TlsInspectorQuantumAudit $Certificate $bits $signatureOid
         Pem = $pem; CertificateText = ConvertTo-TlsInspectorText ($DetailType::Describe($Certificate, $bits))
         PresentedPosition = $null; PathPosition = $null; Source = ''; Role = ''
     }
@@ -531,11 +532,11 @@ function ConvertFrom-TlsInspectorOid {
 
 function Get-TlsInspectorQuantumAudit {
     # Rates one certificate against NIST IR 8547 (October 2026) and SP 800-131A.
-    param ($Certificate, [int]$Bits)
+    param ($Certificate, [int]$Bits, [Security.Cryptography.Oid]$SignatureAlgorithm)
 
     $keyOid = $Certificate.PublicKey.Oid.Value
-    $signatureOid = $Certificate.SignatureAlgorithm.Value
-    $signatureName = $Certificate.SignatureAlgorithm.FriendlyName ?? $signatureOid
+    $signatureOid = $SignatureAlgorithm.Value
+    $signatureName = $SignatureAlgorithm.FriendlyName ?? $signatureOid
     $reasons = [Collections.Generic.List[string]]::new()
     $rank = @{ Unacceptable = 0; Unknown = 1; Classical = 2; PostQuantum = 3 }
 

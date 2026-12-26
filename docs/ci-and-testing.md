@@ -10,12 +10,12 @@ Install-Module Pester -RequiredVersion 5.9.1 -Scope CurrentUser -SkipPublisherCh
 
 ```powershell
 Import-Module Pester -RequiredVersion 5.9.1
-Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1
+Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/Trace*.Tests.ps1
 ```
 
 `tests/Network-Tools.Tests.ps1` imports `Network-Tools.psd1` and covers command behavior, including subnet calculation, stimulus frames, network scans (with stubbed probes), TCP ports, MAC vendor lookup, SNMP BER encoding and SNMPv3 USM keys, SNMP security handling, the bandwidth monitor's rendering and state, and the bandwidth test's settings, buckets, and stream control.
 
-Point `Invoke-Pester` at this file, as CI does, rather than at the whole `tests/` folder. The other scripts in `tests/` are helpers and link tests, not Pester test files.
+Point `Invoke-Pester` at these files rather than at the whole `tests/` folder. CI also runs the web tests in `tests/web`. The other scripts in `tests/` are helpers and link tests, not Pester test files.
 
 On Linux, set `NETWORK_TOOLS_TEST_LINUX_ETHERNET=1` to run the Discovery and DHCP cases over virtual Ethernet links in temporary network namespaces. The cases require `ip` and passwordless `sudo`. CI enables them in its existing Ubuntu Pester job. To run just these cases locally:
 
@@ -57,12 +57,16 @@ Both workflows run on pull requests targeting `main` and can also be started man
 
 ### CI (`.github/workflows/ci.yml`)
 
-Job `test` runs on a matrix of `ubuntu-latest` and `windows-latest` (`fail-fast: false`). It installs Pester 5.9.1 and runs:
+Job `test` runs on `ubuntu-latest` and `windows-latest`, each with the runner's own PowerShell and with PowerShell 7.0.0 (`fail-fast: false`). The four jobs run at the same time. Each installs Pester 5.9.1 and runs:
 
 ```powershell
 Import-Module Pester -RequiredVersion 5.9.1
-Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/web -CI
+Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/Trace*.Tests.ps1, ./tests/web -CI
 ```
+
+PowerShell 7.0.0 is the oldest version the module loads on, and it runs on .NET Core 3.1. Tests for features that need a newer version are skipped there. On Ubuntu, those jobs also install OpenSSL 1.1 and ICU 66, which PowerShell 7.0.0 needs and current Ubuntu releases don't include.
+
+To run the suite on PowerShell 7.0.0 locally, extract a [7.0.0 release archive](https://github.com/PowerShell/PowerShell/releases/tag/v7.0.0) and start its `pwsh`.
 
 ### Bandwidth smoke tests (`.github/workflows/bandwidth-smoke.yml`)
 

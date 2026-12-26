@@ -3170,7 +3170,7 @@ function Get-DhcpAdapters {
         [Net.NetworkInformation.NetworkInterface[]]$NetworkInterfaces = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces())
 
     $NetworkInterfaces.Where({
-        ($IncludeDown -or $_.OperationalStatus -eq 'Up') -and $_.NetworkInterfaceType -notin 'Loopback','Tunnel' -and
+        ($IncludeDown -or (Test-NetworkAdapterUp $_)) -and $_.NetworkInterfaceType -notin 'Loopback','Tunnel' -and
         $_.GetPhysicalAddress().GetAddressBytes().Length -eq 6
     })
 }
@@ -3602,7 +3602,7 @@ function Invoke-DhcpServer {
     $adapter = $adapters[0]
     $ipProperties = $adapter.GetIPProperties()
     $ipv4 = @($ipProperties.UnicastAddresses.Where({ $_.Address.AddressFamily -eq 'InterNetwork' }))
-    $usable = $ipv4.Where({ $_.PrefixLength -ge 1 -and $_.PrefixLength -le 30 })
+    $usable = $ipv4.Where({ (Get-NetworkAddressPrefixLength $_) -in 1..30 })
     if ($ServerAddress) {
         $chosen = ConvertTo-DhcpIPv4 $ServerAddress 'ServerAddress'
         $usable = $usable.Where({ $_.Address.Equals($chosen) })
@@ -3611,7 +3611,7 @@ function Invoke-DhcpServer {
         throw "Configure an IPv4 address with a /1 to /30 subnet on '$($adapter.Name)'. Use ServerAddress to select one when several are configured."
     }
     $local = ConvertTo-DhcpIPv4 $usable[0].Address.ToString() 'ServerAddress'
-    $prefix = $usable[0].PrefixLength
+    $prefix = Get-NetworkAddressPrefixLength $usable[0]
     $mask = [uint32]::MaxValue -shl (32 - $prefix)
     $localNumber = Get-DhcpIPv4Number $local
     $network = $localNumber -band $mask
