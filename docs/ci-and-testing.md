@@ -10,10 +10,12 @@ Install-Module Pester -RequiredVersion 5.9.1 -Scope CurrentUser -SkipPublisherCh
 
 ```powershell
 Import-Module Pester -RequiredVersion 5.9.1
-Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/Trace*.Tests.ps1
+Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/Trace*.Tests.ps1, ./tests/StartupSpeed.Tests.ps1
 ```
 
 `tests/Network-Tools.Tests.ps1` imports `Network-Tools.psd1` and covers command behavior, including subnet calculation, stimulus frames, network scans (with stubbed probes), TCP ports, MAC vendor lookup, SNMP BER encoding and SNMPv3 USM keys, SNMP security handling, the bandwidth monitor's rendering and state, and the bandwidth test's settings, buckets, and stream control.
+
+`tests/StartupSpeed.Tests.ps1` checks that the web UI serves its first page and local tools return their first result within 5 seconds after module import. Each check uses a fresh PowerShell process.
 
 Point `Invoke-Pester` at these files rather than at the whole `tests/` folder. CI also runs the web tests in `tests/web`. The other scripts in `tests/` are helpers and link tests, not Pester test files.
 
@@ -61,7 +63,7 @@ Job `test` runs on `ubuntu-latest` and `windows-latest`, each with the runner's 
 
 ```powershell
 Import-Module Pester -RequiredVersion 5.9.1
-Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/Trace*.Tests.ps1, ./tests/web -CI
+Invoke-Pester -Path ./tests/Network-Tools.Tests.ps1, ./tests/Trace*.Tests.ps1, ./tests/web, ./tests/StartupSpeed.Tests.ps1 -CI
 ```
 
 PowerShell 7.0.0 is the oldest version the module loads on, and it runs on .NET Core 3.1. Tests for features that need a newer version are skipped there. On Ubuntu, those jobs also install OpenSSL 1.1 and ICU 66, which PowerShell 7.0.0 needs and current Ubuntu releases don't include.
