@@ -74,7 +74,8 @@ exports.runBrowserChecks = async (expression,respond,{timeout = 60000} = {}) => 
         server.close();
         server.closeAllConnections();
         // Windows can keep a stopped browser's files locked. A leftover temporary folder isn't a failed check.
+        // PowerShell 7.0 fails a test when node writes to stderr, so this goes to stdout.
         try { fs.rmSync(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100}); }
-        catch (error) { console.warn('Could not remove ' + temp + ': ' + error.message); }
+        catch (error) { console.log('Could not remove ' + temp + ': ' + error.message); }
     }
 };
