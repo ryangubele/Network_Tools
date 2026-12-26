@@ -1,12 +1,7 @@
 'use strict';
-const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
-const {spawnSync} = require('node:child_process');
-const {pathToFileURL} = require('node:url');
-const browser = process.env.NETWORK_TOOLS_TEST_BROWSER;
-assert.ok(browser,'Set NETWORK_TOOLS_TEST_BROWSER to a Chromium or Edge executable.');
+const {runBrowserChecks} = require('./browser-checks.cjs');
 const asset = name => fs.readFileSync(path.join(__dirname,'../../web',name),'utf8');
 
 const page = asset('index.html').replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,'').replace(/<link\b[^>]*>/g,'')
@@ -96,16 +91,12 @@ async function check(html, scripts, catalog, help) {
         assert(topic.scrollWidth === topic.clientWidth,'Help topic has horizontal overflow at ' + width + 'px');
         assert(doc.documentElement.scrollWidth === win.innerWidth,'Help has page overflow at ' + width + 'px');
         if (width === 1100) {
-            // Keep virtual time from jumping to the dump deadline during native image encoding.
-            const tick = setInterval(() => {},1);
-            document.body.dataset.result = 'Waiting for PNG';
             const container = doc.createElement('div');
             container.innerHTML = '<div class="trace-path" data-protocol="ICMP"><svg width="1200" height="100">' +
                 '<rect x="1100" width="100" height="100" fill="red"/></svg></div>';
             const png = await win.renderPng(win.exportGraph(container,'Test'));
             assert(png.type === 'image/png','PNG encoding failed');
             const bitmap = await win.createImageBitmap(png);
-            clearInterval(tick);
             // The 2x image contains a 50 px title and latency legend above the 100 px graph.
             assert(bitmap.width === 2400 && bitmap.height === 300,'Full graph dimensions were lost');
             const canvas = doc.createElement('canvas');
@@ -116,24 +107,8 @@ async function check(html, scripts, catalog, help) {
         }
     }
 }
-const temp = fs.mkdtempSync(path.join(os.tmpdir(),'network-tools-scroll-'));
-try {
-    const file = path.join(temp,'scroll.html');
-    const safeHtml = JSON.stringify(page).replace(/</g,'\\u003c');
-    const scripts = ['host-info.js','discovery.js','snmp.js','traceroute.js','certificate-tools.js','certificate-requests.js','help.js','app.js'].map(asset).join('\n');
-    const args = [safeHtml,...[scripts,JSON.parse(asset('tools.json')),JSON.parse(asset('help-catalog.json'))]
-        .map(value => JSON.stringify(value).replace(/</g,'\\u003c'))];
-    const script = 'const setup = ' + setup + ';\n(' + check + ')(' + args.join(',') +
-        ').then(() => { document.body.dataset.result = "passed"; }, error => { document.body.dataset.result = error.message; });';
-    fs.writeFileSync(file,'<!doctype html><html lang="en"><body><script>' + script + '</script></body></html>');
-    const run = spawnSync(browser,[
-        '--headless=new','--disable-background-networking','--no-first-run','--no-default-browser-check','--no-sandbox',
-        '--disable-gpu','--virtual-time-budget=30000','--timeout=10000','--user-data-dir=' + path.join(temp,'profile'),'--dump-dom',pathToFileURL(file).href
-    ],{encoding:'utf8',timeout:25000,maxBuffer:2 * 1024 * 1024});
-    if (run.error) throw run.error;
-    assert.equal(run.status,0,run.stderr);
-    const result = /data-result="([^"]*)"/.exec(run.stdout)?.[1];
-    assert.equal(result,'passed',result || run.stderr || 'The browser returned no layout test result.');
-} finally {
-    fs.rmSync(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});
-}
+const scripts = ['host-info.js','discovery.js','snmp.js','traceroute.js','certificate-tools.js','certificate-requests.js','help.js','app.js'].map(asset).join('\n');
+const args = [page,scripts,JSON.parse(asset('tools.json')),JSON.parse(asset('help-catalog.json'))]
+    .map(value => JSON.stringify(value).replace(/</g,'\\u003c'));
+runBrowserChecks('const setup = ' + setup + ';\n(' + check + ')(' + args.join(',') + ')')
+    .catch(error => { console.error(error); process.exitCode = 1; });

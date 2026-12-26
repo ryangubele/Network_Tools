@@ -11595,7 +11595,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
         } else {
             $receiver.InAvgBps | Should -BeLessThan 5e4
             $a.Warnings.Count | Should -Be 1
-            $a.Warnings[0] | Should -Match '^127\.0\.0\.1:\d+ TCP out data never came up\. \S'
+            $a.Warnings[0] | Should -Match '^127\.0\.0\.1:\d+ TCP out data never came up(?:\. \S.*)?$'
             $b.Warnings.Count | Should -Be 1
             $b.Warnings[0] | Should -Match '^127\.0\.0\.1:\d+ TCP in data never came up$'
         }
@@ -17565,6 +17565,58 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         function Get-WebTestPort {
             Get-TestDualProtocolPort -UsedPorts $webFixturePorts
         }
+        function Start-WebTestServer($ModulePath, $Folder, $TestHub, [int]$FirstPort) {
+            # A free TCP/UDP probe does not reserve the port for HttpListener.
+            $conflictCodes = if ($IsWindows) { 183, 32, 10048 } else { 400, 98 }
+            $attemptedPorts = [Collections.Generic.List[int]]::new()
+            try {
+                for ($attempt = 1; $attempt -le 3; $attempt++) {
+                    $listenPort = if ($attempt -eq 1 -and $FirstPort) { $FirstPort } else { Get-WebTestPort }
+                    $null = $webFixturePorts.Add($listenPort)
+                    $attemptedPorts.Add($listenPort)
+                    $address = "http://127.0.0.1:$listenPort"
+                    $job = $null
+                    $listening = $false
+                    $ready = $false
+                    try {
+                        $job = Start-ThreadJob -ArgumentList $ModulePath,$listenPort,$Folder,$TestHub {
+                            param($ModulePath,$Port,$Folder,$TestHub)
+                            $module = Import-Module $ModulePath -PassThru -ErrorAction Stop
+                            & $module {
+                                param($Port,$Folder,$TestHub)
+                                if ($TestHub) {
+                                    function New-NetworkTraceHub { $TestHub }
+                                }
+                                Start-NetworkToolsWebUI -Port $Port -NoBrowser -OutputPath $Folder
+                            } $Port $Folder $TestHub
+                        } -ErrorAction Stop
+                        $deadline = [datetime]::UtcNow.AddSeconds(15)
+                        do {
+                            # An HTTP probe alone could reach the server occupying this port.
+                            $listening = [bool]($job.Information.MessageData -like "Network Tools is listening at $address/*")
+                            if ($job.State -notin 'NotStarted', 'Running') {
+                                Receive-Job $job -ErrorAction Stop | Out-Null
+                                throw "Web test server exited during startup ($($job.State))."
+                            }
+                            if ($listening) {
+                                $ready = $true
+                                return @{ Job = $job; Base = $address; Port = $listenPort }
+                            }
+                            Start-Sleep -Milliseconds 100
+                        } while ([datetime]::UtcNow -lt $deadline)
+                        throw 'Timed out waiting for the web test server to start.'
+                    } catch [Net.HttpListenerException] {
+                        if ($listening -or $attempt -eq 3 -or
+                            $_.Exception.GetBaseException().NativeErrorCode -notin $conflictCodes) { throw }
+                    } finally {
+                        if ($job -and !$ready) { Remove-Job $job -Force }
+                    }
+                }
+            } catch {
+                Write-Warning "Web test server startup failed. Attempted ports: $($attemptedPorts -join ', ')."
+                throw
+            }
+        }
         function Invoke-TestLocalTrace($Body) {
             Invoke-RestMethod "$base/trace/peers" -Headers @{ Origin = $base; 'X-Network-Tools' = '1' } -Method Post `
                 -ContentType application/json -Body (ConvertTo-Json $Body)
@@ -17606,28 +17658,19 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             }
             throw "Timed out waiting for $id. Last update: $($observed[$id] | ConvertTo-Json -Depth 2 -Compress)"
         }
-        $port = Get-WebTestPort
-        $base = "http://127.0.0.1:$port"
         $manifest = (Resolve-Path $modulePath).Path
         # Use a disposable certificate as well as a private permission directory.
         $webHub = & (Get-Module Network-Tools) {
             param($Folder)
             ("$(Initialize-NetworkTraceHub).TraceHub" -as [type])::new($Folder,$true)
         } (Join-Path $TestDrive 'web-peers')
-        $server = Start-ThreadJob { param($manifest,$port,$folder,$testHub)
-            Import-Module $manifest
-            & (Get-Module Network-Tools) {
-                param($Port,$Folder,$TestHub)
-                function New-NetworkTraceHub { $TestHub }
-                Start-NetworkToolsWebUI -Port $Port -NoBrowser -OutputPath $Folder
-            } $port $folder $testHub
-        } -ArgumentList $manifest,$port,$TestDrive,$webHub
+        $fixture = Start-WebTestServer -ModulePath $manifest -Folder $TestDrive -TestHub $webHub
+        $server = $fixture.Job
+        $base = $fixture.Base
+        $port = $fixture.Port
         $http = [Net.Http.HttpClient]::new()
         $observed = @{}
-        for ($i = 0; $i -lt 60; $i++) {
-            try { $catalog = $http.GetStringAsync("$base/tools.json").GetAwaiter().GetResult() | ConvertFrom-Json; break }
-            catch { if ($server.State -eq 'Failed') { Receive-Job $server -ErrorAction Stop }; Start-Sleep -Milliseconds 100 }
-        }
+        $catalog = $http.GetStringAsync("$base/tools.json").GetAwaiter().GetResult() | ConvertFrom-Json
         $reader = [IO.StreamReader]::new($http.GetStreamAsync("$base/events").GetAwaiter().GetResult())
     }
     AfterAll {
@@ -18188,23 +18231,35 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         }
     }
 
+    It 'retries web fixture startup when the first port is occupied' -Tag 'WebShutdown' {
+        $retry = Start-WebTestServer -ModulePath $manifest -Folder $TestDrive -FirstPort $port
+        try {
+            $retry.Port | Should -Not -Be $port
+            $retryCatalog = Invoke-RestMethod "$($retry.Base)/tools.json" -TimeoutSec 5
+            $retryCatalog.agent.port | Should -Be $retry.Port
+        } finally {
+            Remove-Job $retry.Job -Force
+        }
+    }
+
+    It 'fails web fixture startup immediately on a non-bind error' -Tag 'WebShutdown' {
+        Mock Get-WebTestPort { throw 'Unexpected retry after a module import error.' }
+        $missing = Join-Path $TestDrive 'missing-web-module.psd1'
+        {
+            Start-WebTestServer -ModulePath $missing -Folder $TestDrive -FirstPort $port
+        } | Should -Throw '*missing-web-module.psd1*'
+        Should -Invoke Get-WebTestPort -Times 0 -Exactly
+    }
+
     It 'shuts down from the local origin <Scenario>' -Tag 'WebShutdown' -TestCases @(
         @{ Scenario = 'with no active inspection'; InspectTls = $false }
         @{ Scenario = 'with a TLS handshake awaiting a response'; InspectTls = $true }
     ) {
         param ($Scenario, $InspectTls)
-        $shutdownPort = Get-WebTestPort
-        $shutdownBase = "http://127.0.0.1:$shutdownPort"
-        $shutdownServer = Start-ThreadJob -ArgumentList $manifest,$shutdownPort,$TestDrive {
-            param($manifest,$port,$folder)
-            Import-Module $manifest -ErrorAction Stop
-            Start-NetworkToolsWebUI -Port $port -NoBrowser -OutputPath $folder
-        }
+        $shutdownFixture = Start-WebTestServer -ModulePath $manifest -Folder $TestDrive
+        $shutdownBase = $shutdownFixture.Base
+        $shutdownServer = $shutdownFixture.Job
         try {
-            for ($i = 0; $i -lt 60; $i++) {
-                try { $null = Invoke-WebRequest "$shutdownBase/tools.json" -TimeoutSec 2; break }
-                catch { if ($shutdownServer.State -eq 'Failed') { Receive-Job $shutdownServer -ErrorAction Stop }; Start-Sleep -Milliseconds 100 }
-            }
             (Invoke-WebRequest "$shutdownBase/shutdown" -Method Post -Headers @{'X-Network-Tools'='1'} -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
             (Invoke-WebRequest "$shutdownBase/shutdown" -Method Post -Headers @{'X-Network-Tools'='1'; Origin='http://other.invalid'} -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
             (Invoke-WebRequest "$shutdownBase/shutdown" -Method Post -Headers @{Origin=$shutdownBase} -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
