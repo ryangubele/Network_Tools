@@ -4661,6 +4661,8 @@ function Get-BandwidthTestSummary {
         }
         if ($State.Mode -eq 'Interop') {
             $totals = $State.BandwidthInteropTotals[$view.Name]
+            # Totals aggregate by peer, while TCP completion describes its last run.
+            if ($totals -and $totals['TcpCompletion']) { $row.TcpCompletion = $totals.TcpCompletion }
             if ($totals -and $null -ne $totals.RemoteExpected) {
                 $row.OutPackets = ConvertTo-BandwidthTestSummaryCount $totals.RemoteExpected
                 $row.OutLost = ConvertTo-BandwidthTestSummaryCount $totals.RemoteLost
@@ -5003,7 +5005,7 @@ function Get-BandwidthInteropSettings {
 }
 
 function Update-BandwidthInteropTest {
-    param ($State)
+    param ($State, [switch]$DeferWarnings)
 
     $session = $State.BandwidthInteropSession
     $errorText = $session.Error
@@ -5019,6 +5021,17 @@ function Update-BandwidthInteropTest {
         if (-not $totals) {
             $totals = @{ RemoteSent = $null; RemoteReceived = $null }
             $State.BandwidthInteropTotals[$result.Peer] = $totals
+        }
+        $totals.TcpCompletion = $result.TcpCompletion
+        if ($result.TcpCompletion -and $result.TcpCompletion.Error) {
+            $message = "$($result.Peer) $($result.TcpCompletion.Error)"
+            Add-BandwidthTestEvent $State $message '33'
+            if ($State.Interactive -or $DeferWarnings) {
+                if ($State.BandwidthInteropWarnings.Count -ge 50) { [void]$State.BandwidthInteropWarnings.Dequeue() }
+                $State.BandwidthInteropWarnings.Enqueue($message)
+            } else {
+                Write-Warning $message
+            }
         }
         if ($null -ne $result.RemoteSent) { $totals.RemoteSent = [decimal]$totals.RemoteSent + $result.RemoteSent }
         if ($null -ne $result.RemoteReceived) { $totals.RemoteReceived = [decimal]$totals.RemoteReceived + $result.RemoteReceived }
@@ -5519,6 +5532,7 @@ function Invoke-BandwidthTest {
         } elseif ($mode -eq 'Multicast') { "group port $($groupSpec.Port)" } else { "listening on $Port" }
         BandwidthInteropEpoch     = $interopEpoch
         BandwidthInteropTotals    = @{}
+        BandwidthInteropWarnings  = [System.Collections.Generic.Queue[string]]::new()
         Clock           = $clock
         StartUnix       = $startUnix
         LastTick        = $startUnix
@@ -5717,7 +5731,7 @@ function Invoke-BandwidthTest {
     } finally {
         if ($state.BandwidthInteropSession) {
             $state.BandwidthInteropSession.Dispose()
-            Update-BandwidthInteropTest $state
+            Update-BandwidthInteropTest $state -DeferWarnings
         }
         foreach ($entry in $peers) {
             Stop-BandwidthTestPeerTraffic -Peer $entry
@@ -5759,6 +5773,7 @@ function Invoke-BandwidthTest {
     }
 
     if ($completed) {
+        foreach ($message in $state.BandwidthInteropWarnings) { Write-Warning $message }
         foreach ($entry in $peers) {
             if ($entry.DuplicateOf) { continue }
             $tcpStatus = Get-BandwidthTestTcpStatus $entry -Final

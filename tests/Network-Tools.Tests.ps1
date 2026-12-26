@@ -11974,6 +11974,103 @@ Describe 'Invoke-BandwidthTest interoperability on loopback' {
         }
     }
 
+    It 'iperf2 TCP full duplex reports an early <Ending>' -TestCases @(
+        @{ Ending = 'EOF'; Reset = $false; ErrorPattern = 'TCP test ended after .+ s of the requested 2 s' }
+        @{ Ending = 'reset'; Reset = $true; ErrorPattern = 'ConnectionReset' }
+    ) {
+        $listener = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0)
+        $job = $null
+        try {
+            $listener.Start()
+            $port = $listener.LocalEndpoint.Port
+            $job = Start-ThreadJob -ArgumentList $listener, $Reset -ScriptBlock {
+                param ($Listener, $Reset)
+                $ErrorActionPreference = 'Stop'
+                $socket = $Listener.AcceptSocket()
+                try {
+                    $socket.ReceiveTimeout = 4000
+                    $socket.SendTimeout = 4000
+                    $stream = [Net.Sockets.NetworkStream]::new($socket)
+                    try {
+                        # Read the iperf2 full-duplex header, then send one paced-size payload block.
+                        $header = [byte[]]::new(60)
+                        for ($offset = 0; $offset -lt $header.Length; $offset += $read) {
+                            $read = $stream.Read($header, $offset, $header.Length - $offset)
+                            if ($read -eq 0) { throw 'The client closed before sending the iperf2 header.' }
+                        }
+                        $buffer = [byte[]]::new(4096)
+                        $stream.Write($buffer, 0, $buffer.Length)
+                        Start-Sleep -Milliseconds 100
+                        if ($Reset) {
+                            $socket.LingerState = [Net.Sockets.LingerOption]::new($true, 0)
+                        } else {
+                            $socket.Shutdown([Net.Sockets.SocketShutdown]::Send)
+                            while ($stream.Read($buffer, 0, $buffer.Length) -gt 0) {}
+                        }
+                    } finally { $stream.Dispose() }
+                } finally { $socket.Dispose() }
+            }
+
+            $arguments = @('-c', '127.0.0.1', '-p', "$port", '-b', '8K', '-l', '4K', '-t', '2', '--full-duplex')
+            $messages = @()
+            $result = Invoke-BWTest -Interop iperf2 -InteropArgs $arguments -NoDisplay -NoPlot -WarningVariable messages -WarningAction SilentlyContinue
+            $result.TcpCompletion.Error | Should -Match $ErrorPattern
+            $result.TcpCompletion.FirstClose | Should -Be $(if ($Reset) { 'peer reset' } else { 'peer EOF' })
+            $messages.Count | Should -Be 1
+            $messages[0].Message | Should -Match $ErrorPattern
+            Wait-Job $job -Timeout 5 | Should -Not -BeNullOrEmpty
+            Receive-Job $job -ErrorAction Stop
+            $job.State | Should -Be 'Completed'
+        } finally {
+            $listener.Stop()
+            if ($job) { Remove-Job $job -Force }
+        }
+    }
+
+    It 'iperf2 TCP full-duplex server accepts EOF with <Limit>' -TestCases @(
+        @{ Limit = 'a fractional duration'; Hundredths = 150; RunMs = 1500 }
+        @{ Limit = 'no advertised duration'; Hundredths = 0; RunMs = 100 }
+    ) {
+        $port = Get-LegacyTestPort
+        $job = Start-LegacyModuleServer iperf2 @('-s', '-1', '-B', '127.0.0.1', '-p', "$port")
+        $client = [Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
+        try {
+            Wait-LegacyListener $port $false { $job.State -in 'Completed', 'Failed', 'Stopped' }
+            $client.Connect([ipaddress]::Loopback, $port)
+            $client.ReceiveTimeout = 4000
+            $stream = $client.GetStream()
+            # iperf2's extended TCP header encodes time in hundredths of a second.
+            $header = [byte[]]::new(60)
+            $fields = @{ 0 = 0x44010078; 4 = 1; 8 = $port; 12 = 4096; 20 = -$Hundredths; 48 = 64000 }
+            foreach ($field in $fields.GetEnumerator()) {
+                [BitConverter]::GetBytes([Net.IPAddress]::HostToNetworkOrder([int]$field.Value)).CopyTo($header, $field.Key)
+            }
+            $header[32] = 8 # full duplex
+            $stream.Write($header, 0, $header.Length)
+            $buffer = [byte[]]::new(4096)
+            $stream.Write($buffer, 0, $buffer.Length)
+            Start-Sleep -Milliseconds $RunMs
+            $client.Client.Shutdown([Net.Sockets.SocketShutdown]::Send)
+            while ($stream.Read($buffer, 0, $buffer.Length) -gt 0) {}
+
+            Wait-Job $job -Timeout 5 | Should -Not -BeNullOrEmpty
+            $warnings = @()
+            $records = @(Receive-Job $job -WarningVariable warnings -WarningAction SilentlyContinue -ErrorAction Stop)
+            $summary = $records | Where-Object { $_.PSObject.TypeNames -contains 'NetworkTools.BandwidthTestResult' }
+            $summary | Should -Not -BeNullOrEmpty
+            $warnings.Count | Should -Be 0
+            if ($Hundredths) {
+                $summary.TcpCompletion | Should -Not -BeNullOrEmpty
+                $summary.TcpCompletion.Error | Should -BeNullOrEmpty
+            } else {
+                $summary.PSObject.Properties['TcpCompletion'] | Should -BeNullOrEmpty
+            }
+        } finally {
+            $client.Dispose()
+            Remove-Job $job -Force
+        }
+    }
+
     It 'btest rejects a wrong password and accepts the next client using <Auth>' -TestCases @(
         @{ Auth = 'MD5'; ServerOptions = @('--md5-auth') }
         @{ Auth = 'EC-SRP5'; ServerOptions = @() }

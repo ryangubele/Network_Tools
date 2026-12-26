@@ -87,12 +87,20 @@ function Assert-LegacyResult {
     if ($results.Count -ne 1 -or $snapshots.Count -lt 1) { throw "Missing summary or live snapshot for $Name." }
     if ($snapshots.Where({ $_.Error }).Count) { throw $snapshots.Where({ $_.Error })[-1].Error }
     $result = $results[0]
+    $details = ''
+    if ($result.PSObject.Properties['TcpCompletion']) {
+        $tcp = $result.TcpCompletion
+        $details = (' Elapsed {0:0.000}s, received {1} bytes, sent {2} bytes, stop reason [{3}], first close [{4}], socket error [{5}].' -f
+            $tcp.Seconds, $tcp.ReceivedBytes, $tcp.SentBytes, $tcp.StopReason,
+            ($tcp.FirstClose ?? 'unknown'), ($tcp.SocketError ?? 'none'))
+        if ($tcp.Error) { throw "$Name reported $($tcp.Error)$details" }
+    }
     $layer = if ($Udp) { 'UDP payload' } else { 'TCP payload' }
     if ($Direction -in 'Send', 'Both' -and ($result.OutAvgBps -le 0 -or $result.OutLayer -ne $layer)) {
-        throw "Missing outgoing $layer for $Name."
+        throw "Missing outgoing $layer for $Name.$details"
     }
     if ($Direction -in 'Receive', 'Both' -and ($result.InAvgBps -le 0 -or $result.InLayer -ne $layer)) {
-        throw "Missing inbound $layer for $Name."
+        throw "Missing inbound $layer for $Name.$details"
     }
     if ($Udp -and $Direction -in 'Receive', 'Both' -and ($result.InPackets -le 0 -or $null -eq $result.InLossPct)) {
         throw "Missing UDP packet accounting for $Name."
