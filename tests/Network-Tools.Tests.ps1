@@ -1624,12 +1624,7 @@ public sealed class TraceTestLookup {
             return ,[byte[]]([regex]::Matches($Text,'..') | ForEach-Object { [Convert]::ToByte($_.Value,16) })
         }
         function Get-TracePairTestPort {
-            # Let the IPv4 TCP stack select the port used by the loopback listeners.
-            $listener = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0)
-            try {
-                $listener.Start()
-                $listener.LocalEndpoint.Port
-            } finally { $listener.Stop() }
+            Get-AvailableTestPort -Address ([ipaddress]::Any)
         }
         function Wait-TraceClosing([scriptblock]$Ready) {
             $limit = [datetime]::UtcNow.AddSeconds(15)
@@ -2676,22 +2671,21 @@ public sealed class TraceAcceptFixture {
 }
 '@
         }
-        InModuleScope Network-Tools -Parameters $_ {
-            param($Failure)
+        InModuleScope Network-Tools -Parameters @{ Failure = $Failure; Port = (Get-AvailableTestPort) } {
+            param($Failure, $Port)
             $server = New-NetworkTraceHub -Temporary
             $client = New-NetworkTraceHub -Temporary
             $fixture = [TraceAcceptFixture]::new()
             $fixture.Failure = $Failure
             try {
                 $server.GetType().GetField('AcceptClient','NonPublic,Instance').SetValue($server,$fixture.Handler)
-                $server.Listen('127.0.0.1',0)
+                $server.Listen('127.0.0.1',$Port)
                 $deadline = [datetime]::UtcNow.AddSeconds(30)
                 while ($fixture.Calls -lt 2 -and !$server.View('').listenerError -and [datetime]::UtcNow -lt $deadline) {
                     Start-Sleep -Milliseconds 20
                 }
                 $server.View('').listenerError | Should -BeNullOrEmpty
                 $fixture.Calls | Should -Be 2
-                $port = [int]$server.View('').listening.Split(':')[-1]
                 [Net.Sockets.TcpClient]::new('127.0.0.1',$port).Dispose()
                 $null = $client.Connect('127.0.0.1',$port)
                 $deadline = [datetime]::UtcNow.AddSeconds(30)
@@ -4173,10 +4167,7 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             throw 'Timed out waiting for the TLS report.'
         }
 
-        $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
-        $probe.Start()
-        $port = $probe.LocalEndpoint.Port
-        $probe.Stop()
+        $port = Get-AvailableTestPort
         $base = "http://127.0.0.1:$port"
         $web = Start-ThreadJob -ArgumentList (Resolve-Path $modulePath).Path, $port, $TestDrive {
             param ($manifest, $port, $folder)
@@ -4571,10 +4562,7 @@ Describe 'TLS post-quantum key exchange' -Tag 'TlsCertificate', 'TlsPostQuantum'
     }
 
     It 'reports an unreachable server without throwing' {
-        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
-        $listener.Start()
-        $port = $listener.LocalEndpoint.Port
-        $listener.Stop()
+        $port = Get-AvailableTestPort
         $result = Invoke-KeyExchangeProbe $port
         $result.Status | Should -Be 'Unreachable'
         $result.Summary | Should -Be 'Hybrid PQ key exchange: not checked (could not reconnect)'
@@ -9269,6 +9257,7 @@ Describe 'Bandwidth test automatic short duration' {
             $window.Begin | Should -Be 9
             $window.End | Should -Be 19
             $window.Fallback | Should -Be $false
+            @(Write-BandwidthTestRunNotice $window 3>&1).Count | Should -Be 0
         }
     }
 
@@ -11491,6 +11480,59 @@ Describe 'Bandwidth test display' {
     }
 }
 
+Describe 'Test fixture ports' {
+    It 'chooses distinct TCP and UDP test ports below the ephemeral range' {
+        Mock Get-TestEphemeralPortRanges { @{ Start = 32768; End = 60999 } }
+        $used = [Collections.Generic.HashSet[int]]::new()
+        foreach ($i in 1..4) {
+            $port = Get-TestDualProtocolPort -UsedPorts $used
+            $port | Should -BeGreaterOrEqual 1024
+            $port | Should -BeLessThan 32768
+        }
+        $used.Count | Should -Be 4
+    }
+
+    It 'selects a shared port outside overlapping custom ephemeral ranges' {
+        Mock Get-TestEphemeralPortRanges {
+            @{ Start = 1024; End = 14999 }
+            @{ Start = 8000; End = 19999 }
+            @{ Start = 32000; End = 65535 }
+        }
+        $port = Get-TestDualProtocolPort
+        $port | Should -BeGreaterOrEqual 20000
+        $port | Should -BeLessThan 32000
+    }
+
+    It 'still probes distinct ports when the ephemeral range starts at <Start>' -ForEach @(
+        @{ Start = 1024 }
+        @{ Start = 1025 }
+    ) {
+        Mock Get-TestEphemeralPortRanges { @{ Start = $Start; End = 65535 } }
+        $used = [Collections.Generic.HashSet[int]]::new()
+        foreach ($i in 1..2) {
+            $port = Get-TestDualProtocolPort -UsedPorts $used
+            $port | Should -BeGreaterOrEqual 1024
+            $port | Should -BeLessOrEqual 65535
+        }
+        $used.Count | Should -Be 2
+    }
+
+    It 'skips a port already in use on one of the requested protocols' {
+        $used = [Collections.Generic.HashSet[int]]::new()
+        $occupied = Get-TestDualProtocolPort -UsedPorts $used
+        $available = Get-TestDualProtocolPort -UsedPorts $used
+        $candidates = [Collections.Generic.Queue[int]]::new()
+        $candidates.Enqueue($occupied)
+        $candidates.Enqueue($available)
+        Mock Get-Random { $candidates.Dequeue() }
+        $holder = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback, $occupied))
+        try {
+            Get-AvailableTestPort -Protocol Both | Should -Be $available
+            Should -Invoke Get-Random -Times 2 -Exactly
+        } finally { $holder.Dispose() }
+    }
+}
+
 Describe 'Invoke-BandwidthTest on loopback' {
     BeforeAll {
         InModuleScope Network-Tools { [void](Initialize-BandwidthTestEngine) }
@@ -11501,7 +11543,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
 
         function Start-TestInstance ([hashtable]$Parameters, [switch]$DropUdp, [int]$FlowBitsPerSecond, [switch]$TrackStreams,
             [hashtable]$ResolvedAddresses, [switch]$InboundControlOnly, [double]$RejectTcpDataSeconds,
-            [int]$FailedDirectPort, [int]$FailedReversePort, [switch]$LegacyTcp) {
+            [int]$FailedDirectPort, [int]$FailedReversePort, [switch]$LegacyTcp, [switch]$TrackRunWindow) {
             if (-not ($Parameters.PacketRate -or $Parameters.Bandwidth -or $Parameters.Direction -eq 'Receive')) {
                 $maximum = if ($Parameters.Streams) { $Parameters.Streams } else { $Parameters.MaxStreams }
                 if ($FlowBitsPerSecond -lt 1 -or $FlowBitsPerSecond -gt 1200000 -or $maximum -lt 1 -or $maximum -gt 8) {
@@ -11513,7 +11555,8 @@ Describe 'Invoke-BandwidthTest on loopback' {
             $latest = [hashtable]::Synchronized(@{})
             [void]$shell.AddScript({
                     param ($ModulePath, $Parameters, $DropUdp, $FlowBitsPerSecond, $Metrics, $TrackStreams, $Latest,
-                        $ResolvedAddresses, $InboundControlOnly, $RejectTcpDataSeconds, $FailedDirectPort, $FailedReversePort, $LegacyTcp, $TestPortsPath)
+                        $ResolvedAddresses, $InboundControlOnly, $RejectTcpDataSeconds, $FailedDirectPort, $FailedReversePort, $LegacyTcp,
+                        $TestPortsPath, $TrackRunWindow)
                     $ErrorActionPreference = 'Stop'
                     $module = Import-Module $ModulePath -Force -PassThru
                     . $TestPortsPath
@@ -11606,12 +11649,22 @@ Describe 'Invoke-BandwidthTest on loopback' {
                     }
                     if ($FlowBitsPerSecond) {
                         & $module {
-                            param ($FlowBitsPerSecond, $Metrics)
+                            param ($FlowBitsPerSecond, $Metrics, $Latest, $TrackRunWindow)
                             $script:FixtureFlowRate = $FlowBitsPerSecond / 8.0
                             $script:FixtureMetrics = $Metrics
+                            $script:FixtureLatest = $Latest
+                            $script:FixtureTrackRunWindow = $TrackRunWindow
                             $script:OriginalTcpPump = (Get-Item Function:New-BandwidthTestTcpPump).ScriptBlock
                             $script:OriginalStreamPlan = (Get-Item Function:Update-BandwidthStreamPlan).ScriptBlock
+                            $script:OriginalRunNotice = (Get-Item Function:Write-BandwidthTestRunNotice).ScriptBlock
                             function script:Open-BandwidthTestPacketObserver { }
+                            if ($TrackRunWindow) {
+                                function script:Write-BandwidthTestRunNotice {
+                                    param ($Window)
+                                    $script:FixtureLatest.RunWindowFallback = $Window.Fallback
+                                    & $script:OriginalRunNotice @PSBoundParameters
+                                }
+                            }
                             function script:New-BandwidthTestTcpPump {
                                 param ($State, $Peer, [int]$Id, [byte[]]$Hello)
                                 $Peer.Limiter = $State.Engine.RateLimiter::new($script:FixtureFlowRate)
@@ -11633,31 +11686,71 @@ Describe 'Invoke-BandwidthTest on loopback' {
                             function script:Update-BandwidthStreamPlan {
                                 param ($Plan, [double]$Now, $Measurement, $RttMs, [bool]$Ready = $true,
                                     [int[]]$FlowIds = @(), $ProbeReport)
+                                if ($script:FixtureTrackRunWindow -and $Ready -and $FlowIds.Count) {
+                                    if ($null -eq $script:FixtureLastReportAt) { $script:FixtureLastReportAt = $Now }
+                                    if ($Measurement -and $Measurement.Time -ne $script:FixtureLastReportTime) {
+                                        $gap = $Now - $script:FixtureLastReportAt
+                                        $script:FixtureLatest.MeasurementGap = [Math]::Max([double]$script:FixtureLatest.MeasurementGap, $gap)
+                                        $script:FixtureLastReportAt = $Now
+                                        $script:FixtureLastReportTime = $Measurement.Time
+                                    }
+                                }
                                 $count = & $script:OriginalStreamPlan @PSBoundParameters
                                 if ($Plan.VerifiedSteady) { [void]$script:FixtureMetrics.TryAdd($Plan.ScoreMetric, $true) }
                                 return $count
                             }
-                        } $FlowBitsPerSecond $Metrics
+                        } $FlowBitsPerSecond $Metrics $Latest $TrackRunWindow
                     }
                     Invoke-TestBandwidthInstance $Parameters
                 }).AddArgument($modulePath).AddArgument($Parameters).AddArgument([bool]$DropUdp).
                     AddArgument($FlowBitsPerSecond).AddArgument($metrics).AddArgument([bool]$TrackStreams).AddArgument($latest).
                     AddArgument($ResolvedAddresses).AddArgument([bool]$InboundControlOnly).AddArgument($RejectTcpDataSeconds).
-                    AddArgument($FailedDirectPort).AddArgument($FailedReversePort).AddArgument([bool]$LegacyTcp).AddArgument($testPortsPath)
+                    AddArgument($FailedDirectPort).AddArgument($FailedReversePort).AddArgument([bool]$LegacyTcp).
+                    AddArgument($testPortsPath).AddArgument([bool]$TrackRunWindow)
             $inputBuffer = [Management.Automation.PSDataCollection[psobject]]::new()
             $inputBuffer.Complete()
             $output = [Management.Automation.PSDataCollection[psobject]]::new()
             $handle = $shell.BeginInvoke($inputBuffer, $output)
-            $instance = @{ Shell = $shell; Handle = $handle; Output = $output; Metrics = $metrics; Latest = $latest }
+            $instance = @{ Shell = $shell; Handle = $handle; Output = $output; Metrics = $metrics; Latest = $latest
+                Port = $Parameters.Port; Peer = $Parameters.Peer }
             $loopbackFixtures.Add($instance)
             return $instance
+        }
+
+        function Format-TestInstance ($Instance) {
+            $state = $Instance.Shell.InvocationStateInfo
+            $details = @(
+                "port $($Instance.Port), peer $($Instance.Peer -join ', '), state $($state.State)"
+                if ($Instance.Latest.Sample) {
+                    $sample = $Instance.Latest.Sample
+                    "streams $($sample.Shape), peer wants $($sample.Wants) at $($sample.Time) seconds"
+                }
+                if ($state.Reason) { $state.Reason.Message }
+                # Enumerating the error stream can wait for a running pipeline to exit.
+                $errors = $Instance.Shell.Streams.Error
+                $limit = $errors.Count
+                for ($i = 0; $i -lt $limit; $i++) { $errors[$i].Exception.Message }
+                $warnings = $Instance.Shell.Streams.Warning
+                $limit = $warnings.Count
+                for ($i = 0; $i -lt $limit; $i++) { $warnings[$i].Message }
+            )
+            return ($details | Select-Object -Unique) -join ' | '
+        }
+
+        function Get-TestInstanceDiagnostics {
+            $details = @(
+                $completedFixtureStates.ToArray()
+                foreach ($fixture in $loopbackFixtures) { Format-TestInstance $fixture }
+            )
+            return $details -join [Environment]::NewLine
         }
 
         function Wait-TestInstance ($Instance, [int]$TimeoutSeconds = 30, [switch]$AllowErrors) {
             try {
                 if (-not $Instance.Handle.AsyncWaitHandle.WaitOne($TimeoutSeconds * 1000)) {
+                    $diagnostics = Get-TestInstanceDiagnostics
                     $Instance.Shell.Stop()
-                    throw "A bandwidth test instance didn't finish within $TimeoutSeconds seconds."
+                    throw "A bandwidth test instance didn't finish within $TimeoutSeconds seconds.`n$diagnostics"
                 }
                 [void]$Instance.Shell.EndInvoke($Instance.Handle)
                 $Instance.Errors = @($Instance.Shell.Streams.Error)
@@ -11667,6 +11760,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
                 $Instance.Warnings = @($Instance.Shell.Streams.Warning | ForEach-Object Message)
                 return , @($Instance.Output)
             } finally {
+                $completedFixtureStates.Add((Format-TestInstance $Instance))
                 [void]$loopbackFixtures.Remove($Instance)
                 $Instance.Shell.Dispose()
             }
@@ -11677,13 +11771,10 @@ Describe 'Invoke-BandwidthTest on loopback' {
             do {
                 $sample = $Instance.Metrics.Keys | Where-Object { $_ -match $Pattern } | Select-Object -First 1
                 if ($sample) { return $sample }
-                if ($Instance.Handle.IsCompleted) {
-                    [void](Wait-TestInstance $Instance)
-                    break
-                }
+                if ($Instance.Handle.IsCompleted) { break }
                 Start-Sleep -Milliseconds 50
             } while ($clock.Elapsed.TotalSeconds -lt 8)
-            throw "No stream sample matched '$Pattern'. Observed: $($Instance.Metrics.Keys -join ', ')"
+            throw "No stream sample matched '$Pattern'. Observed: $($Instance.Metrics.Keys -join ', ')`n$(Get-TestInstanceDiagnostics)"
         }
 
         function Wait-TestSustainedStreams ($Instance, [string]$Shape, [string]$Wants) {
@@ -11695,10 +11786,10 @@ Describe 'Invoke-BandwidthTest on loopback' {
                     if ($null -eq $since) { $since = $row.Time }
                     if ($row.Time - $since -ge 1.5) { return }
                 } else { $since = $null }
-                if ($Instance.Handle.IsCompleted) { [void](Wait-TestInstance $Instance); break }
+                if ($Instance.Handle.IsCompleted) { break }
                 Start-Sleep -Milliseconds 80
             } while ($clock.Elapsed.TotalSeconds -lt 15)
-            throw "Expected sustained streams $Shape (peer wants $Wants), observed $($row.Shape) (peer wants $($row.Wants))"
+            throw "Expected sustained streams $Shape (peer wants $Wants), observed $($row.Shape) (peer wants $($row.Wants))`n$(Get-TestInstanceDiagnostics)"
         }
 
         function Assert-TestStreamLimits ($Instance, [int]$Total, [int]$PerPeer) {
@@ -11742,6 +11833,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
 
     BeforeEach {
         $loopbackFixtures = [System.Collections.Generic.List[hashtable]]::new()
+        $completedFixtureStates = [System.Collections.Generic.List[string]]::new()
         $fixturePorts = [System.Collections.Generic.HashSet[int]]::new()
     }
     AfterEach {
@@ -11852,6 +11944,27 @@ Describe 'Invoke-BandwidthTest on loopback' {
         Assert-TestStreamLimits $right 2 2
     }
 
+    It 'reports a failed sender alongside the waiting receiver on a stream timeout' {
+        $receiverPort = Get-FreeTestPort
+        $senderPort = Get-FreeTestPort
+        $holder = [Net.Sockets.UdpClient]::new()
+        try {
+            $holder.ExclusiveAddressUse = $true
+            $holder.Client.Bind([Net.IPEndPoint]::new([ipaddress]::Loopback, $senderPort))
+            $common = @{ LocalAddress = '127.0.0.1'; Bandwidth = '300k'; NoPlot = $true }
+            $receiver = Start-TestInstance (@{
+                Port = $receiverPort; Peer = "127.0.0.1:$senderPort"; Direction = 'Receive'; Duration = 12
+            } + $common) -TrackStreams
+            $null = Start-TestInstance (@{
+                Port = $senderPort; Peer = "127.0.0.1:$receiverPort"; Direction = 'Send'; Streams = 1
+            } + $common)
+            { Wait-TestStreamSample $receiver '^1/0/0$' } |
+                Should -Throw "*port $receiverPort*state Running*port $senderPort*state Failed*Can't listen on port $senderPort*"
+            $receiver.Handle.IsCompleted | Should -BeFalse
+            $null = Wait-TestInstance $receiver 20
+        } finally { $holder.Dispose() }
+    }
+
     It 'steers both directions over real control channels with a per-flow loopback cap' {
         $portA = Get-FreeTestPort
         $portB = Get-FreeTestPort
@@ -11883,7 +11996,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $a = Start-TestInstance @{
             Peer = "127.0.0.1:$portB"; Port = $portA; Duration = 10; MaxStreams = 2; Direction = 'Send'; NoPlot = $true
-        } -FlowBitsPerSecond 1200000
+        } -FlowBitsPerSecond 1200000 -TrackRunWindow
         $b = Start-TestInstance @{
             Peer = "127.0.0.1:$portA"; Port = $portB; Duration = 36; Direction = 'Receive'; NoPlot = $true
         } -FlowBitsPerSecond 1200000
@@ -11893,8 +12006,16 @@ Describe 'Invoke-BandwidthTest on loopback' {
         $result.Seconds | Should -BeLessOrEqual 10.5
         $result.OutAvgBps | Should -BeGreaterThan 2.0e6
         $result.InPackets | Should -Be 0
-        @($a.Warnings | Where-Object { $_ -like '*Failed to stabilize*' }).Count | Should -Be 0
-        @($a.Metrics.Keys) | Should -Be @('Payload')
+        $a.Latest.RunWindowFallback | Should -BeOfType ([bool])
+        $notices = @($a.Warnings | Where-Object { $_ -like '*Failed to stabilize*' })
+        if ($a.Latest.RunWindowFallback) {
+            $a.Latest.MeasurementGap | Should -BeGreaterThan 5 -Because 'otherwise receiver measurements should stabilize the short window'
+            @($a.Metrics.Keys | Where-Object { $_ -cne 'Payload' }).Count | Should -Be 0
+            $notices | Should -Be @('Failed to stabilize, consider a longer test.')
+        } else {
+            $notices.Count | Should -Be 0
+            @($a.Metrics.Keys) | Should -Be @('Payload')
+        }
         $receiver = (Wait-TestInstance $b 13)[0]
         $receiver.InAvgBps | Should -BeGreaterThan 2e6
         $receiver.OutAvgBps | Should -BeLessThan 100000
@@ -16409,9 +16530,7 @@ Describe 'NTP' -Tag 'Ntp' {
     }
 
     It 'broadcasts signed packets that a listener receives and checks' {
-        $probe = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
-        $listenPort = $probe.Client.LocalEndPoint.Port
-        $probe.Dispose()
+        $listenPort = Get-AvailableTestPort -Protocol Udp
         $key = '9 SHA1 HEX:00112233445566778899AABBCCDDEEFF00112233'
         $stop = [Threading.CancellationTokenSource]::new()
         $listener = Start-ThreadJob -ArgumentList $ntpManifest, $listenPort, $key, $stop.Token {
@@ -17241,9 +17360,7 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
 
     It 'receives an IPv4 UDP datagram on the selected interface and releases the port' {
         $sender = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback,0))
-        $probe = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback,0))
-        $port = $probe.Client.LocalEndPoint.Port
-        $probe.Dispose()
+        $port = Get-AvailableTestPort -Address ([ipaddress]::Any) -Protocol Udp
         try {
             $index = [Net.NetworkInformation.NetworkInterface]::LoopbackInterfaceIndex
             $receiver = $udpType::new('InterNetwork',$port,$null,$index)
@@ -18698,23 +18815,86 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         function Send-WebToolRequest($path,$values) {
             Invoke-RestMethod "$base/tools/$path" -Method Post -ContentType application/json -Headers @{'X-Network-Tools'='1'} -Body (ConvertTo-Json -InputObject $values)
         }
-        function Wait-WebTool($id,$condition,$timeoutSeconds = 25,[int]$FailOnPort) {
+        function Format-WebBandwidthPeer($PeerJob) {
+            $state = $PeerJob.JobStateInfo
+            $details = @(
+                "Bandwidth peer job state $($state.State)"
+                if ($state.Reason) { $state.Reason.Message }
+                $errors = $PeerJob.Error
+                $count = $errors.Count
+                for ($i = 0; $i -lt $count; $i++) { $errors[$i].Exception.Message }
+            )
+            return ($details | Select-Object -Unique) -join ' | '
+        }
+        function Wait-WebTool($id,$condition,$timeoutSeconds = 25,$PeerJob,
+            $EventReader = $reader,$CachedRuns = $observed,[switch]$ReturnIfMissing) {
             $deadline = [datetime]::UtcNow.AddSeconds($timeoutSeconds)
-            while ([datetime]::UtcNow -lt $deadline) {
-                $run = $observed[$id]
-                if ($run -and (& $condition $run)) { return $run }
-                if ($FailOnPort -and $run.status -eq 'Failed' -and $run.settings.Port -eq $FailOnPort) {
-                    throw "Web tool '$id' failed on port ${FailOnPort}: $($run.message)"
+            try {
+                while ([datetime]::UtcNow -lt $deadline) {
+                    $run = $CachedRuns[$id]
+                    if ($run -and (& $condition $run)) { return $run }
+                    if ($PeerJob -and $run.status -eq 'Failed') {
+                        throw "Web tool '$id' failed: $($run.message)"
+                    }
+                    if ($PeerJob -and $PeerJob.State -notin 'NotStarted', 'Running') {
+                        throw "The bandwidth peer exited before '$id' reported traffic."
+                    }
+                    $line = $EventReader.ReadLineAsync()
+                    if (!$line.Wait([timespan]::FromSeconds(12)) -or $null -eq $line.Result) { throw 'Event stream stopped.' }
+                    if (!$line.Result.StartsWith('data: ')) { continue }
+                    $event = $line.Result.Substring(6) | ConvertFrom-Json
+                    if ($event.reset) { $CachedRuns.Clear() }
+                    foreach ($run in $event.runs) { $CachedRuns[$run.slot] = $run }
+                    foreach ($transfer in $event.tftp) { $CachedRuns[$transfer.id] = $transfer }
+                    if ($ReturnIfMissing -and $event.reset -and !$CachedRuns.ContainsKey($id)) { return }
                 }
-                $line = $reader.ReadLineAsync()
-                if (!$line.Wait([timespan]::FromSeconds(12)) -or $null -eq $line.Result) { throw 'Event stream stopped.' }
-                if (!$line.Result.StartsWith('data: ')) { continue }
-                $event = $line.Result.Substring(6) | ConvertFrom-Json
-                if ($event.reset) { $observed.Clear() }
-                foreach ($run in $event.runs) { $observed[$run.slot] = $run }
-                foreach ($transfer in $event.tftp) { $observed[$transfer.id] = $transfer }
+                throw "Timed out waiting for $id. Last update: $($CachedRuns[$id] | ConvertTo-Json -Depth 2 -Compress)"
+            } catch {
+                if ($PeerJob) { throw "$($_.Exception.Message)`n$(Format-WebBandwidthPeer $PeerJob)" }
+                throw
             }
-            throw "Timed out waiting for $id. Last update: $($observed[$id] | ConvertTo-Json -Depth 2 -Compress)"
+        }
+        function Start-WebBandwidthPeer($Port, $RemotePort, $Duration) {
+            Start-ThreadJob {
+                param($manifest,$port,$remotePort,$duration,$portHelpers)
+                Import-Module $manifest -ErrorAction Stop
+                . $portHelpers
+                Invoke-TestBandwidthInstance @{ LocalAddress='127.0.0.1'; Port=$port; Peer="127.0.0.1:$remotePort"
+                    PacketRate=10; NoPlot=$true; Duration=$duration }
+            } -ArgumentList $manifest,$Port,$RemotePort,$Duration,$testPortsPath
+        }
+        function Invoke-WebBandwidthTest($Settings, $PeerJob, [scriptblock]$Check) {
+            $reader = $null
+            $observed = @{}
+            $testError = $null
+            try {
+                Send-WebToolRequest 'bandwidth/start' $Settings
+                $reader = [IO.StreamReader]::new($http.GetStreamAsync("$base/events").GetAwaiter().GetResult())
+                & $Check
+            } catch {
+                $testError = $_
+                throw
+            } finally {
+                try {
+                    if ($observed.bandwidth.status -notin 'Completed','Stopped','Failed') {
+                        Send-WebToolRequest 'bandwidth/stop' @{}
+                        # The assertion's reader may have an outstanding read after a timeout.
+                        $cleanupReader = [IO.StreamReader]::new($http.GetStreamAsync("$base/events").GetAwaiter().GetResult())
+                        try {
+                            $null = Wait-WebTool bandwidth {
+                                param($r)
+                                $r.status -in 'Completed','Stopped','Failed'
+                            } -EventReader $cleanupReader -CachedRuns @{} -ReturnIfMissing
+                        } finally { $cleanupReader.Dispose() }
+                    }
+                } catch {
+                    if (-not $testError) { throw }
+                    Write-Warning "Bandwidth cleanup failed on port $($Settings.Port): $($_.Exception.Message)"
+                } finally {
+                    if ($reader) { $reader.Dispose() }
+                    if ($PeerJob) { Stop-Job $PeerJob; Remove-Job $PeerJob -Force }
+                }
+            }
         }
         $manifest = (Resolve-Path $modulePath).Path
         # Use a disposable certificate as well as a private permission directory.
@@ -21189,23 +21369,37 @@ function Get-OuiLookupData {
         } finally { Stop-SnmpTestAgent $agent }
     }
 
+    It 'reports a failed bandwidth peer and releases the web run for the next start' {
+        $a = Get-WebTestPort
+        $b = Get-WebTestPort
+        $nextPort = Get-WebTestPort
+        $holder = [Net.Sockets.UdpClient]::new()
+        try {
+            $holder.ExclusiveAddressUse = $true
+            $holder.Client.Bind([Net.IPEndPoint]::new([ipaddress]::Loopback, $b))
+            $other = Start-WebBandwidthPeer $b $a 20
+            $arguments = @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10 }
+            {
+                Invoke-WebBandwidthTest $arguments $other {
+                    $null = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.InBps -gt 0 }).Count } -PeerJob $other
+                }
+            } | Should -Throw "*Bandwidth peer job state Failed*Can't listen on port $b*"
+            $arguments.Port = $nextPort
+            Invoke-WebBandwidthTest $arguments $null {}
+        } finally { $holder.Dispose() }
+    }
+
     It 'refreshes the live SVG without saving to disk and offers both downloads after <ending>' -ForEach @(
         @{ ending = 'a timed run'; stopRun = $false }
         @{ ending = 'Stop'; stopRun = $true }
     ) {
         $a = Get-WebTestPort
         $b = Get-WebTestPort
-        $other = Start-ThreadJob { param($manifest,$a,$b,$portHelpers)
-            Import-Module $manifest
-            . $portHelpers
-            Invoke-TestBandwidthInstance @{ LocalAddress='127.0.0.1'; Port=$b; Peer="127.0.0.1:$a"; PacketRate=10; NoPlot=$true; Duration=20 }
-        } -ArgumentList $manifest,$a,$b,$testPortsPath
-        try {
-            [void]$observed.Remove('bandwidth')
-            $arguments = @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10 }
-            if (!$stopRun) { $arguments.Duration = 12 }
-            Send-WebToolRequest 'bandwidth/start' $arguments
-            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 }).Count } -FailOnPort $a
+        $other = Start-WebBandwidthPeer $b $a 20
+        $arguments = @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10 }
+        if (!$stopRun) { $arguments.Duration = 12 }
+        Invoke-WebBandwidthTest $arguments $other {
+            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 }).Count } -PeerJob $other
             $live.status | Should -Be 'Running'
             $first = Wait-WebTool bandwidth {param($r) $r.plot}
             $firstSvg = [xml]$http.GetStringAsync("$base$($first.plot)").GetAwaiter().GetResult()
@@ -21232,21 +21426,16 @@ function Get-OuiLookupData {
             $csv = $http.GetStringAsync("$base/recordings/$($done.id)/samples.csv").GetAwaiter().GetResult() | ConvertFrom-Csv
             $csv.Where({ [double]$_.InBpsAvg -gt 0 }).Count | Should -BeGreaterThan 0
             Get-ChildItem -LiteralPath $TestDrive -Filter 'bwtest-*' | Should -BeNullOrEmpty
-        } finally { Stop-Job $other; Remove-Job $other -Force }
+        }
     }
 
     It 'publishes successive valid bandwidth SVG checkpoints and a downloadable CSV when saving is enabled' {
         $a = Get-WebTestPort
         $b = Get-WebTestPort
-        $other = Start-ThreadJob { param($manifest,$a,$b,$portHelpers)
-            Import-Module $manifest
-            . $portHelpers
-            Invoke-TestBandwidthInstance @{ LocalAddress='127.0.0.1'; Port=$b; Peer="127.0.0.1:$a"; PacketRate=10; NoPlot=$true; Duration=25 }
-        } -ArgumentList $manifest,$a,$b,$testPortsPath
-        try {
-            [void]$observed.Remove('bandwidth')
-            Send-WebToolRequest 'bandwidth/start' @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10; Duration=18; SaveRecordings=$true }
-            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 -and $_.OutBps -gt 0 }).Count } -FailOnPort $a
+        $other = Start-WebBandwidthPeer $b $a 25
+        $arguments = @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10; Duration=18; SaveRecordings=$true }
+        Invoke-WebBandwidthTest $arguments $other {
+            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 -and $_.OutBps -gt 0 }).Count } -PeerJob $other
             $live.rows.Count | Should -Be 0
             $live.live.Rows.Where({ $_.Kind -eq 'Peer' })[0].Status | Should -Be 'Up'
             $first = Wait-WebTool bandwidth {param($r) $r.plot}
@@ -21262,6 +21451,6 @@ function Get-OuiLookupData {
             $folder.Count | Should -Be 1
             Get-ChildItem -LiteralPath $folder.FullName -Name | Should -Contain 'plot.svg'
             Get-ChildItem -LiteralPath $folder.FullName -Name | Should -Contain 'samples.csv'
-        } finally { Stop-Job $other; Remove-Job $other -Force }
+        }
     }
 }

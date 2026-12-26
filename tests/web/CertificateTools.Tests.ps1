@@ -169,9 +169,8 @@ ip_address = "192.0.2.15"
 signing_key
 tls_www_server
 '@
-        $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
-        $probe.Start()
-        try { $port = $probe.LocalEndpoint.Port } finally { $probe.Stop() }
+        . (Join-Path $PSScriptRoot '../TestPorts.ps1')
+        $port = Get-AvailableTestPort
         $base = "http://127.0.0.1:$port"
         $manifest = Join-Path $PSScriptRoot '../../Network-Tools.psd1' | Resolve-Path
         $server = Start-ThreadJob -ArgumentList $manifest.Path,$port {

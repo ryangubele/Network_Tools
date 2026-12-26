@@ -1,10 +1,8 @@
 Describe 'Web toolkit help' -Tag 'WebUi', 'WebHelp' {
     BeforeAll {
         $modulePath = Join-Path $PSScriptRoot '../../Network-Tools.psd1'
-        $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
-        $probe.Start()
-        $port = $probe.LocalEndpoint.Port
-        $probe.Stop()
+        . (Join-Path $PSScriptRoot '../TestPorts.ps1')
+        $port = Get-AvailableTestPort
         $base = "http://127.0.0.1:$port"
         $server = Start-ThreadJob -ArgumentList $modulePath, $port, $TestDrive -ScriptBlock {
             param ($manifest, $port, $folder)

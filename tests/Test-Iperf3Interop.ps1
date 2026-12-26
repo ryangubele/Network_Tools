@@ -3,6 +3,7 @@
 param ([string]$Iperf3 = 'iperf3', [switch]$FixtureOnly, [string]$OutputDirectory)
 
 . (Join-Path $PSScriptRoot 'BandwidthInteropCases.ps1')
+. (Join-Path $PSScriptRoot 'TestPorts.ps1')
 $ErrorActionPreference = 'Stop'
 
 $modulePath = (Resolve-Path (Join-Path $PSScriptRoot '../Network-Tools.psd1')).Path
@@ -16,10 +17,7 @@ $outputs = if ($OutputDirectory) { $OutputDirectory } else {
 
 function Get-TestPort {
     param ([ipaddress]$Address)
-    $listener = [Net.Sockets.TcpListener]::new($Address, 0)
-    $listener.Start()
-    try { return $listener.LocalEndpoint.Port }
-    finally { $listener.Stop() }
+    Get-AvailableTestPort -Address $Address -Protocol Both
 }
 
 function Wait-TestListener {
