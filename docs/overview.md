@@ -63,7 +63,7 @@ The groups match the sections of the web UI's tool menu.
 
 | Files in `features/` | Contents |
 |---|---|
-| `Common.ps1`, `Terminal.ps1`, `Elevation.ps1` | Helpers that several features share: address parsing and the cache folder, terminal drawing and keys, and administrator or Linux authorization. |
+| `Common.ps1`, `UserFiles.ps1`, `Terminal.ps1`, `Elevation.ps1` | Helpers that several features share: address parsing and the cache folder, saving files, terminal drawing and keys, and administrator or Linux authorization. |
 | `NeighborCache.ps1`, `Connectivity.ps1`, `Subnet.ps1`, `NetworkScan.ps1` | Neighbor cache and MAC vendors, TCP port tests and UDP stimulus, the subnet calculator, and the network scan. |
 | `HostInfo.ps1`, `LocalSocket.ps1` | Local host details and open sockets. |
 | `SnmpClient.ps1`, `SnmpInterface.ps1`, `SnmpBrowser.ps1`, `SnmpServer.ps1`, `BandwidthMonitor.ps1` | The SNMP client and the tools built on it. |

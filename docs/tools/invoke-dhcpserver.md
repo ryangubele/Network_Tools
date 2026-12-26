@@ -13,7 +13,7 @@ On a Linux desktop, choose [**Start as administrator**](../web-ui.md#linux-permi
 ## Command line
 
 ```powershell
-Import-Module ./Network-Tools.psd1
+Import-Module Network-Tools
 $options = @'
 150 ipv4 192.0.2.10
 224 hex DE:AD:BE:EF

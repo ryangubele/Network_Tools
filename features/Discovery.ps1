@@ -104,19 +104,15 @@ function Get-DiscoverySignatureCatalog {
             elseif ($bundled) { [datetime]$bundled.updated } else { [datetime]::MinValue }
         if ($now - $freshness -ge (Get-DnsTxtProviderTtl) -and
             $now - [IO.File]::GetLastWriteTimeUtc("$path.attempt") -ge [timespan]::FromHours(1)) {
-            $temporary = "$path.$([guid]::NewGuid().ToString('N')).tmp"
             try {
-                [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
-                [IO.File]::WriteAllText("$path.attempt", $now.ToString('o'))
+                Save-NetworkToolsUserFile "$path.attempt" ($now.ToString('o'))
                 $json = Invoke-DnsTxtProviderFetch -Uri $script:DiscoverySignatureUri
                 $download = ConvertFrom-DiscoverySignatureCatalog $json
                 if ($download -and (!$catalog -or $download.updated -cge $catalog.updated)) {
-                    [IO.File]::WriteAllText($temporary, $json)
-                    [IO.File]::Move($temporary, $path, $true)
+                    Save-NetworkToolsUserFile $path $json
                     $catalog = $download
                 }
             } catch { Write-Verbose "Discovery signature refresh skipped. $($_.Exception.Message)" }
-            finally { if ([IO.File]::Exists($temporary)) { Remove-Item -LiteralPath $temporary -ErrorAction Ignore } }
         }
     }
     if ($catalog) { return $catalog }

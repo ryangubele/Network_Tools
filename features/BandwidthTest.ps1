@@ -5169,7 +5169,7 @@ function Invoke-BandwidthTest {
     Filename for a single CSV interval. Appends to an existing compatible recording.
     Defaults to one-second buckets when CsvInterval is omitted.
     .PARAMETER OutputPath
-    Directory for recordings. Defaults to the current directory.
+    Directory for recordings. Defaults to the current directory. Use a folder outside the module's own.
     .PARAMETER OutputPrefix
     Prefix for timestamped recording filenames. Defaults to bwtest.
     .PARAMETER CheckpointSeconds
@@ -5387,6 +5387,17 @@ function Invoke-BandwidthTest {
     if ($CsvFile -and ($csvIntervals.Count -ne 1 -or [IO.Path]::GetExtension($CsvFile) -ne '.csv')) {
         throw '-CsvFile requires a CSV filename and a single CSV interval.'
     }
+    $files = @{}
+    if ($plotIntervals.Count -and $PlotFile) { $files.PlotFile = [IO.Path]::GetFullPath($PlotFile, $outputDirectory) }
+    if ($csvIntervals.Count -and $CsvFile) { $files.CsvFile = [IO.Path]::GetFullPath($CsvFile, $outputDirectory) }
+    $timestamped = ($plotIntervals.Count -and !$PlotFile) -or ($csvIntervals.Count -and !$CsvFile)
+    if (!$MemoryRecording) {
+        $check = @{ Command = $MyInvocation.MyCommand.Name; Bound = $PSBoundParameters; OtherFile = $files }
+        if ($timestamped) { Assert-NetworkToolsOutputPath $outputDirectory @check -Parameter OutputPath -Folder }
+        foreach ($name in $files.Keys) {
+            Assert-NetworkToolsOutputPath $files[$name] @check -Parameter $name
+        }
+    }
     $interactive = -not $NoDisplay -and (Test-BandwidthMonitorTerminal)
 
     $engine = Initialize-BandwidthTestEngine
@@ -5456,16 +5467,15 @@ function Invoke-BandwidthTest {
     }
 
     $outputs = [System.Collections.Generic.List[object]]::new()
-    if (!$MemoryRecording -and ($plotIntervals.Count -or $csvIntervals.Count)) {
-        [void](New-Item -ItemType Directory -Path $outputDirectory -Force)
-    }
+    $userFiles = Get-NetworkToolsUserFiles
+    if (!$MemoryRecording -and $timestamped) { $userFiles::CreateFolder($outputDirectory) }
     try {
         $recordingStart = [DateTimeOffset]::UtcNow
         $recordings = @{}
         $namedPlot = $null
         if (!$MemoryRecording -and $PlotFile) {
             $plotPath = [IO.Path]::GetFullPath($PlotFile, $outputDirectory)
-            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($plotPath))
+            $userFiles::CreateFolder([IO.Path]::GetDirectoryName($plotPath))
             $requested = if ($PSBoundParameters.ContainsKey('PlotInterval')) { $PlotInterval[0] } else { [double]::NaN }
             $namedPlot = Open-BandwidthTestPlot $requested $plotPath ($recordingStart.ToUnixTimeMilliseconds() / 1000.0)
             $plotIntervals = @($namedPlot.Interval)
@@ -5498,7 +5508,7 @@ function Invoke-BandwidthTest {
                     $output.Csv = $MemoryCsv
                 } elseif ($CsvFile) {
                     $csvPath = [IO.Path]::GetFullPath($CsvFile, $outputDirectory)
-                    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($csvPath))
+                    $userFiles::CreateFolder([IO.Path]::GetDirectoryName($csvPath))
                     $output.Csv = Open-BandwidthTestCsv $csvPath
                 } else {
                     $file = $recordings["$label.csv"]

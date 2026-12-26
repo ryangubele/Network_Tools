@@ -59,21 +59,11 @@ namespace __TFTP_NAMESPACE__ {
         [DllImport("libc", SetLastError = true)]
         private static extern int removexattr(string path, string name);
         [DllImport("libc", SetLastError = true)]
-        private static extern IntPtr realpath(string path, IntPtr buffer);
-        [DllImport("libc")]
-        private static extern void free(IntPtr buffer);
-        [DllImport("libc", SetLastError = true)]
         private static extern int setgroups(UIntPtr count, uint[] groups);
         [DllImport("libc", SetLastError = true)]
         private static extern int setgid(uint gid);
         [DllImport("libc", SetLastError = true)]
         private static extern int setuid(uint uid);
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-        private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
-            uint disposition, uint flags, IntPtr template);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-        private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint capacity, uint flags);
 
         private static IOException FileError(string message, int error) {
             return new IOException(message, new Win32Exception(error));
@@ -87,30 +77,6 @@ namespace __TFTP_NAMESPACE__ {
             Array.Copy(identity, 2, groups, 0, groups.Length);
             if (setgroups((UIntPtr)groups.Length, groups) != 0 || setgid(identity[1]) != 0 || setuid(caller) != 0)
                 throw FileError("Cannot return the UDP server to the original user's permissions.", Marshal.GetLastWin32Error());
-        }
-
-        internal static string PhysicalDirectory(string path) {
-            if (!Windows) {
-                IntPtr resolved = realpath(path, IntPtr.Zero);
-                if (resolved == IntPtr.Zero) throw FileError("Cannot resolve the share directory.", Marshal.GetLastWin32Error());
-                try { return Marshal.PtrToStringUTF8(resolved); }
-                finally { free(resolved); }
-            }
-            using (var handle = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
-                if (handle.IsInvalid) throw FileError("Cannot open the share directory.", Marshal.GetLastWin32Error());
-                var full = new StringBuilder(260);
-                uint length = GetFinalPathNameByHandleW(handle, full, (uint)full.Capacity, 0);
-                if (length >= full.Capacity) {
-                    full.EnsureCapacity(checked((int)length + 1));
-                    length = GetFinalPathNameByHandleW(handle, full, (uint)full.Capacity, 0);
-                }
-                if (length == 0 || length >= full.Capacity)
-                    throw FileError("Cannot resolve the share directory.", Marshal.GetLastWin32Error());
-                string resolved = full.ToString();
-                if (resolved.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + resolved.Substring(8);
-                return resolved.StartsWith(@"\\?\", StringComparison.Ordinal) && resolved.Length > 5 && resolved[5] == ':'
-                    ? resolved.Substring(4) : resolved;
-            }
         }
 
         internal static FileStream OpenRead(string path, bool followLink = false) {
@@ -650,6 +616,7 @@ namespace __TFTP_NAMESPACE__ {
         private readonly Socket listener;
         private readonly string root, singleFile;
         private readonly bool allowWrite;
+        private readonly string[] ownFolders;
         private readonly int timeout, retries;
         private readonly CancellationTokenSource shutdown;
         private readonly CancellationToken stop;
@@ -669,7 +636,7 @@ namespace __TFTP_NAMESPACE__ {
         public IPEndPoint Endpoint { get; }
 
         public Server(string path, IPAddress address, int port, bool allowWrite, int timeout, int retries,
-            CancellationToken token, uint[] bindIdentity) {
+            CancellationToken token, uint[] bindIdentity, string[] ownFolders) {
             if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
             if (address.Equals(Transfer.AnyAddress(address.AddressFamily)))
                 throw new ArgumentException("Specify one local interface address for the TFTP server.");
@@ -680,16 +647,17 @@ namespace __TFTP_NAMESPACE__ {
                     elevatedListener = Transfer.OpenSocket(new IPEndPoint(address, port));
                     LocalFile.DropBindPrivileges(bindIdentity);
                 }
-                if (Directory.Exists(path)) root = LocalFile.PhysicalDirectory(path);
+                if (Directory.Exists(path)) root = PhysicalRoot(path);
                 else if (File.Exists(path)) {
                     singleFile = Path.GetFileName(path);
-                    root = LocalFile.PhysicalDirectory(Path.GetDirectoryName(path));
+                    root = PhysicalRoot(Path.GetDirectoryName(path));
                 }
                 else throw new FileNotFoundException("Share path does not exist: " + path);
                 if (allowWrite && singleFile != null) throw new ArgumentException("Uploads require a folder share.");
                 CheckShareRoot(root);
                 if (singleFile != null) Resolve(singleFile, false);
                 this.allowWrite = allowWrite;
+                this.ownFolders = ownFolders;
                 this.timeout = timeout;
                 this.retries = retries;
                 listener = elevatedListener ?? Transfer.OpenSocket(new IPEndPoint(address, port));
@@ -727,6 +695,10 @@ namespace __TFTP_NAMESPACE__ {
             return cancellation;
         }
 
+        private static string PhysicalRoot(string path) {
+            return UserFiles.PhysicalPath(path) ?? throw new IOException("Cannot open the share directory.");
+        }
+
         private static void CheckShareRoot(string path) {
             for (var directory = new DirectoryInfo(path); directory != null; directory = directory.Parent) {
                 if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
@@ -747,7 +719,12 @@ namespace __TFTP_NAMESPACE__ {
                 bool leaf = i == parts.Length - 1;
                 FileAttributes attributes;
                 try { attributes = File.GetAttributes(path); }
-                catch (FileNotFoundException) when (write && leaf) { return path; }
+                catch (FileNotFoundException) when (write && leaf) {
+                    // The share can be a parent of these folders, so check each upload.
+                    if (UserFiles.FindFolder(path, ownFolders) != null)
+                        throw new TftpError(2, "Uploads can't go into Network Tools' own folders.");
+                    return path;
+                }
                 if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
                     throw new TftpError(2, "Symbolic links, reparse points, and devices are outside the share.");
                 bool directory = (attributes & FileAttributes.Directory) != 0;
@@ -834,7 +811,7 @@ namespace __TFTP_NAMESPACE__ {
 
 function Initialize-Tftp {
     $source = $script:TftpSource + [Environment]::NewLine +
-        $script:NetworkInputSource.Replace('namespace NetworkTools', 'namespace __TFTP_NAMESPACE__')
+        ($script:NetworkInputSource + [Environment]::NewLine + $script:UserFilesSource).Replace('namespace NetworkTools', 'namespace __TFTP_NAMESPACE__')
     $hash = [Security.Cryptography.SHA256]::Create()
     try { $digest = $hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($source)) }
     finally { $hash.Dispose() }
@@ -865,6 +842,7 @@ function Start-TftpServer {
     UDP request port. Defaults to 69. Use 0 for an OS-assigned port.
     .PARAMETER AllowWrite
     Allow new files to be uploaded to an existing folder. Existing files are preserved.
+    The folders that hold Network Tools' own files never accept uploads.
     .EXAMPLE
     Start-TftpServer ./images -LocalAddress 192.0.2.10
     .EXAMPLE
@@ -879,15 +857,20 @@ function Start-TftpServer {
         [ValidateRange(100,60000)][int]$TimeoutMs = 1000,
         [ValidateRange(0,20)][int]$Retries = 4,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
-        [Parameter(DontShow)][uint32[]]$BindIdentity
+        [Parameter(DontShow)][uint32[]]$BindIdentity,
+        [Parameter(DontShow)][string[]]$OwnFolder
     )
 
     $localIp = ConvertTo-NetworkInput $LocalAddress '-LocalAddress'
     $pathOnDisk = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    if ($AllowWrite) {
+        Assert-NetworkToolsOutputPath $pathOnDisk -Command $MyInvocation.MyCommand.Name -Bound $PSBoundParameters -Parameter Path -NewFolder tftp
+    }
     $namespace = Initialize-Tftp
     $serverType = "$namespace.Server" -as [type]
     try {
-        $server = $serverType::new($pathOnDisk, $localIp, $Port, $AllowWrite.IsPresent, $TimeoutMs, $Retries, $StopToken, $BindIdentity)
+        $server = $serverType::new($pathOnDisk, $localIp, $Port, $AllowWrite.IsPresent, $TimeoutMs, $Retries, $StopToken, $BindIdentity,
+            [string[]]@(Get-NetworkToolsOwnFolder; if ($OwnFolder) { $OwnFolder }))
     } catch {
         $cause = $_.Exception.GetBaseException()
         if ($Port -gt 0 -and $cause -is [Net.Sockets.SocketException] -and
@@ -936,7 +919,7 @@ function Get-TftpFileName {
 
 function Invoke-TftpTransfer {
     param([string]$Server, [int]$Port, [string]$Action, [string]$Source, [string]$Destination,
-        [string]$Mode, [bool]$Force, [int]$TimeoutMs, [int]$Retries)
+        [string]$Mode, [bool]$Force, [int]$TimeoutMs, [int]$Retries, [Collections.IDictionary]$Bound)
 
     if (!$Server) { throw 'Specify a TFTP server first.' }
     if (!$Source) { throw "Specify a source filename for $Action." }
@@ -948,6 +931,8 @@ function Invoke-TftpTransfer {
         if (!$Destination) { $Destination = Get-TftpFileName $Source }
         $localFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
         if ([IO.Directory]::Exists($localFile)) { $localFile = Join-Path $localFile (Get-TftpFileName $Source) }
+        if ($Bound) { Assert-NetworkToolsOutputPath $localFile -Command 'Invoke-TftpClient' -Bound $Bound -Parameter Destination }
+        else { Assert-NetworkToolsOutputPath $localFile -Example "get '$($Source.Replace("'", "''"))'" }
     } else {
         if ($Force) { throw '-Force applies to downloads.' }
         $localFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Source)
@@ -1026,7 +1011,7 @@ function Invoke-TftpClient {
     $ErrorActionPreference = 'Stop'
     if ($Server) { $null = ConvertTo-NetworkInput $Server '-Server' -AllowHostname }
     if ($Action) {
-        Invoke-TftpTransfer $Server $Port $Action $Source $Destination $Mode $Force.IsPresent $TimeoutMs $Retries
+        Invoke-TftpTransfer $Server $Port $Action $Source $Destination $Mode $Force.IsPresent $TimeoutMs $Retries $PSBoundParameters
         return
     }
     if ($Source -or $Destination) { throw 'Specify get or put with a source filename.' }
@@ -1102,13 +1087,15 @@ function Resolve-TftpWebPath {
 }
 
 function Get-TftpWebDestination {
-    param([string]$Path, [string]$RemoteFile)
+    param([string]$Path, [string]$RemoteFile, [switch]$AllowOwnFolder)
 
     if ([string]::IsNullOrWhiteSpace($RemoteFile)) { throw 'Enter a remote file path.' }
     if ([string]::IsNullOrWhiteSpace($Path)) { throw 'Enter a local download path.' }
     $namespace = Initialize-Tftp
     $client = "$namespace.Client" -as [type]
-    $client::WebDownloadPath((Resolve-TftpWebPath $Path), $RemoteFile, ($Path -match '[/\\]$'))
+    $destination = $client::WebDownloadPath((Resolve-TftpWebPath $Path), $RemoteFile, ($Path -match '[/\\]$'))
+    if (!$AllowOwnFolder) { Assert-NetworkToolsOutputPath $destination }
+    $destination
 }
 
 function Get-TftpPathListing {
@@ -1132,7 +1119,10 @@ function Get-TftpPathListing {
         }
     }
 
-    $fullPath = if ($Path) { Resolve-TftpWebPath $Path } else { $currentFolder }
+    # Without a path, start in a folder where the user can also save.
+    $fullPath = if ($Path) { Resolve-TftpWebPath $Path }
+        elseif (Find-NetworkToolsOwnFolder $currentFolder) { $saveFolder = Get-NetworkToolsSaveFolder; $saveFolder ?? $currentFolder }
+        else { $currentFolder }
     if ($IsWindows -and ($fullPath.StartsWith('\\') -or
         [IO.DriveInfo]::new([IO.Path]::GetPathRoot($fullPath)).DriveType -eq [IO.DriveType]::Network)) {
         throw 'Choose a folder on a local drive.'
@@ -1146,6 +1136,7 @@ function Get-TftpPathListing {
         Select-Object -Skip $Offset -First ($pageSize + 1))
     @{
         path = $directory.FullName
+        blocked = Get-NetworkToolsOutputProblem $directory.FullName
         parent = if ($directory.Parent) { $directory.Parent.FullName }
         nextOffset = if ($page.Count -gt $pageSize) { $Offset + $pageSize }
         entries = @(foreach ($item in ($page | Select-Object -First $pageSize)) {

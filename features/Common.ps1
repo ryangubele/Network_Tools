@@ -1,24 +1,35 @@
 $script:NetworkInputSource = [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/StrictNetworkInput.cs'))
+$script:UserFilesSource = [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/UserFiles.cs'))
+
+function Initialize-NetworkToolsCommon {
+    # Compile the small shared types together, because most commands need both.
+    if ($script:NetworkInputType) { return }
+    $source = $script:NetworkInputSource + [Environment]::NewLine + $script:UserFilesSource
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($source)), 0, 8).Replace('-', '') }
+    finally { $sha.Dispose() }
+    $namespace = "NetworkTools.Common.N$digest"
+    $compileLock = [string]::Intern($namespace)
+    [Threading.Monitor]::Enter($compileLock)
+    try {
+        if (!("$namespace.StrictNetworkInput" -as [type])) {
+            Add-Type -TypeDefinition ($source.Replace('namespace NetworkTools', "namespace $namespace")) -ErrorAction Stop
+        }
+    } finally { [Threading.Monitor]::Exit($compileLock) }
+    $script:UserFilesType = "$namespace.UserFiles" -as [type]
+    $script:NetworkInputType = "$namespace.StrictNetworkInput" -as [type]
+}
+
+function Get-NetworkToolsUserFiles {
+    Initialize-NetworkToolsCommon
+    $script:UserFilesType
+}
 
 function ConvertTo-NetworkInput {
     param ([string]$Value, [string]$Field = 'Address', [switch]$AllowHostname,
         [switch]$IPv4Only, [switch]$NoScope, [switch]$NormalizeHostname, [switch]$Uri)
 
-    if (!$script:NetworkInputType) {
-        $sha = [Security.Cryptography.SHA256]::Create()
-        try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($script:NetworkInputSource)), 0, 8).Replace('-', '') }
-        finally { $sha.Dispose() }
-        $namespace = "NetworkTools.Input.N$digest"
-        $typeName = "$namespace.StrictNetworkInput"
-        $compileLock = [string]::Intern($namespace)
-        [Threading.Monitor]::Enter($compileLock)
-        try {
-            if (!($typeName -as [type])) {
-                Add-Type -TypeDefinition ($script:NetworkInputSource.Replace('namespace NetworkTools', "namespace $namespace")) -ErrorAction Stop
-            }
-        } finally { [Threading.Monitor]::Exit($compileLock) }
-        $script:NetworkInputType = $typeName -as [type]
-    }
+    Initialize-NetworkToolsCommon
     try {
         if ($Uri) { return $script:NetworkInputType::ParseUri($Value.Trim(), $Field) }
         $address = $script:NetworkInputType::Parse($Value, $Field, $AllowHostname.IsPresent, $IPv4Only.IsPresent, !$NoScope)

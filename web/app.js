@@ -374,6 +374,7 @@ function browseLocalPath(input,mode,save) {
         try {
             const result = await checkLocalDestination(directory,name,request.signal);
             if (request.signal.aborted) return;
+            if (result.blocked) { status.textContent = result.blocked; return; }
             append = result.exists;
             select.textContent = (append ? 'Append ' : 'Save ') + kind;
             select.disabled = false;
@@ -416,7 +417,8 @@ function browseLocalPath(input,mode,save) {
             current.textContent = listing.path || 'Local locations';
             up.disabled = !listing.parent;
             up.onclick = () => list(listing.parent,false,0,true);
-            select.disabled = !listing.path;
+            const blocked = mode === 'folder' && listing.blocked;
+            select.disabled = !listing.path || Boolean(blocked);
             directory = listing.path;
             select.onclick = () => {
                 if (!save) return choose(listing.path);
@@ -443,7 +445,7 @@ function browseLocalPath(input,mode,save) {
             }
             more.hidden = listing.nextOffset == null;
             more.onclick = () => list(listing.path,false,listing.nextOffset,true);
-            status.textContent = !entries.length && !offset ? 'No items to show.' : '';
+            status.textContent = blocked || (!entries.length && !offset ? 'No items to show.' : '');
         } catch (error) {
             if (!request.signal.aborted) {
                 status.textContent = 'Could not open this folder. Try another location.';

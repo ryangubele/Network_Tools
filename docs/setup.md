@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- PowerShell 7 or later (the manifest sets `PowerShellVersion = '7.0'`; `Invoke-NetworkScan` relies on `ForEach-Object -Parallel`).
+- PowerShell 7.2 or later.
 - Windows or Linux.
 
 Some tasks have additional requirements:
@@ -15,32 +15,23 @@ Some tasks have additional requirements:
 
 ## Get the module
 
-Clone the repository:
+Install it from the PowerShell Gallery:
 
 ```powershell
-git clone https://github.com/stevenservo-hub/Network_Tools.git
-cd Network_Tools
+Install-Module Network-Tools
 ```
 
-A `Network-Tools` package is also published to the PowerShell Gallery, but published versions can lag behind `main`. This manual describes the code on `main`.
+Run `Update-Module Network-Tools` to get a newer version.
+
+To work on the module itself, see [Contributing](contributing.md#local-development).
 
 ## Import the module
 
-Import the manifest from the repository folder:
-
 ```powershell
-Import-Module ./Network-Tools.psd1 -Force
+Import-Module Network-Tools
 ```
 
-Importing `Network-Tools.psm1` directly also works:
-
-```powershell
-Import-Module .\Network-Tools.psm1 -Force
-```
-
-Importing the manifest also loads the format file and exports only the public commands and aliases listed in [Overview](overview.md#commands).
-
-Check what was loaded:
+This loads the commands and aliases listed in [Overview](overview.md#commands). Check what was loaded:
 
 ```powershell
 Get-Command -Module Network-Tools
@@ -52,11 +43,18 @@ Every command has comment-based help, so `Get-Help <command> -Full` lists all pa
 ## Launch the web UI
 
 ```powershell
-Import-Module ./Network-Tools.psd1
 Start-NetworkToolsWebUI
 ```
 
 See [Web UI](web-ui.md) for options.
+
+## Where files are saved
+
+Commands save recordings, logs, certificates and downloads where you choose. For recordings, that's the current folder unless you pass another path.
+
+The folders that hold the module and its cache are only for Network Tools' own files. A command that would save your files there stops before it starts and suggests a path that works. The web UI still opens from the module folder, with saving to disk turned off. Start it with `-OutputPath` to choose another folder.
+
+If you use `sudo` on Linux with your own home folder, the module reads the lists it keeps there but doesn't update them, so root leaves no files that you can't delete.
 
 ## Run the tests
 

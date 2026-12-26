@@ -72,6 +72,10 @@ function Invoke-SyslogServer {
     $relay = $null -ne $BindIdentity
     $web = $relay -or $null -ne $WebLog
     $udp = $file = $null
+    if ($Path) {
+        $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+        Assert-NetworkToolsOutputPath $target -Command $MyInvocation.MyCommand.Name -Bound $PSBoundParameters -Parameter Path
+    }
     try {
         try {
             if ($relay) {
@@ -95,7 +99,6 @@ function Invoke-SyslogServer {
         }
         $udp.Client.ReceiveBufferSize = 4MB
         if ($Path) {
-            $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
             $file = [IO.File]::Open($target, 'OpenOrCreate', 'ReadWrite', 'Read')
             $separator = ''
             if ($file.Length) {
