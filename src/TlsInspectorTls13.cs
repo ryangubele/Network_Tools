@@ -48,7 +48,7 @@ namespace __NAMESPACE__
             using (var client = await Handshake.Connect(host, port, stop).ConfigureAwait(false))
             using (var probe = new Tls13(client.GetStream(), stop))
             {
-                var result = new Handshake { Address = ((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString() };
+                var result = new Handshake { Address = Handshake.ConnectedAddress(client) };
                 try { await probe.Exchange(name, result).ConfigureAwait(false); }
                 catch (Exception ex) when (result.Presented != null && (ex is IOException || ex is AuthenticationException || ex is CryptographicException))
                 { result.Error = ex.Message; }

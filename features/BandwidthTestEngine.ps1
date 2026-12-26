@@ -1166,13 +1166,19 @@ namespace NetworkTools.BandwidthTest
             }
         }
 
+        private static IPEndPoint ConnectedPeer(Socket socket)
+        {
+            return socket.RemoteEndPoint as IPEndPoint ??
+                throw new IOException("The peer closed the connection before its address was available.");
+        }
+
         private void RunClient()
         {
             using (Socket control = ConnectControl())
             using (_cancel.Token.Register(control.Dispose))
             {
                 control.NoDelay = true;
-                var endpoint = (IPEndPoint)control.RemoteEndPoint;
+                var endpoint = ConnectedPeer(control);
                 byte[] cookie = Encoding.ASCII.GetBytes(Guid.NewGuid().ToString("D") + "\0");
                 Write(control, cookie);
                 Expect(control, Parameters);
@@ -1606,7 +1612,7 @@ namespace NetworkTools.BandwidthTest
             {
                 Socket first = ConnectControl();
                 connections.Add(first);
-                var endpoint = (IPEndPoint)first.RemoteEndPoint;
+                var endpoint = ConnectedPeer(first);
                 if (_settings.Classic > 0)
                 {
                     var local = (IPEndPoint)first.LocalEndPoint;
@@ -2084,7 +2090,7 @@ namespace NetworkTools.BandwidthTest
                     }
                 }
 
-                var peer = (IPEndPoint)control.RemoteEndPoint;
+                var peer = ConnectedPeer(control);
                 if (!_settings.Udp)
                 {
                     RunBtestTcpClient(control, peer, token);
@@ -3111,7 +3117,9 @@ namespace NetworkTools.BandwidthTest
         {
             try
             {
-                return Register(owner, (IPEndPoint)socket.LocalEndPoint, (IPEndPoint)socket.RemoteEndPoint, 6, 0, 0, 0, 0, tcpSink);
+                var remote = socket.RemoteEndPoint as IPEndPoint;
+                if (remote == null) return null;
+                return Register(owner, (IPEndPoint)socket.LocalEndPoint, remote, 6, 0, 0, 0, 0, tcpSink);
             }
             catch (SocketException) { return null; }
             catch (ObjectDisposedException) { return null; }

@@ -21233,3 +21233,113 @@ function Get-OuiLookupData {
         } finally { Stop-Job $other; Remove-Job $other -Force }
     }
 }
+
+Describe 'Connected peer reset on loopback' {
+    BeforeAll {
+        function New-ResetPeerClient {
+            $listener = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0)
+            $client = [Net.Sockets.TcpClient]::new()
+            try {
+                $listener.Start()
+                $port = $listener.LocalEndpoint.Port
+                $null = $client.ConnectAsync([ipaddress]::Loopback, $port).GetAwaiter().GetResult()
+                $listener.Stop()
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                while ($null -ne $client.Client.RemoteEndPoint -and $clock.ElapsedMilliseconds -lt 1000) {
+                    Start-Sleep -Milliseconds 10
+                }
+                $client.Client.RemoteEndPoint | Should -BeNullOrEmpty
+                return $client
+            } catch {
+                $client.Dispose()
+                throw
+            } finally { $listener.Stop() }
+        }
+    }
+
+    It 'retries a bandwidth control connection when the peer resets after connect' -Skip:(!$IsLinux) {
+        $client = New-ResetPeerClient
+        try {
+            InModuleScope Network-Tools -Parameters @{ socket = $client.Client } {
+                Add-BandwidthTestControlChannel @{} @{ Up = $false } $socket $null 1 | Should -BeFalse
+            }
+        } finally { $client.Dispose() }
+    }
+
+    It 'schedules a retry after a reset bandwidth control connection' -Skip:(!$IsLinux) {
+        $client = New-ResetPeerClient
+        try {
+            InModuleScope Network-Tools -Parameters @{ socket = $client.Client } {
+                $peer = @{ Up = $false; Connect = @{ Socket = $socket; Task = [Threading.Tasks.Task]::CompletedTask }
+                    NextConnect = 0.0 }
+                Update-BandwidthTestConnect @{} $peer 10
+                $peer.Connect | Should -BeNullOrEmpty
+                $peer.NextConnect | Should -Be 11
+            }
+        } finally { $client.Dispose() }
+    }
+
+    It 'returns a connection error for a reset iperf control socket' -Skip:(!$IsLinux) {
+        $client = New-ResetPeerClient
+        try {
+            $engine = InModuleScope Network-Tools { Initialize-BandwidthTestEngine }
+            $type = $engine.BandwidthInteropSession
+            $method = $type.GetMethod('ConnectedPeer', [Reflection.BindingFlags]'NonPublic, Static')
+            $method | Should -Not -BeNullOrEmpty
+            try {
+                $null = $method.Invoke($null, @($client.Client))
+                throw 'Expected a connection error.'
+            } catch {
+                $reason = $_.Exception
+                while ($reason.InnerException) { $reason = $reason.InnerException }
+                ($reason -is [IO.IOException] -or $reason -is [Net.Sockets.SocketException]) | Should -BeTrue
+            }
+            $observerType = $engine.PacketObservation
+            $constructor = $observerType.GetConstructor([Reflection.BindingFlags]'NonPublic, Instance', $null,
+                [type[]]@([bool]), $null)
+            $observer = $constructor.Invoke(@($false))
+            try { $observer.RegisterTcp('reset-peer', $client.Client, $false) | Should -BeNullOrEmpty }
+            finally { $observer.Dispose() }
+        } finally { $client.Dispose() }
+    }
+
+    It 'returns a connection error for a reset TLS inspection socket' -Skip:(!$IsLinux) {
+        $client = New-ResetPeerClient
+        try {
+            $namespace = InModuleScope Network-Tools { Initialize-TlsInspector }
+            $type = "$namespace.Handshake" -as [type]
+            $method = $type.GetMethod('ConnectedAddress', [Reflection.BindingFlags]'NonPublic, Static')
+            $method | Should -Not -BeNullOrEmpty
+            try {
+                $null = $method.Invoke($null, @($client))
+                throw 'Expected a connection error.'
+            } catch {
+                $reason = $_.Exception
+                while ($reason.InnerException) { $reason = $reason.InnerException }
+                ($reason -is [IO.IOException] -or $reason -is [Net.Sockets.SocketException]) | Should -BeTrue
+            }
+        } finally { $client.Dispose() }
+    }
+
+    It 'returns a connection error for a reset trace wire' -Skip:(!$IsLinux) {
+        $client = New-ResetPeerClient
+        $wire = $null
+        try {
+            $namespace = InModuleScope Network-Tools { Initialize-NetworkTraceHub }
+            $handshakes = ("$namespace.TraceHub" -as [type]).GetField('handshakes', [Reflection.BindingFlags]'NonPublic, Instance')
+            $type = $handshakes.FieldType.GetGenericArguments()[0]
+            $wire = [Activator]::CreateInstance($type, @($client))
+            try {
+                $null = $type.GetProperty('Address').GetValue($wire)
+                throw 'Expected a connection error.'
+            } catch {
+                $reason = $_.Exception
+                while ($reason.InnerException) { $reason = $reason.InnerException }
+                ($reason -is [IO.IOException] -or $reason -is [Net.Sockets.SocketException]) | Should -BeTrue
+            }
+        } finally {
+            if ($wire) { $wire.Dispose() }
+            $client.Dispose()
+        }
+    }
+}
