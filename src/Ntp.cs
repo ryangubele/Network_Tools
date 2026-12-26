@@ -1101,6 +1101,8 @@ namespace NetworkTools.Ntp
     public sealed class NtpQueryResult
     {
         public string Server { get; set; }
+        // Where a server nobody typed came from, such as "DHCP on Ethernet".
+        public string Source { get; set; }
         public string Address { get; set; }
         public int Port { get; set; }
         public string Status { get; set; }

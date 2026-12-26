@@ -24,6 +24,61 @@ function setupNtpClientForm(form) {
     form.addEventListener('input',update);
     form.addEventListener('change',update);
     update();
+    setupNtpDhcp(form);
+}
+
+// Shows which servers an empty server list will query, and refreshes that when the form opens or the network changes.
+function setupNtpDhcp(form) {
+    const {Server,UseDhcp} = form.elements;
+    const note = el('p',undefined,'field-note');
+    note.id = Server.id + '-dhcp';
+    note.setAttribute('role','status');
+    describe(Server,note.id);
+    Server.closest('.field').after(note);
+    const again = el('button','Check again','inline-link');
+    again.type = 'button';
+    // stale: the network changed during a check, so its answer may describe the old one.
+    let found = null, checking = false, stale = false;
+    const hasServer = () => readListField(Server.value).length > 0;
+    const wanted = () => !hasServer() && UseDhcp.checked;
+    const render = () => {
+        const typed = hasServer();
+        UseDhcp.disabled = typed;
+        UseDhcp.closest('.check').classList.toggle('unavailable',typed);
+        const advice = 'Enter a server, or local for the servers this computer’s time service uses.';
+        if (typed) note.replaceChildren();
+        else if (!UseDhcp.checked) note.textContent = advice;
+        else if (checking || !found) note.textContent = 'Checking DHCP for NTP servers…';
+        else if (found.servers.length) {
+            note.textContent = 'Will query ' + found.servers.map(item => item.Server + ' (' + item.Source + ')').join(', ') + '.';
+        } else note.replaceChildren(found.problem + ' ' + advice + ' ',again);
+        note.hidden = !note.hasChildNodes();
+        if (form.isConnected) controls();
+    };
+    form.refreshNtpDhcp = async networkChanged => {
+        if (!online || !wanted()) { found = null; render(); return; }
+        if (checking) { stale ||= Boolean(networkChanged); return; }
+        checking = true;
+        render();
+        do {
+            stale = false;
+            try {
+                const response = await fetch('/ntp/dhcp-servers',{headers:{'X-Network-Tools':'1'},cache:'no-store'});
+                if (!response.ok) throw Error();
+                found = await response.json();
+            } catch { found = {servers:[],problem:'Could not check DHCP for NTP servers.'}; }
+        } while (stale && online && wanted());
+        if (stale || !wanted()) found = null;
+        checking = false;
+        render();
+    };
+    // The command looks the servers up again when it starts, so it can run while a check is still going.
+    form.ntpServerMissing = () => !hasServer() && (!UseDhcp.checked || !checking && found?.servers.length === 0);
+    again.onclick = () => form.refreshNtpDhcp();
+    const changed = () => { if (wanted() && !found && !checking) form.refreshNtpDhcp(); else render(); };
+    form.addEventListener('input',changed);
+    form.addEventListener('change',changed);
+    render();
 }
 
 function setupNtpServerForm(form) {
@@ -291,6 +346,7 @@ function ntpClientReadings(run,box) {
         state.dataset.tone = row.Usable ? 'positive' : 'error';
         summary.append(el('strong',row.Server),state);
         if (row.Address) summary.append(createCopyValue(row.Address,'server address'));
+        if (row.Source) summary.append(el('span','From ' + row.Source));
         if (row.Responded) {
             summary.append(el('span','Offset ' + ntpDuration(row.OffsetMs) + ' · Delay ' + ntpDuration(row.DelayMs) +
                 (row.Stratum != null ? ' · Stratum ' + row.Stratum : '') + (row.ReferenceId ? ' · ' + row.ReferenceId : '')));

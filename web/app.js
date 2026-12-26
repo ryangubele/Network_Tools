@@ -264,6 +264,7 @@ function refreshToolCapabilities(fresh = false) {
     capabilityLoad = request.catch(() => {});
     return request;
 }
+let networkRevision;
 const rowFilters = new Map();
 const navLinks = new Map();
 const toolScroll = new Map();
@@ -1846,7 +1847,7 @@ function buildForm(t,slot) {
         e.preventDefault();
         checkAddresses();
         form.validateSnmpRecords?.();
-        if (networkInputBlocked(form) || form.snmpRecordsBlocked?.() || dhcpLocked(t.id) || dhcpCapacityReached(t.id,slot)) return;
+        if (networkInputBlocked(form) || form.snmpRecordsBlocked?.() || form.ntpServerMissing?.() || dhcpLocked(t.id) || dhcpCapacityReached(t.id,slot)) return;
         const elevate = e.submitter?.name === 'LinuxElevate';
         const access = linuxElevation(t.id,form);
         if (elevate ? !access?.canElevate || e.submitter.disabled : access?.required) return;
@@ -1909,7 +1910,7 @@ function readToolForm(t,form) {
         } else if (key === 'InteropPassword' && form.elements.InteropUsername.value.trim()) args[key] = input.value;
         else if (type === 'textarea') args[key] = input.value;
         else if (input.value.trim()) {
-            if (type === 'list') args[key] = input.value.trim().split(/[\s,]+/).filter(Boolean);
+            if (type === 'list') args[key] = readListField(input.value);
             else if (type === 'number') args[key] = Number(input.value);
             else args[key] = type === 'password' ? input.value : input.value.trim();
         }
@@ -1919,6 +1920,9 @@ function readToolForm(t,form) {
         if (args.Mode === 'Custom') args.OidJson = form.readSnmpRecords();
     }
     return {args};
+}
+function readListField(value) {
+    return value.trim().split(/[\s,]+/).filter(Boolean);
 }
 async function submitTlsFile(t,slot,form) {
     if (pending || running(runs[slot])) return;
@@ -2086,6 +2090,7 @@ function controls() {
         }
         start.disabled ||= networkInputBlocked(form);
         if (form.discoveryProtocols) start.disabled ||= form.discoveryProtocols.read()?.length === 0;
+        if (form.ntpServerMissing) start.disabled ||= form.ntpServerMissing();
         if (tool.id === 'discovery-sender') {
             start.disabled ||= !form.discoverySenderReady;
             form.syncDiscoverySender();
@@ -2228,6 +2233,7 @@ function showForm() {
         form.validateSnmpRecords();
     }
     form.refreshTftpOverwrite?.();
+    form.refreshNtpDhcp?.();
     if (!form.discoverySenderReady && !running(runs[slot])) form.refreshDiscoverySender?.();
 }
 function fillForm(form,settings,monitor = false) {
@@ -4218,6 +4224,7 @@ async function init() {
         controls();
         renderAgent();
         loadStartupDetails();
+        byId('settings').refreshNtpDhcp?.(true);
     };
     events.onerror = () => {
         online = false;
@@ -4236,6 +4243,11 @@ async function init() {
         }
         if (change.traceOnly) { renderNav(); return; }
         dhcpSlotsAvailable = change.dhcpSlotsAvailable;
+        if (change.networkRevision !== networkRevision) {
+            const known = networkRevision !== undefined;
+            networkRevision = change.networkRevision;
+            if (known) byId('settings').refreshNtpDhcp?.(true);
+        }
         const previousDiscovery = runs.discovery;
         if (change.reset) runs = {};
         const oldTftp = activeTftpTransfer();

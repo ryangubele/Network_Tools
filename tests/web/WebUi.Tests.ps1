@@ -32,6 +32,11 @@ Describe 'Web UI shared controls' -Tag 'WebUi' {
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
     }
 
+    It 'shows the NTP servers from DHCP and checks them again when the network changes' {
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') ntp-dhcp 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+
     It 'adds the UTC time to the name of each download' {
         $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') downloads 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }

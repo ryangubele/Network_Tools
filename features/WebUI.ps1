@@ -97,6 +97,46 @@ function Test-NetworkToolsWebInput {
     }
 }
 
+function Initialize-NetworkToolsWebNetworkWatch {
+    if ('NetworkTools.WebNetworkWatch' -as [type]) { return }
+    # An older module may already have loaded WebWakeup in this session.
+    $compileLock = [string]::Intern('NetworkTools.WebNetworkWatch')
+    [Threading.Monitor]::Enter($compileLock)
+    try {
+        if ('NetworkTools.WebNetworkWatch' -as [type]) { return }
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Net.NetworkInformation;
+using System.Threading;
+
+namespace NetworkTools
+{
+    public sealed class WebNetworkWatch : IDisposable
+    {
+        private readonly Action notify;
+        private int revision;
+
+        public WebNetworkWatch(Action notify)
+        {
+            this.notify = notify;
+            NetworkChange.NetworkAddressChanged += Changed;
+        }
+
+        public int Revision { get { return Volatile.Read(ref revision); } }
+
+        private void Changed(object sender, EventArgs args)
+        {
+            Interlocked.Increment(ref revision);
+            notify();
+        }
+
+        public void Dispose() { NetworkChange.NetworkAddressChanged -= Changed; }
+    }
+}
+'@
+    } finally { [Threading.Monitor]::Exit($compileLock) }
+}
+
 function Initialize-NetworkToolsWebWakeup {
     # Job and file notifications run on threads without a PowerShell runspace.
     if ('NetworkTools.WebWakeup' -as [type]) { return }
@@ -242,6 +282,7 @@ function Start-NetworkToolsWebUI {
     $elevation = $null
     $hostJob = $null
     $hostRequests = [Collections.Generic.List[Net.HttpListenerResponse]]::new()
+    $ntpDhcp = @{ Job = $null; Watch = $null; Revision = 0; Requests = [Collections.Generic.List[Net.HttpListenerResponse]]::new() }
     $hostBytes = $null
     $hostCollectedAt = [datetime]::MinValue
     $helpDocuments = Get-NetworkToolsAgentDocuments
@@ -475,6 +516,28 @@ function Start-NetworkToolsWebUI {
         $true
     }
 
+    $startNtpDhcpLookup = {
+        # The web server owns the subscription from before the first lookup
+        # and can dispose it even if the worker is still waiting for DHCP.
+        if (!$ntpDhcp.Watch) {
+            Initialize-NetworkToolsWebNetworkWatch
+            $ntpDhcp.Watch = [NetworkTools.WebNetworkWatch]::new($wakeup.Notify)
+        }
+        $ntpDhcp.Job = Start-ThreadJob -ThrottleLimit ($capacity + 8) -ArgumentList $manifest,$ntpDhcp.Watch.Revision -ScriptBlock {
+            param ($ModulePath, $Revision)
+            $ErrorActionPreference = 'Stop'
+            $module = Import-Module $ModulePath -PassThru
+            & $module {
+                param ($Revision)
+                $found = try { Get-NtpDhcpServers } catch {
+                    @{ Servers = @(); Problem = "Could not check DHCP for NTP servers. $($_.Exception.GetBaseException().Message)" }
+                }
+                @{ Revision = $Revision; View = @{ servers = @($found.Servers); problem = $found.Problem } }
+            } $Revision
+        }
+        $wakeup.WatchJob($ntpDhcp.Job, $false)
+    }
+
     $makeStartupCatalog = {
         $json = ConvertTo-Json -InputObject $catalog -Depth 10 -Compress
         # Escape '<' so catalog text cannot close the inert JSON element in the HTML document.
@@ -638,6 +701,26 @@ function Start-NetworkToolsWebUI {
                     } catch { $hostResponse.Abort() }
                 }
                 $hostRequests.Clear()
+            }
+            if ($ntpDhcp.Job -and $ntpDhcp.Job.State -in 'Completed','Failed','Stopped') {
+                $found = Receive-Job $ntpDhcp.Job -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
+                Remove-Job $ntpDhcp.Job -Force
+                $ntpDhcp.Job = $null
+                # The network changed during the lookup, so its answer may describe the old one.
+                if ($found -and $found.Revision -ne $ntpDhcp.Watch.Revision) { & $startNtpDhcpLookup }
+                else {
+                    foreach ($ntpResponse in $ntpDhcp.Requests) {
+                        try {
+                            if ($found) { & $sendSenderJson $ntpResponse $found.View } else { $ntpResponse.StatusCode = 503 }
+                            $ntpResponse.Close()
+                        } catch { $ntpResponse.Abort() }
+                    }
+                    $ntpDhcp.Requests.Clear()
+                }
+            }
+            if ($ntpDhcp.Watch -and $ntpDhcp.Watch.Revision -ne $ntpDhcp.Revision) {
+                $ntpDhcp.Revision = $ntpDhcp.Watch.Revision
+                $version++
             }
             foreach ($capabilityRequest in $capabilityRequests.ToArray()) {
                 if ($capabilityRequest.Job.State -notin 'Completed','Failed','Stopped') { continue }
@@ -1031,6 +1114,7 @@ function Start-NetworkToolsWebUI {
                             dnsServers = $tabLists.dnsserver.ToArray(); snmpTabs = $tabLists.snmp.ToArray(); ntpServers = $tabLists.ntpserver.ToArray(); runs = $views
                             tftp = @(foreach ($transfer in $tftpTransfers.Values) { $transfer.View })
                             dhcpSlotsAvailable = $dhcpTabLimit - $runs.Values.Where({ $_.Owner }).Count
+                            networkRevision = $ntpDhcp.Revision
                             agent = Get-NetworkToolsAgentView $agent
                             trace = $traceUpdate
                         } -Depth 16 -Compress
@@ -1518,6 +1602,14 @@ function Start-NetworkToolsWebUI {
                         if (!$hostBytes -or $downloads.Count -ge 32) { $response.StatusCode = 503; continue }
                         $response.ContentType = 'application/json; charset=utf-8'
                         $isStream = & $writeWebBytes $response $hostBytes
+                        continue
+                    }
+                    if ($path -ceq '/ntp/dhcp-servers') {
+                        if ($request.Headers['X-Network-Tools'] -cne '1') { $response.StatusCode = 403; continue }
+                        if ($ntpDhcp.Requests.Count -ge 16) { $response.StatusCode = 503; continue }
+                        if (!$ntpDhcp.Job) { & $startNtpDhcpLookup }
+                        $ntpDhcp.Requests.Add($response)
+                        $isStream = $true
                         continue
                     }
                     if ($path -cin '/tftp/paths', '/tftp/destination') {
@@ -2387,6 +2479,9 @@ function Start-NetworkToolsWebUI {
         }
         if ($hostJob) { Remove-Job $hostJob -Force -ErrorAction SilentlyContinue }
         foreach ($hostResponse in $hostRequests) { try { $hostResponse.Abort() } catch {} }
+        if ($ntpDhcp.Watch) { $ntpDhcp.Watch.Dispose() }
+        if ($ntpDhcp.Job) { Remove-Job $ntpDhcp.Job -Force -ErrorAction SilentlyContinue }
+        foreach ($ntpResponse in $ntpDhcp.Requests) { try { $ntpResponse.Abort() } catch {} }
         foreach ($capabilityRequest in $capabilityRequests) {
             foreach ($reply in $capabilityRequest.Replies) { try { $reply.Response.Abort() } catch {} }
             Remove-Job $capabilityRequest.Job -Force -ErrorAction SilentlyContinue
