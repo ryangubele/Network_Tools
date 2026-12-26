@@ -125,6 +125,34 @@ Describe 'Web toolkit help' -Tag 'WebUi', 'WebHelp' {
 }
 
 Describe 'Web workspace scrolling' -Tag 'WebUi', 'WebLayout' {
+    It 'passes a browser check when the browser folder cannot be removed' {
+        $script = @'
+const {EventEmitter} = require('node:events');
+const fs = require('node:fs');
+let folder;
+const remove = fs.rmSync;
+fs.rmSync = path => { folder = path; throw Error('EPERM'); };
+require('node:child_process').spawn = (file,args) => {
+    const browser = new EventEmitter();
+    browser.stderr = Object.assign(new EventEmitter(),{setEncoding() { return this; },destroy() {}});
+    browser.unref = () => {};
+    fetch(args.at(-1) + '/result',{method:'POST',body:'{"passed":true}'}).catch(error => browser.emit('error',error));
+    return browser;
+};
+process.env.NETWORK_TOOLS_TEST_BROWSER = 'browser';
+require(process.argv[2]).runBrowserChecks('').then(() => remove(folder,{recursive:true}),error => {
+    console.error(error);
+    process.exitCode = 1;
+});
+'@
+        $path = Join-Path $TestDrive 'locked-folder.cjs'
+        Set-Content -LiteralPath $path -Value $script
+        $output = @(& node $path (Join-Path $PSScriptRoot 'browser-checks.cjs') 2>&1)
+        $LASTEXITCODE | Should -Be 0 -Because ($output -join [Environment]::NewLine)
+        $output.Where({ $_ -is [Management.Automation.ErrorRecord] }) | Should -BeNullOrEmpty
+        $output | Should -Match '^Could not remove .*EPERM'
+    }
+
     It 'keeps sidebar actions in reach with a tall tool on desktop and phone' -Skip:(-not $env:NETWORK_TOOLS_TEST_BROWSER) {
         $output = & node (Join-Path $PSScriptRoot 'scroll-fixture.cjs') 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
