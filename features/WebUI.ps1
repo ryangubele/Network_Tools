@@ -951,6 +951,10 @@ function Start-NetworkToolsWebUI {
                 $errorsSeen = @()
                 $complete = $job.State -in 'Failed','Stopped','Completed'
                 $records = @(Receive-Job $job -ErrorAction SilentlyContinue -ErrorVariable errorsSeen -WarningAction SilentlyContinue -WarningVariable warnings)
+                if ($run.View.tool -eq 'bandwidth' -and $warnings.Count) {
+                    $messages = @($run.View.warnings) + @($warnings | ForEach-Object { [string]$_ })
+                    $run.View.warnings = @($messages | Where-Object { $_ } | Select-Object -Last 64 -Unique)
+                }
                 foreach ($msg in @($errorsSeen) + @($warnings)) {
                     if ($msg) { $run.View.message = [string]$msg; $version++ }
                 }

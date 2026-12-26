@@ -5447,6 +5447,7 @@ function Invoke-BandwidthTest {
                 elseif ($endpointSpec.Port -eq $Port) { $endpointSpec.Host } else { $endpointSpec.Spec }
         $peers.Add(@{
                 Name         = $name
+                Host         = $endpointSpec.Host
                 Port         = $endpointSpec.Port
                 Endpoint     = $endpoint
                 Addresses    = $addresses
@@ -5818,6 +5819,10 @@ function Invoke-BandwidthTest {
         foreach ($message in $state.BandwidthInteropWarnings) { Write-Warning $message }
         foreach ($entry in $peers) {
             if ($entry.DuplicateOf) { continue }
+            if (!$entry.EverUp) {
+                Write-Warning "Never connected to $($entry.Host) port $($entry.Port). Check that the test is running there, that both peers have the right address and port, and that a firewall isn't blocking the port."
+                continue
+            }
             $tcpStatus = Get-BandwidthTestTcpStatus $entry -Final
             if ($tcpStatus) { Write-Warning "$($entry.Name) $tcpStatus" }
         }
