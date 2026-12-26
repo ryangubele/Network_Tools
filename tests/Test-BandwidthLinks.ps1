@@ -4,6 +4,9 @@ param (
     [ValidateSet('all', 'accounting', 'per-flow', 'payload', 'asymmetric', 'reverse-demand', 'aggregate', 'one-way', 'delay', 'jitter', 'loss', 'reorder')]
     [string]$Scenario = 'all',
 
+    [Parameter(ParameterSetName = 'Scenario')]
+    [string]$FailureDirectory,
+
     [Parameter(Mandatory, ParameterSetName = 'Matrix')]
     [ValidateRange(1, 10000000000)]
     [long]$RateBps,
@@ -48,7 +51,7 @@ if ($caseName -eq 'all') {
     $result = Invoke-Pester -Configuration $config
     if (!$result.PassedCount -or $result.Result -ne 'Passed' -or $result.SkippedCount) { throw 'Bandwidth link checker tests failed' }
     $failures = foreach ($case in 'accounting', 'per-flow', 'payload', 'asymmetric', 'reverse-demand', 'aggregate', 'one-way', 'delay', 'jitter', 'loss', 'reorder') {
-        try { & $PSCommandPath -Scenario $case } catch { "$case - $($_.Exception.Message)" }
+        try { & $PSCommandPath -Scenario $case -FailureDirectory $FailureDirectory } catch { "$case - $($_.Exception.Message)" }
     }
     if ($failures) { throw ($failures -join [Environment]::NewLine) }
     return
@@ -107,7 +110,8 @@ function Start-LinkPeer ($Ns, $Local, $Remote, $Direction, $Side) {
     @{ Process = $process; Stdout = $process.StandardOutput.ReadToEndAsync(); Stderr = $process.StandardError.ReadToEndAsync() }
 }
 
-$work = Join-Path ([IO.Path]::GetTempPath()) ('bwtest-links-' + [guid]::NewGuid().ToString('N'))
+$workRoot = if ($FailureDirectory) { [IO.Path]::GetFullPath($FailureDirectory) } else { [IO.Path]::GetTempPath() }
+$work = Join-Path $workRoot ('bwtest-links-' + [guid]::NewGuid().ToString('N'))
 if ($caseName -eq 'matrix') {
     $work = [IO.Path]::GetFullPath($ResultDirectory)
     if (Test-Path -LiteralPath $work) { throw "Result directory already exists: $work" }
@@ -117,6 +121,7 @@ $right = "bwt-b-$PID"
 $link = "bwt-link-$PID"
 $namespaces = [Collections.Generic.List[string]]::new()
 $peers = [Collections.Generic.List[hashtable]]::new()
+$passed = $false
 try {
     $null = [IO.Directory]::CreateDirectory($work)
     foreach ($ns in $left, $right, $link) {
@@ -251,11 +256,18 @@ try {
     } elseif ($caseName -ne 'accounting') {
         & (Join-Path $PSScriptRoot 'Check-BandwidthLink.ps1') -Scenario $caseName -Directory $work
     }
+    $passed = $true
 } finally {
     foreach ($peer in $peers) {
         if (!$peer.Process.HasExited) { $peer.Process.Kill($true); $peer.Process.WaitForExit() }
         $peer.Process.Dispose()
     }
     foreach ($ns in $namespaces) { & ip netns del $ns }
-    if ($caseName -ne 'matrix' -and [IO.Directory]::Exists($work)) { [IO.Directory]::Delete($work, $true) }
+    if ($caseName -ne 'matrix' -and [IO.Directory]::Exists($work)) {
+        if ($passed -or !$FailureDirectory) {
+            [IO.Directory]::Delete($work, $true)
+        } else {
+            Write-Host "Failed $caseName measurements saved in $work"
+        }
+    }
 }

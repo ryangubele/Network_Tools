@@ -33,7 +33,14 @@ jobs:
           if ! command -v ethtool || ! command -v tc || ! command -v iptables-save; then
             sudo apt-get update -qq && sudo apt-get install -y ethtool iproute2 iptables
           fi
-          sudo env "PATH=$PATH" pwsh -NoProfile -File tests/Test-BandwidthLinks.ps1 -Scenario "$BW_SCENARIO"
+          sudo env "PATH=$PATH" pwsh -NoProfile -File tests/Test-BandwidthLinks.ps1 -Scenario "$BW_SCENARIO" -FailureDirectory "$RUNNER_TEMP/bwtest-links"
+      - name: Keep failed link measurements
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bandwidth-link-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/bwtest-links
+          retention-days: 3
 
   interoperability:
     runs-on: ubuntu-24.04

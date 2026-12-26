@@ -32,7 +32,7 @@ $module = Import-Module $ModulePath -Force -PassThru
         $countSince = 0.0
         $lastReport = $null
         $previousMeasurement = $null
-        $faultTime = $null
+        $faultTime = $Case.FaultTime
         $firstSteady = $null
         $firstModel = $null
         $expected = 0L
@@ -153,6 +153,9 @@ $module = Import-Module $ModulePath -Force -PassThru
             }
 
             if ($Case.Cadence -and $tick % 2) { continue }
+            if ($Case.Fault -eq 'Gap' -and $null -ne $faultTime -and $now -ge $faultTime -and $now -lt $faultTime + 7) {
+                $measurement = $null
+            }
             $priorCount = $plan.Count
             $priorAccepted = $plan.AcceptedCount
             $priorMark = $plan.Mark
@@ -180,7 +183,8 @@ $module = Import-Module $ModulePath -Force -PassThru
             if ($plan.VerifiedSteady -and -not $wasSteady) { $steadyTimes.Add($now) }
             $wasSteady = $plan.VerifiedSteady
             if ($plan.VerifiedSteady -and $null -eq $firstSteady) { $firstSteady = $now }
-            if ($Case.Fault -and $null -ne $faultTime -and $now -ge $faultTime -and $plan.LastDecision.Reason -eq 'Telemetry') {
+            if ($Case.Fault -and $Case.Fault -ne 'Gap' -and $null -ne $faultTime -and
+                $now -ge $faultTime -and $plan.LastDecision.Reason -eq 'Telemetry') {
                 break
             }
         }
@@ -225,6 +229,24 @@ $module = Import-Module $ModulePath -Force -PassThru
         -not $gain.Changes.Where({ $_.From -eq 4 -and $_.To -eq 4 -and $_.PriorAccepted -eq 2 -and $_.Accepted -eq 4 }).Count -or
         $gain.Changes.Where({ $_.From -eq 4 -and $_.To -lt 4 -and $_.PriorAccepted -eq 2 }).Count) {
         throw 'An upward trial that sustained a gain must keep the extra streams active.'
+    }
+
+    $recovered = Invoke-EstimateTrace @{
+        Name = 'Receiver reports resume after an interrupted increase'; Duration = 120; Maximum = 3
+        Fault = 'Gap'; Telemetry = 'NoProbe'; Rate = $repeatable
+    }
+    $rollback = $recovered.Changes.Where({ $_.From -eq 3 -and $_.To -eq 2 -and $_.Reason -eq 'Telemetry' }, 'First')
+    if (!$rollback -or $recovered.Plan.AcceptedCount -ne 3 -or !$recovered.Plan.VerifiedSteady) {
+        throw 'The controller did not verify a fresh gain after receiver reports recovered from an interrupted increase.'
+    }
+
+    $betweenTrials = Invoke-EstimateTrace @{
+        Name = 'Receiver reports resume between increases'; Duration = 300; Maximum = 8
+        Fault = 'Gap'; FaultTime = 42; Telemetry = 'NoProbe'
+        Rate = { param ($count) [Math]::Min(200e6, $count * 25e6) }
+    }
+    if (!$betweenTrials.Interruptions.Count -or $betweenTrials.Plan.AcceptedCount -ne 8 -or !$betweenTrials.Plan.VerifiedSteady) {
+        throw 'The controller lost the opportunity to grow after receiver reports were interrupted between trials.'
     }
 
     $lagged = Invoke-EstimateTrace @{

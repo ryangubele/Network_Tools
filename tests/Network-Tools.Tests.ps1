@@ -12248,8 +12248,10 @@ Describe 'Bandwidth link acceptance checker' {
     It 'checks simultaneous stream counts and receiver gains on a slow runner (<Case>, <Fault>)' -ForEach @(
         @{ Case = 'per-flow'; Fault = 'none' }
         @{ Case = 'per-flow'; Fault = 'no receiver gain' }
+        @{ Case = 'per-flow'; Fault = 'never steady' }
         @{ Case = 'reverse-demand'; Fault = 'none' }
         @{ Case = 'reverse-demand'; Fault = 'counts never reversed' }
+        @{ Case = 'reverse-demand'; Fault = 'rates never reversed' }
     ) {
         $checker = Join-Path $PSScriptRoot 'Check-BandwidthLink.ps1'
         $work = Join-Path $TestDrive "$Case-$Fault"
@@ -12263,12 +12265,14 @@ Describe 'Bandwidth link acceptance checker' {
                 } else {
                     $fast = ($side -eq 'a') -eq ($t -lt 40)
                     $streams = if ($fast) { 3 } else { 2 }
-                    $outRate = if ($fast) { 3e6 } else { 1e6 }
-                    $inRate = if ($fast) { 1e6 } else { 3e6 }
+                    $fastRate = if ($Fault -eq 'rates never reversed') { $side -eq 'a' } else { $fast }
+                    $outRate = if ($fastRate) { 3e6 } else { 1e6 }
+                    $inRate = if ($fastRate) { 1e6 } else { 3e6 }
                     if ($Fault -eq 'counts never reversed') { $streams = if ($side -eq 'a') { 3 } else { 2 } }
                 }
+                $state = if ($Fault -eq 'never steady') { 'adapting' } else { 'steady' }
                 [pscustomobject]@{ Peer = 'peer'; Time = [DateTimeOffset]::FromUnixTimeSeconds($t).ToString('o')
-                    Streams = $streams; StreamState = 'steady'; InLayer = 'Link'; InBpsAvg = $inRate; OutBpsAvg = $outRate }
+                    Streams = $streams; StreamState = $state; InLayer = 'Link'; InBpsAvg = $inRate; OutBpsAvg = $outRate }
             }
             $rows | Export-Csv -LiteralPath (Join-Path $folder test.csv)
             Set-Content -LiteralPath (Join-Path $folder summary.json) -Value '[{"InLayer":"Link"}]'
@@ -12277,7 +12281,8 @@ Describe 'Bandwidth link acceptance checker' {
         }
         Set-Content -LiteralPath (Join-Path $work switched) -Value 40
         if ($Fault -eq 'no receiver gain') { { & $checker $Case $work } | Should -Throw '*without a sustained receiver gain*' }
-        elseif ($Fault -eq 'counts never reversed') { { & $checker $Case $work } | Should -Throw '*after reversal: 0/*' }
+        elseif ($Fault -eq 'never steady') { { & $checker $Case $work } | Should -Throw '*0/20 final samples*' }
+        elseif ($Fault -in 'counts never reversed', 'rates never reversed') { { & $checker $Case $work } | Should -Throw '*after reversal: 0/*' }
         else { { & $checker $Case $work } | Should -Not -Throw }
     }
 
