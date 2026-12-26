@@ -30,6 +30,11 @@ function Read-LinkResult ($Side) {
     }
 }
 
+function Write-LinkStreamStates ($Side, $Rows) {
+    $groups = $Rows | Group-Object Streams, StreamState | ForEach-Object { "$($_.Count)x ($($_.Name))" }
+    Write-Host "$Side samples by stream count and state $($groups -join ', ')"
+}
+
 function Test-LinkStreams ($Side, $Data, $Minimum, $Maximum, $MinimumRate, $MaxChanges, $Metric) {
     $rows = $Data.Rows
     $tail = @($rows | Select-Object -Last 20)
@@ -52,7 +57,10 @@ function Test-LinkStreams ($Side, $Data, $Minimum, $Maximum, $MinimumRate, $MaxC
         $Scenario, $Side, $passing, $tail.Count, $medianCount, $medianRate, $changes, $Data.Summary.InLayer
     Write-Host $description
     if (!@($rows | Where-Object { [int]$_.Streams -eq 2 }).Count) { throw "$Scenario $Side never sampled two streams" }
-    if ($tail.Count -lt 8 -or $passing -lt 0.8 * $tail.Count) { throw $description }
+    if ($tail.Count -lt 8 -or $passing -lt 0.8 * $tail.Count) {
+        Write-LinkStreamStates "$Scenario $Side" $tail
+        throw $description
+    }
     if ($null -ne $MaxChanges) {
         $oversized = @($rows | Where-Object {
             [int]$_.Streams -gt $Maximum -and ([int]$_.Streams -gt 2 * $Minimum -or $_.StreamState -ne 'adapting')
@@ -92,7 +100,11 @@ function Test-LinkReversal ($Label, $Times, $End, $Fast, $Slow) {
     $description = '{0} reversal: {1}/{2} common seconds met both counts and rates, medians {3:F2} and {4:F2} Mbit/s' -f
         $Label, $passing, $window.Count, $rates[0], $rates[1]
     Write-Host $description
-    if ($window.Count -lt 16 -or $passing -lt 0.8 * $window.Count) { throw $description }
+    if ($window.Count -lt 16 -or $passing -lt 0.8 * $window.Count) {
+        Write-LinkStreamStates "$Label reversal, faster sender" @($window | ForEach-Object { $Fast[$_] })
+        Write-LinkStreamStates "$Label reversal, slower sender" @($window | ForEach-Object { $Slow[$_] })
+        throw $description
+    }
 }
 
 $a = Read-LinkResult a
