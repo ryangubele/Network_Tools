@@ -18,6 +18,14 @@ namespace __NAMESPACE__
         public static byte[] ReadLeaf(string host, string serverName, int port, int timeoutMs, CancellationToken stop) =>
             Inspect(host, serverName, port, timeoutMs, stop).Leaf;
 
+        internal static string ConnectedAddress(TcpClient client)
+        {
+            var endpoint = client.Client.RemoteEndPoint as IPEndPoint;
+            if (endpoint == null)
+                throw new IOException("The peer closed the connection before its address was available.");
+            return endpoint.Address.ToString();
+        }
+
         public byte[][] Presented { get; internal set; }
         public byte[] Leaf { get; internal set; }
         public byte[][] IssuerCandidates { get; internal set; }
@@ -58,7 +66,7 @@ namespace __NAMESPACE__
             using (var capture = new RecordCapture(client.GetStream()))
             using (var ssl = new SslStream(capture))
             {
-                result.Address = ((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString();
+                result.Address = ConnectedAddress(client);
                 byte[][] callbackCertificates = null;
                 var options = new SslClientAuthenticationOptions
                 {

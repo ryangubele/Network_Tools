@@ -2831,7 +2831,9 @@ function Test-BandwidthTestControlCapacity {
 function Add-BandwidthTestControlChannel {
     param ($State, $Peer, [System.Net.Sockets.Socket]$Socket, $Hello, [double]$Now)
 
-    $remoteAddress = [ipaddress](Get-BandwidthTestAddressText $Socket.RemoteEndPoint.Address)
+    $endpoint = $Socket.RemoteEndPoint
+    if (-not $endpoint) { return $false }
+    $remoteAddress = [ipaddress](Get-BandwidthTestAddressText $endpoint.Address)
     if ($Peer.Up -and !$remoteAddress.Equals($Peer.Endpoint.Address)) { return $false }
     if (-not (Test-BandwidthTestControlCapacity $State $Peer)) {
         if ($Hello -and $Peer.Up -and $Hello.id -ceq $Peer.PeerId -and

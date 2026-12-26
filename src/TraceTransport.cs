@@ -113,7 +113,8 @@ namespace NetworkTools.Traces
         readonly TaskCompletionSource<bool> sent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task Sent => sent.Task;
         public string Key { get; private set; }
-        public string Address => ((IPEndPoint)socket.Client.RemoteEndPoint).Address.ToString();
+        public string Address => (socket.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ??
+            throw new IOException("The peer closed the connection before its address was available.");
         public string LocalAddress => ((IPEndPoint)socket.Client.LocalEndPoint).Address.ToString();
 
         public Wire(TcpClient socket) { this.socket = socket; }
