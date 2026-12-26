@@ -9574,6 +9574,34 @@ Describe 'Bandwidth test connection admission' {
         }
     }
 
+    It 'makes <Name> control sockets non-blocking before the channel threads start' -Skip:(!$IsLinux) -TestCases @(
+        @{ Name = 'accepted'; Dialed = $false }
+        @{ Name = 'dialed'; Dialed = $true }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Dialed = $Dialed } {
+            $engine = Initialize-BandwidthTestEngine
+            $listener = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0)
+            $client = [Net.Sockets.Socket]::new('InterNetwork', 'Stream', 'Tcp')
+            $accepted = $channel = $null
+            try {
+                $listener.Start()
+                [Net.Sockets.SocketTaskExtensions]::ConnectAsync($client, $listener.LocalEndpoint).Wait(3000) | Should -Be $true
+                $accepted = $listener.AcceptSocket()
+                $socket = if ($Dialed) { $client } else { $accepted }
+                $channel = $engine.ControlChannel::new($socket)
+                # Otherwise the first SendAsync changes the handle while the receive thread uses it.
+                $flags = (Get-Content "/proc/self/fdinfo/$($socket.Handle)") -match '^flags:' -replace '^flags:\s*'
+                [Convert]::ToInt32($flags[0], 8) -band 0x800 | Should -Be 0x800
+                $socket.Blocking | Should -Be $true
+            } finally {
+                if ($channel) { $channel.Dispose() }
+                if ($accepted) { $accepted.Dispose() }
+                $client.Dispose()
+                $listener.Stop()
+            }
+        }
+    }
+
     It 'tracks only the registered unicast stream and removes it on disconnect' {
         InModuleScope Network-Tools {
             $engine = Initialize-BandwidthTestEngine
