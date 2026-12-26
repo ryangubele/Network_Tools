@@ -21,6 +21,7 @@ $script:BandwidthTestJitterFreshUs = 5000000
 $script:BandwidthTestReportFreshSeconds = 5.0
 
 $script:BandwidthTestStabilitySeconds = 30.0
+$script:BandwidthTestSmallerCountEvidenceSeconds = 240.0
 
 $script:BandwidthTestDataIdleMilliseconds = 30000
 $script:BandwidthTestReverseBatchSize = 4
@@ -828,6 +829,14 @@ function Start-BandwidthEstimateShed {
     Set-BandwidthEstimatePhase $Plan $Now 'EstimateShed' $count
 }
 
+function Test-BandwidthSmallerCountDeficit {
+    param ($Reference, [double]$Now, [int]$Count, [string]$Metric, [double]$Target)
+
+    return $Reference -and $Reference.Count -eq $Count -and $Reference.Metric -ceq $Metric -and
+        $Now -ge $Reference.Time -and $Now - $Reference.Time -le $script:BandwidthTestSmallerCountEvidenceSeconds -and
+        $Reference.High -lt $Target - (Get-BandwidthStreamTolerance $Target)
+}
+
 function Complete-BandwidthEstimateTrial {
     param ($Plan, [double]$Now, [string]$Result, [string]$Reason, $Observed)
 
@@ -842,8 +851,14 @@ function Complete-BandwidthEstimateTrial {
     $Plan.StreamWant = $Plan.AcceptedCount
     if ($Result -eq 'Accepted') {
         $estimate.Anchor = $trial.Candidate
-        $estimate.SmallerReference = if ($trial.Kind -ne 'Shed') {
-            @{ Count = $Plan.AcceptedCount; Low = $trial.Base.Low; Metric = $trial.Base.Metric }
+        if ($trial.Kind -ne 'Shed') {
+            $estimate.SmallerReference = @{
+                Count = $Plan.AcceptedCount; Low = $trial.Base.Low; Metric = $trial.Base.Metric
+                High = [Math]::Max([double]$trial.Base.High, [double]$trial.PreviousBase.High)
+                Time = $trial.Base.Time ?? $trial.Start ?? $Now
+            }
+        } elseif ($estimate.SmallerReference -and $estimate.SmallerReference.Count -ge $trial.Count) {
+            $estimate.SmallerReference = $null
         }
         if ($trial.RetestSmaller) {
             $estimate.Yielded = $Observed
@@ -919,6 +934,10 @@ function Complete-BandwidthEstimateTrial {
         $estimate.Blocks.Clear()
         $estimate.DeficitGroups = 0
     } elseif ($trial.Kind -eq 'Shed' -and $Result -eq 'Accepted' -and $Plan.AcceptedCount -gt $Plan.Minimum) {
+        if (Test-BandwidthSmallerCountDeficit $estimate.SmallerReference $Now ($Plan.AcceptedCount - 1) $Observed.Metric $trial.Target) {
+            Set-BandwidthEstimatePhase $Plan $Now 'Steady' $Plan.AcceptedCount
+            return
+        }
         $estimate.Model = @{ Ready = $true; Count = $Plan.AcceptedCount; Recommended = $Plan.AcceptedCount - 1
             Basis = 'TargetPreserved'; Observed = $Observed.ScoreRate; Target = $trial.Target
             PredictedRate = $Observed.High; LowRttMs = $Observed.LowRttMs; HighRttMs = $Observed.HighRttMs }
@@ -1139,11 +1158,17 @@ function Update-BandwidthEstimateSteady {
     $survivors = if ($model.Ready -and $result.Rate -gt 0 -and $drainedRate -gt $result.ScoreRate + $tolerance) {
         $model.Capacity * $drainedRate / $result.Rate
     }
-    $queueShed = $Plan.Count -gt 2 * $Plan.Minimum -and $survivors -ge $target - $tolerance -and $survivors -gt 0
+    # Prefer recent delivery at the same count over an optimistic transport-window estimate.
+    $smaller = $estimate.SmallerReference
+    $smallerMissedTarget = Test-BandwidthSmallerCountDeficit $smaller $Now ($Plan.Count - 1) $result.Metric $target
+    $windowShed = $model.CanShed -and -not $smallerMissedTarget
+    $queueShed = -not $smallerMissedTarget -and $Plan.Count -gt 2 * $Plan.Minimum -and
+        $survivors -ge $target - $tolerance -and $survivors -gt 0
     $estimate.Model = @{
         Count = $Plan.Count; Observed = $result.ScoreRate; Target = $target; StartupHint = $estimate.StartupHint
         ModelTarget = $modelTarget; Ready = $true; Recommended = $Plan.Count
         TransportCount = $targetModel.RecommendedCount; TransportReason = $targetModel.Reason; CanShed = $model.CanShed
+        SmallerCountMissedTarget = $smallerMissedTarget
         DeficitGroups = $estimate.DeficitGroups; Basis = $basis; PredictedRate = $result.ScoreRate
         SurvivingRateAfterDrain = $survivors; LossLower = $model.LossLower; LossUpper = $model.LossUpper
         LowRttMs = $result.LowRttMs; HighRttMs = $result.HighRttMs
@@ -1163,7 +1188,6 @@ function Update-BandwidthEstimateSteady {
     $phase = $null
     $firstModel = -not $estimate.InitialModelUsed -and $Plan.Count -eq $Plan.Minimum -and $targetModel.Ready
     $configured = $Plan.ConfiguredMaximum ?? $Plan.Maximum
-    $smaller = $estimate.SmallerReference
     $perFlow = [Math]::Max($estimate.PeakPerFlow, $result.High / $Plan.Count)
     $plateau = $null -ne $estimate.ShedSlope -and $estimate.ShedSlope -le $tolerance -and
         $Plan.Count -gt 2 * $Plan.Minimum -and $Now -ge $estimate.TrimAfter
@@ -1178,7 +1202,7 @@ function Update-BandwidthEstimateSteady {
         $count = $Plan.Count - 1
         $target = $result.Repeatable
     } elseif ((-not $queued -or $queueShed) -and -not $wake -and -not $estimate.ShedBlocked -and -not $deficit -and $Plan.Count -gt $Plan.Minimum -and
-        $result.Repeatable -ge $target - $tolerance -and ($canRefine -or (($model.CanShed -or $queueShed) -and ($slope -le 0 -or $Plan.Count -ge $configured)))) {
+        $result.Repeatable -ge $target - $tolerance -and ($canRefine -or (($windowShed -or $queueShed) -and ($slope -le 0 -or $Plan.Count -ge $configured)))) {
         $phase = 'EstimateShed'
         $kind = 'Shed'
         $count = $Plan.Count - 1
@@ -1206,7 +1230,7 @@ function Update-BandwidthEstimateSteady {
         if ($kind -eq 'Shed') {
             $estimate.ShedTarget = if ($retestSmaller) { $target } else { [Math]::Max($estimate.ShedTarget, $target) }
             $target = $estimate.ShedTarget
-            $estimate.Model.Basis = if ($retestSmaller) { 'MeasuredSmallerCount' } elseif ($plateau) { 'MeasuredPlateau' } elseif ($canRefine) { 'MeasuredPerFlowRate' } elseif ($queueShed -and -not $model.CanShed) { 'SurvivingWindowsAfterDrain' } else { 'SurvivingWindows' }
+            $estimate.Model.Basis = if ($retestSmaller) { 'MeasuredSmallerCount' } elseif ($plateau) { 'MeasuredPlateau' } elseif ($canRefine) { 'MeasuredPerFlowRate' } elseif ($queueShed -and -not $windowShed) { 'SurvivingWindowsAfterDrain' } else { 'SurvivingWindows' }
             $estimate.Model.PredictedRate = if ($plateau) { $result.ScoreRate - $estimate.ShedSlope } else { [Math]::Min($result.ScoreRate, $target) }
             Start-BandwidthEstimateShed $Plan $Now $result $target $retestSmaller
             return
