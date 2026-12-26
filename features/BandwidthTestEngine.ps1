@@ -149,6 +149,7 @@ namespace NetworkTools.BandwidthTest
         public bool RandomData { get; set; } = true;
         public bool NoUdpFin { get; set; }
         internal bool Iperf2UdpPair { get; set; }
+        internal long Iperf2DurationUs { get; set; }
         public int Classic { get; set; }
         public int ReturnPort { get; set; }
         public int MulticastTtl { get; set; } = 1;
@@ -181,8 +182,33 @@ namespace NetworkTools.BandwidthTest
         }
     }
 
+    public sealed class BandwidthInteropTcpCompletion
+    {
+        public double Seconds { get; }
+        public long ReceivedBytes { get; }
+        public long SentBytes { get; }
+        public string StopReason { get; }
+        public string FirstClose { get; }
+        public string SocketError { get; }
+        public string Error { get; }
+
+        internal BandwidthInteropTcpCompletion(double seconds, long receivedBytes, long sentBytes,
+            string stopReason, string firstClose, string socketError, string error)
+        {
+            Seconds = seconds;
+            ReceivedBytes = receivedBytes;
+            SentBytes = sentBytes;
+            StopReason = stopReason;
+            FirstClose = firstClose;
+            SocketError = socketError;
+            Error = error;
+        }
+    }
+
     public sealed class BandwidthInteropRun
     {
+        private const int TransferDrainMs = 250;
+
         internal sealed class Flow
         {
             internal Socket Socket;
@@ -212,6 +238,9 @@ namespace NetworkTools.BandwidthTest
         private int _iperf2ProofReplies;
         private string _failure;
         private readonly int _senderCount;
+        private readonly long _tcpDurationUs;
+        private string _tcpFirstClose, _tcpSocketError;
+        public BandwidthInteropTcpCompletion TcpCompletion { get; private set; }
 
         public string Peer { get; }
         public string Protocol => _settings.Protocol;
@@ -265,6 +294,8 @@ namespace NetworkTools.BandwidthTest
             List<IPEndPoint> datagramPeers = null, bool[] directions = null)
         {
             _settings = settings;
+            if (settings.Protocol == "iperf2" && !settings.Udp && settings.Bidirectional)
+                _tcpDurationUs = server ? settings.Iperf2DurationUs : settings.Duration * 1000000L;
             _pacing = settings.Bandwidth;
             Peer = peer;
             _flows = new Flow[sockets.Count];
@@ -358,7 +389,10 @@ namespace NetworkTools.BandwidthTest
                         next = Math.Max(next + spacing, now);
                     }
                     if (!_settings.Udp && _stopSending.IsCancellationRequested)
+                    {
+                        if (_tcpDurationUs > 0) Interlocked.CompareExchange(ref _tcpFirstClose, "local send shutdown", null);
                         flow.Socket.Shutdown(SocketShutdown.Send);
+                    }
                 }
                 else if (_settings.Udp)
                 {
@@ -385,6 +419,7 @@ namespace NetworkTools.BandwidthTest
                         int read = flow.Socket.Receive(buffer, pending, buffer.Length - pending, SocketFlags.None);
                         if (read == 0)
                         {
+                            if (_tcpDurationUs > 0) Interlocked.CompareExchange(ref _tcpFirstClose, "peer EOF", null);
                             if (Wire.NowMicroseconds() >= StartUs) Interlocked.Add(ref flow.Bytes, pending);
                             break;
                         }
@@ -401,8 +436,16 @@ namespace NetworkTools.BandwidthTest
             }
             catch (Exception e) when (e is SocketException || e is ObjectDisposedException || e is IOException)
             {
-                if (!_stopSending.IsCancellationRequested)
-                    Interlocked.CompareExchange(ref _failure, e.Message, null);
+                bool stopping = _stopSending.IsCancellationRequested;
+                var socketError = e as SocketException;
+                bool reset = socketError?.SocketErrorCode == SocketError.ConnectionReset;
+                if (_tcpDurationUs > 0 && (!stopping || reset))
+                {
+                    Interlocked.CompareExchange(ref _tcpFirstClose, reset ? "peer reset" : "socket I/O failed", null);
+                    if (socketError != null)
+                        Interlocked.CompareExchange(ref _tcpSocketError, socketError.SocketErrorCode + ": " + socketError.Message, null);
+                }
+                if (!stopping) Interlocked.CompareExchange(ref _failure, e.Message, null);
             }
         }
 
@@ -619,6 +662,24 @@ namespace NetworkTools.BandwidthTest
                 (!Receives || Sum(false, true) >= _settings.Blocks);
         }
 
+        internal void CompleteLegacyTcp(string stopReason)
+        {
+            if (_tcpDurationUs <= 0) return;
+            long elapsed = Math.Max(0, EndUs - StartUs);
+            string error = null;
+            // The two full-duplex endpoints can start at different times. Allow the same
+            // interval we use to drain a normally closing TCP transfer.
+            if (stopReason != "canceled" && stopReason != "test limit reached" && elapsed + TransferDrainMs * 1000L < _tcpDurationUs)
+            {
+                string failure = _tcpSocketError ?? Failure;
+                error = failure == null
+                    ? FormattableString.Invariant($"iperf2 TCP test ended after {elapsed / 1000000.0:0.###} s of the requested {_tcpDurationUs / 1000000.0:0.###} s.")
+                    : "iperf2 TCP data stream: " + failure;
+            }
+            TcpCompletion = new BandwidthInteropTcpCompletion(elapsed / 1000000.0, Received, Sent,
+                stopReason, _tcpFirstClose, _tcpSocketError, error);
+        }
+
         internal void Stop()
         {
             long stop = Wire.NowMicroseconds();
@@ -630,7 +691,7 @@ namespace NetworkTools.BandwidthTest
                 if (flow.Worker != null) workers.Add(flow.Worker);
             try
             {
-                if (!Task.WaitAll(workers.ToArray(), 250))
+                if (!Task.WaitAll(workers.ToArray(), TransferDrainMs))
                 {
                     foreach (Flow flow in _flows)
                     {
@@ -1361,7 +1422,11 @@ namespace NetworkTools.BandwidthTest
                 int size = BinaryPrimitives.ReadInt32BigEndian(header.Slice(12));
                 if (size > 0) request.Length = size;
                 int amount = BinaryPrimitives.ReadInt32BigEndian(header.Slice(20));
-                if (amount < 0) request.Duration = (int)Math.Min(86400, (-((long)amount) + 99) / 100);
+                if (amount < 0)
+                {
+                    request.Iperf2DurationUs = -(long)amount * 10000L;
+                    request.Duration = (int)Math.Min(86400, (-((long)amount) + 99) / 100);
+                }
                 else if (amount > 0) { request.Bytes = amount; request.Duration = 0; }
             }
             if ((flags & Extend) != 0)
@@ -1484,6 +1549,7 @@ namespace NetworkTools.BandwidthTest
             var run = new BandwidthInteropRun(request, peer, sockets, server, directions: directions);
             run.AddReceivedHeader(receivedHeaderBytes);
             _runs.Enqueue(run);
+            string stopReason = "canceled";
             try
             {
                 run.Start();
@@ -1491,11 +1557,29 @@ namespace NetworkTools.BandwidthTest
                 while (!_cancel.IsCancellationRequested)
                 {
                     long now = Wire.NowMicroseconds();
-                    if ((run.Sends || !server) && run.LimitReached(now)) break;
-                    if (run.AllReceiversStopped || now >= deadline) break;
-                    if (!run.Receives && connections.TrueForAll(socket => socket.Poll(0, SelectMode.SelectRead) && socket.Available == 0)) break;
+                    if ((run.Sends || !server) && run.LimitReached(now))
+                    {
+                        stopReason = "test limit reached";
+                        break;
+                    }
+                    if (run.AllReceiversStopped)
+                    {
+                        stopReason = run.Failure == null ? "receivers completed" : "data stream error";
+                        break;
+                    }
+                    if (now >= deadline)
+                    {
+                        stopReason = "deadline reached";
+                        break;
+                    }
+                    if (!run.Receives && connections.TrueForAll(socket => socket.Poll(0, SelectMode.SelectRead) && socket.Available == 0))
+                    {
+                        stopReason = "peer closed";
+                        break;
+                    }
                     if (run.Failure != null)
                     {
+                        stopReason = "data stream error";
                         if (run.Sent > 0 || run.Received > 0) break;
                         throw new IOException(request.Protocol + " data stream: " + run.Failure);
                     }
@@ -1503,6 +1587,7 @@ namespace NetworkTools.BandwidthTest
                 }
             }
             finally { run.Stop(); }
+            run.CompleteLegacyTcp(_cancel.IsCancellationRequested ? "canceled" : stopReason);
             _results.Enqueue(run);
             return run;
         }
