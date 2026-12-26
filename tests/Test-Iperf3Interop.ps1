@@ -82,7 +82,28 @@ function Check-TestResult {
     if ($Direction -eq 'Receive' -and $null -ne $result[0].OutAvgBps) { throw 'Unexpected outbound traffic.' }
     if ($Direction -eq 'Send' -and $result[0].InAvgBps -ne 0) { throw 'Unexpected inbound traffic.' }
     if ($Direction -eq 'Receive' -and $Report.end.sum_sent.bytes -ne $result[0].RemoteSentBytes) {
-        throw 'The reference sender byte count differs from the exchanged result.'
+        $sender = $Report.end.sum_sent
+        $testStart = $Report.start.test_start
+        $exchangedBytes = $result[0].RemoteSentBytes
+        # iperf_handle_message_server marks the run done and renders its summary before
+        # send_results reads the counter. In this single-stream paced fixture, iperf_send_mt
+        # sends one datagram per worker iteration. The packet is counted before the write,
+        # and its bytes can be counted after the summary.
+        $pendingDatagram = $Udp -and $testStart.reverse -eq 1 -and $testStart.num_streams -eq 1 -and
+            $testStart.target_bitrate -gt 0 -and $testStart.gso -ne 1 -and $testStart.blksize -gt 0 -and
+            $sender.bytes -gt 0 -and ($exchangedBytes - $sender.bytes) -eq $testStart.blksize -and
+            ($sender.packets * $testStart.blksize) -eq $exchangedBytes
+        # The paced reverse TCP sender also has one write in flight when the
+        # server renders the summary, with the same per-iteration block bound.
+        $pendingTcpBlock = !$Udp -and $testStart.reverse -eq 1 -and $testStart.num_streams -eq 1 -and
+            $testStart.target_bitrate -gt 0 -and $testStart.blksize -gt 0 -and
+            $sender.bytes -gt 0 -and ($exchangedBytes - $sender.bytes) -eq $testStart.blksize
+        if (!$pendingDatagram -and !$pendingTcpBlock) {
+            $summary = $Report.end | ConvertTo-Json -Depth 10 -Compress
+            throw (("The reference sender byte count differs from the exchanged result. Summary bytes={0}, exchanged bytes={1}, " +
+                "reference packets={2}, module expected packets={3}, module lost packets={4}. iperf3 summary={5}") -f
+                $sender.bytes, $exchangedBytes, $sender.packets, $result[0].InPackets, $result[0].InLost, $summary)
+        }
     }
     if ($Direction -eq 'Send' -and $Report.end.sum_received.bytes -ne $result[0].RemoteReceivedBytes) {
         throw 'The reference receiver byte count differs from the exchanged result.'
