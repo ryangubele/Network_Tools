@@ -8364,6 +8364,135 @@ Describe 'Stream count predictions' {
         }
     }
 
+    It 'keeps three streams when two recently measured below the later shed target' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan -Maximum 5
+            $plan.Maximum = 3
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $smaller = @{
+                Metric = 'Link/1'; Streams = 2; Time = 181.63
+                ScoreRate = 23.45e6; Rate = 22.02e6; SinkRate = 23.07e6
+                Low = 23.11e6; High = 23.66e6; Repeatable = 23.58e6; Variation = 0.55e6
+            }
+            $larger = @{
+                Metric = 'Link/1'; Streams = 3; ScoreRate = 31.49e6; Rate = 29.63e6; SinkRate = 31.05e6
+                Low = 31.08e6; High = 31.71e6; Repeatable = 31.64e6; Variation = 0.63e6
+            }
+            $previous = $smaller.Clone()
+            $previous.High = 23.91e6
+            $previous.Time = 160.02
+            $plan.Estimate.Trial = @{ Kind = 'Add'; Count = 3; Base = $smaller; PreviousBase = $previous; Start = 181.63; Model = @{} }
+            Set-BandwidthEstimatePhase $plan 181.63 'EstimateAdd' 3
+            Update-BandwidthEstimateTrial $plan 198.23 $larger
+            $plan.LastDecision.Result | Should -Be 'Accepted'
+
+            Mock Get-BandwidthEstimateHeadroom {
+                @{ Ready = $true; CanShed = $true; RecommendedCount = 2; Reason = 'ShedTrialWarranted' }
+            }
+            $stressed = @{
+                Metric = 'Link/1'; Streams = 3; ScoreRate = 24.90e6; Rate = 23.45e6
+                Low = 24.53e6; High = 25.55e6; Repeatable = 24.63e6; Variation = 1.02e6; RttMs = 1.21
+            }
+            Update-BandwidthEstimateSteady $plan 336.22 $stressed 3
+            Update-BandwidthEstimateSteady $plan 348.82 $stressed 3
+            $plan.Estimate.Model.TransportCount | Should -Be 2
+            $plan.Estimate.Model.Target | Should -Be 24.63e6
+            $plan.Count | Should -Be 3
+            $plan.Estimate.Trial | Should -BeNullOrEmpty
+            $plan.Estimate.SmallerReference.High | Should -Be 23.91e6
+
+            Update-BandwidthEstimateSteady $plan 422 $stressed 3
+            $plan.Count | Should -Be 2
+            $plan.Estimate.Trial.Model.Basis | Should -Be 'SurvivingWindows'
+        }
+    }
+
+    It 'holds at three after a successful trim from four when two measured below target' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $two = @{ Metric = 'Payload'; Streams = 2; Time = 20; Rate = 24e6; ScoreRate = 24e6
+                Low = 24e6; High = 24e6; Repeatable = 24e6; Variation = 0 }
+            $four = @{ Metric = 'Payload'; Streams = 4; Rate = 32e6; ScoreRate = 32e6
+                Low = 32e6; High = 32e6; Repeatable = 32e6; Variation = 0 }
+            $plan.Estimate.Trial = @{ Kind = 'Add'; Count = 4; Base = $two; Start = 20; Model = @{} }
+            Set-BandwidthEstimatePhase $plan 20 'EstimateAdd' 4
+            Update-BandwidthEstimateTrial $plan 40 $four
+            $plan.AcceptedCount | Should -Be 4
+
+            Start-BandwidthEstimateShed $plan 60 $four 32e6
+            $three = $four.Clone()
+            $three.Streams = 3
+            Update-BandwidthEstimateTrial $plan 66 $three
+            $plan.AcceptedCount | Should -Be 3
+            $plan.Count | Should -Be 3
+            $plan.Estimate.Trial | Should -BeNullOrEmpty
+            $plan.Estimate.SmallerReference.Count | Should -Be 2
+        }
+    }
+
+    It 'uses measured delivery to veto a forecast based on draining a queue' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan
+            $plan.Count = $plan.AcceptedCount = 5
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $plan.Estimate.SmallerReference = @{ Count = 4; Metric = 'Payload'; Time = 12; Low = 23.11e6; High = 23.66e6 }
+            $plan.EstimatePaths = @{}
+            foreach ($id in 1..5) {
+                $plan.EstimatePaths[$id] = @{ Time = 20; Rtt = 0.10; BaseRtt = 0.05 }
+            }
+            Mock Get-BandwidthEstimateHeadroom {
+                @{ Ready = $true; CanShed = $true; RecommendedCount = 4; Capacity = 32e6; Reason = 'ShedTrialWarranted' }
+            }
+            $observed = @{ Metric = 'Payload'; Streams = 5; Rate = 24.63e6; ScoreRate = 24.63e6
+                Low = 24.63e6; High = 24.63e6; Repeatable = 24.63e6; Variation = 0; RttMs = 100 }
+            Update-BandwidthEstimateSteady $plan 20 $observed 5
+            $plan.Estimate.Model.SurvivingRateAfterDrain | Should -BeGreaterThan 24.63e6
+            $plan.Count | Should -Be 5
+            $plan.Estimate.Trial | Should -BeNullOrEmpty
+            $plan.Estimate.Model.SmallerCountMissedTarget | Should -BeTrue
+        }
+    }
+
+    It 'still sheds a stream when <Change>' -ForEach @(
+        @{ Change = 'demand falls while the peer is waiting'; Count = 3; Rate = 8e6; Metric = 'Link/1'
+            Waiting = $true; Plateau = $false; Basis = 'MeasuredSmallerCount' }
+        @{ Change = 'a measured plateau makes a stream unnecessary'; Count = 5; Rate = 31.49e6; Metric = 'Link/1'
+            Waiting = $false; Plateau = $true; Basis = 'MeasuredPlateau' }
+        @{ Change = 'a slower path puts the target within measured reach'; Count = 3; Rate = 20e6; Metric = 'Link/1'
+            Waiting = $false; Plateau = $false; Basis = 'SurvivingWindows' }
+        @{ Change = 'the old measurements used a different accounting metric'; Count = 3; Rate = 24.63e6; Metric = 'Payload'
+            Waiting = $false; Plateau = $false; Basis = 'SurvivingWindows' }
+        @{ Change = 'measured delivery is within tolerance of the target'; Count = 3; Rate = 24.63e6; Metric = 'Link/1'
+            Waiting = $false; Plateau = $false; Basis = 'SurvivingWindows'; SmallerHigh = 24.40e6 }
+    ) {
+        InModuleScope Network-Tools -Parameters $_ {
+            param ($Count, $Rate, $Metric, $Waiting, $Plateau, $Basis, $SmallerHigh = 23.66e6)
+            $plan = New-BandwidthStreamPlan -Maximum 8
+            $plan.Count = $plan.AcceptedCount = $Count
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $plan.PeerWaiting = $Waiting
+            $plan.Estimate.SmallerReference = @{ Count = $Count - 1; Metric = 'Link/1'; Time = 0; Low = 23.11e6; High = $SmallerHigh }
+            if ($Plateau) {
+                $plan.Estimate.Refine = $true
+                $plan.Estimate.ShedSlope = 0.0
+                $plan.Estimate.TrimAfter = 0.0
+            }
+            Mock Get-BandwidthEstimateHeadroom {
+                @{ Ready = $true; CanShed = $true; RecommendedCount = $Plan.Count - 1; Reason = 'ShedTrialWarranted' }
+            }
+            $observed = @{
+                Metric = $Metric; Streams = $Count; Rate = $Rate; ScoreRate = $Rate
+                Low = $Rate; High = $Rate; Repeatable = $Rate; Variation = 0
+            }
+            Update-BandwidthEstimateSteady $plan 20 $observed $Count
+            $plan.Count | Should -Be ($Count - 1)
+            $plan.Estimate.Trial.Model.Basis | Should -Be $Basis
+            Update-BandwidthEstimateTrial $plan 38 $observed
+            $plan.AcceptedCount | Should -Be ($Count - 1)
+        }
+    }
+
     It 'remeasures pickup after a sustained rate increase at the allocated stream limit' {
         InModuleScope Network-Tools {
             $plan = New-BandwidthStreamPlan -Maximum 5
