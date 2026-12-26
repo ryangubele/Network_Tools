@@ -11862,11 +11862,19 @@ Describe 'Invoke-BandwidthTest on loopback' {
                     $sample = $Instance.Latest.Sample
                     "streams $($sample.Shape), peer wants $($sample.Wants) at $($sample.Time) seconds"
                 }
-                if ($state.Reason) { $state.Reason.Message }
+                if ($state.Reason) {
+                    $state.Reason.Message
+                    if ($state.Reason.ErrorRecord.ScriptStackTrace) { $state.Reason.ErrorRecord.ScriptStackTrace }
+                    elseif ($state.Reason.Exception.StackTrace) { $state.Reason.Exception.StackTrace }
+                }
                 # Enumerating the error stream can wait for a running pipeline to exit.
                 $errors = $Instance.Shell.Streams.Error
                 $limit = $errors.Count
-                for ($i = 0; $i -lt $limit; $i++) { $errors[$i].Exception.Message }
+                for ($i = 0; $i -lt $limit; $i++) {
+                    $errors[$i].Exception.Message
+                    if ($errors[$i].ScriptStackTrace) { $errors[$i].ScriptStackTrace }
+                    elseif ($errors[$i].Exception.StackTrace) { $errors[$i].Exception.StackTrace }
+                }
                 $warnings = $Instance.Shell.Streams.Warning
                 $limit = $warnings.Count
                 for ($i = 0; $i -lt $limit; $i++) { $warnings[$i].Message }
