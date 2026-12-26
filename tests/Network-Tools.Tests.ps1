@@ -12156,16 +12156,16 @@ Describe 'Invoke-BandwidthTest on loopback' {
     }
 
     It 'reports <Case> when one TCP peer cannot dial' -ForEach @(
-        @{ Case = 'bidirectional delivery after reverse setup'; ReverseFails = $false; Legacy = $false }
-        @{ Case = 'the reverse dial failure'; ReverseFails = $true; Legacy = $false }
-        @{ Case = 'the direct dial failure with an older peer'; ReverseFails = $false; Legacy = $true }
+        # Windows takes about two seconds to refuse the direct dial, so leave time to measure the reverse connection.
+        @{ Case = 'bidirectional delivery after reverse setup'; ReverseFails = $false; Legacy = $false; Duration = 10 }
+        @{ Case = 'the reverse dial failure'; ReverseFails = $true; Legacy = $false; Duration = 16 }
+        @{ Case = 'the direct dial failure with an older peer'; ReverseFails = $false; Legacy = $true; Duration = 6 }
     ) {
         $portA = Get-FreeTestPort
         $portB = Get-FreeTestPort
         $refusedPort = Get-FreeTestPort
-        $common = @{ Bandwidth = '500k'; Streams = 2; MaxStreams = 4; MaxPerPeer = 4; Duration = 6; NoPlot = $true; LiveSnapshot = $true }
+        $common = @{ Bandwidth = '500k'; Streams = 2; MaxStreams = 4; MaxPerPeer = 4; Duration = $Duration; NoPlot = $true; LiveSnapshot = $true }
         $reversePort = if ($ReverseFails) { $refusedPort } else { 0 }
-        if ($ReverseFails) { $common.Duration = 16 }
         $a = Start-TestInstance (@{ Peer = "127.0.0.1:$portB"; Port = $portA } + $common) -FailedReversePort $reversePort -LegacyTcp:$Legacy
         $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB } + $common) -FailedDirectPort $refusedPort -TrackStreams
         $recordsA = Wait-TestInstance $a
