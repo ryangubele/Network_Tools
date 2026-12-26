@@ -15249,9 +15249,74 @@ Describe 'DNS server' -Tag 'Dns','DnsServer' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'DnsTestServer.ps1')
         $dnsModule = Get-Module Network-Tools
+        function Start-TestDnsServer($Settings, [ipaddress]$Address = [ipaddress]::Loopback) {
+            # Use the constructor so a bind failure retains its socket error code.
+            $serverType = "$($Settings.GetType().Namespace).DnsServer" -as [type]
+            for ($attempt = 1; ; $attempt++) {
+                $port = Get-TestDualProtocolPort
+                try {
+                    return $serverType::new($Address, $port, $Settings)
+                } catch [Net.Sockets.SocketException] {
+                    # Another socket can take the port after the probe releases it.
+                    $code = $_.Exception.GetBaseException().SocketErrorCode
+                    if ($attempt -ge 3 -or $code -notin 'AddressAlreadyInUse', 'AccessDenied') { throw }
+                }
+            }
+        }
         function Read-DnsServerAnswer($Endpoint, $Name, $Type, [switch]$Tcp, [switch]$Dnssec, $TimeoutMs = 4500) {
             (Invoke-DnsQuery $Name $Type -Server $Endpoint -Tcp:$Tcp -Dnssec:$Dnssec -TimeoutMs $TimeoutMs -NoUpdate -AsObject).Queries[0].Responses[0]
         }
+    }
+
+    It 'tries a fresh DNS port when UDP takes the first port after selection' {
+        $config = & $dnsModule { New-DnsServerSettings Authoritative -ZoneText @('host.lab.test. A 192.0.2.10') }
+        $holder = [Net.Sockets.UdpClient]::new()
+        $listener = $null
+        try {
+            $holder.ExclusiveAddressUse = $true
+            $holder.Client.Bind([Net.IPEndPoint]::new([ipaddress]::Loopback, 0))
+            $blockedPort = $holder.Client.LocalEndPoint.Port
+            $openPort = Get-TestDualProtocolPort
+            $candidates = [Collections.Generic.Queue[int]]::new([int[]]@($blockedPort, $openPort))
+            Mock Get-TestDualProtocolPort { $candidates.Dequeue() }
+
+            $listener = Start-TestDnsServer $config
+            $listener.Endpoint.Port | Should -Be $openPort
+            Should -Invoke Get-TestDualProtocolPort -Exactly -Times 2 -Scope It
+        } finally {
+            if ($listener) { $listener.Dispose() }
+            $holder.Dispose()
+        }
+    }
+
+    It 'tries a fresh DNS port when the first bind returns AccessDenied' {
+        if (!('NetworkTools.Tests.DnsBindDenied.Settings' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System.Net;
+using System.Net.Sockets;
+
+namespace NetworkTools.Tests.DnsBindDenied
+{
+    public sealed class Settings { }
+
+    public sealed class DnsServer
+    {
+        public int Port { get; }
+
+        public DnsServer(IPAddress address, int port, Settings settings)
+        {
+            if (port == 1) throw new SocketException((int)SocketError.AccessDenied);
+            Port = port;
+        }
+    }
+}
+'@
+        }
+        $candidates = [Collections.Generic.Queue[int]]::new([int[]]@(1, 2))
+        Mock Get-TestDualProtocolPort { $candidates.Dequeue() }
+
+        (Start-TestDnsServer ([NetworkTools.Tests.DnsBindDenied.Settings]::new())).Port | Should -Be 2
+        Should -Invoke Get-TestDualProtocolPort -Exactly -Times 2 -Scope It
     }
 
     It 'imports a master file through the CLI and answers authoritatively over UDP and TCP' {
@@ -15324,7 +15389,7 @@ ns.child IN A 192.0.2.30
             $large = (1..8).ForEach({ 'large.test. TXT "' + $_ + ('x' * 200) + '"' }) -join "`n"
             New-DnsServerSettings Forward -Forwarder $forwarder -ZoneText @("adopt.example.test. 30 A 192.0.2.10`n$large")
         } $upstream.Endpoint.ToString()
-        $listener = & $dnsModule { param($settings) Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings } $config
+        $listener = Start-TestDnsServer $config
         try {
             $endpoint = $listener.Endpoint.ToString()
             (Read-DnsServerAnswer $endpoint adopt.example.test A).Answer.Data | Should -Be '192.0.2.10'
@@ -15343,11 +15408,11 @@ ns.child IN A 192.0.2.30
         $silent = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 4, 0, 0, $false)
         $upstream = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 0, $false)
         try {
-            $listener = & $dnsModule {
+            $config = & $dnsModule {
                 param($first, $second)
-                $settings = New-DnsServerSettings Forward -Forwarder @($first, $second) -ZoneText @('alias.lab.test. CNAME parallel.example.test.')
-                Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings
+                New-DnsServerSettings Forward -Forwarder @($first, $second) -ZoneText @('alias.lab.test. CNAME parallel.example.test.')
             } $silent.Endpoint.ToString() $upstream.Endpoint.ToString()
+            $listener = Start-TestDnsServer $config
             $endpoint = $listener.Endpoint.ToString()
             (Read-DnsServerAnswer $endpoint parallel.example.test A -TimeoutMs 1200).Answer.Data | Should -Contain '192.0.2.7'
             (Read-DnsServerAnswer $endpoint alias.lab.test A -TimeoutMs 1200).Answer.Type | Should -Be @('CNAME','A','A')
@@ -15367,11 +15432,8 @@ ns.child IN A 192.0.2.30
     It 'serves a near-limit TCP response that fits with owner compression' {
         $owner = ('a' * 60) + '.' + ('b' * 60) + '.' + ('c' * 60) + '.example.test.'
         $zone = (1..190).ForEach({ "$owner TXT `"" + $_ + ('x' * 220) + '"' }) -join "`n"
-        $listener = & $dnsModule {
-            param($text)
-            $settings = New-DnsServerSettings Authoritative -ZoneText @($text)
-            Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings
-        } $zone
+        $config = & $dnsModule { param($text) New-DnsServerSettings Authoritative -ZoneText @($text) } $zone
+        $listener = Start-TestDnsServer $config
         try {
             (Read-DnsServerAnswer $listener.Endpoint.ToString() $owner TXT -Tcp).Answer.Count | Should -Be 190
         } finally { $listener.Dispose() }
@@ -15383,11 +15445,8 @@ ns.child IN A 192.0.2.30
     ) {
         $upstream = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, $Variant, 0, 0, $false)
         try {
-            $listener = & $dnsModule {
-                param($forwarder)
-                $settings = New-DnsServerSettings Forward -Forwarder $forwarder
-                Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings
-            } $upstream.Endpoint.ToString()
+            $config = & $dnsModule { param($forwarder) New-DnsServerSettings Forward -Forwarder $forwarder } $upstream.Endpoint.ToString()
+            $listener = Start-TestDnsServer $config
             (Read-DnsServerAnswer $listener.Endpoint.ToString() example.test A).Answer.Data | Should -Contain '192.0.2.7'
             $upstream.Requests.Transport | Should -Contain 'TCP'
         } finally {
@@ -15399,11 +15458,11 @@ ns.child IN A 192.0.2.30
     It 'compresses a long UDP answer owner against the question without EDNS' {
         $labels = @(('a' * 63), ('b' * 63), ('c' * 63), ('d' * 57))
         $owner = ($labels -join '.') + '.'
-        $listener = & $dnsModule {
+        $config = & $dnsModule {
             param($name)
-            $settings = New-DnsServerSettings Authoritative -ZoneText @("$name A 192.0.2.10")
-            Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings
+            New-DnsServerSettings Authoritative -ZoneText @("$name A 192.0.2.10")
         } $owner
+        $listener = Start-TestDnsServer $config
         $peer = [Net.Sockets.UdpClient]::new()
         try {
             $peer.Connect($listener.Endpoint)
@@ -15431,10 +15490,8 @@ ns.child IN A 192.0.2.30
             ForEach-Object Address |
             Where-Object { $_.AddressFamily -eq 'InterNetwork' -and ![ipaddress]::IsLoopback($_) })
         if (!$addresses.Count) { Set-ItResult -Skipped -Because 'No active non-loopback IPv4 address'; return }
-        $listener = & $dnsModule {
-            $settings = New-DnsServerSettings Authoritative -ZoneText @('host.lab.test. A 192.0.2.10')
-            Start-DnsServerListener ([ipaddress]::Any) 0 $settings
-        }
+        $config = & $dnsModule { New-DnsServerSettings Authoritative -ZoneText @('host.lab.test. A 192.0.2.10') }
+        $listener = Start-TestDnsServer $config ([ipaddress]::Any)
         try {
             $flags = [Reflection.BindingFlags]'Instance, NonPublic'
             $binds = $listener.GetType().GetField('udp', $flags).GetValue($listener)
@@ -15575,7 +15632,7 @@ ns.child IN A 192.0.2.30
             $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
             $zone = "`$ORIGIN lab.test.`n@ IN SOA ns john\.doe ( 4294967295 7200 3600 1209600 45 )`n  IN NS ns`nns IN A 192.0.2.53"
             $settings = $settingsType::new('Authoritative', @($zone), @(), @())
-            $listener = & $dnsModule { param($settings) Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings } $settings
+            $listener = Start-TestDnsServer $settings
             try {
                 $endpoint = $listener.Endpoint.ToString()
                 $expected = 'ns.lab.test. john\.doe.lab.test. 4294967295 7200 3600 1209600 45'
@@ -15606,7 +15663,7 @@ ns.child IN A 192.0.2.30
             $client = & $dnsModule { Initialize-DnsClient }
             $configType = "$($client.Namespace).DnsServerSettings" -as [type]
             $config = $configType::new('Recursive', @(), @(), @($root.Endpoint))
-            $listener = & $dnsModule { param($settings) Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings } $config
+            $listener = Start-TestDnsServer $config
             $endpoint = $listener.Endpoint.ToString()
             $alias = Read-DnsServerAnswer $endpoint alias.example.test A
             $alias.Answer.Type | Should -Be @('CNAME','A','A')
@@ -15647,14 +15704,14 @@ ns.child IN A 192.0.2.30
         $leaf = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 3, $false)
         try {
             foreach ($mode in 'Forward','Recursive') {
-                $listener = & $dnsModule {
+                $config = & $dnsModule {
                     param($mode, $upstream)
                     $client = Initialize-DnsClient
                     $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
                     $zone = "test. SOA ns.test. hostmaster.test. (1 300 300 300 30)`nexample.test. NS ns.example.test.`nns.example.test. A 127.0.0.1`nalias.test. CNAME example.test.`nlocal-service.test. A 192.0.2.10"
-                    $settings = $settingsType::new($mode, @($zone), @($upstream), @($upstream))
-                    Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings
+                    $settingsType::new($mode, @($zone), @($upstream), @($upstream))
                 } $mode $leaf.Endpoint
+                $listener = Start-TestDnsServer $config
                 try {
                     (Read-DnsServerAnswer $listener.Endpoint.ToString() host.example.test A).Answer.Data | Should -Contain '192.0.2.7'
                     if ($mode -eq 'Recursive') {
@@ -15691,17 +15748,7 @@ ns.child.home.test. A 127.0.0.1
 '@
             # The listener stays on loopback. Queries go to its Answer method with a chosen client address and time.
             function Start-LimitedDnsServer($Settings) {
-                # TCP port 0 can pick a port already in use by UDP. Retry the paired bind on a fresh port.
-                for ($attempt = 1; $attempt -le 8; $attempt++) {
-                    try {
-                        $listener = $serverType::new([ipaddress]::Loopback, 0, $Settings)
-                        break
-                    } catch {
-                        $bindError = $_.Exception.GetBaseException()
-                        if ($attempt -eq 8 -or $bindError -isnot [Net.Sockets.SocketException] -or
-                            $bindError.SocketErrorCode -ne [Net.Sockets.SocketError]::AddressAlreadyInUse) { throw }
-                    }
-                }
+                $listener = Start-TestDnsServer $Settings
                 $script:limitClock = 5000
                 $limit = $serverType.GetField('clientLimit', $instance).GetValue($listener)
                 $limit.GetType().GetField('clock', $instance).SetValue($limit, [Func[long]]{ $script:limitClock })
@@ -15943,7 +15990,7 @@ ns.child.home.test. A 127.0.0.1
         $forwarder = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 2, 0, 0, $false)
         try {
             $grandchild = [NetworkTools.Tests.DnsServer]::new('127.0.0.2', $leaf.Endpoint.Port, 0, 0, 3, $false)
-            $listener = & $dnsModule {
+            $config = & $dnsModule {
                 param($child, $forwarder)
                 $client = Initialize-DnsClient
                 $settingsType = "$($client.Namespace).DnsServerSettings" -as [type]
@@ -15954,9 +16001,9 @@ ns.test. A 127.0.0.1
 local-service.test. A 192.0.2.10
 service.test. A 127.0.0.2
 '@
-                $settings = $settingsType::new('Forward', @($zone), @($forwarder), @($child))
-                Start-DnsServerListener ([ipaddress]::Loopback) 0 $settings
+                $settingsType::new('Forward', @($zone), @($forwarder), @($child))
             } $leaf.Endpoint $forwarder.Endpoint
+            $listener = Start-TestDnsServer $config
             $endpoint = $listener.Endpoint.ToString()
             (Read-DnsServerAnswer $endpoint host.example.test A).Answer.Data | Should -Contain '192.0.2.7'
             (Read-DnsServerAnswer $endpoint local-edge.example.test A).Answer.Data | Should -Be @('local-service.test.','192.0.2.10')
