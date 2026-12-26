@@ -12398,11 +12398,70 @@ Describe 'Invoke-BandwidthTest on loopback' {
         $client.Errors[0].FullyQualifiedErrorId | Should -Match '^DuplicateBandwidthTestPeer'
         $client.Errors[0].ToString() | Should -Match "'example\.com'"
         $client.Errors[0].ToString() | Should -Match "'www\.example\.com'"
+        $client.Warnings | Should -BeNullOrEmpty
         $measured = @($result | Where-Object Peer -ne Total)
         $measured.Count | Should -Be 1
         $measured[0].InPackets | Should -BeGreaterThan 100
         $remote[0].InPackets | Should -BeGreaterThan 100
         ($result | Where-Object Peer -eq Total).InPackets | Should -Be $measured[0].InPackets
+    }
+
+    It 'warns when a timed <Mode> peer never connects' -ForEach @(
+        @{ Mode = 'paced TCP'; Options = @{ Bandwidth = '100k' } }
+        @{ Mode = 'packet-rate UDP'; Options = @{ PacketRate = 10 } }
+        @{ Mode = 'receive-only'; Options = @{ Direction = 'Receive'; Bandwidth = '100k' } }
+    ) {
+        $localPort = Get-FreeTestPort
+        $remotePort = Get-FreeTestPort
+        $listener = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, $remotePort)
+        $listener.Start()
+        try {
+            $instance = Start-TestInstance ($Options + @{
+                Peer = "127.0.0.1:$remotePort"; LocalAddress = '127.0.0.1'; Port = $localPort; Duration = 0.5; NoPlot = $true
+            })
+            $rows = Wait-TestInstance $instance
+            $rows.Count | Should -Be 0
+            $instance.Warnings.Count | Should -Be 1
+            $instance.Warnings[0] | Should -Be "Never connected to 127.0.0.1 port $remotePort. Check that the test is running there, that both peers have the right address and port, and that a firewall isn't blocking the port."
+        } finally { $listener.Stop() }
+    }
+
+    It 'warns only about the peer that never connected when a mixed bandwidth test is stopped' {
+        $localPort, $remotePort, $missingPort = @(1..3 | ForEach-Object { Get-FreeTestPort })
+        $localStop = [Threading.CancellationTokenSource]::new()
+        $remoteStop = [Threading.CancellationTokenSource]::new()
+        try {
+            $remoteStop.CancelAfter(30000)
+            $other = Start-TestInstance @{
+                Peer = "127.0.0.1:$localPort"; Port = $remotePort; LocalAddress = '127.0.0.1'
+                PacketRate = 10; NoPlot = $true; StopToken = $remoteStop.Token
+            }
+            $localStop.CancelAfter(25000)
+            $lost = $false
+            $records = @(Invoke-TestBandwidthInstance @{
+                Peer = "127.0.0.1:$remotePort","127.0.0.1:$missingPort"; Port = $localPort; LocalAddress = '127.0.0.1'
+                PacketRate = 10; NoPlot = $true; LiveSnapshot = $true; StopToken = $localStop.Token
+            } 3>&1 | ForEach-Object {
+                if ($_.PSObject.TypeNames[0] -eq 'NetworkTools.BandwidthTestSnapshot') {
+                    $remote = $_.Rows.Where({ $_.Peer -eq "127.0.0.1:$remotePort" })[0]
+                    if ($remote.Status -eq 'Up' -and $remote.InBps -gt 0) { $remoteStop.Cancel() }
+                    if ($remote.Status -eq 'Lost') { $lost = $true; $localStop.Cancel() }
+                } else { $_ }
+            })
+            $null = Wait-TestInstance $other
+            $lost | Should -BeTrue
+            $measured = $records.Where({ $_.PSObject.TypeNames[0] -eq 'NetworkTools.BandwidthTestResult' -and $_.Peer -ne 'Total' })
+            $measured.Count | Should -Be 1
+            $measured[0].Peer | Should -Be "127.0.0.1:$remotePort"
+            $measured[0].InAvgBps | Should -BeGreaterThan 0
+            $warnings = $records.Where({ $_ -is [Management.Automation.WarningRecord] })
+            $warnings.Count | Should -Be 1
+            $warnings[0].Message | Should -Match "^Never connected to 127\.0\.0\.1 port $missingPort\."
+        } finally {
+            $localStop.Dispose()
+            $remoteStop.Cancel()
+            $remoteStop.Dispose()
+        }
     }
 
     It 'tests several peers at once and adds a total' {
@@ -21062,6 +21121,30 @@ function Get-OuiLookupData {
         } finally {
             Send-WebToolRequest "dns/$slot/close" @{}
             $fixture.Dispose()
+        }
+    }
+
+    It 'shows each bandwidth peer that never connected after <ending>' -ForEach @(
+        @{ ending = 'the timer expires'; stopRun = $false }
+        @{ ending = 'the user selects Stop'; stopRun = $true }
+    ) {
+        $localPort, $first, $second = @(1..3 | ForEach-Object { Get-WebTestPort })
+        [void]$observed.Remove('bandwidth')
+        $arguments = @{ LocalAddress = '127.0.0.1'; Port = $localPort; Peer = @("127.0.0.1:$first","127.0.0.1:$second"); PacketRate = 10 }
+        if (!$stopRun) { $arguments.Duration = 0.5 }
+        Send-WebToolRequest 'bandwidth/start' $arguments
+        $status = 'Completed'
+        if ($stopRun) {
+            $null = Wait-WebTool bandwidth { param($r) $r.live }
+            Send-WebToolRequest 'bandwidth/stop' @{}
+            $status = 'Stopped'
+        }
+        $done = Wait-WebTool bandwidth { param($r) $r.status -eq $status }
+        $done.rows.Count | Should -Be 0
+        $done.warnings.Count | Should -Be 2
+        $done.message | Should -Be $done.warnings[-1]
+        foreach ($peerPort in $first, $second) {
+            $done.warnings | Should -Contain "Never connected to 127.0.0.1 port $peerPort. Check that the test is running there, that both peers have the right address and port, and that a firewall isn't blocking the port."
         }
     }
 

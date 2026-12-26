@@ -3620,7 +3620,11 @@ function render() {
     const fileProblem = tool.id === 'tls' && byId('tls-file-problem');
     const fileFailure = fileProblem && ['Local file','Pasted text'].includes(run?.settings?.TlsSource) && run.status === 'Failed';
     if (fileProblem) setText(fileProblem,fileFailure && fileProblem.dataset.dismissedRun !== run.id ? run.message : '');
-    setText(byId('problem'),run?.monitor?.Error || run?.live?.Error || (fileFailure ? '' : run?.message));
+    const problem = run?.monitor?.Error || run?.live?.Error || (fileFailure ? '' : run?.message);
+    const warnings = tool.id === 'bandwidth' ? (run?.warnings ?? []) : [];
+    const problemBox = byId('problem');
+    problemBox.classList.toggle('bandwidth-warnings',warnings.length > 1);
+    setText(problemBox,[warnings.includes(problem) ? '' : problem,...warnings].filter(Boolean).join('\n'));
     if (tool.id === 'snmp') {
         renderSnmpBrowser(box,run,byId('settings'));
         return;

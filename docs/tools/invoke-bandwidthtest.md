@@ -30,6 +30,8 @@ Automatic stream selection is experimental. On lossy paths it can report **stead
 
 The minimum supported link speed is 64 kbit/s. We hope to support slower links in a future release.
 
+When a timed test ends, or you stop a test from the terminal display or web UI, it warns about each peer that never connected and shows results for the peers it measured.
+
 For an unpaced TCP sender using automatic stream counts, durations of 30 seconds or less allow up to 30 extra seconds for adaptation when both stream limits permit at least two streams. With `-Duration 10`, the sender measures 10 seconds after settling. If adaptation reaches its deadline, the sender warns and summarizes up to the last 10 seconds of connected measurements. Paced, fixed-stream, UDP, and receive-only runs use the ordinary timer. For a one-way test, set `-Duration` on the sender and leave the receiver running until the sender finishes.
 
 Use `-Streams` for a fixed count. `-MaxStreams` limits all inbound and outbound data streams combined across the instance. `-MaxPerPeer` limits the share any one peer can use, counting both directions. Both limits default to 128.

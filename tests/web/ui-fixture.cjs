@@ -262,7 +262,7 @@ function testMonitor({find, update, window}) {
     assert.ok(rows()[0] === office && rows()[1] === uplink,'Rows follow interface indexes when they change order');
 }
 
-function testBandwidth({find, update}) {
+function testBandwidth({find, update, events}) {
     const row = (name, kind, status) => ({Peer:name, Kind:kind, Status:status, InBps:2000000, OutBps:1000000});
     const up = row('192.0.2.20','Peer','Up');
     const lost = row('192.0.2.30','Peer','Lost');
@@ -280,6 +280,13 @@ function testBandwidth({find, update}) {
     deliver(nextReading,2,[up,lost,total]);
     assert.deepEqual(headings(),['Total',up.Peer,lost.Peer],'Total appears first with two peers');
     assert.match(upCount(),/^1\/2 up\b/,'Only live peers count as up, excluding Total');
+
+    const warnings = ['192.0.2.40','192.0.2.50'].map(address =>
+        `Never connected to ${address} port 5301. Check that the test is running there, that both peers have the right address and port, and that a firewall isn't blocking the port.`);
+    events.onmessage({data:JSON.stringify({
+        monitors:[],dnsTabs:[],runs:[{tool:'bandwidth',slot:'bandwidth',status:'Completed',rows:[],omitted:0,message:warnings[1],warnings}]
+    })});
+    assert.equal(find('#problem').textContent,warnings.join('\n'));
 }
 
 async function testDhcp({find, update, startDhcp}) {
