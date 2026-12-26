@@ -2326,6 +2326,16 @@ async function exerciseUi(fixture, catalogSnapshot) {
         await navigate('dnsserver');
         assert.equal(find('.workspace').classList.contains('dns-server-workspace'),true);
         assert.match(find('.zone-bar .help-text').textContent,/\$ORIGIN.*SOA/);
+        const dnsServerForm = find('#settings').elements;
+        const queryLimit = dnsServerForm.ClientQueriesPerSecond;
+        assert.equal(queryLimit.value,'100');
+        assert.match(queryLimit.closest('.field').querySelector('.help-text').textContent,/REFUSED.*Use 0 for no limit/);
+        for (const mode of ['Forward','Recursive','Authoritative']) {
+            dnsServerForm.Mode.value = mode;
+            dnsServerForm.Mode.dispatchEvent(new window.Event('change',{bubbles:true}));
+            assert.equal(queryLimit.disabled || Boolean(queryLimit.closest('[hidden]')),false,mode);
+            assert.equal(dnsServerForm.Forwarder.disabled,mode !== 'Forward',mode);
+        }
         await navigate('bandwidth');
         const bandwidth = find('#settings');
         const bandwidthOption = bandwidth.querySelector('.npcap-option');

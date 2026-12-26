@@ -1628,9 +1628,9 @@ function buildForm(t,slot) {
     }
     if (t.id === 'snmpserver') configureSnmpServer(form);
     if (t.id === 'dnsserver') {
-        const {ListenAddress,Port,Mode,Forwarder,ZoneText} = form.elements;
+        const {ListenAddress,Port,Mode,ClientQueriesPerSecond,Forwarder,ZoneText} = form.elements;
         const listenerFields = el('div',undefined,'dns-listener-fields');
-        listenerFields.append(...[ListenAddress,Port,Mode,Forwarder].map(input => input.closest('.field')));
+        listenerFields.append(...[ListenAddress,Port,Mode,ClientQueriesPerSecond,Forwarder].map(input => input.closest('.field')));
         form.prepend(listenerFields);
         const update = () => {
             Forwarder.disabled = Mode.value !== 'Forward';

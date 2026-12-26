@@ -2131,8 +2131,10 @@ function Start-NetworkToolsWebUI {
                         if ($id -eq 'dnsserver') {
                             $mode = $argsMap.Mode ?? 'Forward'
                             $zone = [string]$argsMap.ZoneText
-                            $config = New-DnsServerSettings -Mode $mode -ZoneText @($zone) -Forwarder $argsMap.Forwarder
-                            $settings = @{ Mode = $mode; ZoneText = $zone; Forwarder = @($argsMap.Forwarder ?? @()) }
+                            $clientQueries = $argsMap.ClientQueriesPerSecond ?? 100
+                            $config = New-DnsServerSettings -Mode $mode -ZoneText @($zone) -Forwarder $argsMap.Forwarder `
+                                -ClientQueriesPerSecond $clientQueries
+                            $settings = @{ Mode = $mode; ZoneText = $zone; Forwarder = @($argsMap.Forwarder ?? @()); ClientQueriesPerSecond = $clientQueries }
                             $serverType = "$($config.GetType().Namespace).DnsServer" -as [type]
                             $otherListeners = @($runs.Values.Where({ $_.DnsListener -and $_.DnsListener -ne $run.DnsListener }).ForEach({ $_.DnsListener }))
                             if ($action -eq 'apply') {

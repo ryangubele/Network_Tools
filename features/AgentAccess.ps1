@@ -120,6 +120,7 @@ function Get-NetworkToolsWebHelp {
                             ($element -eq [object] -and $key -match 'Password|Secret|Key|Passphrase') -or
                             ($element -eq [string] -and $key -eq 'Community')) { 'secret' }
                         elseif ($element -eq [pscredential]) { 'credential' }
+                        elseif ($metadata.Attributes.Where({ $_ -is [Management.Automation.ValidateRangeAttribute] })) { 'number' }
                         elseif ($element -in [string], [Net.IPAddress], [uri], [char] -or $element.IsEnum -or
                             ($element -eq [object] -and !$type.IsArray)) { 'text' }
                         elseif ($element.IsPrimitive -or $element -eq [decimal]) { 'number' }

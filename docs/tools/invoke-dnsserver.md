@@ -30,7 +30,28 @@ Invoke-DnsServer -ListenAddress 192.0.2.11 -Mode Forward -Forwarder 192.0.2.53 -
 
 This listener answers `A` queries for `adopt.lab.test.` locally. An `AAAA` query for the same name and queries for other names go to `192.0.2.53`. Omit `-Forwarder` to use system DNS. Multiple forwarders run in parallel and the first successful or name-error reply wins. Use forwarders that serve the same DNS view. The listener allows four seconds for upstream resolution and retries over TCP when UDP is silent or truncated. For a nonstandard forwarder port, use `192.0.2.53:5300` or `[2001:db8::53]:5300`.
 
-Port 53 must be free on both UDP and TCP for the chosen address. The operating system may require elevated privileges for this port. Forward and Recursive modes accept recursion requests from clients that can reach the listener. In Recursive mode, remote clients share 16 concurrent upstream resolutions and each address can make eight recursive requests per second across UDP and TCP. Excess requests receive `REFUSED`. Bind to a lab interface for downstream devices. With a wildcard address, UDP replies use the address the client queried. The listener refreshes its UDP sockets when interface addresses change.
+Port 53 must be free on both UDP and TCP for the chosen address. The operating system may require elevated privileges for this port. Forward and Recursive modes accept recursion requests from clients that can reach the listener. Bind to a lab interface for downstream devices. With a wildcard address, UDP replies use the address the client queried. The listener refreshes its UDP sockets when interface addresses change.
+
+## Limit queries from each client
+
+In every mode, the server answers up to 100 queries per second from each client address, counted across UDP and TCP. Extra queries get `REFUSED` until the next second starts. While this limit is on, the server tracks up to 4,096 addresses per second and refuses queries from any more. Queries from loopback addresses are never limited.
+
+Raise the limit for a DNS load test, or when many devices reach the server through one router address and appear as one client. Use `0` for no limit.
+
+```powershell
+Invoke-DnsServer -ListenAddress 192.0.2.11 -Mode Authoritative -ZoneFile ./lab.zone -ClientQueriesPerSecond 5000
+```
+
+When you test a client whose lookups fail now and then, check for `REFUSED` replies. They can mean that the client went over this limit.
+
+These limits apply even when you turn that one off:
+
+- Remote clients share 128 upstream lookups at a time in Forward and Recursive modes. A query that needs another one gets `REFUSED`. Local records don't need an upstream lookup.
+- The server works on up to 256 UDP queries at a time, and drops more until one finishes.
+- It keeps up to 32 TCP connections open, and closes new ones until one ends.
+- A UDP reply is at most 1,232 bytes.
+
+Someone can send queries with a forged source address, and the replies then go to that address. The limit per client caps how many full replies one address gets, and a refusal over that limit is no longer than the query. Without a limit per client, every forged query can get a full reply of up to 1,232 bytes.
 
 ## Serve an authoritative zone
 
@@ -54,7 +75,7 @@ Use four decimal octets without leading zeros for IPv4 listen addresses, forward
 
 1. Open **Servers → DNS server** and choose the listen address, port, and resolution mode. Use **+** for another interface or port.
 2. Enter records or click **Import zone** to replace the editor text with a file. Click **Start server**.
-3. Edit the zone, mode, or forwarders and click **Apply changes**. A parse error leaves the active settings in place. If another browser applied a change first, download your draft and reload the page before reconciling the settings.
+3. Edit the zone, mode, query limit, or forwarders and click **Apply changes**. A parse error leaves the active settings in place. If another browser applied a change first, download your draft and reload the page before reconciling the settings.
 4. Click **Download zone** to save the editor text. Import it in another tab or pass it to the CLI with `-ZoneFile`.
 
 Stop a server before changing its listen address or port. Closing a server tab stops that listener. To combine several files in the CLI, pass them as an array to `-ZoneFile`. In the web editor, place each section under its own `$ORIGIN` and `$TTL` as needed.

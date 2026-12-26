@@ -916,9 +916,12 @@
       "description": "Serve local DNS records and choose whether to forward other queries or resolve them recursively.",
       "group": "Servers",
       "action": "Start server",
-      "fields": ["ListenAddress", "Port", "Mode", "Forwarder", "ZoneText"],
+      "fields": ["ListenAddress", "Port", "Mode", "ClientQueriesPerSecond", "Forwarder", "ZoneText"],
       "required": [],
-      "overrides": {"Port": {"label": "DNS port", "type": "number", "min": 1, "max": 65535, "defaultValue": 53, "placeholder": "53"}}
+      "overrides": {
+        "Port": {"label": "DNS port", "type": "number", "min": 1, "max": 65535, "defaultValue": 53, "placeholder": "53"},
+        "ClientQueriesPerSecond": {"label": "Client queries/s", "type": "number", "min": 0, "max": 100000, "defaultValue": 100, "placeholder": "100", "help": "Queries per second to answer from each client address. Extra queries get REFUSED. Raise this for a DNS load test or for many devices behind one router address. Use 0 for no limit. Without a limit, forged queries can send more reply traffic to another host."}
+      }
     },
     {
       "id": "traceroute",
