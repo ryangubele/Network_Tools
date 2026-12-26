@@ -236,6 +236,7 @@ namespace NetworkTools.BandwidthTest
         private long _pacing;
         private long _lastDatagramUs;
         private int _iperf2ProofReplies;
+        private bool _iperf2ReverseReportRequested;
         private string _failure;
         private readonly int _senderCount;
         private readonly long _tcpDurationUs;
@@ -246,6 +247,7 @@ namespace NetworkTools.BandwidthTest
         public string Protocol => _settings.Protocol;
         public long StartUs { get; }
         internal long LastDatagramUs => Math.Max(StartUs, Interlocked.Read(ref _lastDatagramUs));
+        internal bool Iperf2ReverseReportRequested => Volatile.Read(ref _iperf2ReverseReportRequested);
         public long EndUs => Interlocked.Read(ref _stopped);
         public bool Finishing => Interlocked.Read(ref _stopping) != 0;
         public bool Receives { get; }
@@ -586,7 +588,13 @@ namespace NetworkTools.BandwidthTest
             }
             Interlocked.Add(ref flow.Bytes, length);
             Interlocked.Increment(ref flow.Blocks);
-            if (fin) Volatile.Write(ref flow.FinReceived, true);
+            if (fin)
+            {
+                if (_settings.Reverse && iperf2)
+                    Volatile.Write(ref _iperf2ReverseReportRequested,
+                        Iperf2Wire.RequestsReverseUdpReport(buffer.AsSpan(0, length)));
+                Volatile.Write(ref flow.FinReceived, true);
+            }
         }
 
         internal bool AllReceiversStopped
@@ -1361,6 +1369,15 @@ namespace NetworkTools.BandwidthTest
             return (flags & Version1) != 0 ? 24 : 4;
         }
 
+        internal static bool RequestsReverseUdpReport(ReadOnlySpan<byte> packet)
+        {
+            if (packet.Length < UdpHeaderSize + HeaderSize) return false;
+            var header = packet.Slice(UdpHeaderSize);
+            const uint flags = Version2 | Extend | UdpTests | HasLength | ((UdpHeaderSize + HeaderSize) << 1);
+            return (BinaryPrimitives.ReadUInt32BigEndian(header) & ~Wide) == flags &&
+                BinaryPrimitives.ReadUInt16BigEndian(header.Slice(32)) == Reverse;
+        }
+
         internal static bool RequestsTcpAck(uint flags)
         {
             return (flags & PeerDetect) != 0 || (flags & (Version2 | Extend)) == Extend;
@@ -1953,7 +1970,10 @@ namespace NetworkTools.BandwidthTest
             {
                 try
                 {
-                    if (!request.NoUdpFin && run.Receives && run.DatagramFinished)
+                    // Stock iperf2 reverse senders do not wait for a report. Network Tools
+                    // puts the reverse test header in its FIN when it expects a report.
+                    if (!request.NoUdpFin && run.Receives && run.DatagramFinished &&
+                        (!request.Reverse || run.Iperf2ReverseReportRequested))
                         SendIperf2Report(socket, unconnectedPeer, request, run);
                     if (run.Sends) FinishIperf2Sender(socket, unconnectedPeer, request, run);
                 }

@@ -12513,7 +12513,8 @@ Describe 'Invoke-BandwidthTest interoperability on loopback' {
             $serverRecords = @(Receive-Job $job -ErrorAction Stop)
             $job.State | Should -Be 'Completed'
             $serverDirection = switch ($Direction) { 'Send' { 'Receive' } 'Receive' { 'Send' } default { 'Both' } }
-            $serverResult = Assert-LegacyResult $serverRecords $serverDirection $udp 'server' $false
+            $serverPeerReport = $Protocol -eq 'iperf2' -and $udp -and $Direction -eq 'Receive'
+            $serverResult = Assert-LegacyResult $serverRecords $serverDirection $udp 'server' $serverPeerReport
 
             if ($Direction -eq 'Send') { $clientResult.InBps | Should -Be 0 }
             if ($Direction -eq 'Receive') { $serverResult.InBps | Should -Be 0 }
@@ -12647,6 +12648,37 @@ Describe 'Invoke-BandwidthTest interoperability on loopback' {
             $job.State | Should -Be 'Completed'
         } finally {
             Remove-Job $job -Force
+        }
+    }
+
+    It 'does not send a report to a stock iperf2 reverse UDP sender' {
+        $socket = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback, 0))
+        $job = $null
+        try {
+            $port = $socket.Client.LocalEndPoint.Port
+            $job = Start-ThreadJob -ArgumentList $socket -ScriptBlock {
+                param ($Socket)
+                $ErrorActionPreference = 'Stop'
+                $Socket.Client.ReceiveTimeout = 5000
+                $client = [Net.IPEndPoint]::new([ipaddress]::Any, 0)
+                [void]$Socket.Receive([ref]$client)
+                $payload = [byte[]]::new(1200)
+                $payload[3] = 1
+                [void]$Socket.Send($payload, $payload.Length, $client)
+                [BitConverter]::GetBytes([Net.IPAddress]::HostToNetworkOrder([int]-2)).CopyTo($payload, 0)
+                [BitConverter]::GetBytes([Net.IPAddress]::HostToNetworkOrder([int]-1)).CopyTo($payload, 12)
+                [void]$Socket.Send($payload, $payload.Length, $client)
+                $Socket.Client.Poll(500000, [Net.Sockets.SelectMode]::SelectRead)
+            }
+
+            $arguments = @('-c', '127.0.0.1', '-p', "$port", '-u', '-R', '-b', '2M', '-t', '1', '-l', '1200')
+            $records = @(Invoke-BWTest -Interop iperf2 -InteropArgs $arguments -NoDisplay -NoPlot -LiveSnapshot)
+            [void](Assert-LegacyResult $records Receive $true 'client' $false)
+            Wait-Job $job -Timeout 5 | Should -Not -BeNullOrEmpty
+            Receive-Job $job -ErrorAction Stop | Should -BeFalse
+        } finally {
+            $socket.Dispose()
+            if ($job) { Remove-Job $job -Force }
         }
     }
 

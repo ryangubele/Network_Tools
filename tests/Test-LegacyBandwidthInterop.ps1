@@ -128,6 +128,7 @@ function Test-Iperf2Endpoint {
     }
     $reference = $null
     $job = $null
+    $reverseExitTimeout = $false
     try {
         if ($ModuleServer) {
             $job = Start-LegacyModuleServer iperf2 ($serverArgs + '-1')
@@ -161,11 +162,31 @@ function Test-Iperf2Endpoint {
         }
         Assert-LegacyResult $records $Direction $udp $name ($udp -and $Direction -eq 'Send' -and -not $ModuleServer -and -not $Multicast)
     } catch {
+        $reverseExitTimeout = !$ModuleServer -and $udp -and '-R' -cin $Options -and
+            $_.Exception.Message -eq 'The reference endpoint timed out.'
         throw "${name}: $_"
     } finally {
         if ($job) { Remove-Job $job -Force }
         if ($reference) {
             if (-not $reference.Process.HasExited) { $reference.Process.Kill($true); $reference.Process.WaitForExit() }
+            if ($reverseExitTimeout) {
+                try {
+                    [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($reference.Out, $reference.Err), 1000)
+                } catch [AggregateException] {
+                    # The report below still includes any stream that completed successfully.
+                }
+                $result = $records | Where-Object { $_.PSObject.TypeNames -contains 'NetworkTools.BandwidthTestResult' } |
+                    Select-Object -Last 1
+                $details = foreach ($stream in 'Out', 'Err') {
+                    $tail = if ($reference[$stream].IsCompletedSuccessfully) {
+                        $reference[$stream].Result -replace '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+', ' '
+                    } else { '<unavailable>' }
+                    if ($tail.Length -gt 400) { $tail = '...' + $tail.Substring($tail.Length - 400) }
+                    "$stream=$tail"
+                }
+                Write-Warning ("iperf2 reverse UDP exit timeout on {0}:{1}. Module seconds={2}, expected packets={3}, lost packets={4}, in bps={5}. {6}" -f
+                    $address, $port, $result.Seconds, $result.InPackets, $result.InLost, $result.InAvgBps, ($details -join ' | ')) -WarningAction Continue
+            }
             $reference.Process.Dispose()
         }
     }
