@@ -119,7 +119,8 @@ function Test-Endpoint {
         [string]$Direction,
         [ipaddress]$Address = [ipaddress]::Loopback,
         [switch]$Record,
-        [long]$ExpectedBytes
+        [long]$ExpectedBytes,
+        [int]$Tries = 3
     )
     $port = Get-TestPort $Address
     $udp = '-u' -in $ClientArgs
@@ -157,6 +158,14 @@ function Test-Endpoint {
         }
         $result = Check-TestResult $records $Direction $report -Udp:$udp
         if ($ExpectedBytes -and $result.RemoteReceivedBytes -ne $ExpectedBytes) {
+            # The test end message travels on its own connection. When it arrives before the
+            # server has read the last block, iperf3 closes the data connection and leaves that
+            # block out of its count. A client that always stops a block early still fails.
+            $missing = $ExpectedBytes - $result.RemoteReceivedBytes
+            if ($Tries -gt 1 -and $missing -eq $report.start.test_start.blksize) {
+                $PSBoundParameters.Tries = $Tries - 1
+                return Test-Endpoint @PSBoundParameters
+            }
             throw "Expected the reference receiver to report $ExpectedBytes bytes, got $($result.RemoteReceivedBytes)."
         }
         if ($Record) {
