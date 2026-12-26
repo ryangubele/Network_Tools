@@ -1,14 +1,8 @@
 'use strict';
-const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const http = require('node:http');
-const os = require('node:os');
 const path = require('node:path');
-const {execFile} = require('node:child_process');
-const {promisify} = require('node:util');
+const {runBrowserChecks} = require('./browser-checks.cjs');
 
-const browser = process.env.NETWORK_TOOLS_TEST_BROWSER;
-assert.ok(browser,'Set NETWORK_TOOLS_TEST_BROWSER to a Chromium or Edge executable.');
 const root = path.join(__dirname,'../..');
 const name = 'tools/invoke-networkscan';
 const catalog = fs.readFileSync(path.join(root,'web/help-catalog.json'),'utf8');
@@ -99,45 +93,22 @@ async function check() {
     if (failures.length) throw Error(failures.join(' / '));
 }
 
-async function run() {
-    const temp = fs.mkdtempSync(path.join(os.tmpdir(),'network-tools-help-layout-'));
-    const server = http.createServer((request,response) => {
-        const url = new URL(request.url,'http://127.0.0.1');
-        if (url.pathname === '/fixture') {
-            response.setHeader('Content-Type','text/html; charset=utf-8');
-            return response.end('<!doctype html><html><body><script>(' + check + ')().then(' +
-                '() => { document.body.dataset.result = "passed"; }, ' +
-                'error => { document.body.dataset.result = error.message; });</script>');
-        }
-        const data = url.pathname === '/help/catalog' ? catalog :
-            url.pathname === '/help/document' && url.searchParams.get('doc') === name ? doc : null;
-        if (data) {
-            response.setHeader('Content-Type','application/json; charset=utf-8');
-            return response.end(data);
-        }
-        const asset = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-        const types = {'.html':'text/html','.css':'text/css','.js':'text/javascript','.json':'application/json'};
-        const type = types[path.extname(asset)];
-        const file = path.join(root,'web',asset);
-        if (!type || !/^[\w.-]+$/.test(asset) || !fs.existsSync(file)) {
-            response.writeHead(404);
-            return response.end();
-        }
-        response.setHeader('Content-Type',type + '; charset=utf-8');
-        response.end(fs.readFileSync(file));
-    });
-    try {
-        await new Promise((resolve,reject) => server.listen(0,'127.0.0.1',resolve).once('error',reject));
-        const {stdout} = await promisify(execFile)(browser,[
-            '--headless=new','--disable-background-networking','--no-first-run','--no-default-browser-check','--no-sandbox',
-            '--disable-gpu','--virtual-time-budget=5000','--timeout=10000','--user-data-dir=' + path.join(temp,'profile'),
-            '--dump-dom','http://127.0.0.1:' + server.address().port + '/fixture'
-        ],{timeout:25000,maxBuffer:2 * 1024 * 1024});
-        const result = /data-result="([^"]*)"/.exec(stdout)?.[1];
-        if (result !== 'passed') throw Error(result || 'The browser returned no layout test result.');
-    } finally {
-        server.close();
-        fs.rmSync(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});
+runBrowserChecks('(' + check + ')()',(request,response) => {
+    const url = new URL(request.url,'http://127.0.0.1');
+    const data = url.pathname === '/help/catalog' ? catalog :
+        url.pathname === '/help/document' && url.searchParams.get('doc') === name ? doc : null;
+    if (data) {
+        response.setHeader('Content-Type','application/json; charset=utf-8');
+        return response.end(data);
     }
-}
-run().catch(error => { console.error(error); process.exitCode = 1; });
+    const asset = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+    const types = {'.html':'text/html','.css':'text/css','.js':'text/javascript','.json':'application/json'};
+    const type = types[path.extname(asset)];
+    const file = path.join(root,'web',asset);
+    if (!type || !/^[\w.-]+$/.test(asset) || !fs.existsSync(file)) {
+        response.writeHead(404);
+        return response.end();
+    }
+    response.setHeader('Content-Type',type + '; charset=utf-8');
+    response.end(fs.readFileSync(file));
+}).catch(error => { console.error(error); process.exitCode = 1; });
