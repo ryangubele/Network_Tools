@@ -121,7 +121,7 @@ async function exerciseCsrForm() {
         await waitFor(() => !generate.disabled,'the valid form');
         generate.click();
         await waitFor(() => downloads.length === 1,'the CSR and key ZIP');
-        assert.equal(downloads[0].name,'csr-and-key.zip');
+        assert.match(downloads[0].name,/^csr-and-key-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.zip$/);
         assert.equal(Buffer.from(await downloads[0].data.arrayBuffer()).subarray(0,2).toString(),'PK');
         const signed = posts.find(post => post.operation === 'csr');
         assert.equal(signed.headers.get('X-Csr-Template'),'form');
@@ -138,7 +138,8 @@ async function exerciseCsrForm() {
             assert.match(editor(syntax).value,/192\.0\.2\.8/);
             save(syntax).click();
             const [name,text] = await last();
-            assert.equal(name,syntax === 'openssl' ? 'request.cnf' : 'request.cfg');
+            assert.match(name,/^request-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.c[nf][fg]$/);
+            assert.ok(name.endsWith(syntax === 'openssl' ? '.cnf' : '.cfg'));
             assert.match(text,/alternate\.example\.test/);
             assert.doesNotMatch(text,/fixture-only-password|PRIVATE KEY/);
         }

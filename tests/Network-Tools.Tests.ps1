@@ -3692,6 +3692,7 @@ Describe 'Get-TlsCertificate' -Tag 'TlsCertificate' {
             $pathResponse = Invoke-WebRequest "$export/path/pem" -SkipHttpErrorCheck -TimeoutSec 5
             $pathResponse.StatusCode | Should -Be 200 -Because 'the trust path has its own export' -ErrorAction Continue
             if ($pathResponse.StatusCode -eq 200) {
+                $pathResponse.Headers['Content-Disposition'] | Should -Match '^attachment; filename="trust-path-\d{4}-[\dT-]+Z\.pem"$'
                 [Text.Encoding]::ASCII.GetString($pathResponse.Content) | Should -BeExactly ($pathRows.Pem -join '')
             }
 
@@ -17521,6 +17522,36 @@ Describe 'Network Tools agent traceroute consistency' -Tag 'Agent' {
     }
 }
 
+Describe 'Web download names' -Tag 'WebUI' {
+    It 'adds the UTC time to <Name> and keeps its extension' -ForEach @(
+        @{ Name = 'discovery-packets.csv'; Base = 'discovery-packets'; Extension = '.csv' }
+        @{ Name = 'certificate.der.b64'; Base = 'certificate'; Extension = '.der.b64' }
+        @{ Name = 'certificate.DER.B64'; Base = 'certificate'; Extension = '.DER.B64' }
+        @{ Name = 'report-example.org.html'; Base = 'report-example.org'; Extension = '.html' }
+        @{ Name = 'report.der.html'; Base = 'report.der'; Extension = '.html' }
+        @{ Name = 'certificate-request'; Base = 'certificate-request'; Extension = '' }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Name = $Name; Base = $Base; Extension = $Extension } {
+            $response = @{ Headers = @{} }
+            $culture = [cultureinfo]::CurrentCulture
+            try {
+                # This culture's calendar counts years differently.
+                [cultureinfo]::CurrentCulture = 'th-TH'
+                Set-WebDownloadName $response $Name
+            } finally { [cultureinfo]::CurrentCulture = $culture }
+            # web/certificate-tools.js accepts only quoted names with these characters.
+            $header = $response.Headers['Content-Disposition']
+            $header | Should -Match '^attachment; filename="[a-z0-9.-]+"$'
+            $pattern = "`"$([regex]::Escape($Base))-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z)$([regex]::Escape($Extension))`"`$"
+            $header | Should -Match $pattern
+            $stamp = [regex]::Match($header, $pattern).Groups[1].Value
+            $time = [datetime]::ParseExact($stamp, 'yyyy-MM-ddTHH-mm-ss-fffZ', [cultureinfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal')
+            [Math]::Abs(([datetime]::UtcNow - $time).TotalMinutes) | Should -BeLessThan 1
+        }
+    }
+}
+
 Describe 'Linux web tool elevation' -Tag 'WebUI' {
     It 'checks the original account, groups and all five capability sets' {
         InModuleScope Network-Tools {
@@ -19612,7 +19643,9 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             $full.rate.Used | Should -Be 60
             $full.rate.Dropped | Should -Be 1
             $full.rows.Count | Should -Be 60
-            $snapshot = $http.GetStringAsync("$base/syslog.log").GetAwaiter().GetResult()
+            $reply = Invoke-WebRequest "$base/syslog.log" -TimeoutSec 5
+            $reply.Headers['Content-Disposition'] | Should -Match '^attachment; filename="syslog-\d{4}-[\dT-]+Z\.log"$'
+            $snapshot = [Text.Encoding]::UTF8.GetString($reply.Content)
             ($snapshot.TrimEnd() -split "`n").Count | Should -Be 60
             $snapshot | Should -Match ('^\S+Z ' + [regex]::Escape($raw))
             Send-WebToolRequest 'syslog/stop' @{}

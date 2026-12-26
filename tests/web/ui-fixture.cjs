@@ -418,7 +418,8 @@ async function testSyslog({find, update, window}) {
     let downloaded;
     window.HTMLAnchorElement.prototype.click = function() { downloaded = [this.getAttribute('href'),this.download]; };
     download.click();
-    assert.deepEqual(downloaded,['/syslog.log','syslog.log']);
+    assert.equal(downloaded[0],'/syslog.log');
+    assert.match(downloaded[1],/^syslog-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.log$/);
     const dialog = find('#path-chooser');
     dialog.showModal = () => { dialog.open = true; };
     dialog.close = () => { dialog.open = false; };
@@ -440,7 +441,7 @@ async function testSyslog({find, update, window}) {
     save.click();
     await flush();
     assert.ok(dialog.open);
-    assert.match(find('#path-filename').value,/^syslog-.*Z\.log$/);
+    assert.match(find('#path-filename').value,/^syslog-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.log$/);
     assert.equal(find('#path-select').textContent,'Save log');
     assert.equal(find('#path-items li:last-child button').disabled,true);
     find('#path-items button').click();
@@ -1735,7 +1736,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
             close() {}
         };
         window.eval(['host-info.js','discovery.js','snmp.js','certificate-tools.js','certificate-requests.js','traceroute.js','trace-peers.js','help.js','app.js'].map(readAsset).join('\n') +
-            '\nwindow.refreshTrace = () => setTraceWorkspace(true);\nwindow.traceLayout = {traceComparisonGraph,traceSourceStyle,trimSilentHops,createTraceHopTable};');
+            '\nwindow.refreshTrace = () => setTraceWorkspace(true);\nwindow.traceLayout = {traceComparisonGraph,traceSourceStyle,trimSilentHops,createTraceHopTable};\nwindow.timestampedName = timestampedName;');
         await flush();
         const find = selector => window.document.querySelector(selector);
         assert.ok(events?.onopen,'The web app did not initialize: ' + find('#problem').textContent);
@@ -2032,6 +2033,116 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 interfaces:['13579',(10000).toLocaleString()],
                 route:['13579',(24680).toLocaleString()]
             });
+            return;
+        }
+        if (fixture === 'downloads') {
+            const run = (tool,fields) => events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[
+                {id:'a'.repeat(32),slot:tool,tool,status:'Completed',omitted:0,rows:[],...fields}
+            ]})});
+            const stamp = /-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3})Z(?=\.|$)/;
+            const saved = [];
+            let blob;
+            const unstamped = name => {
+                const time = stamp.exec(name)?.[1].replace(/T(\d\d)-(\d\d)-(\d\d)-/,'T$1:$2:$3.') + 'Z';
+                assert.ok(Math.abs(Date.parse(time) - Date.now()) < 60000,'Expected the current UTC time in ' + name);
+                return name.replace(stamp,'');
+            };
+            window.Blob = Blob;
+            window.URL.createObjectURL = value => { blob = value; return 'blob:test'; };
+            window.URL.revokeObjectURL = () => {};
+            window.HTMLAnchorElement.prototype.click = function() {
+                saved.push([unstamped(this.download),this.getAttribute('href')]);
+            };
+            const press = text => Array.from(window.document.querySelectorAll('main button')).find(item => item.textContent === text).click();
+
+            for (const [name,extension] of [['certificate.der.b64','.der.b64'],['certificate.DER.B64','.DER.B64'],
+                ['report-example.org.html','.html'],['report.der.html','.html'],['certificate-request','']]) {
+                const stamped = window.timestampedName(name);
+                assert.equal(unstamped(stamped),name);
+                assert.ok(stamped.endsWith('Z' + extension),stamped);
+            }
+
+            await navigate('dnsserver');
+            find('#settings').elements.ZoneText.value = '; fixture zone';
+            press('Download zone');
+            assert.deepEqual(saved.pop(),['dns-server.zone','blob:test']);
+            assert.equal(await blob.text(),'; fixture zone');
+
+            await navigate('snmpserver');
+            press('Download');
+            assert.deepEqual(saved.pop(),['snmp-server.json','blob:test']);
+            assert.ok(Array.isArray(JSON.parse(await blob.text())));
+
+            await navigate('sockets');
+            run('sockets',{rows:[{LocalPort:13579}]});
+            press('Download table CSV');
+            assert.deepEqual(saved.pop(),['sockets.csv','blob:test']);
+
+            await navigate('discovery');
+            run('discovery',{packetCount:1});
+            const kind = find('.discovery-export select');
+            kind.value = 'packets';
+            kind.dispatchEvent(new window.Event('change'));
+            find('.discovery-export button').click();
+            assert.deepEqual(saved.pop(),['discovery-packets.csv','/tools/discovery/packets.csv']);
+
+            await navigate('tls');
+            run('tls',{tls:{File:{Name:'Pasted text',Format:'PEM (PKCS#10)',Request:{Subject:'CN=test.example',Pem:'fixture request'}}}});
+            press('Download PEM');
+            assert.deepEqual(saved.pop(),['request.csr','blob:test']);
+            assert.equal(await blob.text(),'fixture request');
+
+            await navigate('bandwidth');
+            const recording = '/recordings/' + 'a'.repeat(32);
+            run('bandwidth',{plot:recording + '/plot.svg?v=1',files:['samples.csv']});
+            const links = Array.from(window.document.querySelectorAll('#results .downloads a[download]'));
+            assert.deepEqual(links.map(item => [unstamped(item.download),item.getAttribute('href')]),
+                [['plot.svg',recording + '/plot.svg?v=1'],['samples.csv',recording + '/samples.csv']]);
+            const before = links[0].download;
+            await new Promise(resolve => setTimeout(resolve,5));
+            links[0].addEventListener('click',event => event.preventDefault());
+            links[0].dispatchEvent(new window.MouseEvent('click',{cancelable:true}));
+            assert.notEqual(links[0].download,before,'Each click needs its own name');
+            assert.equal(unstamped(links[0].download),'plot.svg');
+
+            // The converter recognizes its own private key downloads when they are chosen as input.
+            await navigate('certificate-tools');
+            const source = find('#certificate-source');
+            let picked = '';
+            Object.defineProperty(source,'files',{get:() => [new window.File(['fixture'],picked)]});
+            for (const [name,type] of [['private-key.der','key'],[window.timestampedName('private-key.der'),'key'],
+                ['private-key-issuer.der','certificates']]) {
+                picked = name;
+                find('#certificate-input').value = 'certificates';
+                source.dispatchEvent(new window.Event('change'));
+                assert.equal(find('#certificate-input').value,type,picked);
+            }
+
+            // Save as suggests a plain name, since it can replace an existing file.
+            picked = 'bundle.cer';
+            const originalFetch = window.fetch;
+            window.fetch = async (path,options) => path !== '/certificate-tools/convert' ? originalFetch(path,options) :
+                {ok:true,headers:{get:() => 'attachment; filename="certificate.der.b64"'},blob:async () => new Blob(['converted'])};
+            let suggested, written;
+            window.showSaveFilePicker = async options => {
+                suggested = options.suggestedName;
+                return {createWritable:async () => ({write:async data => { written = data; },close:async () => {},abort:async () => {}})};
+            };
+            const convert = async submitter => {
+                find('#certificate-input').value = 'certificates';
+                find('#certificate-input').dispatchEvent(new window.Event('change'));
+                const format = find('#certificate-format');
+                format.value = 'base64';
+                format.dispatchEvent(new window.Event('change'));
+                await find('#certificate-converter').onsubmit({preventDefault() {},submitter});
+            };
+            await convert(find('#certificate-download'));
+            assert.deepEqual(saved.pop(),['certificate.der.b64','blob:test'],find('#certificate-status').textContent);
+            assert.equal(await blob.text(),'converted');
+            await convert(find('#certificate-save'));
+            assert.equal(suggested,'certificate.der.b64',find('#certificate-status').textContent);
+            assert.equal(await written.text(),'converted');
+            assert.equal(saved.length,0);
             return;
         }
         const tlsCase = fixture;

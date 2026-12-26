@@ -312,7 +312,7 @@ test('updates local host links and exports the grouped inventory from the discov
         window.URL.revokeObjectURL = () => {};
         window.HTMLAnchorElement.prototype.click = function () { filename = this.download; };
         window.document.querySelector('.discovery-export button').click();
-        assert.equal(filename, 'discovery-inventory.csv');
+        assert.match(filename, /^discovery-inventory-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.csv$/);
         const [, row, end] = csv.split('\r\n');
         assert.ok(row.includes(`"${deviceV4}, ${deviceV6}","${deviceMac}"`));
         assert.ok(row.includes('"MDNS, NDP, WSD"'));

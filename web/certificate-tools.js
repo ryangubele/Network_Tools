@@ -46,14 +46,6 @@ async function requestCertificateFile(files, passwords, headers, signal) {
     return { filename, data:await response.blob() };
 }
 
-function downloadCertificateFile(data, filename) {
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(data);
-    link.download = filename;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-}
-
 function createCertificateTools(panel) {
     panel.innerHTML = `
         <div class="certificate-mode" role="group" aria-label="Certificate tools">
@@ -238,7 +230,7 @@ function createCertificateTools(panel) {
         if (!picked) return;
         const name = picked.name.toLowerCase();
         if (/\.(pfx|p12)$/.test(name)) { changeType('pfx'); return; }
-        if (/(\.key(?:\.der)?|private-key\.der)$/.test(name)) { changeType('key'); return; }
+        if (/(\.key(?:\.der)?|private-key(?:-\d{4}-\d\d-\d\dt[\d-]+z)?\.der)$/.test(name)) { changeType('key'); return; }
         if (/\.(crt|cer|b64|p7b|p7c|pkcs7)$/.test(name)) { changeType('certificates'); return; }
         if (/\.der$/.test(name) && input.value) return;
         try {
@@ -325,7 +317,7 @@ function createCertificateTools(panel) {
                 } finally {
                     if (!saved) await stream.abort().catch(() => {});
                 }
-            } else downloadCertificateFile(data,filename || defaultName);
+            } else downloadBlob(data,filename || defaultName);
             if (request !== controller) return;
             status.textContent = target ? 'File saved.' : 'Download started.';
             if (target) {

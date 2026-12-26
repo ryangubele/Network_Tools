@@ -27,6 +27,8 @@ The header shows the selected tool's PowerShell command and run status. Use the 
 
 Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is running and the SNMP monitor is polling. Switching tools keeps runs alive. Refreshing the browser ends the DHCP sessions on that page. Closing the PowerShell server stops all runs.
 
+Each file you download has the UTC date and time in its name, such as `discovery-inventory-2026-12-24T18-30-05-123Z.csv`, so you can tell repeated downloads apart. When the web UI or your browser asks where to save a file, you choose the name.
+
 ### Toolkit Help
 
 Select **Help** beside the agent and shutdown controls. **Web tools** shows what each tool does, which PowerShell function backs it, and the local documentation for options and platform requirements. **PowerShell commands** lists the module's public functions and aliases. Search by name, alias, description, or parameter name.

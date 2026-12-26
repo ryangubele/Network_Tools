@@ -32,6 +32,11 @@ Describe 'Web UI shared controls' -Tag 'WebUi' {
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
     }
 
+    It 'adds the UTC time to the name of each download' {
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') downloads 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+
     It 'applies agent prefills, holds the start button, and offers the connection prompt' {
         $output = & node (Join-Path $PSScriptRoot 'agent-fixture.cjs') 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
