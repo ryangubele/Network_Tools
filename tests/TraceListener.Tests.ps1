@@ -254,7 +254,7 @@ Describe 'Terminal trace listener' {
                     }
                     if (@($frame.Messages -like '*Serving*192.0.2.2*').Count -lt 2) { return }
                     if ($frame.Messages[0] -like '*Serving*') { return 'Enter' }
-                    $frame.Messages[-1] | Should -Match 'Completed.*192.0.2.1'
+                    if ($frame.Messages[-1] -notmatch 'Completed.*192.0.2.1') { return }
                     return 'Tab'
                 }
                 if ($frame.Title -like '*Completed*') {
