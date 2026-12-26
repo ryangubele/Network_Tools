@@ -8321,6 +8321,144 @@ Describe 'Stream count predictions' {
         }
     }
 
+    It '<Outcome> after a budget-delayed request and a short queue' -ForEach @(
+        @{ Outcome = 'tries untested growth'; QueueClearedAt = 92; StartsTrial = $true }
+        @{ Outcome = 'waits for the reissued request to get slots'; QueueClearedAt = 104; StartsTrial = $true; PeerReclaims = $true }
+        @{ Outcome = 'lets an old request expire'; QueueClearedAt = 114; StartsTrial = $false }
+        @{ Outcome = 'holds through a sharp rate drop at elevated RTT'; SevereQueue = $true }
+        @{ Outcome = 'starts observing after a gap in reports'; ReportGap = $true }
+        @{ Outcome = 'discards a request when its RTT reference ages out'; ReferenceExpired = $true }
+    ) {
+        InModuleScope Network-Tools -Parameters $_ {
+            param ($QueueClearedAt, $StartsTrial, $PeerReclaims, $SevereQueue, $ReportGap, $ReferenceExpired)
+
+            Mock Get-BandwidthEstimateHeadroom {
+                @{ Ready = $true; RecommendedCount = 2; CanShed = $false; Reason = 'KeepCurrentCount' }
+            }
+            $plan = New-BandwidthStreamPlan -Maximum 6
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $peer = @{ Plan = $plan; Direction = 'Both'; PairBudget = 8; Pumps = @(1, 2); Sinks = @(1..6)
+                ReverseRequests = @(); ReverseDials = @(); RemoteStats = @{ PairBudget = 8; StreamWant = 6 } }
+            $state = @{ Direction = 'Both'; MaxStreams = 8; MaxPerPeer = 8; Peers = @($peer) }
+            Set-BandwidthTestPlanLimit $plan (Get-BandwidthTestPumpLimit $state $peer) 68
+            $plan.Maximum | Should -Be 2
+            $plan.Estimate.MarginalRate = 9e6
+            $observed = @{ Metric = 'Link/1'; Streams = 2; ScoreRate = 24.54e6; Rate = 22.4e6
+                SinkRate = 23.4e6; NetworkRate = 24.54e6; Repeatable = 24.54e6
+                Low = 24.5e6; High = 24.6e6; Variation = 0.1e6; RttMs = 0.076 }
+            Update-BandwidthEstimateSteady $plan 68 $observed 2
+            $plan.StreamWant | Should -Be 4
+            $plan.Estimate.Trial | Should -BeNullOrEmpty
+
+            foreach ($count in 5, 4) {
+                $peer.Sinks = @(1..$count)
+                $peer.RemoteStats.StreamWant = 4
+                Set-BandwidthTestPlanLimit $plan (Get-BandwidthTestPumpLimit $state $peer) (73 - $count)
+                $plan.Maximum | Should -Be (8 - $count)
+            }
+
+            $queued = $observed.Clone()
+            $queued.ScoreRate = $queued.NetworkRate = $queued.Repeatable = 23.15e6
+            $queued.Rate = 21.3e6
+            $queued.SinkRate = 22.1e6
+            $queued.Low = 23.1e6
+            $queued.High = 23.2e6
+            $queued.RttMs = 0.138
+            if ($SevereQueue) {
+                $queued.ScoreRate = $queued.NetworkRate = $queued.Repeatable = 10e6
+                $queued.Rate = 9.2e6
+                $queued.SinkRate = 9.6e6
+                $queued.Low = 9.95e6
+                $queued.High = 10.05e6
+            }
+            $times = if ($ReferenceExpired) {
+                $plan.Estimate.QueueReference.Time = -39
+                80, 84, 96
+            } else { 80, 84 }
+            foreach ($time in $times) {
+                Update-BandwidthEstimateSteady $plan $time ($queued.Clone()) 2
+                if (-not $SevereQueue -and (-not $ReferenceExpired -or $time -eq 80)) {
+                    $plan.Estimate.Model.Basis | Should -Be 'QueueDelay'
+                }
+                $plan.StreamWant | Should -Be 2
+                $plan.Estimate.Trial | Should -BeNullOrEmpty
+            }
+            if ($SevereQueue -or $ReferenceExpired) { return }
+            if ($ReportGap) {
+                $plan.Focus = 1
+                $plan.Ready = $true
+                $plan.Estimate.LastSampleAt = 84
+                $null = Update-BandwidthEstimatePlan $plan 90 -FlowIds @(1, 2)
+                $plan.Phase | Should -Be 'EstimateObserve'
+                $plan.Estimate.DeferredGrowth | Should -BeNullOrEmpty
+                return
+            }
+
+            $recovered = $observed.Clone()
+            $recovered.ScoreRate = $recovered.NetworkRate = $recovered.Repeatable = 21.3e6
+            $recovered.Rate = 19.6e6
+            $recovered.SinkRate = 20.4e6
+            $recovered.Low = 21.25e6
+            $recovered.High = 21.35e6
+            $recovered.RttMs = 0.062
+            if ($PeerReclaims) {
+                # The first peer can grow again while the waiting direction has withdrawn its request.
+                $peer.Sinks = @(1..6)
+                $peer.RemoteStats.StreamWant = 6
+                Set-BandwidthTestPlanLimit $plan (Get-BandwidthTestPumpLimit $state $peer) 91
+                $plan.Maximum | Should -Be 2
+                Update-BandwidthEstimateSteady $plan $QueueClearedAt ($recovered.Clone()) 2
+                $plan.StreamWant | Should -Be 4
+                $plan.Estimate.Trial | Should -BeNullOrEmpty
+
+                $peer.Sinks = @(1..4)
+                $peer.RemoteStats.StreamWant = 4
+                Set-BandwidthTestPlanLimit $plan (Get-BandwidthTestPumpLimit $state $peer) ($QueueClearedAt + 1)
+                $plan.Maximum | Should -Be 4
+                $QueueClearedAt += 12
+            }
+            Update-BandwidthEstimateSteady $plan $QueueClearedAt $recovered 2
+            if ($StartsTrial) {
+                $plan.Estimate.Trial.Kind | Should -Be 'Add'
+                $plan.Count | Should -Be 4
+                $plan.AcceptedCount | Should -Be 2
+                $four = @{ Metric = 'Link/1'; Streams = 4; ScoreRate = 44e6; Rate = 42e6; SinkRate = 43e6
+                    NetworkRate = 44e6; Repeatable = 44e6; Low = 43.8e6; High = 44.2e6; Variation = 0.4e6 }
+                Update-BandwidthEstimateTrial $plan ($QueueClearedAt + 17) $four
+                $plan.AcceptedCount | Should -Be 4
+                $plan.LastDecision.Reason | Should -Be 'AddGain'
+            } else {
+                $plan.StreamWant | Should -Be 2
+                $plan.Estimate.Trial | Should -BeNullOrEmpty
+            }
+        }
+    }
+
+    It 'drops a capped prediction when the measured delivery reaches the target' {
+        InModuleScope Network-Tools {
+            $plan = New-BandwidthStreamPlan -Maximum 6
+            $null = Update-BandwidthEstimatePlan $plan 0 -Ready $false
+            $plan.Maximum = 2
+            $plan.BudgetInUse = $true
+            $plan.Estimate.StartupHint = 50e6
+            $plan.Estimate.HintTime = 68
+            $observed = @{ Metric = 'Link/1'; Streams = 2; ScoreRate = 40e6; Rate = 39e6
+                NetworkRate = 40e6; Repeatable = 40e6; Low = 39.8e6; High = 40.2e6; Variation = 0.4e6; RttMs = 1.0 }
+            Update-BandwidthEstimateSteady $plan 68 $observed 2
+            $plan.Estimate.Model.Basis | Should -Be 'PriorDelivery'
+            $plan.StreamWant | Should -Be 4
+
+            $plan.Maximum = 4
+            $met = $observed.Clone()
+            $met.ScoreRate = $met.NetworkRate = $met.Repeatable = 50e6
+            $met.Low = 49.8e6
+            $met.High = 50.2e6
+            Update-BandwidthEstimateSteady $plan 80 $met 2
+            $plan.StreamWant | Should -Be 2
+            $plan.Estimate.Trial | Should -BeNullOrEmpty
+        }
+    }
+
     It 'stays at its count without a predicted gain even after the startup timer would have elapsed' {
         InModuleScope Network-Tools {
             $plan = New-BandwidthStreamPlan

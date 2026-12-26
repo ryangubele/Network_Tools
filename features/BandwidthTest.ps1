@@ -1135,6 +1135,16 @@ function Update-BandwidthEstimateSteady {
     $queueReference = $estimate.QueueReference
     if ($queueReference -and ($Now - $queueReference.Time -gt 120 -or $queueReference.Streams -ne $Plan.Count -or
         $queueReference.Metric -cne $result.Metric)) { $queueReference = $estimate.QueueReference = $null }
+    $deferredGrowth = $estimate.DeferredGrowth
+    if ($deferredGrowth -and (-not $queueReference -or $Now -ge $deferredGrowth.Deadline -or
+        $deferredGrowth.Count -ne $Plan.Count -or $deferredGrowth.Metric -cne $result.Metric -or
+        ($wake -and $result.Low -gt $queueReference.High + $margin))) {
+        $deferredGrowth = $estimate.DeferredGrowth = $null
+    }
+    if ($deferredGrowth -and $slope -le 0 -and $result.RttMs -gt 0 -and $result.RttMs -le $queueReference.RttMs) {
+        $basis = 'DeferredGrowth'
+        $slope = $deferredGrowth.Slope
+    }
     $queued = $queueReference -and $result.RttMs -gt $queueReference.RttMs -and
         $result.ScoreRate -lt $queueReference.ScoreRate - $tolerance -and
         $result.ScoreRate + $tolerance -ge $queueReference.ScoreRate * $queueReference.RttMs / $result.RttMs
@@ -1195,6 +1205,7 @@ function Update-BandwidthEstimateSteady {
     $retestSmaller = $Plan.PeerWaiting -and $Plan.Count -gt 2 -and $smaller -and
         $smaller.Count -lt $Plan.Count -and $smaller.Metric -ceq $result.Metric -and
         $result.High + (Get-BandwidthStreamTolerance $smaller.Low) -lt $smaller.Low
+    $wasRequestingGrowth = $Plan.StreamWant -gt $Plan.Count
     $Plan.StreamWant = $Plan.Count
     if ($retestSmaller) {
         $phase = 'EstimateShed'
@@ -1220,12 +1231,24 @@ function Update-BandwidthEstimateSteady {
         $estimate.Model.Recommended = $Plan.StreamWant = $count
         $estimate.Model.PredictedRate = $result.ScoreRate + $gain
         $count = [Math]::Min($count, $Plan.Maximum)
-        if ($count -le $Plan.Count) { return }
+        if ($count -le $Plan.Count) {
+            # Keep the reason to try growth without reserving slots while a queue holds it back.
+            if ($Plan.BudgetInUse -and -not $deferredGrowth -and $basis -in 'ObservedMarginalGain', 'FlowPickup') {
+                $estimate.DeferredGrowth = @{ Count = $Plan.Count; Metric = $result.Metric; Slope = $slope; Deadline = $Now + 45.0 }
+            } elseif ($Plan.BudgetInUse -and $deferredGrowth -and -not $wasRequestingGrowth -and
+                -not $deferredGrowth.Reissued -and $deferredGrowth.Deadline -lt $Now + 18.0) {
+                # Once reissued, allow time for the peer to yield and for another rating.
+                $deferredGrowth.Deadline = $Now + 18.0
+                $deferredGrowth.Reissued = $true
+            }
+            return
+        }
         $phase = 'EstimateAdd'
         $estimate.Model.PredictedRate = $result.ScoreRate + $gain * ($count - $Plan.Count) / ($Plan.StreamWant - $Plan.Count)
     }
     if ($firstModel) { $estimate.InitialModelUsed = $true }
     if ($phase) {
+        $estimate.DeferredGrowth = $null
         $estimate.Model.Recommended = $count
         if ($kind -eq 'Shed') {
             $estimate.ShedTarget = if ($retestSmaller) { $target } else { [Math]::Max($estimate.ShedTarget, $target) }
@@ -1302,12 +1325,15 @@ function Update-BandwidthEstimatePlan {
     }
     $abandon = $estimate.Interrupted -or ($trial -and $Now -ge $trial.Deadline)
     if ($abandon -or (-not $healthy -and $Now - $estimate.LastSampleAt -gt 5.0)) {
-        $recheckGrowth = $estimate.MarginalRate -gt 0 -and $Plan.AcceptedCount -lt $Plan.ConfiguredMaximum
+        $deferredGrowth = $estimate.DeferredGrowth
+        $recheckGrowth = $Plan.AcceptedCount -lt $Plan.ConfiguredMaximum -and ($estimate.MarginalRate -gt 0 -or
+            ($deferredGrowth -and $deferredGrowth.Count -eq $Plan.AcceptedCount -and $Now -lt $deferredGrowth.Deadline))
         $Plan.VerifiedSteady = $false
         $estimate.History.Clear()
         $Plan.CalibrationRate = 0.0
         $estimate.Restricted = $null
         $estimate.MarginalRate = 0.0
+        $estimate.DeferredGrowth = $null
         $estimate.RiseReference = $estimate.QueueReference = $estimate.Drain = $null
         $estimate.StartupHint = 0.0
         $estimate.Target = $estimate.Sustained = $null
