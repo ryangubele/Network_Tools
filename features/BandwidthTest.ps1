@@ -1277,6 +1277,7 @@ function Update-BandwidthEstimatePlan {
     }
     $abandon = $estimate.Interrupted -or ($trial -and $Now -ge $trial.Deadline)
     if ($abandon -or (-not $healthy -and $Now - $estimate.LastSampleAt -gt 5.0)) {
+        $recheckGrowth = $estimate.MarginalRate -gt 0 -and $Plan.AcceptedCount -lt $Plan.ConfiguredMaximum
         $Plan.VerifiedSteady = $false
         $estimate.History.Clear()
         $Plan.CalibrationRate = 0.0
@@ -1293,7 +1294,7 @@ function Update-BandwidthEstimatePlan {
             $estimate.Metric = $null
             if ($trial) {
                 Complete-BandwidthEstimateTrial $Plan $Now 'Inconclusive' 'Telemetry' $null
-            } elseif ($Plan.Phase -eq 'EstimateObserve') {
+            } elseif ($recheckGrowth -or $Plan.Phase -eq 'EstimateObserve') {
                 Set-BandwidthEstimatePhase $Plan $Now 'EstimateObserve' $Plan.AcceptedCount
             } else {
                 Set-BandwidthEstimatePhase $Plan $Now 'Steady' $Plan.AcceptedCount

@@ -32,7 +32,7 @@ $module = Import-Module $ModulePath -Force -PassThru
         $countSince = 0.0
         $lastReport = $null
         $previousMeasurement = $null
-        $faultTime = $null
+        $faultTime = $Case.FaultTime
         $firstSteady = $null
         $firstModel = $null
         $expected = 0L
@@ -238,6 +238,15 @@ $module = Import-Module $ModulePath -Force -PassThru
     $rollback = $recovered.Changes.Where({ $_.From -eq 3 -and $_.To -eq 2 -and $_.Reason -eq 'Telemetry' }, 'First')
     if (!$rollback -or $recovered.Plan.AcceptedCount -ne 3 -or !$recovered.Plan.VerifiedSteady) {
         throw 'The controller did not verify a fresh gain after receiver reports recovered from an interrupted increase.'
+    }
+
+    $betweenTrials = Invoke-EstimateTrace @{
+        Name = 'Receiver reports resume between increases'; Duration = 300; Maximum = 8
+        Fault = 'Gap'; FaultTime = 42; Telemetry = 'NoProbe'
+        Rate = { param ($count) [Math]::Min(200e6, $count * 25e6) }
+    }
+    if (!$betweenTrials.Interruptions.Count -or $betweenTrials.Plan.AcceptedCount -ne 8 -or !$betweenTrials.Plan.VerifiedSteady) {
+        throw 'The controller lost the opportunity to grow after receiver reports were interrupted between trials.'
     }
 
     $lagged = Invoke-EstimateTrace @{
