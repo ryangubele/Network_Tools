@@ -134,6 +134,81 @@ function Clear-NetworkToolsCompileCache {
     }
 }
 
+function New-NetworkToolsCompiledImage {
+    param ([string]$TypeDefinition, [string[]]$ReferencedAssemblies, [string[]]$CompilerOptions)
+
+    if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { return }
+
+    if (!('Microsoft.CodeAnalysis.CSharp.CSharpCompilation' -as [type])) {
+        $compiler = 'Microsoft.CodeAnalysis.dll', 'Microsoft.CodeAnalysis.CSharp.dll' | ForEach-Object { Join-Path $PSHOME $_ }
+        Add-Type -LiteralPath $compiler -ErrorAction Stop
+    }
+
+    $references = $script:CompileCacheDefaultReferences
+    if ($ReferencedAssemblies -or !$references) {
+        $referenceFolder = Join-Path $PSHOME 'ref'
+        # Keep caller-supplied paths first so an implicit reference cannot replace one.
+        $paths = if ($ReferencedAssemblies) {
+            $ReferencedAssemblies + (Join-Path $referenceFolder 'System.Runtime.dll') +
+                (Join-Path $referenceFolder 'System.Runtime.InteropServices.dll')
+        } else {
+            @([psobject].Assembly.Location) + [IO.Directory]::GetFiles($referenceFolder, '*.dll')
+        }
+        $references = [Collections.Generic.List[Microsoft.CodeAnalysis.MetadataReference]]::new()
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($path in $paths) {
+            if (![IO.Path]::IsPathFullyQualified($path)) { return }
+            if ($names.Add([IO.Path]::GetFileName($path))) {
+                $references.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($path))
+            }
+        }
+        if (!$ReferencedAssemblies) { $script:CompileCacheDefaultReferences = $references }
+    }
+
+    $emitOptions = $null
+    if ($CompilerOptions) {
+        $sdk = [IO.Path]::GetDirectoryName([object].Assembly.Location)
+        $arguments = [Microsoft.CodeAnalysis.CSharp.CSharpCommandLineParser]::Default.Parse(
+            $CompilerOptions, $ExecutionContext.SessionState.Path.CurrentLocation.Path, $sdk)
+        # Add-Type supplies its own source and output, so it ignores the parser's missing-input diagnostics.
+        foreach ($diagnostic in $arguments.Errors) {
+            if (!$diagnostic.IsSuppressed -and $diagnostic.DefaultSeverity -ne 'Hidden' -and
+                $diagnostic.Id -notin 'CS2008','CS1562','BC2008') { return }
+        }
+        $parseOptions = $arguments.ParseOptions
+        $options = $arguments.CompilationOptions.WithOutputKind('DynamicallyLinkedLibrary')
+        $emitOptions = $arguments.EmitOptions
+    } else {
+        $parseOptions = [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default.WithLanguageVersion('Latest')
+        $options = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new('DynamicallyLinkedLibrary')
+    }
+    $options = $options.WithGeneralDiagnosticOption('Error')
+    $syntax = [Microsoft.CodeAnalysis.SyntaxTree[]]@([Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($TypeDefinition, $parseOptions))
+    $compilation = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create([IO.Path]::GetRandomFileName(), $syntax, $references, $options)
+    $stream = [IO.MemoryStream]::new()
+    try {
+        $result = $compilation.Emit($stream, $null, $null, $null, $null, $emitOptions)
+        if (!$result.Success) { return }
+        foreach ($diagnostic in $result.Diagnostics) {
+            if (!$diagnostic.IsSuppressed -and $diagnostic.DefaultSeverity -ne 'Hidden') { return }
+        }
+        return ,$stream.ToArray()
+    } finally { $stream.Dispose() }
+}
+
+function Use-NetworkToolsCompiledImage {
+    param ([byte[]]$Image, [int]$Offset, [string]$OutputAssembly)
+
+    $length = $Image.Length - $Offset
+    if ($OutputAssembly) {
+        $stream = [IO.FileStream]::new($OutputAssembly, [IO.FileMode]::CreateNew)
+        try { $stream.Write($Image, $Offset, $length) } finally { $stream.Dispose() }
+    } else {
+        $stream = [IO.MemoryStream]::new($Image, $Offset, $length)
+        try { [void][Runtime.Loader.AssemblyLoadContext]::Default.LoadFromStream($stream) } finally { $stream.Dispose() }
+    }
+}
+
 function Import-NetworkToolsCompiledType {
     [CmdletBinding()]
     param ([string]$Engine, [string]$TypeName, [string]$TypeDefinition,
@@ -198,13 +273,7 @@ function Import-NetworkToolsCompiledType {
                     } finally { $stream.Dispose() }
                 }
                 if ($data) {
-                    if ($OutputAssembly) {
-                        $stream = [IO.FileStream]::new($OutputAssembly, [IO.FileMode]::CreateNew)
-                        try { $stream.Write($data, $offset, $data.Length - $offset) } finally { $stream.Dispose() }
-                    } else {
-                        $stream = [IO.MemoryStream]::new($data, $offset, $data.Length - $offset)
-                        try { [void][Runtime.Loader.AssemblyLoadContext]::Default.LoadFromStream($stream) } finally { $stream.Dispose() }
-                    }
+                    Use-NetworkToolsCompiledImage $data $offset $OutputAssembly
                     try {
                         $now = [datetime]::UtcNow
                         if ([IO.File]::GetLastWriteTimeUtc($path) -lt $now.AddDays(-30)) {
@@ -218,37 +287,29 @@ function Import-NetworkToolsCompiledType {
             } catch { Write-Debug "Compiled cache read for $Engine failed: $_" }
 
             if ($path) {
-                $dll = $null
                 $temp = $null
                 try {
                     [void][IO.Directory]::CreateDirectory($directory)
-                    $prefix = "$path.$([guid]::NewGuid().ToString('N'))"
-                    $dll = "$prefix.dll"
-                    $temp = "$prefix.tmp"
-                    $emit = $compile.Clone()
-                    $emit.OutputAssembly = $dll
-                    Add-Type @emit
-                    $bytes = [IO.File]::ReadAllBytes($dll)
-                    if ($OutputAssembly) { [IO.File]::Copy($dll, $OutputAssembly) }
-                    else {
-                        $stream = [IO.MemoryStream]::new($bytes)
-                        try { [void][Runtime.Loader.AssemblyLoadContext]::Default.LoadFromStream($stream) } finally { $stream.Dispose() }
+                    $bytes = New-NetworkToolsCompiledImage $TypeDefinition $ReferencedAssemblies $CompilerOptions
+                    if ($bytes) {
+                        Use-NetworkToolsCompiledImage $bytes 0 $OutputAssembly
+                        try {
+                            if ($bytes.Length -le $maximum - $header) {
+                                $record = [byte[]]::new($header + $bytes.Length)
+                                $key.CopyTo($record, 0)
+                                $sha.ComputeHash($bytes).CopyTo($record, 32)
+                                $bytes.CopyTo($record, $header)
+                                $temp = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+                                [IO.File]::WriteAllBytes($temp, $record)
+                                [IO.File]::Move($temp, $path, $true)
+                                Clear-NetworkToolsCompileCache $directory
+                            }
+                        } catch { Write-Debug "Compiled cache publication for $Engine failed: $_" }
+                        return
                     }
-                    try {
-                        if ($bytes.Length -le $maximum - $header) {
-                            $record = [byte[]]::new($header + $bytes.Length)
-                            $key.CopyTo($record, 0)
-                            $sha.ComputeHash($bytes).CopyTo($record, 32)
-                            $bytes.CopyTo($record, $header)
-                            [IO.File]::WriteAllBytes($temp, $record)
-                            [IO.File]::Move($temp, $path, $true)
-                            Clear-NetworkToolsCompileCache $directory
-                        }
-                    } catch { Write-Debug "Compiled cache publication for $Engine failed: $_" }
-                    return
                 } catch { Write-Debug "Compiled cache creation for $Engine failed: $_" }
                 finally {
-                    foreach ($scratch in $dll, $temp) { if ($scratch) { try { [IO.File]::Delete($scratch) } catch { } } }
+                    if ($temp) { try { [IO.File]::Delete($temp) } catch { } }
                 }
             }
             Add-Type @compile

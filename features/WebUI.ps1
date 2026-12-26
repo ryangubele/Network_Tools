@@ -104,7 +104,7 @@ function Initialize-NetworkToolsWebNetworkWatch {
     [Threading.Monitor]::Enter($compileLock)
     try {
         if ('NetworkTools.WebNetworkWatch' -as [type]) { return }
-        Add-Type -ErrorAction Stop -TypeDefinition @'
+        Import-NetworkToolsCompiledType -Engine web-network-watch -TypeName NetworkTools.WebNetworkWatch -TypeDefinition @'
 using System;
 using System.Net.NetworkInformation;
 using System.Threading;
