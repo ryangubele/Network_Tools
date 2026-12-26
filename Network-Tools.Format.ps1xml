@@ -359,7 +359,12 @@
                 <Label>DHCP</Label>
                 <ScriptBlock>if ($_.Dhcp.Count) { ($_.Dhcp | ForEach-Object { "$($_.InterfaceName) $($_.AddressFamily) ($($_.Source))" }) -join ', ' } else { 'Unavailable' }</ScriptBlock>
               </ListItem>
-              <ListItem><Label>OS</Label><ScriptBlock>$_.System.OS</ScriptBlock></ListItem>
+              <ListItem>
+                <Label>OS</Label>
+                <ScriptBlock>$system = $_.System; if ($system.OSName -and $system.OSName -ne $system.OS) { "$($system.OSName) ($($system.OS))" } else { $system.OS }</ScriptBlock>
+              </ListItem>
+              <ListItem><Label>Network Tools</Label><ScriptBlock>$_.System.NetworkToolsVersion</ScriptBlock></ListItem>
+              <ListItem><Label>PowerShell</Label><ScriptBlock>"$($_.System.PowerShellVersion) (.NET $($_.System.DotNetVersion))"</ScriptBlock></ListItem>
               <ListItem>
                 <Label>CPU</Label>
                 <ScriptBlock>"$($_.System.CpuModel ?? 'Model unavailable') ($($_.System.LogicalProcessors) logical processors)"</ScriptBlock>

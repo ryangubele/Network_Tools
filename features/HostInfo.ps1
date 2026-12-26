@@ -126,6 +126,65 @@ function ConvertTo-NetworkHostLeaseTime {
     }
 }
 
+function Get-NetworkdDhcpLease {
+    # Returns systemd-networkd's DHCPv4 lease for an adapter, or nothing if it has none.
+    param ([int]$InterfaceIndex)
+
+    $address = $server = $seconds = $null
+    $ntp = @()
+    $file = Read-NetworkHostFile "/run/systemd/netif/leases/$InterfaceIndex"
+    if ($file) {
+        $fields = @{}
+        foreach ($line in $file -split '\n') {
+            if ($line -match '^(ADDRESS|SERVER_ADDRESS|LIFETIME|NTP)=(.+)$') { $fields[$Matches[1]] = $Matches[2].Trim() }
+        }
+        $address = $fields.ADDRESS
+        $server = $fields.SERVER_ADDRESS
+        $ntp = @($fields.NTP -split '\s+' | Where-Object { $_ })
+        # The lifetime is a number of seconds or, in newer versions, text such as "1d 12h 30min".
+        $units = @{ '' = 1; s = 1; min = 60; h = 3600; d = 86400; w = 604800; month = 2629800; y = 31557600 }
+        if ($fields.LIFETIME -cmatch '^(?:\d{1,10}(?:y|month|w|d|h|min|s)?(?: |$))+$') {
+            foreach ($part in $fields.LIFETIME -split ' ') {
+                $number = $part -replace '\D'
+                $seconds += [long]$number * $units[$part.Substring($number.Length)]
+            }
+        }
+    } else {
+        # systemd 261 and later keep no lease file, but networkctl can show the server's reply.
+        if (!(Test-Path -LiteralPath '/run/systemd/netif')) { return }
+        if ((Read-NetworkHostFile "/run/systemd/netif/links/$InterfaceIndex") -match '(?m)^ADMIN_STATE=unmanaged$') { return }
+        $json = Invoke-NetworkHostProgram networkctl @('dhcp-lease', '--json=short', "$InterfaceIndex")
+        if (!$json) { return }
+        try {
+            $reply = ConvertFrom-Json $json -ErrorAction Stop
+            $readAddresses = {
+                param ([string]$Hex)
+                for ($i = 0; $i + 8 -le $Hex.Length; $i += 8) {
+                    @(0, 2, 4, 6 | ForEach-Object { [Convert]::ToByte($Hex.Substring($i + $_, 2), 16) }) -join '.'
+                }
+            }
+            $address = & $readAddresses $reply.yiaddr
+            foreach ($option in $reply.options) {
+                switch ($option.tag) {
+                    42 { $ntp += @(& $readAddresses $option.data) }
+                    51 { $seconds = [long][Convert]::ToUInt32($option.data, 16) }
+                    54 { $server = & $readAddresses $option.data }
+                }
+            }
+        } catch {
+            Write-Verbose "Could not read the DHCP lease from networkctl: $_"
+            return
+        }
+    }
+    if (!$address) { return }
+    [pscustomobject]@{
+        Address = $address
+        Server = $server
+        LeaseSeconds = if ($seconds -gt 0 -and $seconds -lt 4294967295L) { $seconds }
+        NtpServers = [string[]]$ntp
+    }
+}
+
 function Get-NetworkHostDhcp {
     param ([object[]]$Interfaces, [string[]]$Families, [string]$NetworkManager)
 
@@ -170,17 +229,12 @@ function Get-NetworkHostDhcp {
                         Source = 'NetworkManager'
                     }
                 } elseif ($family -eq 'IPv4' -and $adapter.IPv4Index) {
-                    $lease = @{}
-                    foreach ($line in (Read-NetworkHostFile "/run/systemd/netif/leases/$($adapter.IPv4Index)") -split '\n') {
-                        if ($line -match '^(ADDRESS|SERVER_ADDRESS|LIFETIME)=(.+)$') { $lease[$Matches[1]] = $Matches[2].Trim() }
-                    }
-                    if (!$lease.ADDRESS -or $lease.ADDRESS -notin $adapter.Addresses.IPAddress) { continue }
-                    $duration = 0L
-                    $hasDuration = [long]::TryParse($lease.LIFETIME, [ref]$duration) -and $duration -gt 0 -and $duration -lt 4294967295L
+                    $lease = Get-NetworkdDhcpLease $adapter.IPv4Index
+                    if (!$lease -or $lease.Address -notin $adapter.Addresses.IPAddress) { continue }
                     [pscustomobject]@{
                         InterfaceName = $adapter.InterfaceName; AddressFamily = 'IPv4'; Enabled = $true
-                        IPAddress = $lease.ADDRESS; Server = $lease.SERVER_ADDRESS
-                        LeaseObtained = $null; LeaseExpires = $null; LeaseSeconds = if ($hasDuration) { $duration }
+                        IPAddress = $lease.Address; Server = $lease.Server
+                        LeaseObtained = $null; LeaseExpires = $null; LeaseSeconds = $lease.LeaseSeconds
                         Source = 'systemd-networkd'
                     }
                 }
@@ -255,6 +309,32 @@ function Get-NetworkToolsMemoryLimit {
     [Math]::Max([long]64MB, [long][Math]::Floor($SystemBytes / 100.0))
 }
 
+function Get-NetworkHostOSName {
+    # Returns a name people recognize, such as "Windows 11 Home" or "Ubuntu 26.04 LTS".
+    if ($IsWindows) {
+        try {
+            $version = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name ProductName, CurrentBuildNumber -ErrorAction Stop
+            $name = $version.ProductName
+            # Windows 11 still calls itself Windows 10 here. Older .NET versions can report a compatibility build.
+            $build = 0
+            if ([int]::TryParse($version.CurrentBuildNumber, [ref]$build) -and $build -ge 22000) {
+                $name = $name -replace '^Windows 10\b', 'Windows 11'
+            }
+            $name
+        } catch { Write-Verbose "Could not read the Windows product name: $_" }
+    } elseif ($IsLinux) {
+        $release = Read-NetworkHostFile '/etc/os-release'
+        if (!$release) { $release = Read-NetworkHostFile '/usr/lib/os-release' }
+        if ($release -match '(?m)^PRETTY_NAME=(["'']?)([^\r\n]*?)\1[ \t]*\r?$' -and $Matches[2]) {
+            switch ($Matches[1]) {
+                "'" { $Matches[2] }
+                '"' { $Matches[2] -replace '\\([\\"$`])', '$1' }
+                default { $Matches[2] -replace '\\(.)', '$1' }
+            }
+        }
+    }
+}
+
 function Get-NetworkHostSystem {
     $cpu = $null
     $total = $available = $null
@@ -297,7 +377,11 @@ namespace NetworkTools {
         }
     }
     [pscustomobject]@{
+        OSName = Get-NetworkHostOSName
         OS = [Runtime.InteropServices.RuntimeInformation]::OSDescription
+        NetworkToolsVersion = $ExecutionContext.SessionState.Module.Version.ToString()
+        PowerShellVersion = $PSVersionTable.PSVersion.ToString()
+        DotNetVersion = [Runtime.InteropServices.RuntimeInformation]::FrameworkDescription -replace '^\D+'
         CpuModel = if ($cpu) { $cpu.Trim() }
         LogicalProcessors = [Environment]::ProcessorCount
         MemoryTotalBytes = $total

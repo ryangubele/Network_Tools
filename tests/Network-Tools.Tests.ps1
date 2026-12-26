@@ -13660,6 +13660,10 @@ Describe 'Get-NetworkHostInfo' -Tag 'HostInfo' {
         $hostInfo.PSObject.TypeNames | Should -Contain 'NetworkTools.HostInfo'
         $hostInfo.Hostname | Should -Be ([Net.Dns]::GetHostName())
         $hostInfo.System.LogicalProcessors | Should -BeGreaterThan 0
+        $hostInfo.System.NetworkToolsVersion | Should -Be (Get-Module Network-Tools).Version.ToString()
+        $hostInfo.System.OSName | Should -Match $(if ($IsWindows) { '^Windows (Server|1\d)' } else { '\w' })
+        $hostInfo.System.PowerShellVersion | Should -Be $PSVersionTable.PSVersion.ToString()
+        ($hostInfo.System.DotNetVersion -split '-')[0] | Should -Be ([Environment]::Version.ToString())
         $hostInfo.Interfaces.Count | Should -BeGreaterThan 0
         ($hostInfo | Out-String) | Should -Match 'Primary address'
 
@@ -13670,6 +13674,19 @@ Describe 'Get-NetworkHostInfo' -Tag 'HostInfo' {
         @($filtered.Interfaces[0].Addresses.Where({ $_.AddressFamily -ne 'IPv4' })).Count | Should -Be 0
         @($filtered.Routes.Where({ $_.AddressFamily -ne 'IPv4' -or $_.InterfaceName -ne $filtered.Interfaces[0].InterfaceName })).Count | Should -Be 0
         (Get-NetworkHostInfo -InterfaceName 'missing-adapter-for-test-*').Primary | Should -BeNullOrEmpty
+    }
+
+    It 'recognizes Windows 11 from the registry build when its product name says Windows 10' -Skip:(!$IsWindows) {
+        InModuleScope Network-Tools {
+            Mock Get-ItemProperty {
+                [pscustomobject]@{ ProductName = 'Windows 10 Home'; CurrentBuildNumber = '22000' }
+            } -ParameterFilter {
+                $LiteralPath -eq 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -and $Name -contains 'CurrentBuildNumber'
+            }
+
+            Get-NetworkHostOSName | Should -Be 'Windows 11 Home'
+            Should -Invoke Get-ItemProperty -Times 1 -Exactly
+        }
     }
 
     It 'reads active Windows loopback routes with PATH cleared' -Skip:(!$IsWindows) {
@@ -13747,6 +13764,49 @@ Describe 'Get-NetworkHostInfo' -Tag 'HostInfo' {
             (Select-NetworkHostPrimary $interfaces $routes).IPAddress | Should -Be '192.0.2.3'
             $routes[2].EffectiveMetric = 20
             (Select-NetworkHostPrimary $interfaces $routes).IPAddress | Should -Be '2001:db8::1'
+        }
+    }
+
+    It 'reads a systemd-networkd lease file with a lifetime of <Lifetime>' -ForEach @(
+        @{ Lifetime = '3600'; Seconds = 3600 }
+        @{ Lifetime = '1d 12h 30min 5s'; Seconds = 131405 }
+        @{ Lifetime = 'infinity'; Seconds = $null }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Lifetime = $Lifetime; Seconds = $Seconds } {
+            param ($Lifetime, $Seconds)
+            Mock Read-NetworkHostFile {
+                "ADDRESS=192.0.2.5`nSERVER_ADDRESS=192.0.2.1`nLIFETIME=$Lifetime`nNTP=192.0.2.3 192.0.2.4`n"
+            } -ParameterFilter { $Path -eq '/run/systemd/netif/leases/3' }
+            Mock Invoke-NetworkHostProgram { throw 'The lease file is enough.' }
+
+            $lease = Get-NetworkdDhcpLease 3
+            $lease.Address | Should -Be '192.0.2.5'
+            $lease.Server | Should -Be '192.0.2.1'
+            $lease.LeaseSeconds | Should -Be $Seconds
+            $lease.NtpServers | Should -Be '192.0.2.3', '192.0.2.4'
+        }
+    }
+
+    It 'asks networkctl for the lease when systemd-networkd keeps no lease file' {
+        InModuleScope Network-Tools {
+            $script:networkdLink = 'ADMIN_STATE=configured'
+            Mock Test-Path { $true } -ParameterFilter { $LiteralPath -eq '/run/systemd/netif' }
+            Mock Read-NetworkHostFile { if ($Path -eq '/run/systemd/netif/links/3') { $script:networkdLink } }
+            Mock Invoke-NetworkHostProgram {
+                '{"op":2,"yiaddr":"c0000205","siaddr":"c0000209","options":[{"tag":42,"data":"c0000203c0000204"},' +
+                    '{"tag":51,"data":"00000e10"},{"tag":54,"data":"c0000201"}]}'
+            } -ParameterFilter { $Name -eq 'networkctl' -and $Arguments[-1] -eq '3' }
+            try {
+                $lease = Get-NetworkdDhcpLease 3
+                $lease.Address | Should -Be '192.0.2.5'
+                $lease.Server | Should -Be '192.0.2.1'
+                $lease.LeaseSeconds | Should -Be 3600
+                $lease.NtpServers | Should -Be '192.0.2.3', '192.0.2.4'
+
+                $script:networkdLink = 'ADMIN_STATE=unmanaged'
+                Get-NetworkdDhcpLease 3 | Should -BeNullOrEmpty
+                Should -Invoke Invoke-NetworkHostProgram -Times 1 -Exactly
+            } finally { Remove-Variable networkdLink -Scope Script }
         }
     }
 }
