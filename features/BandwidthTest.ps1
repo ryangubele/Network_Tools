@@ -924,6 +924,9 @@ function Complete-BandwidthEstimateTrial {
         Start-BandwidthEstimateShed $Plan $Now $Observed $trial.Target
     } elseif ($trial.Kind -eq 'Shed' -and $Result -eq 'Rejected') {
         Set-BandwidthEstimatePhase $Plan $Now 'EstimateRestore' $Plan.AcceptedCount
+    } elseif ($trial.Kind -ne 'Shed' -and $Result -eq 'Inconclusive') {
+        # Recheck for headroom once reports recover. The interrupted trial never measured the gain.
+        Set-BandwidthEstimatePhase $Plan $Now 'EstimateObserve' $Plan.AcceptedCount
     } else {
         Set-BandwidthEstimatePhase $Plan $Now 'Steady' $Plan.AcceptedCount
     }
