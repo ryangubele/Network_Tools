@@ -14424,11 +14424,11 @@ Describe 'Get-LocalSocket' -Tag 'LocalSockets' {
 
 Describe 'TFTP transfers' -Tag 'TFTP' {
     BeforeAll {
-        function Start-TestTftpServer($path, $writable) {
-            Start-ThreadJob -ArgumentList $modulePath,$path,$writable -ScriptBlock {
-                param($module,$share,$allowWrite)
+        function Start-TestTftpServer($path, $writable, $timeoutMs = 200, $retries = 4) {
+            Start-ThreadJob -ArgumentList $modulePath,$path,$writable,$timeoutMs,$retries -ScriptBlock {
+                param($module,$share,$allowWrite,$timeoutMs,$retries)
                 Import-Module $module -ErrorAction Stop
-                Start-TftpServer $share -Port 0 -AllowWrite:$allowWrite -TimeoutMs 200 -ErrorAction Stop
+                Start-TftpServer $share -Port 0 -AllowWrite:$allowWrite -TimeoutMs $timeoutMs -Retries $retries -ErrorAction Stop
             }
         }
         function Get-TestTftpPort($job) {
@@ -14447,14 +14447,23 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
         function Send-TestTftpPacket($peer, [byte[]]$packet, $endpoint) {
             [void]$peer.Send($packet, $packet.Length, $endpoint)
         }
+        function Receive-TestTftpPacket($peer, [ref]$remote, [byte[]]$previous) {
+            # On a slow machine, copies of the previous packet can be resent before our reply arrives.
+            $waited = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                if ($waited.ElapsedMilliseconds -ge $peer.Client.ReceiveTimeout) { throw 'Only copies of the previous TFTP packet arrived.' }
+                $packet = $peer.Receive($remote)
+            } while ([Linq.Enumerable]::SequenceEqual([byte[]]$packet, $previous))
+            $packet
+        }
         function New-TestTftpRequest([byte]$opcode, $name, $mode) {
             [byte[]]@(0,$opcode) + [Text.Encoding]::ASCII.GetBytes("$name$([char]0)$mode$([char]0)")
         }
-        function Start-TestTftpClient($peer, $action, $source, $destination) {
-            Start-ThreadJob -ArgumentList $modulePath,$peer.Client.LocalEndPoint.Port,$action,$source,$destination -ScriptBlock {
-                param($module,$port,$action,$source,$destination)
+        function Start-TestTftpClient($peer, $action, $source, $destination, $timeoutMs = 500, $retries = 4) {
+            Start-ThreadJob -ArgumentList $modulePath,$peer.Client.LocalEndPoint.Port,$action,$source,$destination,$timeoutMs,$retries -ScriptBlock {
+                param($module,$port,$action,$source,$destination,$timeoutMs,$retries)
                 Import-Module $module -ErrorAction Stop
-                Invoke-TftpClient 127.0.0.1 $action $source $destination -Port $port -Mode NetAscii -TimeoutMs 500
+                Invoke-TftpClient 127.0.0.1 $action $source $destination -Port $port -Mode NetAscii -TimeoutMs $timeoutMs -Retries $retries
             }
         }
         $ascii = [Text.Encoding]::ASCII
@@ -14546,7 +14555,7 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
     It 'encodes server downloads at both CRLF and CR NUL packet boundaries and resends the same bytes' {
         $source = Join-Path $TestDrive 'read.txt'
         [IO.File]::WriteAllBytes($source, $ascii.GetBytes($textSource))
-        $job = Start-TestTftpServer $source $false
+        $job = Start-TestTftpServer $source $false 500
         $peer = New-TestTftpPeer
         try {
             $listener = [Net.IPEndPoint]::new([Net.IPAddress]::Loopback,(Get-TestTftpPort $job))
@@ -14555,9 +14564,9 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
             $peer.Receive([ref]$remote) | Should -Be $textData1
             $peer.Receive([ref]$remote) | Should -Be $textData1
             Send-TestTftpPacket $peer @(0,4,0,1) $remote
-            $peer.Receive([ref]$remote) | Should -Be $textData2
+            Receive-TestTftpPacket $peer ([ref]$remote) $textData1 | Should -Be $textData2
             Send-TestTftpPacket $peer @(0,4,0,2) $remote
-            $peer.Receive([ref]$remote) | Should -Be $textData3
+            Receive-TestTftpPacket $peer ([ref]$remote) $textData2 | Should -Be $textData3
             Send-TestTftpPacket $peer @(0,4,0,3) $remote
         } finally {
             $peer.Dispose()
@@ -14568,7 +14577,8 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
     It 'decodes server uploads across packet boundaries and acknowledges duplicate data without writing it again' {
         $share = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'text-share')).FullName
         $target = Join-Path $share 'write.txt'
-        $job = Start-TestTftpServer $share $true
+        # Without retries, only the duplicate data can cause the second ACK.
+        $job = Start-TestTftpServer $share $true 5000 0
         $peer = New-TestTftpPeer
         try {
             $listener = [Net.IPEndPoint]::new([Net.IPAddress]::Loopback,(Get-TestTftpPort $job))
@@ -14604,19 +14614,21 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
         $job = Start-TestTftpClient $peer put $source exact.txt
         try {
             $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
-            $peer.Receive([ref]$remote) | Should -Be (New-TestTftpRequest 2 exact.txt netascii)
+            $previous = New-TestTftpRequest 2 exact.txt netascii
+            $peer.Receive([ref]$remote) | Should -Be $previous
             Send-TestTftpPacket $peer @(0,4,0,0) $remote
             $lastBlock = 1
             $expectedBytes = 0
             if ($fullBlock) {
                 $full = [byte[]]@(0,3,0,1) + $ascii.GetBytes(('a' * 510) + "`r`n")
-                $peer.Receive([ref]$remote) | Should -Be $full
+                Receive-TestTftpPacket $peer ([ref]$remote) $previous | Should -Be $full
                 $peer.Receive([ref]$remote) | Should -Be $full
                 Send-TestTftpPacket $peer @(0,4,0,1) $remote
+                $previous = $full
                 $lastBlock = 2
                 $expectedBytes = 512
             }
-            $peer.Receive([ref]$remote) | Should -Be ([byte[]]@(0,3,0,$lastBlock))
+            Receive-TestTftpPacket $peer ([ref]$remote) $previous | Should -Be ([byte[]]@(0,3,0,$lastBlock))
             Send-TestTftpPacket $peer @(0,4,0,$lastBlock) $remote
             (Receive-Job $job -Wait -ErrorAction Stop).Bytes | Should -Be $expectedBytes
         } finally {
@@ -14628,7 +14640,8 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
     It 'requests and decodes a netascii CLI download from an independent peer' {
         $target = Join-Path $TestDrive 'received.txt'
         $peer = New-TestTftpPeer
-        $job = Start-TestTftpClient $peer get first.txt $target
+        # Without retries, only the duplicate data can cause the second ACK.
+        $job = Start-TestTftpClient $peer get first.txt $target 5000 0
         try {
             $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
             $peer.Receive([ref]$remote) | Should -Be (New-TestTftpRequest 1 first.txt netascii)
@@ -14653,7 +14666,7 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
         @{ scenario = 'an invalid CR suffix'; finalData = [byte[]]@(0,3,0,2,90) }
     ) {
         $share = [IO.Directory]::CreateDirectory((Join-Path $TestDrive 'incomplete-text')).FullName
-        $job = Start-TestTftpServer $share $true
+        $job = Start-TestTftpServer $share $true 5000
         $peer = New-TestTftpPeer
         try {
             $listener = [Net.IPEndPoint]::new([Net.IPAddress]::Loopback,(Get-TestTftpPort $job))
@@ -14713,7 +14726,7 @@ Describe 'TFTP transfers' -Tag 'TFTP' {
             $peer.Receive([ref]$transferPeer) | Should -Be ([byte[]]@(0,4,0,0))
             $data = [byte[]]@(0,3,0,1,42)
             [void]$peer.Send($data, $data.Length, $transferPeer)
-            $peer.Receive([ref]$transferPeer) | Should -Be ([byte[]]@(0,4,0,1))
+            Receive-TestTftpPacket $peer ([ref]$transferPeer) ([byte[]]@(0,4,0,0)) | Should -Be ([byte[]]@(0,4,0,1))
             Start-Sleep -Milliseconds 1200
             [void]$peer.Send($data, $data.Length, $transferPeer)
             $peer.Receive([ref]$transferPeer) | Should -Be ([byte[]]@(0,4,0,1))
