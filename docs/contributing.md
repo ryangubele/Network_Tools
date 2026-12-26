@@ -46,7 +46,7 @@ Add one entry to `data/txt-verification-providers.v1.json` (a `name`, a `match` 
 |---|---|
 | `scripts/Update-OuiMap.ps1` | Downloads the IEEE MA-L, MA-M, and MA-S registries and rewrites `data/oui-map.csv` (or `-OutputPath`). |
 | `scripts/Set-PSGalleryCredential.ps1` | Stores a PowerShell Gallery API key (`-ApiKey`) as an encrypted credential under `~/.config/Network-Tools/`. |
-| `scripts/Publish-ModuleToPSGallery.ps1` | Publishes the module with the saved credential. Refuses to publish unless the manifest version is greater than the published version. |
+| `scripts/Publish-ModuleToPSGallery.ps1` | Publishes the module with the saved credential. Refuses to publish unless the manifest version is greater than the published version. Copies the files listed in the script's `$packagePaths` to a temporary folder, checks that the copy imports, and publishes it. Only files that git tracks are included, so `git add` new files first. `-OutputPath` builds the package in a folder without uploading it. |
 
 ## Notes
 
