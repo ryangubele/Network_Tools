@@ -2234,9 +2234,24 @@ namespace NetworkTools.BandwidthTest
         {
             // The client derives its own ports from the server port.
             int lastPort = 65536 - BtestPortOffset - connections;
-            for (int attempt = 0; attempt < 8; attempt++)
+            return OpenBtestServerUdp(address, lastPort, BtestServerPorts(lastPort));
+        }
+
+        private static IEnumerable<int> BtestServerPorts(int lastPort)
+        {
+            yield return 0;
+            // Windows assigns ports in order, so asking again near the top of the range gives another port that's too high.
+            for (int i = 0; i < 64; i++) yield return RandomNumberGenerator.GetInt32(49152, lastPort + 1);
+        }
+
+        private static Socket OpenBtestServerUdp(IPAddress address, int lastPort, IEnumerable<int> ports)
+        {
+            foreach (int port in ports)
             {
-                Socket socket = OpenBtestUdp(address, 0);
+                Socket socket;
+                try { socket = OpenBtestUdp(address, port); }
+                catch (SocketException e) when (e.SocketErrorCode == SocketError.AddressAlreadyInUse ||
+                    e.SocketErrorCode == SocketError.AccessDenied) { continue; }
                 if (((IPEndPoint)socket.LocalEndPoint).Port <= lastPort) return socket;
                 socket.Dispose();
             }

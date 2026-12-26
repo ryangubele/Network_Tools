@@ -12625,6 +12625,45 @@ Describe 'Invoke-BandwidthTest interoperability on loopback' {
         }
     }
 
+    It 'btest skips UDP ports that are too high or already taken' {
+        $free = [Collections.Generic.SortedSet[int]]::new()
+        while ($free.Count -lt 4) { [void]$free.Add((Get-LegacyTestPort)) }
+        InModuleScope Network-Tools -Parameters @{ free = [int[]]@($free) } {
+            $usable, $taken, $takenOnAll, $tooHigh = $free
+            $engine = (Initialize-BandwidthTestEngine).BandwidthInteropSession
+            $flags = [Reflection.BindingFlags]'Static, NonPublic'
+            $open = $engine.GetMethod('OpenBtestServerUdp', $flags, $null,
+                [type[]]@([ipaddress], [int], [Collections.Generic.IEnumerable[int]]), $null)
+            $sockets = [Collections.Generic.List[Net.Sockets.Socket]]::new()
+            $bind = {
+                param ($address, $port)
+                $socket = [Net.Sockets.Socket]::new('InterNetwork', 'Dgram', 'Udp')
+                $sockets.Add($socket)
+                $socket.ExclusiveAddressUse = $true
+                $socket.Bind([Net.IPEndPoint]::new($address, $port))
+                $socket.LocalEndPoint.Port
+            }
+            try {
+                $null = & $bind ([ipaddress]::Loopback) $taken
+                $null = & $bind ([ipaddress]::Any) $takenOnAll
+                $limit = $tooHigh - 1
+                $socket = $open.Invoke($null, @([ipaddress]::Loopback, $limit, [int[]]@($tooHigh, $taken, $takenOnAll, $usable)))
+                $sockets.Add($socket)
+                $socket.LocalEndPoint.Port | Should -Be $usable
+                # The port that was too high is free again.
+                & $bind ([ipaddress]::Loopback) $tooHigh | Should -Be $tooHigh
+                { $open.Invoke($null, @([ipaddress]::Loopback, $limit, [int[]]@($taken, $takenOnAll))) } |
+                    Should -Throw '*Cannot allocate a valid MikroTik btest UDP port*'
+            } finally { foreach ($socket in $sockets) { $socket.Dispose() } }
+
+            # Ask the system first, then try ports that leave room for the client's.
+            $ports = @($engine.GetMethod('BtestServerPorts', $flags).Invoke($null, @(49161)))
+            $ports[0] | Should -Be 0
+            $ports.Count | Should -Be 65
+            $ports[1..64] | Where-Object { $_ -lt 49152 -or $_ -gt 49161 } | Should -BeNullOrEmpty
+        }
+    }
+
     It 'btest rejects a wrong password and accepts the next client using <Auth>' -TestCases @(
         @{ Auth = 'MD5'; ServerOptions = @('--md5-auth') }
         @{ Auth = 'EC-SRP5'; ServerOptions = @() }
