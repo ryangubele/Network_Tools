@@ -18783,23 +18783,86 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         function Send-WebToolRequest($path,$values) {
             Invoke-RestMethod "$base/tools/$path" -Method Post -ContentType application/json -Headers @{'X-Network-Tools'='1'} -Body (ConvertTo-Json -InputObject $values)
         }
-        function Wait-WebTool($id,$condition,$timeoutSeconds = 25,[int]$FailOnPort) {
+        function Format-WebBandwidthPeer($PeerJob) {
+            $state = $PeerJob.JobStateInfo
+            $details = @(
+                "Bandwidth peer job state $($state.State)"
+                if ($state.Reason) { $state.Reason.Message }
+                $errors = $PeerJob.Error
+                $count = $errors.Count
+                for ($i = 0; $i -lt $count; $i++) { $errors[$i].Exception.Message }
+            )
+            return ($details | Select-Object -Unique) -join ' | '
+        }
+        function Wait-WebTool($id,$condition,$timeoutSeconds = 25,$PeerJob,
+            $EventReader = $reader,$CachedRuns = $observed,[switch]$ReturnIfMissing) {
             $deadline = [datetime]::UtcNow.AddSeconds($timeoutSeconds)
-            while ([datetime]::UtcNow -lt $deadline) {
-                $run = $observed[$id]
-                if ($run -and (& $condition $run)) { return $run }
-                if ($FailOnPort -and $run.status -eq 'Failed' -and $run.settings.Port -eq $FailOnPort) {
-                    throw "Web tool '$id' failed on port ${FailOnPort}: $($run.message)"
+            try {
+                while ([datetime]::UtcNow -lt $deadline) {
+                    $run = $CachedRuns[$id]
+                    if ($run -and (& $condition $run)) { return $run }
+                    if ($PeerJob -and $run.status -eq 'Failed') {
+                        throw "Web tool '$id' failed: $($run.message)"
+                    }
+                    if ($PeerJob -and $PeerJob.State -notin 'NotStarted', 'Running') {
+                        throw "The bandwidth peer exited before '$id' reported traffic."
+                    }
+                    $line = $EventReader.ReadLineAsync()
+                    if (!$line.Wait([timespan]::FromSeconds(12)) -or $null -eq $line.Result) { throw 'Event stream stopped.' }
+                    if (!$line.Result.StartsWith('data: ')) { continue }
+                    $event = $line.Result.Substring(6) | ConvertFrom-Json
+                    if ($event.reset) { $CachedRuns.Clear() }
+                    foreach ($run in $event.runs) { $CachedRuns[$run.slot] = $run }
+                    foreach ($transfer in $event.tftp) { $CachedRuns[$transfer.id] = $transfer }
+                    if ($ReturnIfMissing -and $event.reset -and !$CachedRuns.ContainsKey($id)) { return }
                 }
-                $line = $reader.ReadLineAsync()
-                if (!$line.Wait([timespan]::FromSeconds(12)) -or $null -eq $line.Result) { throw 'Event stream stopped.' }
-                if (!$line.Result.StartsWith('data: ')) { continue }
-                $event = $line.Result.Substring(6) | ConvertFrom-Json
-                if ($event.reset) { $observed.Clear() }
-                foreach ($run in $event.runs) { $observed[$run.slot] = $run }
-                foreach ($transfer in $event.tftp) { $observed[$transfer.id] = $transfer }
+                throw "Timed out waiting for $id. Last update: $($CachedRuns[$id] | ConvertTo-Json -Depth 2 -Compress)"
+            } catch {
+                if ($PeerJob) { throw "$($_.Exception.Message)`n$(Format-WebBandwidthPeer $PeerJob)" }
+                throw
             }
-            throw "Timed out waiting for $id. Last update: $($observed[$id] | ConvertTo-Json -Depth 2 -Compress)"
+        }
+        function Start-WebBandwidthPeer($Port, $RemotePort, $Duration) {
+            Start-ThreadJob {
+                param($manifest,$port,$remotePort,$duration,$portHelpers)
+                Import-Module $manifest -ErrorAction Stop
+                . $portHelpers
+                Invoke-TestBandwidthInstance @{ LocalAddress='127.0.0.1'; Port=$port; Peer="127.0.0.1:$remotePort"
+                    PacketRate=10; NoPlot=$true; Duration=$duration }
+            } -ArgumentList $manifest,$Port,$RemotePort,$Duration,$testPortsPath
+        }
+        function Invoke-WebBandwidthTest($Settings, $PeerJob, [scriptblock]$Check) {
+            $reader = $null
+            $observed = @{}
+            $testError = $null
+            try {
+                Send-WebToolRequest 'bandwidth/start' $Settings
+                $reader = [IO.StreamReader]::new($http.GetStreamAsync("$base/events").GetAwaiter().GetResult())
+                & $Check
+            } catch {
+                $testError = $_
+                throw
+            } finally {
+                try {
+                    if ($observed.bandwidth.status -notin 'Completed','Stopped','Failed') {
+                        Send-WebToolRequest 'bandwidth/stop' @{}
+                        # The assertion's reader may have an outstanding read after a timeout.
+                        $cleanupReader = [IO.StreamReader]::new($http.GetStreamAsync("$base/events").GetAwaiter().GetResult())
+                        try {
+                            $null = Wait-WebTool bandwidth {
+                                param($r)
+                                $r.status -in 'Completed','Stopped','Failed'
+                            } -EventReader $cleanupReader -CachedRuns @{} -ReturnIfMissing
+                        } finally { $cleanupReader.Dispose() }
+                    }
+                } catch {
+                    if (-not $testError) { throw }
+                    Write-Warning "Bandwidth cleanup failed on port $($Settings.Port): $($_.Exception.Message)"
+                } finally {
+                    if ($reader) { $reader.Dispose() }
+                    if ($PeerJob) { Stop-Job $PeerJob; Remove-Job $PeerJob -Force }
+                }
+            }
         }
         $manifest = (Resolve-Path $modulePath).Path
         # Use a disposable certificate as well as a private permission directory.
@@ -21274,23 +21337,37 @@ function Get-OuiLookupData {
         } finally { Stop-SnmpTestAgent $agent }
     }
 
+    It 'reports a failed bandwidth peer and releases the web run for the next start' {
+        $a = Get-WebTestPort
+        $b = Get-WebTestPort
+        $nextPort = Get-WebTestPort
+        $holder = [Net.Sockets.UdpClient]::new()
+        try {
+            $holder.ExclusiveAddressUse = $true
+            $holder.Client.Bind([Net.IPEndPoint]::new([ipaddress]::Loopback, $b))
+            $other = Start-WebBandwidthPeer $b $a 20
+            $arguments = @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10 }
+            {
+                Invoke-WebBandwidthTest $arguments $other {
+                    $null = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.InBps -gt 0 }).Count } -PeerJob $other
+                }
+            } | Should -Throw "*Bandwidth peer job state Failed*Can't listen on port $b*"
+            $arguments.Port = $nextPort
+            Invoke-WebBandwidthTest $arguments $null {}
+        } finally { $holder.Dispose() }
+    }
+
     It 'refreshes the live SVG without saving to disk and offers both downloads after <ending>' -ForEach @(
         @{ ending = 'a timed run'; stopRun = $false }
         @{ ending = 'Stop'; stopRun = $true }
     ) {
         $a = Get-WebTestPort
         $b = Get-WebTestPort
-        $other = Start-ThreadJob { param($manifest,$a,$b,$portHelpers)
-            Import-Module $manifest
-            . $portHelpers
-            Invoke-TestBandwidthInstance @{ LocalAddress='127.0.0.1'; Port=$b; Peer="127.0.0.1:$a"; PacketRate=10; NoPlot=$true; Duration=20 }
-        } -ArgumentList $manifest,$a,$b,$testPortsPath
-        try {
-            [void]$observed.Remove('bandwidth')
-            $arguments = @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10 }
-            if (!$stopRun) { $arguments.Duration = 12 }
-            Send-WebToolRequest 'bandwidth/start' $arguments
-            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 }).Count } -FailOnPort $a
+        $other = Start-WebBandwidthPeer $b $a 20
+        $arguments = @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10 }
+        if (!$stopRun) { $arguments.Duration = 12 }
+        Invoke-WebBandwidthTest $arguments $other {
+            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 }).Count } -PeerJob $other
             $live.status | Should -Be 'Running'
             $first = Wait-WebTool bandwidth {param($r) $r.plot}
             $firstSvg = [xml]$http.GetStringAsync("$base$($first.plot)").GetAwaiter().GetResult()
@@ -21317,21 +21394,16 @@ function Get-OuiLookupData {
             $csv = $http.GetStringAsync("$base/recordings/$($done.id)/samples.csv").GetAwaiter().GetResult() | ConvertFrom-Csv
             $csv.Where({ [double]$_.InBpsAvg -gt 0 }).Count | Should -BeGreaterThan 0
             Get-ChildItem -LiteralPath $TestDrive -Filter 'bwtest-*' | Should -BeNullOrEmpty
-        } finally { Stop-Job $other; Remove-Job $other -Force }
+        }
     }
 
     It 'publishes successive valid bandwidth SVG checkpoints and a downloadable CSV when saving is enabled' {
         $a = Get-WebTestPort
         $b = Get-WebTestPort
-        $other = Start-ThreadJob { param($manifest,$a,$b,$portHelpers)
-            Import-Module $manifest
-            . $portHelpers
-            Invoke-TestBandwidthInstance @{ LocalAddress='127.0.0.1'; Port=$b; Peer="127.0.0.1:$a"; PacketRate=10; NoPlot=$true; Duration=25 }
-        } -ArgumentList $manifest,$a,$b,$testPortsPath
-        try {
-            [void]$observed.Remove('bandwidth')
-            Send-WebToolRequest 'bandwidth/start' @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10; Duration=18; SaveRecordings=$true }
-            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 -and $_.OutBps -gt 0 }).Count } -FailOnPort $a
+        $other = Start-WebBandwidthPeer $b $a 25
+        $arguments = @{ LocalAddress='127.0.0.1'; Peer=@("127.0.0.1:$b"); Port=$a; PacketRate=10; Duration=18; SaveRecordings=$true }
+        Invoke-WebBandwidthTest $arguments $other {
+            $live = Wait-WebTool bandwidth {param($r) $r.live -and $r.live.Rows.Where({ $_.Kind -eq 'Peer' -and $_.InBps -gt 0 -and $_.OutBps -gt 0 }).Count } -PeerJob $other
             $live.rows.Count | Should -Be 0
             $live.live.Rows.Where({ $_.Kind -eq 'Peer' })[0].Status | Should -Be 'Up'
             $first = Wait-WebTool bandwidth {param($r) $r.plot}
@@ -21347,6 +21419,6 @@ function Get-OuiLookupData {
             $folder.Count | Should -Be 1
             Get-ChildItem -LiteralPath $folder.FullName -Name | Should -Contain 'plot.svg'
             Get-ChildItem -LiteralPath $folder.FullName -Name | Should -Contain 'samples.csv'
-        } finally { Stop-Job $other; Remove-Job $other -Force }
+        }
     }
 }
