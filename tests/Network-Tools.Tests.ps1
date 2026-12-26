@@ -3227,7 +3227,7 @@ public sealed class TraceHeldAccept {
                 Invoke-NetworkTraceroute 127.0.0.1 -Probe Auto -Stream -TraceHub $hub -Capture $capture -Count 1 -MaxHops 1
                 $hub.View($id).locals[0].rows[0].CaptureId | Should -Be $id
                 $hub.View('').storage.used | Should -BeGreaterThan 0
-                $hub.SaveCsv('', $id, $csv, $false)
+                $hub.SaveCsv('', $id, $csv, $false).Wait(10000) | Should -BeTrue
                 $hub.View('').storage.used | Should -Be 0
                 $saved = Import-Csv $csv
                 $saved.Source | Should -Be 'Local'
@@ -3239,10 +3239,15 @@ public sealed class TraceHeldAccept {
                 $next = $hub.Next()
                 { $hub.SaveCsv('', $id, $csv, $true) } | Should -Throw '*no longer available*'
                 $hub.Publish($next, @{ Sequence = 1; Round = 1; Hop = 1; Ms = 6; Address = '127.0.0.1'; Reached = $true })
-                $hub.SaveCsv('', $next.Id, $csv, $true)
+                Initialize-NetworkToolsWebWakeup
+                $wake = [NetworkTools.WebWakeup]::new()
+                $hub.Watch($wake.Notify)
+                $hub.SaveCsv('', $next.Id, $csv, $true).Wait(10000) | Should -BeTrue
                 $hub.View('').locals[0].recording.active | Should -BeTrue
                 $hub.Publish($next, @{ Sequence = 2; Round = 2; Hop = 1 })
                 $hub.Finish($next, 'Stopped')
+                $signal = $wake.Observe()
+                if ($hub.View('').locals[0].recording.active) { $signal.Wait(10000) | Should -BeTrue }
                 $hub.View('').locals[0].recording.active | Should -BeFalse
                 (Import-Csv $csv).Sequence | Should -Be @('1','1','2')
             } finally { $hub.Dispose() }
@@ -3337,7 +3342,7 @@ public sealed class TraceHeldAccept {
                 $page.hasMore | Should -BeTrue
                 $local.AgentProbes($capture.Id,'local',$page.nextAfter,500).rows.Count | Should -Be 13
                 $csv = Join-Path $TestDrive 'trace.csv'
-                $local.SaveCsv($ids[0], $selected, $csv, $false)
+                $local.SaveCsv($ids[0], $selected, $csv, $false).Wait(10000) | Should -BeTrue
                 $saved = Import-Csv $csv
                 $saved.Count | Should -Be 515
                 $saved[0].Sequence | Should -Be 1
@@ -3352,9 +3357,11 @@ public sealed class TraceHeldAccept {
                 $local.AgentProbes($capture.Id,'local',0,1).gap | Should -BeTrue
                 $local.AgentSummary($capture.Id)[0].rows[0].Received | Should -Be 9
                 $local.View($selected).peers[0].traces[1].localTotals[0].Count | Should -Be 9
-                { $local.SaveCsv($ids[0], $selected, $csv, $false) } | Should -Throw
-                { $local.SaveCsv($ids[0], $selected, $csv, $true, $true) } | Should -Throw '*start a new file*'
-                $local.SaveCsv($ids[0], $selected, $csv, $true)
+                $local.SaveCsv($ids[0], $selected, $csv, $false).Wait(10000) | Should -BeTrue
+                $local.View($selected).peers[0].traces[1].recording.error | Should -Not -BeNullOrEmpty
+                $local.SaveCsv($ids[0], $selected, $csv, $true, $true).Wait(10000) | Should -BeTrue
+                $local.View($selected).peers[0].traces[1].recording.error | Should -Match 'start a new file'
+                $local.SaveCsv($ids[0], $selected, $csv, $true).Wait(10000) | Should -BeTrue
                 (Import-Csv $csv).Count | Should -Be 515
                 $second.Change($inbound.id, 'open', $request, $inbound.key)
                 Wait-TraceComparison { $second.View($request).peers[0].traces[1].remote.Count -eq 512 }
@@ -3411,17 +3418,18 @@ public sealed class TraceHeldAccept {
                 $source.rows[1].Protocol | Should -Be 'UDP'
                 $bad = Join-Path $TestDrive 'unrelated.csv'
                 Set-Content $bad 'a,b,c'
-                { $local.SaveCsv($ids[1], $request.id, $bad, $true) } | Should -Throw '*matching columns*'
+                $local.SaveCsv($ids[1], $request.id, $bad, $true).Wait(10000) | Should -BeTrue
+                $local.View($request.id).peers[1].traces[3].recording.error | Should -Match 'matching columns'
                 (Get-Content $bad) | Should -Be 'a,b,c'
                 $used = $local.View($continuous).storage.used
-                $local.SaveCsv($ids[1], $request.id, $csv, $true)
+                $local.SaveCsv($ids[1], $request.id, $csv, $true).Wait(10000) | Should -BeTrue
                 $local.View($continuous).storage.used | Should -BeLessThan $used
                 (Import-Csv $csv).Count | Should -Be 1035
                 $second.Publish($serving, @{ Sequence = 521; Round = 520; Hop = 1; Protocol = 'ICMP'; Address = '127.0.0.1'; Ms = 7; Reached = $true })
                 Wait-TraceComparison { $local.View($continuous).peers[1].traces[3].remote[-1].Sequence -eq 521 }
                 $second.Change($inbound.id, 'cancel', $request.id, $inbound.key)
                 Wait-TraceComparison { $local.View('').peers[1].traces[3].state -eq 'Stopped' }
-                (Import-Csv $csv)[-1].Sequence | Should -Be 521
+                Wait-TraceComparison { (Import-Csv $csv)[-1].Sequence -eq 521 }
                 $serving.Token.IsCancellationRequested | Should -BeTrue
                 $running.Token.IsCancellationRequested | Should -BeFalse
                 $local.Change($ids[0], 'cancel', $continuous, $local.View('').peers[0].key)
@@ -3456,7 +3464,7 @@ public sealed class TraceHeldAccept {
                 $writer = $local.Next()
                 $file = Join-Path $TestDrive 'shutdown.csv'
                 $local.Publish($writer, @{ Sequence = 1; Round = 1; Hop = 1; Ms = 0.25; Address = '127.0.0.1'; Reached = $true; Status = 'Success' })
-                $local.SaveCsv($ids[0], $live, $file, $false, $true)
+                $local.SaveCsv($ids[0], $live, $file, $false, $true).Wait(10000) | Should -BeTrue
                 $local.Publish($writer, @{ Sequence = 2; Round = 2; Hop = 1; Status = 'TimedOut' })
                 Wait-TraceComparison { [void]$local.Next(); @(Import-Csv $file).Count -eq 2 }
                 $local.Publish($writer, @{ Sequence = 3; Round = 3; Hop = 1; Ms = 1; Address = '127.0.0.1'; Reached = $true })
@@ -16182,7 +16190,9 @@ Describe 'Invoke-SyslogServer' -Tag Syslog {
         $log = $logType::new(64MB)
         $log.Append([byte[]]@(1,2,3),(Read-SyslogSample 'unsaved'))
         { $logType::CheckSpace($path,[long]::MaxValue) } | Should -Throw '*1 GiB*'
-        { $log.StartRecording($path,$true) } | Should -Throw '*Network Tools syslog file*'
+        $log.StartRecording($path,$true)
+        $log.FinishRecording()
+        $log.TakeChanges().Error | Should -Match 'Network Tools syslog file'
         [IO.File]::ReadAllText($path) | Should -BeExactly "unrelated`n"
         $log.Length | Should -Be 3
     }
@@ -21449,7 +21459,7 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             Send-TestSyslog 'final'
             $null = Wait-WebTool syslog { param($r) $r.rows.Count -eq 3 }
             Send-WebToolRequest 'syslog/stop' @{}
-            $stopped = Wait-WebTool syslog { param($r) $r.status -eq 'Stopped' }
+            $stopped = Wait-WebTool syslog { param($r) $r.status -eq 'Stopped' -and !$r.recording.active }
             $stopped.recording.active | Should -BeFalse
             $stopped.recording.saved | Should -Be 3
             $stopped.logBytes | Should -Be 0
@@ -21462,10 +21472,13 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             Send-WebToolRequest 'syslog/stop' @{}
             $null = Wait-WebTool syslog { param($r) $r.status -eq 'Stopped' }
             $save.id = $capture.id
-            Save-TestSyslog | Should -Be 400
+            Save-TestSyslog | Should -Be 204
+            $failed = Wait-WebTool syslog { param($r) $r.recording.error }
+            $failed.unsaved | Should -Be 1
+            $failed.recording.active | Should -BeFalse
             $save.append = $true
             Save-TestSyslog | Should -Be 204
-            $done = Wait-WebTool syslog { param($r) $r.recording.saved -eq 4 }
+            $done = Wait-WebTool syslog { param($r) $r.recording.saved -eq 4 -and !$r.recording.active }
             $done.recording.active | Should -BeFalse
             $done.logBytes | Should -Be 0
             ([IO.File]::ReadAllLines($file) -replace '^\S+Z ') | Should -Be @('before','during','final','later')

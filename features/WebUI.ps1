@@ -170,6 +170,28 @@ namespace NetworkTools
 
         public Action Notify => Signal;
 
+        // The recording is append-only. Pin the end of a complete row, then
+        // release the writer between chunks and before waiting on the client.
+        public Task DownloadCsv(StringWriter csv, Stream output)
+        {
+            return Task.Run(async () => {
+                int end;
+                lock (csv) end = csv.GetStringBuilder().Length;
+                var buffer = new char[32768];
+                using (var writer = new StreamWriter(output, new System.Text.UTF8Encoding(false), 32768, true))
+                {
+                    for (int offset = 0; offset < end; )
+                    {
+                        int count = Math.Min(buffer.Length, end - offset);
+                        lock (csv) csv.GetStringBuilder().CopyTo(offset, buffer, 0, count);
+                        await writer.WriteAsync(buffer, 0, count).ConfigureAwait(false);
+                        offset += count;
+                    }
+                    await writer.FlushAsync().ConfigureAwait(false);
+                }
+            });
+        }
+
         public void WatchJob(Job job, bool streamOutput)
         {
             job.StateChanged += (sender, args) => Signal();
@@ -281,6 +303,8 @@ function Start-NetworkToolsWebUI {
     $xdpPendingRestart = $false
     $elevation = $null
     $hostJob = $null
+    $certificateTools = $certificateReader = $null
+    $certificateLoads = [Collections.Generic.List[object]]::new()
     $hostRequests = [Collections.Generic.List[Net.HttpListenerResponse]]::new()
     $ntpDhcp = @{ Job = $null; Watch = $null; Revision = 0; Requests = [Collections.Generic.List[Net.HttpListenerResponse]]::new() }
     $hostBytes = $null
@@ -615,7 +639,7 @@ function Start-NetworkToolsWebUI {
                     }
                     $csvFile = [IO.Path]::Combine($directory, $name)
                     Assert-NetworkToolsOutputPath $csvFile
-                    $traceHub.SaveCsv($selectedPeer, $selectedTrace, $csvFile,
+                    $null = $traceHub.SaveCsv($selectedPeer, $selectedTrace, $csvFile,
                         ($operation.append -is [bool] -and $operation.append), ($operation.omitSourceKey -is [bool] -and $operation.omitSourceKey))
                 }
                 'listen' {
@@ -836,6 +860,25 @@ function Start-NetworkToolsWebUI {
                     $elevation = $null
                 }
             }
+            foreach ($load in $certificateLoads.ToArray()) {
+                if ($load.Job.State -notin 'Completed','Failed','Stopped') { continue }
+                try {
+                    $types = Receive-Job $load.Job -ErrorAction Stop
+                    $certificateTools = $types.Tools
+                    if ($types.Reader) { $certificateReader = $types.Reader }
+                    $leafReader = if ($load.Host) { $certificateReader }
+                    $certificateTools::Begin($load.Context, $address, $leafReader, $load.Host, $load.Name, $load.Port)
+                } catch {
+                    try {
+                        & $sendAgentText $load.Context.Response 500 "Could not load certificate tools. $($_.Exception.GetBaseException().Message)"
+                        $load.Context.Response.Close()
+                    }
+                    catch { $load.Context.Response.Abort() }
+                } finally {
+                    Remove-Job $load.Job -Force
+                    [void]$certificateLoads.Remove($load)
+                }
+            }
             foreach ($download in $downloads.ToArray()) {
                 if ($download.Copy.IsCompleted) {
                     try { [void]$download.Copy.GetAwaiter().GetResult(); $download.Response.Close() } catch { $download.Response.Abort() }
@@ -895,6 +938,12 @@ function Start-NetworkToolsWebUI {
                         $run.StopSource.Cancel()
                         $version++
                     }
+                }
+                # The writer can finish long after the listener or start on a stopped log.
+                if ($run.View.tool -eq 'syslog' -and $run.NextRefresh -le [datetime]::UtcNow -and
+                    (Update-SyslogWebView $syslogLog $run.View)) {
+                    $run.NextRefresh = [datetime]::UtcNow.AddMilliseconds(200)
+                    $run.Version = ++$version
                 }
                 if (!$run.Job) { continue }
                 $job = $run.Job
@@ -972,13 +1021,9 @@ function Start-NetworkToolsWebUI {
                     }
                     $version++
                 }
-                # Batch only the table, never delay listener status or the final update.
-                if ($run.View.tool -eq 'syslog' -and ($complete -or $run.NextRefresh -le [datetime]::UtcNow)) {
-                    if ($complete) { $syslogLog.FinishRecording() }
-                    if (Update-SyslogWebView $syslogLog $run.View) {
-                        $run.NextRefresh = [datetime]::UtcNow.AddMilliseconds(200)
-                        $version++
-                    }
+                if ($complete -and $run.View.tool -eq 'syslog') {
+                    $syslogLog.RequestFinish()
+                    $null = Update-SyslogWebView $syslogLog $run.View
                 }
                 if ($records.Count -and $null -ne $run.DiscoveryEvidence) {
                     $run.View.discovery = @($run.DiscoveryEvidence.Values)
@@ -1145,7 +1190,7 @@ function Start-NetworkToolsWebUI {
 
             if (!$pending.IsCompleted) {
                 # Wait on new log data while idle. Only a pending batch needs a timer.
-                $logSignal = if ($runs.syslog.Job) { $syslogLog.Changed }
+                $logSignal = if ($syslogLog) { $syslogLog.Changed }
                 $logPending = $logSignal -and $logSignal.IsCompleted
                 $tasks = [Threading.Tasks.Task[]]@(
                     $pending
@@ -1512,7 +1557,6 @@ function Start-NetworkToolsWebUI {
                         $response.OutputStream.Write($bytes, 0, $bytes.Length)
                         continue
                     }
-                    $certificateTools = Initialize-CertificateTools
                     $leafReader = $null
                     $csrHost = $null; $csrName = $null; $csrPort = 0
                     $csrEndpoint = $request.Headers['X-Csr-Endpoint']
@@ -1523,8 +1567,7 @@ function Start-NetworkToolsWebUI {
                             $endpoint = Resolve-TlsInspectorEndpoint ([uri]::UnescapeDataString($csrEndpoint))
                             $csrHost = $endpoint.ComputerName; $csrPort = $endpoint.Port
                             $csrName = $csrHost -replace '%[0-9]+$'
-                            $handshake = "$(Initialize-TlsInspector).Handshake" -as [type]
-                            $leafReader = $handshake.GetMethod('ReadLeaf').CreateDelegate([Func[string,string,int,int,Threading.CancellationToken,byte[]]])
+                            $leafReader = $certificateReader
                         } catch {
                             $response.StatusCode = 400
                             $response.ContentType = 'text/plain; charset=utf-8'
@@ -1533,7 +1576,46 @@ function Start-NetworkToolsWebUI {
                             continue
                         }
                     }
-                    $certificateTools::Begin($context, $address, $leafReader, $csrHost, $csrName, $csrPort)
+                    # Begin owns the upload, conversion and response. First-use compilation
+                    # can also block, including on another runspace's compiler lock.
+                    if (!$certificateTools -or ($csrHost -and !$leafReader)) {
+                        # A new form edit cancels the previous validation in that
+                        # document. Reuse its compiler job while it is still loading.
+                        $editor = $request.Headers['X-Network-Tools-Owner']
+                        if ($request.Headers['X-Certificate-Operation'] -cnotin 'csr-prepare','csr-import' -or
+                            $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1' -or
+                            $editor -cnotmatch '^[a-f0-9]{32}$') { $editor = $null }
+                        if ($editor) {
+                            $previous = $certificateLoads.Where({ $_.Editor -ceq $editor }, 'First')[0]
+                            if ($previous) {
+                                try { $previous.Context.Response.StatusCode = 409; $previous.Context.Response.Close() }
+                                catch { $previous.Context.Response.Abort() }
+                                $previous.Context = $context
+                                $isStream = $true
+                                continue
+                            }
+                        }
+                        if ($certificateLoads.Count -ge 2) { $response.StatusCode = 503; continue }
+                        $job = Start-ThreadJob -ThrottleLimit ($capacity + 2) -ArgumentList $manifest,([bool]$csrHost) -ScriptBlock {
+                            param($Manifest, $ReadLeaf)
+                            $ErrorActionPreference = 'Stop'
+                            Import-Module $Manifest
+                            & (Get-Module Network-Tools) {
+                                param($ReadLeaf)
+                                $types = @{ Tools = Initialize-CertificateTools }
+                                if ($ReadLeaf) {
+                                    $handshake = "$(Initialize-TlsInspector).Handshake" -as [type]
+                                    $types.Reader = $handshake.GetMethod('ReadLeaf').CreateDelegate(
+                                        [Func[string,string,int,int,Threading.CancellationToken,byte[]]])
+                                }
+                                $types
+                            } $ReadLeaf
+                        }
+                        $wakeup.WatchJob($job, $false)
+                        $certificateLoads.Add(@{ Job = $job; Editor = $editor; Context = $context; Host = $csrHost; Name = $csrName; Port = $csrPort })
+                    } else {
+                        $certificateTools::Begin($context, $address, $leafReader, $csrHost, $csrName, $csrPort)
+                    }
                     $isStream = $true
                     continue
                 }
@@ -1742,10 +1824,14 @@ function Start-NetworkToolsWebUI {
                         $name = $Matches[2]
                         if ($runs.bandwidth.Folder) { $filePath = Join-Path $runs.bandwidth.Folder $name }
                         elseif ($name -eq 'samples.csv') {
-                            $writer = $runs.bandwidth.MemoryCsv
-                            [Threading.Monitor]::Enter($writer)
-                            try { $csvText = $writer.ToString() } finally { [Threading.Monitor]::Exit($writer) }
-                            $recording = [Text.Encoding]::UTF8.GetBytes($csvText)
+                            if (!$runs.bandwidth.MemoryCsv) { $response.StatusCode = 404; continue }
+                            if ($downloads.Where({ $_.Bandwidth }).Count -ge 2) { $response.StatusCode = 503; continue }
+                            $response.ContentType = 'text/csv'
+                            $response.SendChunked = $true
+                            $downloads.Add(@{ Bandwidth = $true; Response = $response
+                                Copy = $wakeup.DownloadCsv($runs.bandwidth.MemoryCsv, $response.OutputStream) })
+                            $isStream = $true
+                            continue
                         }
                         else { $recording = $runs.bandwidth.Recording[$name] }
                     } else { $response.StatusCode = 404; continue }
@@ -2076,6 +2162,9 @@ function Start-NetworkToolsWebUI {
                             if (!$run.Job -or $run.View.status -ne 'Running' -or $run.BrowserActions.Count -ge 32) {
                                 $response.StatusCode = 409; continue
                             }
+                        } elseif ($id -eq 'syslog' -and $run.View.recording.active) {
+                            & $sendAgentText $response 409 'Wait for the syslog recording to finish before restarting.'
+                            continue
                         } elseif ($run.Job -or ($id -eq 'dnsserver' -and [bool]$run.DnsListener -ne ($action -eq 'apply'))) {
                             $response.StatusCode = 409
                             continue
@@ -2113,7 +2202,7 @@ function Start-NetworkToolsWebUI {
                             Assert-NetworkToolsOutputPath $logFile
                             try { $syslogLog.StartRecording($logFile, $argsMap.append) }
                             catch { throw $_.Exception.GetBaseException().Message }
-                            if (!$run.Job) { $syslogLog.FinishRecording() }
+                            if (!$run.Job) { $syslogLog.RequestFinish() }
                             $null = Update-SyslogWebView $syslogLog $run.View -Force
                             $run.Version = ++$version
                             $response.StatusCode = 204
@@ -2476,6 +2565,10 @@ function Start-NetworkToolsWebUI {
                 Remove-Job $batch.Job -Force -ErrorAction SilentlyContinue
                 $batch.Stop.Dispose()
             }
+        }
+        foreach ($load in $certificateLoads) {
+            try { $load.Context.Response.Abort() } catch {}
+            Remove-Job $load.Job -Force -ErrorAction SilentlyContinue
         }
         if ($hostJob) { Remove-Job $hostJob -Force -ErrorAction SilentlyContinue }
         foreach ($hostResponse in $hostRequests) { try { $hostResponse.Abort() } catch {} }

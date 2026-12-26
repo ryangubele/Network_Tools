@@ -99,13 +99,38 @@ namespace NetworkTools.Traces
             }
             return names;
         }
-        internal int Retained => archive.Count == 0 ? 0 : (archive.Count - 1) * HistoryBudget.PageSize + archive.Last.Value.Count;
+        // A successful flush can leave a partially consumed first page as well as a growing tail.
+        internal int Retained => archive.Count < 2 ? archive.First?.Value.Count ?? 0 :
+            archive.First.Value.Count + (archive.Count - 2) * HistoryBudget.PageSize + archive.Last.Value.Count;
         internal object Archive => archive;
-        internal IEnumerable<Sample> Pending() => archive.SelectMany(page => page).TakeWhile(s => s.Sequence <= last);
-        internal void Saved()
+        // Copy the growing tail and the page a previous write may partly release.
+        // Other full pages stay immutable even when eviction unlinks them.
+        internal IEnumerable<Sample> Pending(long after, out int count)
         {
-            while (archive.First != null && archive.First.Value.Last().Sequence <= last) archive.First.Value.Release();
-            if (archive.First != null) archive.First.Value.RemoveAll(s => s.Sequence <= last);
+            var pages = new List<IEnumerable<Sample>>();
+            count = 0;
+            foreach (var page in archive)
+            {
+                if (page[0].Sequence > last) break;
+                if (page.Last().Sequence <= after) continue;
+                if (page.Count == HistoryBudget.PageSize && page[0].Sequence > after && page.Last().Sequence <= last)
+                {
+                    pages.Add(page);
+                    count += page.Count;
+                }
+                else
+                {
+                    var copy = page.Where(s => s.Sequence > after && s.Sequence <= last).ToArray();
+                    pages.Add(copy);
+                    count += copy.Length;
+                }
+            }
+            return pages.SelectMany(page => page);
+        }
+        internal void Saved(long through)
+        {
+            while (archive.First != null && archive.First.Value.Last().Sequence <= through) archive.First.Value.Release();
+            if (archive.First != null) archive.First.Value.RemoveAll(s => s.Sequence <= through);
         }
         public IEnumerator<Sample> GetEnumerator() => recent.GetEnumerator();
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
@@ -1649,16 +1674,17 @@ namespace NetworkTools.Traces
                 throw new IOException("Recording needs 1 GiB of free disk space after writing. Unsaved probes remain in memory.");
         }
 
-        public void SaveCsv(string peer, string trace, string path, bool append, bool omitSourceKey = false)
+        public Task SaveCsv(string peer, string trace, string path, bool append, bool omitSourceKey = false)
         {
             lock (gate)
             {
+                if (disposed) throw new ObjectDisposedException(nameof(TraceHub));
                 var chosen = peers.FirstOrDefault(p => p.Id == peer)?.Exchanges.FirstOrDefault(t => t.Id == trace && t.Open);
                 var capture = String.IsNullOrEmpty(peer) ?
                     captures.FirstOrDefault(c => c.LocalTab && c.Id == trace) : chosen?.Local;
                 if (capture == null) throw new InvalidOperationException("This trace is no longer available.");
                 var sources = peers.Select(p => (Peer:p, Trace:Comparison(p, chosen))).Where(pair => pair.Trace != null).ToArray();
-                if (capture.Recording?.Active == true || sources.Any(pair => pair.Trace.Recording?.Active == true))
+                if (recordings.Any(r => r.Shares(capture)) || sources.Any(pair => pair.Trace.Recording?.Active == true))
                     throw new InvalidOperationException("This trace is already recording. Shared captures write to one CSV at a time.");
                 bool includeSourceKeys = !omitSourceKey && chosen != null;
                 string localSourceKey = includeSourceKeys && identity != null ? Identity.Fingerprint(identity) : null;
@@ -1667,19 +1693,22 @@ namespace NetworkTools.Traces
                 foreach (var pair in sources) pair.Trace.Recording = recording;
                 recordings.Add(recording);
                 Changed();
-                FlushRecordings(true);
-                if (recording.Error != null) throw new IOException(recording.Error);
+                QueueRecording(recording, true, false);
+                return recording.Writer;
             }
+        }
+
+        void QueueRecording(TraceRecording recording, bool force, bool shutdown)
+        {
+            recording.Queue(force, shutdown, peers, gate, () => {
+                if (!recording.Active) recordings.Remove(recording);
+                Changed();
+            });
         }
 
         void FlushRecordings(bool force = false, bool shutdown = false)
         {
-            for (int i = recordings.Count - 1; i >= 0; --i)
-            {
-                var recording = recordings[i];
-                if (recording.Flush(force,shutdown,peers)) Changed();
-                if (!recording.Active) recordings.RemoveAt(i);
-            }
+            foreach (var recording in recordings) QueueRecording(recording, force, shutdown);
         }
 
         // A stopped exchange may have split off from a shared capture since the
@@ -1802,6 +1831,7 @@ namespace NetworkTools.Traces
 
         public void Dispose()
         {
+            Task[] writers;
             lock (gate)
             {
                 disposed = true;
@@ -1809,12 +1839,14 @@ namespace NetworkTools.Traces
                 trustChanges?.Dispose();
                 foreach (var resolver in resolvers) resolver.Cancel();
                 FlushRecordings(true,true);
+                writers = recordings.Select(r => r.Writer).ToArray();
                 StopListening();
                 foreach (var p in peers) { ReleaseListener(p); p.Wire?.Dispose(); }
                 foreach (var wire in handshakes.Concat(leaving)) wire.Dispose();
                 foreach (var c in captures) c.Stop.Cancel();
                 identity?.Dispose();
             }
+            Task.WaitAll(writers);
         }
     }
 }

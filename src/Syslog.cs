@@ -210,48 +210,47 @@ namespace NetworkTools.Syslog
             lock (gate)
             {
                 if (flush != null) throw new InvalidOperationException("Already recording this log.");
+                recordingPath = path;
+                recordingError = null;
+                finishing = false;
+                flush = new SemaphoreSlim(0, 1);
+                writer = Task.Run(() => Record(path, append));
+                changes.TrySetResult(true);
             }
-            if (append && (File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
-                throw new IOException("Choose a regular log file.");
-            CheckSpace(path, Length);
-            // We already write in blocks. Disable stream buffering so SetLength can
-            // roll back a failed batch without trying to flush the failed write again.
-            var file = new FileStream(path, append ? FileMode.Open : FileMode.CreateNew,
-                FileAccess.ReadWrite, FileShare.Read, 1, FileOptions.Asynchronous);
-            try
-            {
-                if (append) CheckAppend(file);
-                lock (gate)
-                {
-                    recordingPath = path;
-                    recordingError = null;
-                    finishing = false;
-                    flush = new SemaphoreSlim(0, 1);
-                    writer = Task.Run(() => Record(file));
-                    changes.TrySetResult(true);
-                }
-            }
-            catch { file.Dispose(); throw; }
         }
 
-        public void FinishRecording()
+        public void RequestFinish()
         {
-            Task pending;
             lock (gate)
             {
-                if (flush == null) return;
+                if (flush == null || finishing) return;
                 finishing = true;
                 if (flush.CurrentCount == 0) flush.Release();
-                pending = writer;
             }
-            pending.GetAwaiter().GetResult();
         }
 
-        private async Task Record(FileStream file)
+        // Only shutdown needs to wait for the last durable write.
+        public void FinishRecording()
+        {
+            RequestFinish();
+            writer?.GetAwaiter().GetResult();
+        }
+
+        private async Task Record(string path, bool append)
         {
             string error = null;
+            FileStream file = null;
             try
             {
+                if (append && (File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                    throw new IOException("Choose a regular log file.");
+                long size;
+                lock (gate) size = Length;
+                CheckSpace(path, size);
+                // Disable buffering so rollback cannot retry a failed write.
+                file = new FileStream(path, append ? FileMode.Open : FileMode.CreateNew,
+                    FileAccess.ReadWrite, FileShare.Read, 1, FileOptions.Asynchronous);
+                if (append) CheckAppend(file);
                 while (true)
                 {
                     bool last;
@@ -305,7 +304,7 @@ namespace NetworkTools.Syslog
             catch (Exception ex) { error = ex.Message; }
             finally
             {
-                try { file.Dispose(); } catch (Exception ex) { error = error ?? ex.Message; }
+                try { file?.Dispose(); } catch (Exception ex) { error = error ?? ex.Message; }
                 lock (gate)
                 {
                     flush.Dispose();
