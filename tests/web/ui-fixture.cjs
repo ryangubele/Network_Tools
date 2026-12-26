@@ -2897,6 +2897,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
         assert.equal(confirmations.some(({path}) => path === '/agent/prefill/faults'),false,
             'The ticket stays pending while the server runs');
         busy = 1;
+        const retry = pending = {};
         const attempts = validations.length;
         serverEvent('Stopped');
         assert.equal(snmp.elements.Mode.value,'Custom');
@@ -2908,10 +2909,19 @@ async function exerciseUi(fixture, catalogSnapshot) {
         assert.deepEqual(confirmations.at(-1),{path:'/agent/prefill/faults',tab:'snmpserver',hidden:[]});
         assert.equal(snmp.dataset.agentTicket,'faults');
         delete snmp.dataset.agentHold;
-        await waitForValidation();
-        assert.equal(start.disabled,true);
-        await waitForValidation();
+        let enabledEarly = false;
+        const startWatch = new window.MutationObserver(() => { enabledEarly ||= !start.disabled; });
+        startWatch.observe(start,{attributes:true,attributeFilter:['disabled']});
+        // Hold the retry's response so Start is checked before it can finish, however slow the machine is.
+        for (let i = 0; !retry.resolve && i < 200; i++) await new Promise(resolve => setTimeout(resolve,25));
+        pending = null;
+        assert.ok(retry.resolve,'A busy validation is retried');
         assert.deepEqual(validations.slice(attempts),Array.from({length:2},() => ({kind:'snmp-records',value:prefilled})));
+        assert.equal(start.disabled,true);
+        assert.equal(enabledEarly,false,'Start stays disabled between a busy validation and its retry');
+        startWatch.disconnect();
+        retry.resolve({ok:true,json:async () => ({ok:true})});
+        await flush();
         assert.equal(start.disabled,false);
         snmp.requestSubmit();
         await flush();
