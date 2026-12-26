@@ -387,6 +387,11 @@ function Get-NtsServerCertificate {
     @{ Chain = $chain; Key = $key; Ephemeral = $false }
 }
 
+function Test-NtpInteractiveConsole {
+    $Host.Name -eq 'ConsoleHost' -and [Environment]::UserInteractive -and
+        ![Console]::IsInputRedirected -and ![Console]::IsOutputRedirected -and !(Test-NetworkTraceNonInteractive)
+}
+
 function Invoke-NtpQuery {
     <#
     .SYNOPSIS
@@ -395,7 +400,7 @@ function Invoke-NtpQuery {
     Maintains an association with each server and applies the RFC 5905 clock filter, selection,
     clustering and combining algorithms. Reports the combined offset, jitter, root distance and why
     each server was selected or rejected. The local clock is never changed.
-    Full NTP collects an initial burst and keeps polling until stopped. Use -Sntp for a single exchange.
+    Full NTP collects an initial burst and keeps polling in an interactive terminal. Use -Sntp for a single exchange.
     .PARAMETER Server
     NTP server names or IP addresses, with an optional port such as 192.0.2.123:1123 or [2001:db8::123]:123.
     Use local for the servers this computer's time service uses. Names in the public NTP pool are skipped there, and queried only if you enter them.
@@ -431,13 +436,16 @@ function Invoke-NtpQuery {
     .PARAMETER SkipCertificateCheck
     Accept any NTS-KE server certificate. Use only for lab servers.
     .PARAMETER Count
-    Number of reports. Full NTP defaults to 0 and keeps running until stopped. With -AsObject or -Sntp,
-    the default is 1. Use an explicit -Count 0 to stream results until stopped.
+    Number of reports. Full NTP defaults to 0 in an interactive terminal. The default is 1 with -AsObject,
+    -Sntp, a downstream pipeline command, redirected console input or output, or a noninteractive host.
+    In an interactive terminal, use -AsObject or -Count 1 when capturing a single report by assignment,
+    in a parenthesized expression or with PowerShell's > operator. Use -Count 0 to stream results until stopped.
     .PARAMETER IntervalSeconds
     Set a fixed poll interval in seconds after the startup burst. Full NTP otherwise adapts its interval, starting at 64 seconds.
     Servers can request a slower interval. With -Sntp, this is the interval between rounds and defaults to 16 seconds.
     .PARAMETER AsObject
-    Return results without terminal progress or warnings.
+    Return results without terminal progress or warnings. Defaults to one report after startup in full NTP mode.
+    Use -Count to change the number of reports, or -Count 0 to stream until stopped.
     .EXAMPLE
     Invoke-NtpQuery
     .EXAMPLE
@@ -478,7 +486,12 @@ function Invoke-NtpQuery {
     )
 
     $ErrorActionPreference = 'Stop'
-    if (!$PSBoundParameters.ContainsKey('Count') -and ($Sntp -or ($AsObject -and !$StreamSamples))) { $Count = 1 }
+    if (!$PSBoundParameters.ContainsKey('Count')) {
+        if ($Sntp -or (!$StreamSamples -and ($AsObject -or
+            $MyInvocation.PipelinePosition -lt $MyInvocation.PipelineLength -or !(Test-NtpInteractiveConsole)))) {
+            $Count = 1
+        }
+    }
     $namespace = Initialize-Ntp
     $plan = ConvertFrom-NtpFaultText $Fault
     $options = ("$namespace.NtpQueryOptions" -as [type])::new()

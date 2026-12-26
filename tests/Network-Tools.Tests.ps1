@@ -16785,6 +16785,79 @@ public static class NtpDhcpTestRequest$PID {
         }
     }
 
+    It 'keeps reporting for a plain interactive query even when assigned to a variable' {
+        Mock Test-NtpInteractiveConsole -ModuleName Network-Tools { $true }
+        $server = Start-NtpTestServer @{}
+        $stop = [Threading.CancellationTokenSource]::new([timespan]::FromSeconds(20))
+        try {
+            $reports = Invoke-NtpQuery $server.Endpoint -IntervalSeconds 1 -StopToken $stop.Token
+            @($reports).Count | Should -BeGreaterThan 1
+            $reports[0].Round | Should -Be 1
+        } finally {
+            $stop.Dispose()
+            Stop-NtpTestServer $server
+        }
+    }
+
+    It 'returns <Expected> report(s) with <Scenario> in a downstream pipeline' -ForEach @(
+        @{ Scenario = 'omitted Count'; CountArgs = @{}; Expected = 1 }
+        @{ Scenario = 'explicit Count 0'; CountArgs = @{ Count = 0 }; Expected = 2 }
+    ) {
+        Mock Test-NtpInteractiveConsole -ModuleName Network-Tools { $true }
+        $server = Start-NtpTestServer @{}
+        $stop = [Threading.CancellationTokenSource]::new([timespan]::FromSeconds(20))
+        try {
+            $rounds = [Collections.Generic.List[int]]::new()
+            Invoke-NtpQuery $server.Endpoint -IntervalSeconds 1 -StopToken $stop.Token @CountArgs | ForEach-Object {
+                $rounds.Add($_.Round)
+                if ($rounds.Count -eq 2) { $stop.Cancel() }
+            }
+            if ($Expected -eq 1) { $stop.IsCancellationRequested | Should -BeFalse }
+            $rounds.ToArray() | Should -Be @(1..$Expected)
+        } finally {
+            $stop.Dispose()
+            Stop-NtpTestServer $server
+        }
+    }
+
+    It 'reports once when console output is redirected' {
+        $server = Start-NtpTestServer @{}
+        $child = $null
+        try {
+            $script = {
+                $ErrorActionPreference = 'Stop'
+                if (![Console]::IsOutputRedirected) { throw 'The child needs redirected console output.' }
+                Import-Module $env:NETWORKTOOLS_TEST_NTP_MANIFEST
+                $stop = [Threading.CancellationTokenSource]::new([timespan]::FromSeconds(20))
+                try {
+                    $reports = @(Invoke-NtpQuery $env:NETWORKTOOLS_TEST_NTP_ENDPOINT -IntervalSeconds 1 -StopToken $stop.Token)
+                    if ($stop.IsCancellationRequested -or $reports.Count -ne 1 -or $reports[0].Round -ne 1) {
+                        throw "Expected one startup report before cancellation, got $($reports.Count)."
+                    }
+                } finally { $stop.Dispose() }
+            }
+            $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $start.Environment['NETWORKTOOLS_TEST_NTP_MANIFEST'] = $ntpManifest
+            $start.Environment['NETWORKTOOLS_TEST_NTP_ENDPOINT'] = $server.Endpoint
+            foreach ($argument in '-NoProfile', '-Command', $script.ToString()) { $start.ArgumentList.Add($argument) }
+            $child = [Diagnostics.Process]::Start($start)
+            $stdout = $child.StandardOutput.ReadToEndAsync()
+            $stderr = $child.StandardError.ReadToEndAsync()
+            $child.WaitForExit(30000) | Should -BeTrue -Because 'the child should exit after its startup report'
+            $child.ExitCode | Should -Be 0 -Because "$($stdout.GetAwaiter().GetResult()) $($stderr.GetAwaiter().GetResult())"
+        } finally {
+            if ($child) {
+                if (!$child.HasExited) { $child.Kill(); [void]$child.WaitForExit(5000) }
+                $child.Dispose()
+            }
+            Stop-NtpTestServer $server
+        }
+    }
+
     It 'reports the full NTP majority, falseticker and disagreement among two servers' {
         $first = $second = $bad = $null
         $key = '7 SHA1 HEX:00112233445566778899AABBCCDDEEFF00112233'
@@ -21856,9 +21929,13 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             $single.rows[0].ResultKind | Should -BeNullOrEmpty
 
             $settings.Sntp = $false
+            $settings.IntervalSeconds = 1
             Send-WebToolRequest 'ntp/start' $settings
-            $monitor = Wait-WebTool ntp { param($r) $r.id -ne $single.id -and $r.rows.ResultKind -contains 'Association' }
-            $monitor.status | Should -Be 'Running'
+            $monitor = Wait-WebTool ntp { param($r)
+                $r.id -ne $single.id -and ($r.status -in 'Completed', 'Failed', 'Stopped' -or
+                    @($r.rows).Where({ $_.ResultKind -eq 'Association' -and $_.Round -eq 2 }).Count -gt 0)
+            }
+            $monitor.status | Should -Be 'Running' -Because $monitor.message
             Send-WebToolRequest 'ntp/stop' @{}
             $null = Wait-WebTool ntp { param($r) $r.id -eq $monitor.id -and $r.status -eq 'Stopped' }
         } finally {

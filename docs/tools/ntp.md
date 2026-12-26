@@ -53,7 +53,9 @@ Invoke-NtpQuery 192.0.2.123 -Count 1 -AsObject
 Invoke-NtpQuery 192.0.2.123 -Sntp -Count 3 -IntervalSeconds 16
 ```
 
-Full NTP keeps running by default. Press Ctrl+C to stop, or use `-Count` to limit the number of reports. `-AsObject` gives scripts one report by default. Use `-AsObject -Count 0` to stream association reports until stopped. After startup, the poll interval starts at 64 seconds and adapts as the simulated clock settles. Set `-IntervalSeconds` to use a fixed interval after the burst. A server that returns `RATE` is polled less often. `DENY` and `RSTR` stop the association. With `-Sntp`, the default is one single-request round and `-IntervalSeconds` defaults to 16.
+Full NTP keeps running in an interactive terminal. Press Ctrl+C to stop, or use `-Count` to limit the number of reports. With `-AsObject`, a downstream pipeline command, redirected console input or output, or a noninteractive host, the default is one report after the startup burst. In an interactive terminal, use `-AsObject` or `-Count 1` when capturing a single report by assignment, in a parenthesized expression, or with PowerShell's `>` operator. An explicit `-Count 0` streams reports until stopped. The web query keeps running by default.
+
+After startup, the poll interval starts at 64 seconds and adapts as the simulated clock settles. Set `-IntervalSeconds` to use a fixed interval after the burst. A server that returns `RATE` is polled less often. `DENY` and `RSTR` stop the association. With `-Sntp`, the default is one single-request round and `-IntervalSeconds` defaults to 16.
 
 Fault and authentication settings apply to each request in either mode. Full NTP excludes authentication failures from the clock filter. With `-Nts`, each association reuses the cookies from earlier replies and renews its session when needed.
 
