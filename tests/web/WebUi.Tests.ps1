@@ -37,6 +37,15 @@ Describe 'Web UI shared controls' -Tag 'WebUi' {
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
     }
 
+    It 'shows More options only while it holds a visible option on <Platform>' -TestCases @(
+        @{ Platform = 'windows' }
+        @{ Platform = 'linux' }
+    ) {
+        param ($Platform)
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') more-options $Platform 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+
     It 'adds the UTC time to the name of each download' {
         $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') downloads 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }

@@ -52,7 +52,7 @@ Open **DHCP client** under **Discover**. Use **+** to open another client tab. E
 
 The adapter list defaults to **Automatic**. On a Linux desktop, [**Start as administrator**](../web-ui.md#linux-permissions-for-dhcp-and-discovery) requests packet access for this run. On Windows, **Open as administrator** requests UAC and opens DHCP in a separate web UI. Offer details start expanded. The packet list shows local dates and times and expresses offered and granted lease durations in days, hours, minutes, and seconds as appropriate. Option 51 shows finite leases in seconds.
 
-Under **More options**, **Use XDP with Packet Monitor** selects the same transport as `-UseEthernet`. The **Use Npcap** option corresponds to `-UseNpcap`. If **Automatic** finds no single adapter, select one explicitly. The options show their availability before you start a session.
+On Windows, **Use XDP with Packet Monitor** under **More options** selects the same transport as `-UseEthernet`. The **Use Npcap** option corresponds to `-UseNpcap`. If **Automatic** finds no single adapter, select one explicitly. The options show their availability before you start a session.
 
 The packet details show the DHCP client MAC and any available Ethernet source and destination MACs.
 
