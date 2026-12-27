@@ -33,6 +33,8 @@ $module = Import-Module $ModulePath -Force -PassThru
         $lastReport = $null
         $previousMeasurement = $null
         $faultTime = $Case.FaultTime
+        $slowdowns = $Case.TrialSlowdowns
+        $slowdownAt = $null
         $firstSteady = $null
         $firstModel = $null
         $expected = 0L
@@ -53,8 +55,12 @@ $module = Import-Module $ModulePath -Force -PassThru
             if ($plan.Count -ne $lastCount) {
                 $countSince = $now
                 $lastCount = $plan.Count
-                if ($Case.Fault -and $null -eq $faultTime -and $lastCount -gt $plan.AcceptedCount) {
-                    $faultTime = $now + 7
+                if ($lastCount -gt $plan.AcceptedCount) {
+                    if ($Case.Fault -and $null -eq $faultTime) { $faultTime = $now + 7 }
+                    if ($slowdowns -gt 0) {
+                        $slowdownAt = $now + 7
+                        $slowdowns--
+                    }
                 }
             }
             if ($Case.Fault -eq 'Reset' -and $faultTime -eq $now) {
@@ -62,6 +68,8 @@ $module = Import-Module $ModulePath -Force -PassThru
                 $flowBytes.Clear()
             }
             $rate = & $Case.Rate $plan.Count ($now - $countSince) $now
+            $slowed = $null -ne $slowdownAt -and $now -ge $slowdownAt -and $now -lt $slowdownAt + 15
+            if ($slowed) { $rate = [Math]::Min($rate, 20e6) }
             if ($Case.Noise) { $rate *= 1 + $Case.Noise * (2 * $random.NextDouble() - 1) }
             $perFlow = [long]($rate / (8.0 * $ticksPerSecond * $plan.Count))
             if ($plan.CalibrationRate -gt 0) {
@@ -159,7 +167,8 @@ $module = Import-Module $ModulePath -Force -PassThru
             $priorCount = $plan.Count
             $priorAccepted = $plan.AcceptedCount
             $priorMark = $plan.Mark
-            $count = Update-BandwidthStreamPlan $plan $now $measurement 2 -Ready $true -FlowIds $flows -ProbeReport $probeReport
+            $rtt = if ($slowed) { 4.0 } else { 2.0 }
+            $count = Update-BandwidthStreamPlan $plan $now $measurement $rtt -Ready $true -FlowIds $flows -ProbeReport $probeReport
             if ($null -eq $firstModel -and $plan.Estimate.Model.Ready) { $firstModel = $plan.Estimate.Model }
             if ($count -ne $plan.Count -or $count -lt $plan.Minimum -or $count -gt $plan.Maximum) {
                 throw "$($Case.Name) returned invalid count $count at $now seconds."
@@ -238,6 +247,26 @@ $module = Import-Module $ModulePath -Force -PassThru
     $rollback = $recovered.Changes.Where({ $_.From -eq 3 -and $_.To -eq 2 -and $_.Reason -eq 'Telemetry' }, 'First')
     if (!$rollback -or $recovered.Plan.AcceptedCount -ne 3 -or !$recovered.Plan.VerifiedSteady) {
         throw 'The controller did not verify a fresh gain after receiver reports recovered from an interrupted increase.'
+    }
+
+    foreach ($case in @(
+        @{ Name = 'A brief slowdown interrupts the gain from the third stream'; TrialSlowdowns = 1
+            Ceiling = 32e6; ExpectedCount = 3; ExpectedRejections = 1 }
+        @{ Name = 'A slowdown with no evidence of gain'; TrialSlowdowns = 1
+            Ceiling = 24e6; ExpectedCount = 2; ExpectedRejections = 1 }
+        @{ Name = 'A slowdown also affects the retry'; TrialSlowdowns = 4
+            Ceiling = 32e6; ExpectedCount = 2; ExpectedRejections = 2 }
+    )) {
+        $case.Maximum = 3
+        $case.Duration = 175
+        $case.Telemetry = 'NoProbe'
+        $case.Rate = { param ($count) [Math]::Min($case.Ceiling, 12e6 * $count) }
+        $slowTrial = Invoke-EstimateTrace $case
+        $rejections = $slowTrial.Changes.Where({ $_.From -eq 3 -and $_.To -eq 2 -and $_.Reason -eq 'AddGain' })
+        if ($rejections.Count -ne $case.ExpectedRejections -or $slowTrial.Plan.AcceptedCount -ne $case.ExpectedCount -or
+            !$slowTrial.Plan.VerifiedSteady) {
+            throw "$($case.Name) ended at $($slowTrial.Plan.AcceptedCount) streams after $($rejections.Count) rejections. $($slowTrial.Changes | ConvertTo-Json -Compress)"
+        }
     }
 
     $betweenTrials = Invoke-EstimateTrace @{

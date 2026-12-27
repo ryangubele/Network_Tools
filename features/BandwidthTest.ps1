@@ -824,6 +824,7 @@ function Start-BandwidthEstimateShed {
     param ($Plan, [double]$Now, $Reference, [double]$Target, [bool]$RetestSmaller = $false)
 
     $count = $Plan.AcceptedCount - 1
+    $Plan.Estimate.AddRetry = $null
     $Plan.Estimate.Trial = @{ Kind = 'Shed'; Count = $count; Base = $Reference; Target = $Target
         RetestSmaller = $RetestSmaller; Model = $Plan.Estimate.Model; Start = $Now; Deadline = $Now + 45.0 }
     Set-BandwidthEstimatePhase $Plan $Now 'EstimateShed' $count
@@ -906,6 +907,14 @@ function Complete-BandwidthEstimateTrial {
                 if ($estimate.Refine) {
                     $Plan.NextTrial = $Now
                 }
+                # A good block followed by worse delay can hide a gain in the trial average.
+                $baseHigh = [Math]::Max([double]$trial.Base.High, [double]$trial.PreviousBase.High)
+                if (!$trial.RecoveryRetry -and $trial.Base.HighRttMs -gt 0 -and $Observed.RttMs -gt $trial.Base.HighRttMs -and
+                    $trial.PeakRate -gt $baseHigh + (Get-BandwidthStreamTolerance $baseHigh)) {
+                    $estimate.AddRetry = @{ From = $fromCount; Count = $trial.Count; Metric = $trial.Base.Metric
+                        BaseRtt = $trial.Base.HighRttMs; TrialRtt = $Observed.RttMs; PeakRate = $trial.PeakRate
+                        Until = $Plan.NextTrial + 45.0 }
+                }
                 if ($Observed.High -le $trial.Base.High + (Get-BandwidthStreamTolerance $trial.Base.ScoreRate)) {
                     $estimate.StartupHint = 0.0
                 }
@@ -960,6 +969,7 @@ function Update-BandwidthEstimateTrial {
     switch ($Plan.Phase) {
         'EstimateAdd' {
             $trial.Candidate = $result
+            $trial.PeakRate = [Math]::Max([double]$trial.PeakRate, [double]$result.High)
             $directed = $trial.Kind -in 'InitialModel', 'ModelFeedback'
             $reference = if ($trial.Remeasured -and $trial.PreviousBase) { $trial.PreviousBase } else { $trial.Base }
             $gain = Get-BandwidthEstimateGain $result $reference -Directed:$directed
@@ -1102,6 +1112,10 @@ function Update-BandwidthEstimateSteady {
         Set-BandwidthEstimatePhase $Plan $Now 'EstimateObserve' $Plan.AcceptedCount
         return
     }
+    $retry = $estimate.AddRetry
+    if ($retry -and ($wake -or $Now -ge $retry.Until -or $Plan.Count -ne $retry.From -or $result.Metric -cne $retry.Metric)) {
+        $retry = $estimate.AddRetry = $null
+    }
     $tolerance = Get-BandwidthStreamTolerance $result.ScoreRate
     $restricted = $estimate.Restricted
     if ($restricted.Blocks -eq 4 -and $restricted.Focus -eq $Plan.Focus -and $result.Rate -gt 0) {
@@ -1217,6 +1231,14 @@ function Update-BandwidthEstimateSteady {
         $phase = 'EstimateShed'
         $kind = 'Shed'
         $count = $Plan.Count - 1
+    } elseif ($retry -and -not $deferAdd -and $basis -ne 'QueueDelay' -and $retry.Count -le $Plan.Maximum -and
+        $result.LowRttMs -gt 0 -and $result.LowRttMs -le $retry.BaseRtt -and $result.HighRttMs -lt $retry.TrialRtt) {
+        $phase = 'EstimateAdd'
+        $kind = 'Add'
+        $count = $Plan.StreamWant = $retry.Count
+        $estimate.AddBlocked = $false
+        $estimate.Model.Basis = 'RecoveredTrialDelay'
+        $estimate.Model.PredictedRate = $retry.PeakRate
     } elseif (-not $deferAdd -and -not $estimate.AddBlocked -and $Plan.Count -lt $configured -and $slope -gt 0) {
         $kind = 'Add'
         $step = $estimate.AddStep
@@ -1259,8 +1281,10 @@ function Update-BandwidthEstimateSteady {
             return
         }
         $estimate.InitialModelUsed = $true
+        $estimate.AddRetry = $null
         $estimate.Trial = @{ Kind = $kind; Count = $count; Base = $result; Target = $target
-            Model = $estimate.Model; Start = $Now; Deadline = $Now + 45.0 }
+            Model = $estimate.Model; Start = $Now; Deadline = $Now + 45.0
+            RecoveryRetry = $estimate.Model.Basis -eq 'RecoveredTrialDelay' }
         if ($kind -eq 'Add' -and $history.Count -ge 2) {
             $previous = $history[$history.Count - 2]
             if ($previous.Streams -eq $Plan.AcceptedCount -and $previous.Metric -ceq $result.Metric) {
@@ -1329,6 +1353,7 @@ function Update-BandwidthEstimatePlan {
         $recheckGrowth = $Plan.AcceptedCount -lt $Plan.ConfiguredMaximum -and ($estimate.MarginalRate -gt 0 -or
             ($deferredGrowth -and $deferredGrowth.Count -eq $Plan.AcceptedCount -and $Now -lt $deferredGrowth.Deadline))
         $Plan.VerifiedSteady = $false
+        $estimate.AddRetry = $null
         $estimate.History.Clear()
         $Plan.CalibrationRate = 0.0
         $estimate.Restricted = $null
@@ -3315,6 +3340,7 @@ function Set-BandwidthTestPlanLimit {
     $Plan.StreamWant = [Math]::Max($Plan.StreamWant, [Math]::Min(2, $Plan.ConfiguredMaximum))
     $Plan.Count = $Plan.AcceptedCount = $count
     if ($Plan.Estimate) {
+        $Plan.Estimate.AddRetry = $null
         $Plan.Estimate.AddStep = 2
         $Plan.Estimate.Anchor = $null
         $Plan.Estimate.MarginalRate = 0.0
