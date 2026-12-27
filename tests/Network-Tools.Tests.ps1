@@ -12381,7 +12381,9 @@ Describe 'Invoke-BandwidthTest on loopback' {
             if (-not $child.WaitForExit(5000)) { throw 'The fixture process did not exit after kill.' }
             $child.Dispose()
         }
-        Open-TestPlot $plot | Should -BeGreaterOrEqual $checkpoint.Count
+        # The recording may have saved more samples before it was killed.
+        $checkpoint = Wait-TestCheckpoint $plot $checkpoint.Count
+        Open-TestPlot $plot | Should -Be $checkpoint.Count
         $csv = Join-Path $folder 'bwtest-1s.csv'
         $savedCsv = [IO.File]::ReadAllText($csv)
         Start-Sleep -Seconds 2
@@ -12396,7 +12398,12 @@ Describe 'Invoke-BandwidthTest on loopback' {
         $svg = [IO.File]::ReadAllText($plot)
         ([xml]$svg).SelectNodes("//*[local-name()='g' and @data-panel='Rate']").Count | Should -Be 1
         $ratePanel = ([xml]$svg).SelectNodes("//*[local-name()='g' and @data-panel='Rate']//*[local-name()='polyline']")
-        $ratePanel.Count | Should -Be 4
+        # The chart breaks both lines when samples are more than 1.5 seconds apart. A busy computer
+        # can miss a sample at any time, so there may be more breaks than the one after the kill.
+        $times = [double[]]$final.ForEach({ ($_ -split ',')[1] })
+        $times[$checkpoint.Count] - $times[$checkpoint.Count - 1] | Should -BeGreaterThan 1.5
+        $breaks = @(1..($times.Count - 1) | Where-Object { $times[$_] - $times[$_ - 1] -gt 1.5 }).Count
+        $ratePanel.Count | Should -Be (2 * ($breaks + 1))
         $continuedCsv = [IO.File]::ReadAllText($csv)
         $continuedCsv.StartsWith($savedCsv, [StringComparison]::Ordinal) | Should -BeTrue
         $continuedCsv.Length | Should -BeGreaterThan $savedCsv.Length
