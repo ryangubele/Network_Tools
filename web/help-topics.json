@@ -198,7 +198,7 @@
   "ntp": {
     "section": "ntp",
     "options": [
-      "Enter NTP servers, or use local for the servers this computer's time service uses. Each reply shows offset, delay, stratum and reference, and every problem with the reply is reported.",
+      "Leave the server list blank to use DHCP, enter servers, or use local for the servers this computer's time service uses. NTP monitors associations until stopped. SNTP sends one request per server by default.",
       "Choose the NTP version, default port and timeout, send from a chosen local address, or add test settings that change the request. The local clock is never changed."
     ]
   },

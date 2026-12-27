@@ -3,7 +3,7 @@
 $script:NtpSource = & {
     # Merge the NTP sources into one compilation unit, with every using directive at the top.
     $usings = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
-    $bodies = foreach ($file in 'Ntp.cs', 'NtpSecurity.cs', 'Nts.cs', 'NtpExtras.cs', 'NtpDhcp.cs') {
+    $bodies = foreach ($file in 'Ntp.cs', 'NtpSecurity.cs', 'Nts.cs', 'NtpExtras.cs', 'NtpDhcp.cs', 'NtpAssociation.cs') {
         $text = [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot "src/$file"))
         $start = $text.IndexOf('namespace NetworkTools.Ntp')
         foreach ($line in $text.Substring(0, $start) -split "`r?`n") { if ($line.Trim()) { [void]$usings.Add($line.Trim()) } }
@@ -387,14 +387,20 @@ function Get-NtsServerCertificate {
     @{ Chain = $chain; Key = $key; Ephemeral = $false }
 }
 
+function Test-NtpInteractiveConsole {
+    $Host.Name -eq 'ConsoleHost' -and [Environment]::UserInteractive -and
+        ![Console]::IsInputRedirected -and ![Console]::IsOutputRedirected -and !(Test-NetworkTraceNonInteractive)
+}
+
 function Invoke-NtpQuery {
     <#
     .SYNOPSIS
     Query NTP servers and check their replies.
     .DESCRIPTION
-    Sends one SNTP client request to each server and reports offset, delay, stratum, and reference.
-    Replies are checked as an RFC 5905 client would check them, and each problem is reported instead of being discarded.
-    The local clock is never changed.
+    Maintains an association with each server and applies the RFC 5905 clock filter, selection,
+    clustering and combining algorithms. Reports the combined offset, jitter, root distance and why
+    each server was selected or rejected. The local clock is never changed.
+    Full NTP collects an initial burst and keeps polling in an interactive terminal. Use -Sntp for a single exchange.
     .PARAMETER Server
     NTP server names or IP addresses, with an optional port such as 192.0.2.123:1123 or [2001:db8::123]:123.
     Use local for the servers this computer's time service uses. Names in the public NTP pool are skipped there, and queried only if you enter them.
@@ -402,6 +408,8 @@ function Invoke-NtpQuery {
     .PARAMETER UseDhcp
     With no server given, use the NTP servers from DHCP. On by default. Windows doesn't keep them, so the command asks the DHCP server with a
     DHCPINFORM message, which doesn't change the lease. Use -UseDhcp:$false to turn this off.
+    .PARAMETER Sntp
+    Send one request per server in each round and report every reply as received, without keeping associations.
     .PARAMETER Port
     Default UDP port for servers without one. Defaults to 123.
     .PARAMETER Version
@@ -428,17 +436,24 @@ function Invoke-NtpQuery {
     .PARAMETER SkipCertificateCheck
     Accept any NTS-KE server certificate. Use only for lab servers.
     .PARAMETER Count
-    Number of rounds to query each server. Defaults to 1. Use 0 to keep querying until stopped.
+    Number of reports. Full NTP defaults to 0 in an interactive terminal. The default is 1 with -AsObject,
+    -Sntp, a downstream pipeline command, redirected console input or output, or a noninteractive host.
+    In an interactive terminal, use -AsObject or -Count 1 when capturing a single report by assignment,
+    in a parenthesized expression or with PowerShell's > operator. Use -Count 0 to stream results until stopped.
     .PARAMETER IntervalSeconds
-    Seconds between rounds. Defaults to 16.
+    Set a fixed poll interval in seconds after the startup burst. Full NTP otherwise adapts its interval, starting at 64 seconds.
+    Servers can request a slower interval. With -Sntp, this is the interval between rounds and defaults to 16 seconds.
     .PARAMETER AsObject
-    Return the results without writing warnings.
+    Return results without terminal progress or warnings. Defaults to one report after startup in full NTP mode.
+    Use -Count to change the number of reports, or -Count 0 to stream until stopped.
     .EXAMPLE
     Invoke-NtpQuery
     .EXAMPLE
     Invoke-NtpQuery 192.0.2.123, 198.51.100.123
     .EXAMPLE
-    Invoke-NtpQuery 192.0.2.123 -Count 0 -IntervalSeconds 2
+    Invoke-NtpQuery 192.0.2.123 -Count 1
+    .EXAMPLE
+    Invoke-NtpQuery 192.0.2.123 -Sntp
     .EXAMPLE
     Invoke-NtpQuery 192.0.2.123 -Fault 'version 5'
     .EXAMPLE
@@ -450,6 +465,7 @@ function Invoke-NtpQuery {
     param (
         [Parameter(Position = 0)][string[]]$Server,
         [bool]$UseDhcp = $true,
+        [switch]$Sntp,
         [ValidateRange(1, 65535)][int]$Port = 123,
         [ValidateRange(1, 4)][int]$Version = 4,
         [ValidateRange(100, 60000)][int]$TimeoutMs = 2000,
@@ -462,13 +478,20 @@ function Invoke-NtpQuery {
         [ValidateRange(1, 65535)][int]$NtsPort = 4460,
         [string]$CertificateFingerprint,
         [switch]$SkipCertificateCheck,
-        [ValidateRange(0, [int]::MaxValue)][int]$Count = 1,
+        [ValidateRange(0, [int]::MaxValue)][int]$Count = 0,
         [ValidateRange(1, 86400)][double]$IntervalSeconds = 16,
         [switch]$AsObject,
+        [Parameter(DontShow)][switch]$StreamSamples,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
     $ErrorActionPreference = 'Stop'
+    if (!$PSBoundParameters.ContainsKey('Count')) {
+        if ($Sntp -or (!$StreamSamples -and ($AsObject -or
+            $MyInvocation.PipelinePosition -lt $MyInvocation.PipelineLength -or !(Test-NtpInteractiveConsole)))) {
+            $Count = 1
+        }
+    }
     $namespace = Initialize-Ntp
     $plan = ConvertFrom-NtpFaultText $Fault
     $options = ("$namespace.NtpQueryOptions" -as [type])::new()
@@ -514,6 +537,79 @@ function Invoke-NtpQuery {
             Write-Warning "Polling $($public[0].Name) every $IntervalSeconds s. Public servers may answer polls more often than every 16 s with kiss-o'-death RATE, or stop answering."
         }
     }
+    $publish = {
+        param ($item)
+        if ($Nts -and $item.Status -eq 'No reply' -and $item.Port -eq 123) {
+            $item.Error += ' Key exchange succeeded, so the server is reachable. Some networks drop NTP packets larger than 48 bytes on UDP port 123, which blocks NTS but not plain NTP. Try another network, or a server that negotiates a different port.'
+        }
+        $item.Source = $sources[$item.Server]
+        $output = [psobject]::AsPSObject($item)
+        $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpQueryResult')
+        if ($item.ResultKind -eq 'Association') { $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpAssociationResult') }
+        if (!$AsObject) {
+            if ($item.Error) { Write-Warning "$($item.Server): $($item.Error)" }
+            foreach ($warning in $item.Warnings) { Write-Warning "$($item.Server): $warning" }
+        }
+        $output
+    }
+    if (!$Sntp) {
+        $fullClientType = "$namespace.NtpFullClient" -as [type]
+        $endpoints = @{}
+        foreach ($target in $targets) { $endpoints[$target.Name] = $target.Endpoint }
+        $addresses = [Net.IPEndPoint[]]::new($unique.Count)
+        $errors = [string[]]::new($unique.Count)
+        for ($i = 0; $i -lt $unique.Count; $i++) {
+            $addresses[$i] = $endpoints[$unique[$i]]
+            $errors[$i] = $failed[$unique[$i]]
+        }
+        $interval = if ($PSBoundParameters.ContainsKey('IntervalSeconds')) { $IntervalSeconds } else { 0 }
+        $client = $fullClientType::new([string[]]$unique, $addresses, $errors, $options, $interval)
+        $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
+        $task = $null
+        try {
+            $task = $client.Run($Count, $cancel.Token)
+            do {
+                if ($StopToken.IsCancellationRequested) { return }
+                $complete = $task.IsCompleted
+                $reading = $null
+                while ($client.TryTake([ref]$reading)) {
+                    if ($reading.Sample) {
+                        $sample = $reading.Sample
+                        if (!$AsObject) {
+                            $offset = if ($null -ne $sample.OffsetMs) { '  Offset {0:+0.###;-0.###;0} ms' -f $sample.OffsetMs }
+                            Write-Information "Sample $($sample.Round)  $($sample.Server)  $($sample.Status)$offset" -InformationAction Continue
+                        }
+                        if ($StreamSamples) {
+                            $sample.ResultKind = 'Sample'
+                            & $publish $sample
+                        }
+                        continue
+                    }
+                    if (!$AsObject -and $reading.Results.Count) {
+                        $system = $reading.Results[0].System
+                        $summary = if ($system) {
+                            $agreement = if ($system.CrossChecked) { "$($system.Survivors) of $($system.Associations) servers combined" }
+                                else { 'not cross-checked' }
+                            'System offset {0:+0.###;-0.###;0} ms  Jitter {1:0.###} ms  Root distance {2:0.###} ms  {3}' -f
+                                $system.OffsetMs, $system.JitterMs, $system.RootDistanceMs, $agreement
+                        } else { $reading.Results[0].SystemStatus }
+                        Write-Information $summary -InformationAction Continue
+                        if ($system) { Write-Information "Simulated clock  $($system.ClockAction)" -InformationAction Continue }
+                    }
+                    foreach ($result in $reading.Results) { & $publish $result }
+                }
+                if (!$complete) { $null = $task.Wait(100) }
+            } until ($complete)
+            $null = $task.GetAwaiter().GetResult()
+        } catch {
+            if (!$StopToken.IsCancellationRequested) { throw $_.Exception.GetBaseException() }
+        } finally {
+            $cancel.Cancel()
+            if ($task) { try { $null = $task.Wait(5000) } catch {} }
+            $cancel.Dispose()
+        }
+        return
+    }
     $clientType = "$namespace.NtpClient" -as [type]
     for ($round = 1; $Count -eq 0 -or $round -le $Count; $round++) {
         if ($StopToken.IsCancellationRequested) { return }
@@ -548,17 +644,7 @@ function Invoke-NtpQuery {
                 $result.Round = $round
                 $result.Time = $started
             }
-            if ($Nts -and $result.Status -eq 'No reply' -and $result.Port -eq 123) {
-                $result.Error += ' Key exchange succeeded, so the server is reachable. Some networks drop NTP packets larger than 48 bytes on UDP port 123, which blocks NTS but not plain NTP. Try another network, or a server that negotiates a different port.'
-            }
-            $result.Source = $sources[$name]
-            $output = [psobject]::AsPSObject($result)
-            $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpQueryResult')
-            if (!$AsObject) {
-                if ($result.Error) { Write-Warning "$($result.Server): $($result.Error)" }
-                foreach ($warning in $result.Warnings) { Write-Warning "$($result.Server): $warning" }
-            }
-            $output
+            & $publish $result
         }
         if ($Count -ne 0 -and $round -ge $Count) { break }
         $next = $started.AddSeconds($IntervalSeconds)
@@ -622,7 +708,7 @@ function New-NtpServerSettings {
     }
     $settings.TimeSource = $TimeSource
     $settings.Stratum = $Stratum
-    $settings.UpstreamPollSeconds = $UpstreamPollSeconds
+    if ($Bound.Contains('UpstreamPollSeconds')) { $settings.UpstreamPollSeconds = $UpstreamPollSeconds }
     if ($ReferenceId) {
         $planType = "$namespace.FaultPlan" -as [type]
         $settings.ReferenceId = Invoke-NtpParser { $planType::ParseReferenceId($ReferenceId) }
@@ -764,7 +850,7 @@ function Invoke-NtpServer {
     System serves this computer's clock, Upstream follows -Upstream servers, and Custom serves a clock set with
     -StartTime, -ClockOffsetSeconds, -Frozen, or -ClockRatePpm. Inferred from the other parameters when omitted.
     .PARAMETER Upstream
-    NTP servers to follow in Upstream mode. The server answers as unsynchronized until one of them replies.
+    NTP servers to follow in Upstream mode. The full NTP client filters and combines their samples before the server advertises synchronized time.
     .PARAMETER Stratum
     Stratum for System and Custom modes. Defaults to 1.
     .PARAMETER ReferenceId
@@ -778,7 +864,7 @@ function Invoke-NtpServer {
     .PARAMETER ClockRatePpm
     Make the custom clock run fast (positive) or slow (negative) by this many parts per million.
     .PARAMETER UpstreamPollSeconds
-    How often to query upstream servers. Defaults to 64.
+    Fixed poll interval after the startup burst. By default the upstream associations adapt their poll intervals, starting at 64 seconds.
     .PARAMETER Fault
     Test settings, one per line, such as 'stratum 0', 'origin random', or 'drop 30%'. See the NTP documentation.
     .PARAMETER FaultClient
