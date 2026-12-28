@@ -2603,7 +2603,7 @@ function Start-NetworkToolsWebUI {
         }
         foreach ($wait in $agentWaits) { try { $wait.Response.Abort() } catch {} }
         foreach ($stream in $agentStreams) { try { $stream.Response.Abort() } catch {} }
-        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','traceroute','discovery','discovery-sender','tls','snmpserver','snmp','ntp','ntpserver','ntplistener','syslog') }))
+        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','traceroute','discovery','discovery-sender','tls','snmpserver','snmp','ntp','ntpserver','ntplistener','syslog','bandwidth','ntpcontrol') }))
         foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }

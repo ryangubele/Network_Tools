@@ -20735,10 +20735,11 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
     }
 
     It 'shuts down from the local origin <Scenario>' -Tag 'WebShutdown' -TestCases @(
-        @{ Scenario = 'with no active inspection'; InspectTls = $false }
-        @{ Scenario = 'with a TLS handshake awaiting a response'; InspectTls = $true }
+        @{ Scenario = 'with no active inspection'; Tool = '' }
+        @{ Scenario = 'with a TLS handshake awaiting a response'; Tool = 'tls' }
+        @{ Scenario = 'with an NTP control query awaiting a response'; Tool = 'ntpcontrol' }
     ) {
-        param ($Scenario, $InspectTls)
+        param ($Scenario, $Tool)
         $shutdownFixture = Start-WebTestServer -ModulePath $manifest -Folder $TestDrive
         $shutdownBase = $shutdownFixture.Base
         $shutdownServer = $shutdownFixture.Job
@@ -20747,7 +20748,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             (Invoke-WebRequest "$shutdownBase/shutdown" -Method Post -Headers @{'X-Network-Tools'='1'; Origin='http://other.invalid'} -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
             (Invoke-WebRequest "$shutdownBase/shutdown" -Method Post -Headers @{Origin=$shutdownBase} -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
             $shutdownServer.State | Should -Be 'Running'
-            if ($InspectTls) {
+            if ($Tool -eq 'tls') {
                 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
                 $listener.Start()
                 $request = @{ ComputerName = "127.0.0.1:$($listener.LocalEndpoint.Port)"; TimeoutMs = 60000 }
@@ -20760,6 +20761,13 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
                 $peer.ReceiveTimeout = 5000
                 $peer.GetStream().ReadByte() | Should -Be 22 -Because 'the client sent a TLS handshake record'
                 # Leave the connection open and silent until shutdown completes.
+            } elseif ($Tool -eq 'ntpcontrol') {
+                $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+                $request = @{ Server = "127.0.0.1:$($udp.Client.LocalEndPoint.Port)"; TimeoutMs = 60000 }
+                $start = Invoke-WebRequest "$shutdownBase/tools/ntpcontrol/start" -Method Post -Headers @{'X-Network-Tools'='1'} `
+                    -ContentType application/json -Body (ConvertTo-Json $request) -SkipHttpErrorCheck -TimeoutSec 5
+                $start.StatusCode | Should -Be 202 -Because $start.Content
+                $udp.ReceiveAsync().Wait(15000) | Should -BeTrue -Because 'the NTP control query must be in flight before shutdown'
             }
             (Invoke-WebRequest "$shutdownBase/shutdown" -Method Post -Headers @{'X-Network-Tools'='1'; Origin=$shutdownBase} -TimeoutSec 5).StatusCode | Should -Be 202
             $null = Wait-Job $shutdownServer -Timeout 5
@@ -20768,6 +20776,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             Receive-Job $shutdownServer -InformationVariable messages -InformationAction SilentlyContinue -ErrorAction Stop
             ($messages -join ' ') | Should -Match 'shut down from the web UI'
         } finally {
+            if ($udp) { $udp.Dispose() }
             if ($peer) { $peer.Dispose() }
             if ($listener) { $listener.Stop() }
             Remove-Job $shutdownServer -Force
