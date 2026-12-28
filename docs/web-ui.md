@@ -21,11 +21,15 @@ Press Ctrl+C in the PowerShell session, or select **Shut down** at the bottom of
 
 The tool menu groups the tools as **Measure**, **Discover**, **Utilities**, and **Servers**. The form fields and available result columns are defined in `web/tools.json`.
 
-The tool menu and workspace scroll independently. **Help**, **Connect an agent**, and **Shut down** stay visible below the menu. On a narrow screen, select **Tools** above the workspace to expand the menu. The menu collapses when you select a tool.
+The tool menu stays in view while the page scrolls, and a long menu scrolls on its own. **Help**, **Connect an agent**, and **Shut down** stay visible below the menu. On a narrow screen, select **Tools** above the workspace to expand the menu. The menu collapses when you select a tool.
 
 The header shows the selected tool's PowerShell command and run status. Use the copy icon beside a command name, filled-in field, or result value to copy it to the clipboard. **Copy as command** in Configuration builds a PowerShell command from the current form. It prompts in PowerShell for full paths to files selected through the browser. Copied commands include any passwords you entered. **Copy all** copies the setters and command together, and **Copy variables** and **Copy command** copy them separately using reusable `$NetworkTools<Command><Parameter>` names (`$NetworkToolsSnmpAuthPassword` and `$NetworkToolsSnmpPrivPassword` across SNMP). When both TFTP transfers are configured, **Copy download command** and **Copy upload command** build the corresponding commands.
 
 Each tool has its own form, results, and Stop button. A scan can discover hosts while the bandwidth test is running and the SNMP monitor is polling. Switching tools keeps runs alive. Refreshing the browser ends the DHCP sessions on that page. Closing the PowerShell server stops all runs.
+
+A finished result shows every row, so your browser's full-page screenshot includes all of it. A table that is still growing or has more than 100 rows scrolls in a shorter box. Select **Show all rows** below it to open it, including before a screenshot.
+
+Your browser's print command prints the results without the controls, as dark text on white, and includes every row. Use landscape for wide tables. For the DNS server and certificate tools, it prints the form.
 
 Each file you download has the UTC date and time in its name, such as `discovery-inventory-2026-12-24T18-30-05-123Z.csv`, so you can tell repeated downloads apart. When the web UI or your browser asks where to save a file, you choose the name.
 

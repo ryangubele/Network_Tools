@@ -29,27 +29,58 @@ const setup = (html,width) => {
 };
 async function check(html, scripts, catalog, help) {
     function assert(condition,message) { if (!condition) throw Error(message); }
+    {
+        const {win,doc,find} = await setup(html.replace('@media print','@media all'),700);
+        const results = find('#results'), root = doc.documentElement;
+        results.style.height = '';
+        results.innerHTML = '<div class="scroll compact"><table><thead><tr><th><button>Name</button></th><th>Value</th></tr></thead><tbody>' +
+            ('<tr><td>port</td><td>' + 'x'.repeat(300) + '</td></tr>').repeat(60) + '</tbody></table></div><button class="show-rows">Show all rows</button>';
+        const display = selector => win.getComputedStyle(find(selector)).display;
+        for (const selector of ['aside','.header-status','.settings','.show-rows']) assert(display(selector) === 'none',selector + ' is printed');
+        const list = find('.scroll'), box = list.getBoundingClientRect();
+        assert(find('table').getBoundingClientRect().bottom <= box.bottom + 1 && box.height > 480,'A printed table is cut off');
+        assert(root.scrollHeight + 1 >= box.bottom,'The printed page is shorter than its table: ' + root.scrollHeight + ' < ' + box.bottom);
+        assert(root.scrollWidth === root.clientWidth,'A printed table is wider than the page');
+        assert(win.getComputedStyle(root).backgroundColor === 'rgb(255, 255, 255)','The printed page is not white');
+        // Chrome doesn't repeat headings on each page when they hold a button box.
+        assert(display('th button') === 'contents','Sortable headings keep their button box');
+        find('.workspace').classList.add('dns-server-workspace');
+        assert(display('.settings') !== 'none','The DNS server prints without its form');
+
+        results.innerHTML = '<div class="snmp-browser"><section class="snmp-pins"><ul><li>' +
+            '<span class="copy-value"><code>Pinned object</code></span><span class="copy-value"><code>' +
+            'v'.repeat(300) + '</code></span></li></ul></section><table><tbody><tr><td>' +
+            '<button class="snmp-toggle">SNMP branch</button></td></tr></tbody></table></div>';
+        const label = doc.createRange();
+        label.selectNodeContents(find('.snmp-toggle'));
+        assert(label.getBoundingClientRect().width > 0,'A printed SNMP branch label is hidden');
+        const reading = find('.snmp-pins .copy-value:nth-child(2) code');
+        assert(reading.clientHeight > 20 && reading.scrollWidth <= reading.clientWidth + 1,'A printed pinned SNMP value is cut off');
+    }
     for (const width of [1100,320]) {
         const {win,doc,find} = await setup(html,width);
-        const main = find('main'), nav = find('#nav'), toggle = find('#nav-toggle');
+        const root = doc.documentElement, header = find('header'), nav = find('#nav'), toggle = find('#nav-toggle');
         const buttons = ['#help-open','#agent-connect','#shutdown'].map(find);
         const bounds = () => buttons.map(button => button.getBoundingClientRect());
-        assert(doc.documentElement.scrollWidth === win.innerWidth,'Width ' + width + ' has page overflow');
-        assert(main.scrollHeight > main.clientHeight,'Long results must scroll inside main');
-        const before = bounds();
-        main.scrollTop = 1000;
-        assert(main.scrollTop === 1000 && win.scrollY === 0,'Workspace scroll should leave the page at the top');
-        assert(bounds().every((rect,index) => rect.top === before[index].top),'Workspace scroll moved the sidebar controls');
-        for (const rect of bounds()) {
-            assert(rect.width > 0 && rect.top >= 0 && rect.bottom <= win.innerHeight,'Sidebar control is out of view');
-        }
+        root.style.setProperty('--header-height',header.getBoundingClientRect().height + 'px');
+        assert(root.scrollWidth === root.clientWidth,'Width ' + width + ' has page overflow');
+        // Full-page screenshots and printing use the height of the page.
+        assert(root.scrollHeight >= find('#results').getBoundingClientRect().bottom,'The page is shorter than its results');
+        const visible = () => bounds().every(rect => rect.width > 0 && rect.top >= 0 && rect.bottom <= win.innerHeight);
+        assert(visible(),'Sidebar control is out of view');
+        win.scrollTo(0,1000);
+        assert(win.scrollY === 1000,'The page did not scroll');
+        assert(visible(),'Scrolling moved a sidebar control out of view');
+        // A pinned header would cover rows in a full-page screenshot taken after scrolling.
+        assert(header.getBoundingClientRect().bottom <= 0,'The header stayed over the results');
         if (width === 320) {
             assert(win.getComputedStyle(nav).display === 'none','Phone menu should start collapsed');
             toggle.setAttribute('aria-expanded','true');
         }
         assert(nav.scrollHeight > nav.clientHeight,'Long tool menu must scroll inside the sidebar');
+        const offset = win.scrollY;
         nav.scrollTop = 300;
-        assert(nav.scrollTop === 300 && main.scrollTop === 1000,'Scrolling menus changed the workspace offset');
+        assert(nav.scrollTop === 300 && win.scrollY === offset,'Scrolling the menu moved the page');
         for (const rect of bounds()) assert(rect.bottom <= win.innerHeight,'Expanded menu pushed a control out of view');
 
         win.EventSource = class {};
@@ -89,7 +120,7 @@ async function check(html, scripts, catalog, help) {
         const top = topic.getBoundingClientRect().top;
         assert(Math.abs(preview.getBoundingClientRect().top - top) < 8,'Command preview did not stick in the topic');
         assert(topic.scrollWidth === topic.clientWidth,'Help topic has horizontal overflow at ' + width + 'px');
-        assert(doc.documentElement.scrollWidth === win.innerWidth,'Help has page overflow at ' + width + 'px');
+        assert(root.scrollWidth === root.clientWidth,'Help has page overflow at ' + width + 'px');
         if (width === 1100) {
             const container = doc.createElement('div');
             container.innerHTML = '<div class="trace-path" data-protocol="ICMP"><svg width="1200" height="100">' +

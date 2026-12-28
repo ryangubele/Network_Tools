@@ -6,6 +6,7 @@ function setTraceWorkspace(active) {
     traceWorkspace?.activate(active);
 }
 
+const liveTraceStates = ['Running','Serving','Pending','Interrupted'];
 const traceAddressOrder = new Intl.Collator('en',{numeric:true});
 const traceRejectionStatuses = new Set([
     'DestinationUnreachable','DestinationNetworkUnreachable','DestinationHostUnreachable',
@@ -990,7 +991,7 @@ function createTraceWorkspace() {
             if (link || trace === workerRun) continue;
             current.append(el('span',info));
             if (trace.error) current.append(el('span',trace.error,'trace-recording-error'));
-            const running = t => ['Running','Serving','Pending','Interrupted'].includes(t.state) || t.localState === 'Running';
+            const running = t => liveTraceStates.includes(t.state) || t.localState === 'Running';
             const canStopTogether = trace.open && trace.captureId && members.some(m => running(m.trace));
             if (canStopTogether) current.append(button(group ? 'Stop all' : 'Stop trace','stopGroup',peer,trace));
             for (const member of members) {
@@ -1156,6 +1157,7 @@ function createTraceWorkspace() {
                 }
             }
             assignMarkers(paths);
+            element.toggleAttribute('data-live',paths.some(path => liveTraceStates.includes(path.state)));
             const rounds = paths.flatMap(path => path.points.map(p => p.Round));
             const minimum = rounds.length ? Math.min(...rounds) : 1;
             const maximum = rounds.length ? Math.max(...rounds) : 1;

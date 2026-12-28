@@ -2180,9 +2180,9 @@ async function elevateWebTool(id,status) {
 }
 function openTool() {
     const next = catalog.tools.find(t => '#' + t.id === location.hash) || catalog.tools[0];
-    const pane = byId('tool-pane');
+    const page = document.documentElement;
     const changed = tool !== next;
-    if (tool && changed) toolScroll.set(tool.id,pane.scrollTop);
+    if (tool && changed) toolScroll.set(tool.id,page.scrollTop);
     tool = next;
     if (tool.id !== 'snmpserver') byId('settings').validateSnmpRecords?.(false);
     byId('nav-toggle').setAttribute('aria-expanded','false');
@@ -2210,7 +2210,7 @@ function openTool() {
         byId('tool-content').inert = false;
         byId('dhcp-access').hidden = true;
         renderNav(); renderTabs(); controls();
-        if (changed) pane.scrollTop = toolScroll.get(tool.id) || 0;
+        if (changed) page.scrollTop = toolScroll.get(tool.id) || 0;
         return;
     }
     const resultCard = byId('results').closest('.output');
@@ -2222,7 +2222,7 @@ function openTool() {
     renderTabs();
     byId('result-title').textContent = ({dns:'Resolver replies',dhcp:'DHCP packets',dhcpserver:'Leases and packets',monitor:'Interface traffic',bandwidth:'Bandwidth test results',scan:'Discovered hosts',tcp:'Port results',tls:'Certificate report',snmpserver:'SNMP activity',syslog:'Syslog messages',tftpserver:'Server activity',tftpclient:'Transfer',discovery:'Discovered devices',ntp:'Server replies',ntpserver:'Server activity',ntpcontrol:'Control variables',ntplistener:'Broadcast packets'})[tool.id] || 'Results';
     renderNav(); render(); controls();
-    if (changed) pane.scrollTop = toolScroll.get(tool.id) || 0;
+    if (changed) page.scrollTop = toolScroll.get(tool.id) || 0;
 }
 function showForm() {
     const slot = tabs[tool.id] && !tabs[tool.id].includes(activeSlot()) ? null : activeSlot();
@@ -2400,7 +2400,7 @@ function dhcpReadings(run,box) {
         }
         if (packet.Detail) entry.append(el('p',packet.Detail,'dhcp-meta'));
         if (packet.Options.length) {
-            const scroller = el('div',undefined,'scroll');
+            const scroller = el('div',undefined,'wide-table');
             const list = el('table'), header = list.createTHead().insertRow();
             for (const title of ['Code','Option','Value']) header.append(el('th',title));
             const body = list.createTBody();
@@ -3633,7 +3633,49 @@ function tlsPostQuantum(readiness,certificates) {
     return section;
 }
 
+function createRowToggle() {
+    const button = el('button','Show all rows','show-rows');
+    button.type = 'button';
+    button.onclick = () => {
+        const list = button.previousElementSibling;
+        const compact = list.classList.toggle('compact');
+        button.textContent = compact ? 'Show all rows' : 'Show fewer rows';
+        if (compact) list.scrollIntoView?.({block:'nearest'});
+    };
+    return button;
+}
+const rowToggles = new Map();
+// A finished result shows every row, so a full-page screenshot includes it. A list that is still
+// growing, or has more than 100 rows, scrolls in a short box with a button that opens it.
+function fitLists() {
+    const slot = activeSlot(), results = byId('results');
+    let tables = 0;
+    for (const list of results.closest('.output').querySelectorAll('.scroll,.discovery-events,.snmp-pins ul')) {
+        const table = list.classList.contains('scroll') && list.querySelector('table');
+        // Many tables are rebuilt on each update, so their buttons are kept by tool tab and position.
+        const key = table && results.contains(list) ? slot + '/' + tables++ : null;
+        const panel = list.closest('.trace-panel,.trace-readings');
+        const live = panel ? 'live' in panel.dataset : running(runs[slot]);
+        // Each limit is more than the short box can show, so the button always has rows to reveal.
+        const rows = table ? table.rows.length - (table.tHead?.rows.length || 0) : list.children.length;
+        const long = rows > (!live ? 100 : table ? 25 : 8);
+        let toggle = key ? rowToggles.get(key) : list.rowToggle;
+        if (long && !toggle) {
+            toggle = createRowToggle();
+            if (key) rowToggles.set(key,toggle); else list.rowToggle = toggle;
+        }
+        list.classList.toggle('compact',long && toggle.textContent === 'Show all rows');
+        if (!long) toggle?.remove();
+        else if (list.nextSibling !== toggle) list.after(toggle);
+    }
+}
 function render() {
+    const focused = document.activeElement;
+    renderResults();
+    fitLists();
+    if (focused?.classList.contains('show-rows') && focused.isConnected) focused.focus({preventScroll:true});
+}
+function renderResults() {
     if (tool.id === 'certificate-tools') return;
     const box = byId('results'), run = runs[activeSlot()];
     const scanProgress = byId('scan-progress');
@@ -3783,6 +3825,7 @@ function render() {
     }
     box.replaceChildren(...nodes);
     if (run?.dns) updateDnsClock();
+    fitLists();
     const scroll = box.querySelector('.scroll');
     if (scroll) scroll.scrollTop = previousScroll;
 }
@@ -4149,7 +4192,15 @@ async function init() {
     byId('discovery-send-early').onclick = () => send(tool,'discovery-sender','send-early',{});
     initHelp();
     buildNav();
+    history.scrollRestoration = 'manual';
     openTool();
+    // Some lists change without a render, such as when a filter is typed or a device is opened.
+    new MutationObserver(fitLists).observe(byId('results').closest('.output'),{childList:true,subtree:true});
+    // The sidebar fills the window below the header, whose height varies with its text.
+    // jsdom has no ResizeObserver.
+    if (window.ResizeObserver) new ResizeObserver(([{target}]) => {
+        document.documentElement.style.setProperty('--header-height',target.getBoundingClientRect().height + 'px');
+    }).observe(document.querySelector('header'));
     const navToggle = byId('nav-toggle');
     navToggle.onclick = () => navToggle.setAttribute('aria-expanded',String(navToggle.getAttribute('aria-expanded') !== 'true'));
     byId('nav').addEventListener('click',event => {

@@ -1474,16 +1474,25 @@ async function testTraceroute({find, update, window, catalog, clipboard, agentUp
     const beforeStream = calls.length;
     const nav = find('#nav a[href="#traceroute"]');
     const incoming = {id:'C',key:peerKey,endpoint:'192.0.2.3',status:'Awaiting approval',traces:[]};
-    const live = {id:'test-local',target:destination,state:'Running',rows:[gap,{...final,LastMs:47}]};
+    const live = {id:'test-local',target:destination,state:'Running',rows:[
+        ...Array.from({length:29},(_,i) => ({...gap,Hop:i+1})),
+        {...final,Hop:30,LastMs:47}
+    ]};
     pushTrace({revision:1,key:localKey,peers:[incoming],locals:[live]},{running:true,waiting:1});
     assert.ok(nav.hasAttribute('data-running'));
     assert.equal(nav.dataset.waiting,'1');
     assert.match(find('#trace-requests').textContent,/Review pairing/);
     assert.match(find('#trace-local table').textContent,/47/);
     assert.match(find('#trace-tabs [aria-selected=true]').textContent,/Running/);
+    await flush();
+    assert.ok(find('#trace-local .scroll').classList.contains('compact'));
+    assert.equal(find('#trace-local .show-rows').textContent,'Show all rows');
     pushTrace({revision:2,peers:[],locals:[{...live,state:'Stopped',canClose:true}]},{running:false,waiting:0});
     assert.equal(nav.dataset.waiting,undefined);
     assert.match(find('#trace-tabs [aria-selected=true]').textContent,/Stopped/);
+    await flush();
+    assert.equal(find('#trace-local .scroll').classList.contains('compact'),false);
+    assert.equal(find('#trace-local .show-rows'),null);
     await new Promise(resolve => setTimeout(resolve,2300));
     assert.equal(calls.length,beforeStream,'Events and idle time must not poll the workspace');
     events.onmessage({data:JSON.stringify({reset:true,monitors:[],dnsTabs:[],runs:[
@@ -2218,6 +2227,52 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 route:['13579',(24680).toLocaleString()],
                 versions:['Windows 11 Pro','Microsoft Windows 10.0.26300','1.5.0','7.6.0','10.0.1']
             });
+            return;
+        }
+        if (fixture === 'all-rows') {
+            const show = (tool,status,count) => events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[
+                {id:'a'.repeat(32),slot:tool,tool,status,omitted:0,
+                    rows:Array.from({length:count},(_,i) => ({Port:i + 1,LocalPort:i + 1,Reachable:true}))}
+            ]})});
+            const list = () => find('#results .scroll');
+            const toggle = () => find('#results .show-rows');
+            const compact = () => list().classList.contains('compact');
+            for (const tool of ['tcp','sockets']) {
+                await navigate(tool);
+                show(tool,'Running',10);
+                assert.equal(compact() || Boolean(toggle()),false,tool + ' shows a short live table in full');
+                show(tool,'Running',60);
+                assert.ok(compact(),tool + ' keeps a longer live table compact');
+                assert.equal(toggle().textContent,'Show all rows');
+                show(tool,'Completed',100);
+                assert.equal(compact() || Boolean(toggle()),false,tool + ' opens a finished table');
+                show(tool,'Completed',101);
+                assert.ok(compact(),tool + ' keeps a finished table of over 100 rows compact');
+
+                toggle().click();
+                toggle().focus();
+                assert.equal(compact(),false);
+                assert.equal(toggle().textContent,'Show fewer rows');
+                show(tool,'Completed',151);
+                assert.equal(compact(),false,tool + ' stays open when its rows change');
+                assert.equal(window.document.activeElement,toggle(),tool + ' keeps focus on the button');
+                window.document.documentElement.scrollTop = 900;
+                await navigate('subnetcalc');
+                assert.equal(window.document.documentElement.scrollTop,0,'A tool opens at the top');
+                assert.equal(find('.show-rows'),null);
+                await navigate(tool);
+                assert.equal(compact(),false,tool + ' stays open after another tool is shown');
+                assert.equal(window.document.documentElement.scrollTop,900,tool + ' returns to its scroll position');
+                toggle().click();
+                assert.ok(compact());
+            }
+            // Filtering changes the rows without a new event from the server.
+            const search = find('#results input[type=search]');
+            search.value = '149';
+            search.dispatchEvent(new window.Event('input'));
+            await flush();
+            assert.equal(find('#results tbody').rows.length,1);
+            assert.equal(compact() || Boolean(toggle()),false,'A filtered table has nothing more to show');
             return;
         }
         if (fixture === 'downloads') {

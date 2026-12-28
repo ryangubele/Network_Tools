@@ -127,7 +127,7 @@ function ntpList(items,className,heading) {
 function ntpPacketTable(title,packet) {
     const wrapper = el('div',undefined,'ntp-packet');
     wrapper.append(el('h4',title + ' · ' + packet.Length + ' bytes'));
-    const scroller = el('div',undefined,'scroll');
+    const scroller = el('div',undefined,'wide-table');
     const grid = el('table'), header = grid.createTHead().insertRow();
     for (const name of ['Field','Value','Raw','Note']) header.append(el('th',name));
     const body = grid.createTBody();

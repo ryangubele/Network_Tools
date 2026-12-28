@@ -278,6 +278,7 @@ function tracerouteReadings(run, box) {
         }
         box.replaceChildren(results);
     }
+    results.toggleAttribute('data-live',running(run));
     results.rows = run.rows;
     for (const protocol of ['ICMP','UDP']) {
         const hops = run.rows.filter(h => (h.Protocol || 'ICMP') === protocol).sort((a, b) => a.Hop - b.Hop);

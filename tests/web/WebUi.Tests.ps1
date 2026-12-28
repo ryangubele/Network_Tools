@@ -46,6 +46,11 @@ Describe 'Web UI shared controls' -Tag 'WebUi' {
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
     }
 
+    It 'opens finished results in full and offers all rows of live and long ones' {
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') all-rows 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+
     It 'adds the UTC time to the name of each download' {
         $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') downloads 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
