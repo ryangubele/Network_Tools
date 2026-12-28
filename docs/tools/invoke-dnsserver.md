@@ -48,7 +48,8 @@ These limits apply even when you turn that one off:
 
 - Remote clients share 128 upstream lookups at a time in Forward and Recursive modes. A query that needs another one gets `REFUSED`. Local records don't need an upstream lookup.
 - The server works on up to 256 UDP queries at a time, and drops more until one finishes.
-- It keeps up to 32 TCP connections open, and closes new ones until one ends.
+- It keeps up to 128 TCP connections open, with up to 16 from each client address. It closes new ones until one ends. Loopback addresses count only toward the 128.
+- A TCP client has 10 seconds to send each query and read the reply. The server closes the connection if either takes longer, or if the client sends nothing for that long.
 - A UDP reply is at most 1,232 bytes.
 
 Someone can send queries with a forged source address, and the replies then go to that address. The limit per client caps how many full replies one address gets, and a refusal over that limit is no longer than the query. Without a limit per client, every forged query can get a full reply of up to 1,232 bytes.

@@ -17,6 +17,13 @@ using System.Threading.Tasks;
 
 namespace NetworkTools.Tests
 {
+    // Lets a test choose the client address a DNS listener sees for a loopback connection.
+    public sealed class ClientAddress
+    {
+        public volatile IPAddress Value = IPAddress.Loopback;
+        public Func<TcpClient, IPAddress> Reader { get { return peer => Value; } }
+    }
+
     public sealed class DnsRequest
     {
         public string Name { get; set; }

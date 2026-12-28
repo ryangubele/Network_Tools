@@ -1732,7 +1732,13 @@ namespace NetworkTools.DnsClient
             new Dictionary<IPAddress, (UdpClient Socket, Task Loop)>();
         private readonly CancellationTokenSource quit = new CancellationTokenSource();
         private readonly CancellationToken stop;
-        private readonly SemaphoreSlim udpSlots = new SemaphoreSlim(256), tcpSlots = new SemaphoreSlim(32);
+        private const int MaxTcpPerClient = 16;
+        private readonly SemaphoreSlim udpSlots = new SemaphoreSlim(256), tcpSlots = new SemaphoreSlim(128);
+        // Remote clients with open TCP connections. Each entry holds a TCP slot, so there are never more than 128.
+        private readonly Dictionary<IPAddress, int> tcpClients = new Dictionary<IPAddress, int>();
+        private readonly Func<TcpClient, IPAddress> tcpAddress = peer => ((IPEndPoint)peer.Client.RemoteEndPoint).Address;
+        // Covers waiting for a query, reading it, answering it, and sending the reply.
+        private readonly int tcpQueryMs = 10000;
         // Remote clients share these. The remaining UDP slots stay free for local answers.
         private readonly SemaphoreSlim lookupSlots = new SemaphoreSlim(128);
         private readonly ClientQueryLimit clientLimit = new ClientQueryLimit();
@@ -1942,19 +1948,50 @@ namespace NetworkTools.DnsClient
             }
         }
 
+        private static bool IsRemote(ref IPAddress address)
+        {
+            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+            return !IPAddress.IsLoopback(address);
+        }
+
+        private bool AddTcpClient(IPAddress address)
+        {
+            lock (tcpClients)
+            {
+                tcpClients.TryGetValue(address, out int count);
+                if (count >= MaxTcpPerClient) return false;
+                tcpClients[address] = count + 1;
+                return true;
+            }
+        }
+
+        private void RemoveTcpClient(IPAddress address)
+        {
+            lock (tcpClients)
+            {
+                if (--tcpClients[address] == 0) tcpClients.Remove(address);
+            }
+        }
+
         private async Task ServeTcp(TcpClient peer)
         {
+            IPAddress counted = null;
             try
             {
                 using (peer)
                 using (stop.Register(peer.Dispose))
                 using (var stream = peer.GetStream())
                 {
-                    IPAddress address = ((IPEndPoint)peer.Client.RemoteEndPoint).Address;
+                    IPAddress address = tcpAddress(peer);
+                    if (IsRemote(ref address))
+                    {
+                        if (!AddTcpClient(address)) return;
+                        counted = address;
+                    }
                     var prefix = new byte[2];
                     while (!stop.IsCancellationRequested)
                     {
-                        using (var idle = Client.QueryDeadline(stop, 10000))
+                        using (var idle = Client.QueryDeadline(stop, tcpQueryMs))
                         {
                             await Client.ReadExactly(stream, prefix, idle.Token).ConfigureAwait(false);
                             var query = new byte[(prefix[0] << 8) | prefix[1]];
@@ -1971,7 +2008,11 @@ namespace NetworkTools.DnsClient
                 }
             }
             catch (Exception error) when (Client.IsQueryError(error) || stop.IsCancellationRequested && error is InvalidOperationException) { }
-            finally { tcpSlots.Release(); }
+            finally
+            {
+                if (counted != null) RemoveTcpClient(counted);
+                tcpSlots.Release();
+            }
         }
 
         private sealed class Request
@@ -2048,8 +2089,7 @@ namespace NetworkTools.DnsClient
             var config = Volatile.Read(ref settings);
             bool available = config.Mode != "Authoritative";
             var query = new Request(bytes);
-            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
-            bool remote = !IPAddress.IsLoopback(address);
+            bool remote = IsRemote(ref address);
             if (remote && config.ClientQueriesPerSecond > 0 && !clientLimit.Allow(address, config.ClientQueriesPerSecond))
             {
                 // Echo the question when it can be read.
@@ -3092,6 +3132,7 @@ function Invoke-DnsServer {
     Queries per second to answer from each client address. Extra queries get REFUSED. Defaults to 100.
     Raise it for a DNS load test or for many devices behind one router address. Use 0 for no limit.
     Queries from loopback addresses are never limited.
+    This doesn't change the TCP limit of 128 connections, with up to 16 from each client address.
     .EXAMPLE
     Invoke-DnsServer -Mode Recursive -Port 5353
     .EXAMPLE

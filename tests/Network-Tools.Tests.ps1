@@ -16180,6 +16180,145 @@ ns.child.home.test. A 127.0.0.1
             } finally { $peer.Dispose(); $listener.Dispose() }
         }
 
+        Context 'TCP connections' {
+            BeforeAll {
+                function Start-TcpDnsServer($Mode = 'Authoritative', $Zone = $limitZone) {
+                    $forwarder = if ($Mode -eq 'Forward') { [Net.IPEndPoint]::new([ipaddress]::Loopback, 9) }
+                    $listener = Start-LimitedDnsServer ($settingsType::new($Mode, @($Zone), @($forwarder).Where({ $_ }), $null, 0))
+                    $script:clientAddress = [NetworkTools.Tests.ClientAddress]::new()
+                    $clientAddress.Value = $remote
+                    $serverType.GetField('tcpAddress', $instance).SetValue($listener, $clientAddress.Reader)
+                    $script:tcpSlots = $serverType.GetField('tcpSlots', $instance).GetValue($listener)
+                    $script:tcpClients = $serverType.GetField('tcpClients', $instance).GetValue($listener)
+                    $script:peers = [Collections.Generic.List[Net.Sockets.TcpClient]]::new()
+                    $listener
+                }
+                # Returns the connection if the server answers on it.
+                function Connect-DnsTcp($Listener) {
+                    $peer = [Net.Sockets.TcpClient]::new()
+                    $peers.Add($peer)
+                    $peer.ReceiveTimeout = 5000
+                    try {
+                        $peer.Connect($Listener.Endpoint)
+                        $query = New-DnsServerQuery
+                        $stream = $peer.GetStream()
+                        $stream.Write([byte[]](0, $query.Length) + $query, 0, $query.Length + 2)
+                        $prefix = [byte[]]::new(2)
+                        for ($read = 0; $read -lt 2; $read += $count) {
+                            $count = $stream.Read($prefix, $read, 2 - $read)
+                            if (!$count) { return }
+                        }
+                        $reply = [byte[]]::new(([int]$prefix[0] -shl 8) -bor $prefix[1])
+                        for ($read = 0; $read -lt $reply.Length; $read += $count) {
+                            $count = $stream.Read($reply, $read, $reply.Length - $read)
+                            if (!$count) { return }
+                        }
+                        if (($reply[3] -band 15) -eq 0) { $peer }
+                    } catch {
+                        $cause = $_.Exception.GetBaseException()
+                        if ($cause -isnot [Net.Sockets.SocketException] -or $cause.SocketErrorCode -eq 'TimedOut') { throw }
+                    }
+                }
+                function Wait-DnsTcpSlots($Count, $TimeoutMs = 5000) {
+                    $timer = [Diagnostics.Stopwatch]::StartNew()
+                    while ($tcpSlots.CurrentCount -ne $Count -and $timer.ElapsedMilliseconds -lt $TimeoutMs) { Start-Sleep -Milliseconds 10 }
+                    $tcpSlots.CurrentCount | Should -Be $Count
+                }
+            }
+
+            AfterEach {
+                foreach ($peer in $peers) { $peer.Dispose() }
+                if ($listener) { $listener.Dispose() }
+            }
+
+            It 'lets one remote client hold 16 of 128 connections in <_> mode' -ForEach 'Forward', 'Recursive', 'Authoritative' {
+                $listener = Start-TcpDnsServer $_
+                $held = @(foreach ($i in 1..16) { Connect-DnsTcp $listener })
+                $held.Count | Should -Be 16
+                Connect-DnsTcp $listener | Should -BeNullOrEmpty
+                # The same client seen through a listener that accepts both IPv4 and IPv6.
+                $clientAddress.Value = $remote.MapToIPv6()
+                Connect-DnsTcp $listener | Should -BeNullOrEmpty
+                Wait-DnsTcpSlots 112
+                $clientAddress.Value = [ipaddress]'192.0.2.101'
+                Connect-DnsTcp $listener | Should -Not -BeNullOrEmpty
+                Wait-DnsTcpSlots 111
+
+                $held[0].Dispose()
+                Wait-DnsTcpSlots 112
+                $clientAddress.Value = $remote
+                Connect-DnsTcp $listener | Should -Not -BeNullOrEmpty
+                Connect-DnsTcp $listener | Should -BeNullOrEmpty
+
+                foreach ($peer in $peers) { $peer.Dispose() }
+                Wait-DnsTcpSlots 128
+                $tcpClients.Count | Should -Be 0
+            }
+
+            It 'lets loopback clients use every connection' {
+                $listener = Start-TcpDnsServer
+                $clientAddress.Value = [ipaddress]'::ffff:127.0.0.1'
+                $tcpSlots.CurrentCount | Should -Be 128
+                # Hold most of them here, so the first connection isn't idle too long before the last one opens.
+                foreach ($i in 1..111) { $tcpSlots.Wait(0) | Should -BeTrue }
+                @(foreach ($i in 1..17) { Connect-DnsTcp $listener }).Count | Should -Be 17
+                $tcpClients.Count | Should -Be 0
+                Connect-DnsTcp $listener | Should -BeNullOrEmpty
+            }
+
+            It 'frees a connection after <Name>' -ForEach @(
+                @{ Name = 'a message that is too short'; Bytes = [byte[]](0, 1, 0) }
+                @{ Name = 'a reply sent as a query'; Bytes = [byte[]](0, 12, 0, 42, 128, 0) + [byte[]]::new(8) }
+                @{ Name = 'an incomplete query'; Bytes = [byte[]](0, 40, 0, 42); Finish = $true }
+            ) {
+                $listener = Start-TcpDnsServer
+                $peer = Connect-DnsTcp $listener
+                $tcpClients[$remote] | Should -Be 1
+                $peer.GetStream().Write($Bytes, 0, $Bytes.Length)
+                if ($Finish) { $peer.Client.Shutdown('Send') }
+                Wait-DnsTcpSlots 128
+                $tcpClients.Count | Should -Be 0
+            }
+
+            It 'closes every connection when the server stops' {
+                $listener = Start-TcpDnsServer
+                foreach ($i in 1..16) { Connect-DnsTcp $listener | Should -Not -BeNullOrEmpty }
+                $listener.Dispose()
+                Wait-DnsTcpSlots 128
+                $tcpClients.Count | Should -Be 0
+            }
+
+            It 'closes a connection that sends a query too slowly or stops reading replies' {
+                $text = 'x' * 250
+                $listener = Start-TcpDnsServer -Zone (@($limitZone) + (1..200 | ForEach-Object { "large.test. TXT `"$_ $text`"" }) -join "`n")
+                $serverType.GetField('tcpQueryMs', $instance).SetValue($listener, 1000)
+                $silent = [Net.Sockets.TcpClient]::new()
+                $peers.Add($silent)
+                $silent.ReceiveBufferSize = 4096
+                $silent.ReceiveTimeout = 5000
+                # About 20 MB of replies, more than the sockets can hold.
+                $query = [byte[]]$question.Invoke($null, @('large.test.', [uint16]16, [uint16]42, $false, $false, $false))
+                $batch = ([byte[]](0, $query.Length) + $query) * 400
+                $silent.Connect($listener.Endpoint)
+                $silent.GetStream().Write($batch, 0, $batch.Length)
+                # The first byte shows that the server accepted this connection. Read nothing after it.
+                $silent.GetStream().ReadByte() | Should -BeGreaterThan 0
+                $slow = Connect-DnsTcp $listener
+                $timer = [Diagnostics.Stopwatch]::StartNew()
+                $sent = 0
+                # Send the start of a 200-byte query one byte at a time.
+                while ($tcpSlots.CurrentCount -ne 128 -and $timer.ElapsedMilliseconds -lt 15000) {
+                    if ($sent -lt 150) {
+                        try { $slow.GetStream().WriteByte($(if ($sent -eq 1) { 200 } else { 0 })) } catch [IO.IOException] { $sent = 150 }
+                        $sent++
+                    }
+                    Start-Sleep -Milliseconds 100
+                }
+                $tcpSlots.CurrentCount | Should -Be 128
+                $tcpClients.Count | Should -Be 0
+            }
+        }
+
         It 'accepts the limit in every mode from the command and rejects values outside its range' {
             Mock Start-DnsServerListener -ModuleName Network-Tools {
                 throw "limit $($Settings.GetType().GetField('ClientQueriesPerSecond', [Reflection.BindingFlags]'Instance, NonPublic').GetValue($Settings))"
