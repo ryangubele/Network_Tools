@@ -9104,6 +9104,14 @@ Describe 'Stream budget regressions' {
                 $channel.Send('resumed') | Should -BeTrue
                 $reader.ReadLine() | Should -Be 'resumed'
                 $channel.Closed | Should -BeFalse
+                $finish = $channel.SendFinish()
+                [object]::ReferenceEquals($finish, $channel.SendFinish()) | Should -BeTrue
+                $channel.Send('after finish') | Should -BeFalse
+                $reader.ReadLine() | Should -Be '{"type":"finish"}'
+                $reader.ReadLine() | Should -BeNullOrEmpty
+                $finish.IsCompleted | Should -BeFalse
+                $client.Client.Shutdown([Net.Sockets.SocketShutdown]::Send)
+                $finish.Wait(3000) | Should -BeTrue
             } finally {
                 if ($channel) { $channel.Dispose() }
                 $client.Dispose()
@@ -10796,8 +10804,12 @@ Describe 'Bandwidth test connection admission' {
         }
     }
 
-    It 'bounds each control read to 16 lines and accepts a 2 KiB line' {
-        InModuleScope Network-Tools {
+    It 'bounds each control read and preserves a 2 KiB line and <Tail>' -ForEach @(
+        @{ Tail = 'reports'; Finish = $false }
+        @{ Tail = 'a finish notice'; Finish = $true }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ WithFinish = $Finish } {
+            param ($WithFinish)
             $engine = Initialize-BandwidthTestEngine
             $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
             $client = [System.Net.Sockets.TcpClient]::new()
@@ -10810,14 +10822,16 @@ Describe 'Bandwidth test connection admission' {
 
                 $stats = '{"type":"stats","exp":12,"rcv":11}'
                 $lines = @($stats.PadRight(2048)) + (@($stats) * 19)
+                if ($WithFinish) { $lines += '{"type":"finish"}', '{"type":"finish"}', $stats }
                 $bytes = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n") + "`n")
                 $client.GetStream().Write($bytes, 0, $bytes.Length)
                 $client.Client.Shutdown([System.Net.Sockets.SocketShutdown]::Send)
                 [System.Threading.SpinWait]::SpinUntil([Func[bool]]{ $channel.Closed }, 3000) | Should -Be $true
 
                 $received = $channel.ReadLines()
-                $received.Count | Should -Be 16
+                $received.Count | Should -Be (16 + [int]$WithFinish)
                 $received[0].Length | Should -Be 2048
+                if ($WithFinish) { $received[-1] | Should -Be '{"type":"finish"}' }
                 $channel.ReadLines().Count | Should -Be 0
             } finally {
                 if ($channel) { $channel.Dispose() }
@@ -10858,6 +10872,132 @@ Describe 'Bandwidth test connection admission' {
 }
 
 Describe 'Bandwidth peer admission and reporting' {
+    It 'accepts a finish only on the matching established session when control <Close>' -ForEach @(
+        @{ Close = 'was already closed'; DuringRead = $false }
+        @{ Close = 'closes during a read'; DuringRead = $true }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ DuringRead = $DuringRead } {
+            param ($DuringRead)
+            $null = Initialize-BandwidthTestEngine
+            Mock Update-BandwidthTestConnect {}
+            $id = 'a' * 32
+            $address = [ipaddress]::Loopback
+            $channel = [pscustomobject]@{ Closed = $true; Lines = @(); CloseDuringRead = $false }
+            $channel | Add-Member ScriptMethod ReadLines {
+                $lines = $this.Lines
+                $this.Lines = @()
+                if ($this.CloseDuringRead) {
+                    $this.Lines = @('{"type":"finish"}', '{"type":"finish"}')
+                    $this.Closed = $true
+                    $this.CloseDuringRead = $false
+                }
+                return $lines
+            }
+            $channel | Add-Member ScriptMethod Dispose {}
+            $peer = @{
+                Up = $true; FinishCapable = $true; PeerId = $id; PeerKey = 7L; PeerToken = 8L
+                Name = 'working'; Endpoint = [Net.IPEndPoint]::new($address, 5301)
+                Channels = [Collections.Generic.List[object]]::new()
+                Sinks = [Collections.Generic.List[object]]::new(); Pumps = [Collections.Generic.List[object]]::new()
+            }
+            $other = @{ Name = 'other'; Up = $true; PeerId = $id; PeerKey = 7L; PeerToken = 8L }
+            $state = @{ Peers = @($peer, $other); Events = [Collections.Generic.List[object]]::new()
+                Clock = [Diagnostics.Stopwatch]::StartNew() }
+            $valid = '{"type":"finish"}'
+            $wrapper = @{ Channel = $channel; RemoteAddress = $address; Key = 7L; Token = 8L; LastValidMessage = 0 }
+            $channel.Lines = @($valid)
+            Update-BandwidthTestControlChannel $state $peer $wrapper 1
+            $peer.Finished | Should -BeNullOrEmpty
+
+            $wrapper.Hello = @{ id = $id; finish = 1 }
+            $channel.Lines = @('{"type":["finish"]}', '{"type":"Finish"}', '{"type":"finish"')
+            Update-BandwidthTestControlChannel $state $peer $wrapper 1
+            $peer.Finished | Should -BeNullOrEmpty
+            $wrongSession = $wrapper.Clone()
+            $wrongSession.Token = 9L
+            $channel.Lines = @($valid)
+            Update-BandwidthTestControlChannel $state $peer $wrongSession 1
+            $peer.Finished | Should -BeNullOrEmpty
+            $wrapper.LastValidMessage | Should -Be 0
+
+            $peer.Channels.Add($wrapper)
+            if ($DuringRead) {
+                $channel.Closed = $false
+                $channel.CloseDuringRead = $true
+                Update-BandwidthTestPeer $state $peer 2
+                $peer.Up | Should -BeTrue
+                $peer.Channels.Count | Should -Be 1
+                $state.Events.Count | Should -Be 0
+            } else { $channel.Lines = @($valid, $valid) }
+            Update-BandwidthTestPeer $state $peer 3
+            Update-BandwidthTestPeer $state $peer 4
+            $peer.Finished | Should -BeTrue
+            $peer.Up | Should -BeFalse
+            $peer.Channels.Count | Should -Be 0
+            $other.Up | Should -BeTrue
+            $other.Finished | Should -BeNullOrEmpty
+            $state.Events.Text | Should -Be 'working finished'
+        }
+    }
+
+    It 'allows a near-end interruption and keeps warnings for a sustained drop before a finish' {
+        InModuleScope Network-Tools {
+            $peer = @{ FinishCapable = $true; TcpInMissingSince = 1.0; TcpOutMissingSince = 3.0 }
+            Get-BandwidthTestTcpDropWarning $peer 2.95 | Should -BeNullOrEmpty
+            Get-BandwidthTestTcpDropWarning $peer 5 | Should -Be 'TCP in/out data dropped and did not recover'
+            $peer.Finished = $true
+            $peer.DownSince = 3.1
+            Get-BandwidthTestTcpDropWarning $peer 10 | Should -Be 'TCP in data dropped and did not recover'
+            Get-BandwidthTestTcpDropWarning $peer 2.95 | Should -BeNullOrEmpty
+            $peer.FinishCapable = $false
+            Get-BandwidthTestTcpDropWarning $peer 10 | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'uses TCP reception reported during shutdown for the final startup status' {
+        InModuleScope Network-Tools {
+            $null = Initialize-BandwidthTestEngine
+            $id = 'a' * 32
+            $address = [ipaddress]::Loopback
+            $channel = [pscustomobject]@{ Closed = $true }
+            $channel | Add-Member ScriptMethod SendFinish { return [Threading.Tasks.Task]::CompletedTask }
+            $channel | Add-Member ScriptMethod ReadLines {
+                return @('{"type":"stats","exp":0,"rcv":0,"sent":0,"pps":0,"tcp_rx":8192}')
+            }
+            $wrapper = @{ Channel = $channel; Hello = @{ id = $id; finish = 1 }; RemoteAddress = $address; Key = 7L; Token = 8L }
+            $peer = @{ Up = $true; FinishCapable = $true; ExpectTcpOut = $true; PeerId = $id; PeerKey = 7L; PeerToken = 8L
+                Endpoint = [Net.IPEndPoint]::new($address, 5301); Channels = @($wrapper); ReportStart = 0.0 }
+            $state = @{ Peers = @($peer); Clock = [Diagnostics.Stopwatch]::StartNew() }
+
+            Get-BandwidthTestTcpStatus $peer -Final | Should -Be 'TCP out data never came up'
+            Send-BandwidthTestFinish $state
+            Get-BandwidthTestTcpStatus $peer -Final | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'starts TCP drop timing from evidence of loss after an active stream' {
+        InModuleScope Network-Tools {
+            $peer = @{ Up = $true; FinishCapable = $true; ExpectTcpOut = $true; TcpOutUp = $true
+                RemoteStats = @{ TcpMeasurement = @{ Streams = 1 } } }
+            Update-BandwidthTestTcpDrop $peer 1 $true 1
+            $peer.TcpOutUp = $false
+            Update-BandwidthTestTcpDrop $peer 1 $false 8
+            $peer.TcpOutMissingSince | Should -BeNullOrEmpty
+            $peer.RemoteStats.TcpMeasurement.Streams = 0
+            Update-BandwidthTestTcpDrop $peer 1 $true 9
+            $peer.TcpOutMissingSince | Should -Be 9
+            Update-BandwidthTestTcpDrop $peer 1 $false 10
+            $peer.TcpOutMissingSince | Should -BeNullOrEmpty
+            Update-BandwidthTestTcpDrop $peer 0 $false 11
+            $peer.TcpOutMissingSince | Should -Be 11
+            $peer.TcpOutPaused = $true
+            Update-BandwidthTestTcpDrop $peer 0 $true 12
+            $peer.TcpOutPaused = $false
+            Update-BandwidthTestTcpDrop $peer 0 $true 23
+            Get-BandwidthTestTcpDropWarning $peer 25 | Should -BeNullOrEmpty
+        }
+    }
+
     It 'reads a partial hello without consuming bytes from the next message' {
         InModuleScope Network-Tools {
             $engine = Initialize-BandwidthTestEngine
@@ -11702,7 +11842,7 @@ Describe 'Bandwidth test display' {
         InModuleScope Network-Tools {
             $engine = Initialize-BandwidthTestEngine
             $peerUp = @{ Name = 'core-a'; Up = $true; EverUp = $true; DownSince = 0.0 }
-            $peerDown = @{ Name = 'core-b'; Up = $false; EverUp = $true; DownSince = 0.0 }
+            $peerDown = @{ Name = 'core-b'; Up = $false; EverUp = $true; DownSince = 0.0; FinishCapable = $true }
             $total = New-BandwidthTestView -Name 'Total' -Kind Total
             $views = [ordered]@{
                 'core-a' = New-BandwidthTestView -Name 'core-a' -Peer $peerUp
@@ -11751,6 +11891,17 @@ Describe 'Bandwidth test display' {
             $text | Should -Match 'lost'
             $text | Should -Match 'total'
             $text | Should -Not -Match ([char]27)
+
+            $peerUp.Up = $false
+            $peerUp.Finished = $true
+            $state.Peers = @($peerUp)
+            $state.Views.Remove('core-b')
+            $total.Finished = $true
+            $frame = Format-BandwidthTestFrame $state 120 12 -NoColor
+            $frame[1] | Should -Match '1 finished'
+            $frame[1] | Should -Not -Match '0/1'
+            $frame[3] | Should -Match 'core-a\s+100Mb.*finished'
+            $frame[5] | Should -Match 'total\s+100Mb.*finished'
         }
     }
 }
@@ -11818,7 +11969,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
 
         function Start-TestInstance ([hashtable]$Parameters, [switch]$DropUdp, [int]$FlowBitsPerSecond, [switch]$TrackStreams,
             [hashtable]$ResolvedAddresses, [switch]$InboundControlOnly, [double]$RejectTcpDataSeconds,
-            [int]$FailedDirectPort, [int]$FailedReversePort, [switch]$LegacyTcp, [switch]$TrackRunWindow) {
+            [int]$FailedDirectPort, [int]$FailedReversePort, [switch]$LegacyTcp, [switch]$TrackRunWindow, [hashtable]$Lifecycle) {
             if (-not ($Parameters.PacketRate -or $Parameters.Bandwidth -or $Parameters.Direction -eq 'Receive')) {
                 $maximum = if ($Parameters.Streams) { $Parameters.Streams } else { $Parameters.MaxStreams }
                 if ($FlowBitsPerSecond -lt 1 -or $FlowBitsPerSecond -gt 1200000 -or $maximum -lt 1 -or $maximum -gt 8) {
@@ -11831,7 +11982,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
             [void]$shell.AddScript({
                     param ($ModulePath, $Parameters, $DropUdp, $FlowBitsPerSecond, $Metrics, $TrackStreams, $Latest,
                         $ResolvedAddresses, $InboundControlOnly, $RejectTcpDataSeconds, $FailedDirectPort, $FailedReversePort, $LegacyTcp,
-                        $TestPortsPath, $TrackRunWindow)
+                        $TestPortsPath, $TrackRunWindow, $Lifecycle)
                     $ErrorActionPreference = 'Stop'
                     $module = Import-Module $ModulePath -Force -PassThru
                     . $TestPortsPath
@@ -11880,13 +12031,15 @@ Describe 'Invoke-BandwidthTest on loopback' {
                             }
                         } $RejectTcpDataSeconds
                     }
-                    if ($ResolvedAddresses) {
+                    if ($ResolvedAddresses -or $InboundControlOnly) {
                         & $module {
                             param ($Addresses, $InboundOnly)
-                            $script:FixtureAddresses = $Addresses
-                            function script:Resolve-BandwidthTestAddress {
-                                param ($HostName, $LocalAddress)
-                                return ,([ipaddress[]]$script:FixtureAddresses[$HostName])
+                            if ($Addresses) {
+                                $script:FixtureAddresses = $Addresses
+                                function script:Resolve-BandwidthTestAddress {
+                                    param ($HostName, $LocalAddress)
+                                    return ,([ipaddress[]]$script:FixtureAddresses[$HostName])
+                                }
                             }
                             if ($InboundOnly) { function script:Update-BandwidthTestConnect {} }
                         } $ResolvedAddresses $InboundControlOnly
@@ -11976,12 +12129,40 @@ Describe 'Invoke-BandwidthTest on loopback' {
                             }
                         } $FlowBitsPerSecond $Metrics $Latest $TrackRunWindow
                     }
+                    if ($Lifecycle) {
+                        & $module {
+                            param ($Lifecycle)
+                            $script:Lifecycle = $Lifecycle
+                            $script:OriginalLifecyclePumpCount = ${function:Set-BandwidthTestPumpCount}
+                            function script:Open-BandwidthTestPacketObserver {}
+                            function script:Set-BandwidthTestPumpCount {
+                                param ($State, $Peer, [int]$Count, [double]$Now)
+                                if ($script:Lifecycle.Drop) {
+                                    foreach ($pump in $Peer.Pumps) { $pump.Dispose() }
+                                    $Peer.Pumps.Clear()
+                                    return
+                                }
+                                if ($script:Lifecycle.Pause) { $Count = 0 }
+                                & $script:OriginalLifecyclePumpCount $State $Peer $Count $Now
+                            }
+                            if ($Lifecycle.Legacy) {
+                                $script:OriginalLifecycleHello = ${function:New-BandwidthTestHello}
+                                function script:New-BandwidthTestHello {
+                                    param ($State)
+                                    $hello = (& $script:OriginalLifecycleHello $State) | ConvertFrom-Json -AsHashtable
+                                    $hello.Remove('finish')
+                                    $hello | ConvertTo-Json -Compress
+                                }
+                                function script:Send-BandwidthTestFinish {}
+                            }
+                        } $Lifecycle
+                    }
                     Invoke-TestBandwidthInstance $Parameters
                 }).AddArgument($modulePath).AddArgument($Parameters).AddArgument([bool]$DropUdp).
                     AddArgument($FlowBitsPerSecond).AddArgument($metrics).AddArgument([bool]$TrackStreams).AddArgument($latest).
                     AddArgument($ResolvedAddresses).AddArgument([bool]$InboundControlOnly).AddArgument($RejectTcpDataSeconds).
                     AddArgument($FailedDirectPort).AddArgument($FailedReversePort).AddArgument([bool]$LegacyTcp).
-                    AddArgument($testPortsPath).AddArgument([bool]$TrackRunWindow)
+                    AddArgument($testPortsPath).AddArgument([bool]$TrackRunWindow).AddArgument($Lifecycle)
             $inputBuffer = [Management.Automation.PSDataCollection[psobject]]::new()
             $inputBuffer.Complete()
             $output = [Management.Automation.PSDataCollection[psobject]]::new()
@@ -12058,6 +12239,22 @@ Describe 'Invoke-BandwidthTest on loopback' {
                 Start-Sleep -Milliseconds 50
             } while ($clock.Elapsed.TotalSeconds -lt 8)
             throw "No stream sample matched '$Pattern'. Observed: $($Instance.Metrics.Keys -join ', ')`n$(Get-TestInstanceDiagnostics)"
+        }
+
+        function Wait-TestBandwidthReading ($Instance, [scriptblock]$Condition) {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                for ($index = $Instance.Output.Count - 1; $index -ge 0; $index--) {
+                    $reading = $Instance.Output[$index]
+                    if (!$reading.Rows) { continue }
+                    $row = $reading.Rows.Where({ $_.Kind -eq 'Peer' }, 'First')[0]
+                    if (& $Condition $row $reading.Elapsed) { return $reading }
+                    break
+                }
+                if ($Instance.Handle.IsCompleted) { break }
+                Start-Sleep -Milliseconds 50
+            } while ($clock.Elapsed.TotalSeconds -lt 12)
+            throw "No bandwidth reading matched. Last peer row: $($row | ConvertTo-Json -Compress)`n$(Get-TestInstanceDiagnostics)"
         }
 
         function Wait-TestSustainedStreams ($Instance, [string]$Shape, [string]$Wants) {
@@ -12848,7 +13045,7 @@ Describe 'Invoke-BandwidthTest on loopback' {
                 PacketRate = 10; NoPlot = $true; StopToken = $remoteStop.Token
             }
             $localStop.CancelAfter(25000)
-            $lost = $false
+            $finished = $false
             $records = @(Invoke-TestBandwidthInstance @{
                 Peer = "127.0.0.1:$remotePort","127.0.0.1:$missingPort"; Port = $localPort; LocalAddress = '127.0.0.1'
                 PacketRate = 10; NoPlot = $true; LiveSnapshot = $true; StopToken = $localStop.Token
@@ -12856,11 +13053,11 @@ Describe 'Invoke-BandwidthTest on loopback' {
                 if ($_.PSObject.TypeNames[0] -eq 'NetworkTools.BandwidthTestSnapshot') {
                     $remote = $_.Rows.Where({ $_.Peer -eq "127.0.0.1:$remotePort" })[0]
                     if ($remote.Status -eq 'Up' -and $remote.InBps -gt 0) { $remoteStop.Cancel() }
-                    if ($remote.Status -eq 'Lost') { $lost = $true; $localStop.Cancel() }
+                    if ($remote.Status -eq 'Finished') { $finished = $true; $localStop.Cancel() }
                 } else { $_ }
             })
             $null = Wait-TestInstance $other
-            $lost | Should -BeTrue
+            $finished | Should -BeTrue
             $measured = $records.Where({ $_.PSObject.TypeNames[0] -eq 'NetworkTools.BandwidthTestResult' -and $_.Peer -ne 'Total' })
             $measured.Count | Should -Be 1
             $measured[0].Peer | Should -Be "127.0.0.1:$remotePort"
@@ -12872,6 +13069,158 @@ Describe 'Invoke-BandwidthTest on loopback' {
             $localStop.Dispose()
             $remoteStop.Cancel()
             $remoteStop.Dispose()
+        }
+    }
+
+    It 'keeps the last rates when the <First> finishes first via <Stop>' -ForEach @(
+        @{ First = 'sender'; Stop = 'its stop token' }
+        @{ First = 'receiver'; Stop = 'its stop token' }
+        @{ First = 'sender'; Stop = 'pipeline cancellation' }
+    ) {
+        $ports = @(Get-FreeTestPort; Get-FreeTestPort)
+        $sendStop = [Threading.CancellationTokenSource]::new(90000)
+        $receiveStop = [Threading.CancellationTokenSource]::new(90000)
+        $common = @{ Bandwidth = '500k'; Streams = 1; NoPlot = $true; LiveSnapshot = $true }
+        try {
+            $sender = Start-TestInstance ($common + @{
+                Peer = "127.0.0.1:$($ports[1])"; Port = $ports[0]; Direction = 'Send'; StopToken = $sendStop.Token
+            })
+            $receiver = Start-TestInstance ($common + @{
+                Peer = "127.0.0.1:$($ports[0])"; Port = $ports[1]; Direction = 'Receive'; StopToken = $receiveStop.Token
+            })
+            $remaining, $stopFirst, $stopLast, $rate = if ($First -eq 'sender') {
+                $receiver, $sendStop, $receiveStop, 'InBps'
+            } else { $sender, $receiveStop, $sendStop, 'OutBps' }
+            $null = Wait-TestBandwidthReading $sender { param($row) $row.Status -eq 'Up' -and !$row.TcpStatus -and $row.OutBps -gt 100000 }
+            $null = Wait-TestBandwidthReading $receiver { param($row) $row.Status -eq 'Up' -and !$row.TcpStatus -and $row.InBps -gt 100000 }
+            if ($Stop -eq 'pipeline cancellation') { $sender.Shell.Stop() }
+            else { $stopFirst.Cancel() }
+            $finished = Wait-TestBandwidthReading $remaining { param($row) $row.Status -eq 'Finished' }
+            $row = $finished.Rows.Where({ $_.Kind -eq 'Peer' })[0]
+            $row.$rate | Should -BeGreaterThan 100000
+            $total = $finished.Rows.Where({ $_.Kind -eq 'Total' })[0]
+            $total.Status | Should -Be 'Finished'
+            $total.$rate | Should -BeGreaterThan 100000
+            $row.TcpStatus | Should -BeNullOrEmpty
+            $finished.Events | Should -Contain "$($row.Peer) finished"
+            $stopLast.Cancel()
+            if ($Stop -eq 'pipeline cancellation') {
+                $sender.Shell.InvocationStateInfo.State | Should -Be 'Stopped'
+                $sender.Shell.Streams.Warning | Should -BeNullOrEmpty
+            } else { $null = Wait-TestInstance $sender }
+            $null = Wait-TestInstance $receiver
+            @($sender.Warnings + $receiver.Warnings) | Should -BeNullOrEmpty
+        } finally {
+            $sendStop.Cancel()
+            $receiveStop.Cancel()
+            $sendStop.Dispose()
+            $receiveStop.Dispose()
+        }
+    }
+
+    It 'reports a TCP direction that <Case> while control stays up' -ForEach @(
+        @{ Case = 'drops before stop'; Action = 'Drop'; Recover = $false }
+        @{ Case = 'drops and reconnects'; Action = 'Drop'; Recover = $true }
+        @{ Case = 'pauses its stream allocation'; Action = 'Pause'; Recover = $false }
+    ) {
+        $ports = @(Get-FreeTestPort; Get-FreeTestPort)
+        $sendStop = [Threading.CancellationTokenSource]::new(120000)
+        $receiveStop = [Threading.CancellationTokenSource]::new(120000)
+        $fixture = [hashtable]::Synchronized(@{ Drop = $false; Pause = $false })
+        $common = @{ Bandwidth = '500k'; Streams = 1; NoPlot = $true; LiveSnapshot = $true }
+        try {
+            $sender = Start-TestInstance ($common + @{
+                Peer = "127.0.0.1:$($ports[1])"; Port = $ports[0]; Direction = 'Send'; StopToken = $sendStop.Token
+            }) -Lifecycle $fixture
+            $receiver = Start-TestInstance ($common + @{
+                Peer = "127.0.0.1:$($ports[0])"; Port = $ports[1]; Direction = 'Receive'; StopToken = $receiveStop.Token
+            })
+            $null = Wait-TestBandwidthReading $sender { param($row) $row.Status -eq 'Up' -and !$row.TcpStatus -and $row.OutBps -gt 100000 }
+            $null = Wait-TestBandwidthReading $receiver { param($row) $row.Status -eq 'Up' -and !$row.TcpStatus -and $row.InBps -gt 100000 }
+            $fixture[$Action] = $true
+            $sendMissing = Wait-TestBandwidthReading $sender { param($row) $row.Status -eq 'Up' -and $row.TcpStatus -match '^TCP out (waiting|retrying)' }
+            $receiveMissing = Wait-TestBandwidthReading $receiver { param($row) $row.Status -eq 'Up' -and $row.TcpStatus -like 'TCP in waiting*' }
+            $sendCutoff = $sendMissing.Elapsed + 2.5
+            $receiveCutoff = $receiveMissing.Elapsed + 2.5
+            $null = Wait-TestBandwidthReading $sender { param($row, $elapsed) $elapsed -ge $sendCutoff -and $row.Status -eq 'Up' -and $row.TcpStatus -match '^TCP out (waiting|retrying)' }
+            $null = Wait-TestBandwidthReading $receiver { param($row, $elapsed) $elapsed -ge $receiveCutoff -and $row.Status -eq 'Up' -and $row.TcpStatus -like 'TCP in waiting*' }
+            if ($Recover) {
+                $fixture[$Action] = $false
+                $null = Wait-TestBandwidthReading $sender { param($row) $row.Status -eq 'Up' -and !$row.TcpStatus }
+                $null = Wait-TestBandwidthReading $receiver { param($row) $row.Status -eq 'Up' -and !$row.TcpStatus }
+            }
+            $sendStop.Cancel()
+            $receiveStop.Cancel()
+            $null = Wait-TestInstance $sender
+            $null = Wait-TestInstance $receiver
+            if ($Action -eq 'Drop' -and !$Recover) {
+                $sender.Warnings | Should -Be "127.0.0.1:$($ports[1]) TCP out data dropped and did not recover"
+                $receiver.Warnings | Should -Be "127.0.0.1:$($ports[0]) TCP in data dropped and did not recover"
+            } else {
+                @($sender.Warnings + $receiver.Warnings) | Should -BeNullOrEmpty
+            }
+        } finally {
+            $sendStop.Cancel()
+            $receiveStop.Cancel()
+            $sendStop.Dispose()
+            $receiveStop.Dispose()
+        }
+    }
+
+    It 'shows an older peer that stops without a finish notice as disconnected' {
+        $ports = @(Get-FreeTestPort; Get-FreeTestPort)
+        $oldStop = [Threading.CancellationTokenSource]::new(90000)
+        $newStop = [Threading.CancellationTokenSource]::new(90000)
+        $common = @{ Bandwidth = '500k'; Streams = 1; NoPlot = $true; LiveSnapshot = $true }
+        try {
+            $old = Start-TestInstance ($common + @{
+                Peer = "127.0.0.1:$($ports[1])"; Port = $ports[0]; StopToken = $oldStop.Token
+            }) -Lifecycle @{ Legacy = $true }
+            $new = Start-TestInstance ($common + @{
+                Peer = "127.0.0.1:$($ports[0])"; Port = $ports[1]; StopToken = $newStop.Token
+            })
+            $null = Wait-TestBandwidthReading $new { param($row) $row.Status -eq 'Up' -and !$row.TcpStatus -and $row.InBps -gt 100000 -and $row.OutBps -gt 100000 }
+            $oldStop.Cancel()
+            $null = Wait-TestBandwidthReading $new { param($row) $row.Status -eq 'Disconnected' }
+            $newStop.Cancel()
+            $null = Wait-TestInstance $old
+            $null = Wait-TestInstance $new
+            @($old.Warnings + $new.Warnings) | Should -BeNullOrEmpty
+        } finally {
+            $oldStop.Cancel()
+            $newStop.Cancel()
+            $oldStop.Dispose()
+            $newStop.Dispose()
+        }
+    }
+
+    It 'dials a new session after a finish when the other peer can only accept control' {
+        $ports = @(Get-FreeTestPort; Get-FreeTestPort)
+        $dialerStop = [Threading.CancellationTokenSource]::new(90000)
+        $listenerStop = [Threading.CancellationTokenSource]::new(90000)
+        $common = @{ Bandwidth = '500k'; Streams = 1; NoPlot = $true; LiveSnapshot = $true }
+        $listen = $common + @{ Peer = "127.0.0.1:$($ports[0])"; Port = $ports[1]; Direction = 'Receive' }
+        try {
+            $first = Start-TestInstance ($listen + @{ StopToken = $listenerStop.Token }) -InboundControlOnly
+            $dialer = Start-TestInstance ($common + @{
+                Peer = "127.0.0.1:$($ports[1])"; Port = $ports[0]; Direction = 'Send'; StopToken = $dialerStop.Token
+            })
+            $measuring = { param($row) $row.Status -eq 'Up' -and !$row.TcpStatus -and $row.OutBps -gt 100000 }
+            $null = Wait-TestBandwidthReading $dialer $measuring
+            $listenerStop.Cancel()
+            $null = Wait-TestInstance $first
+            $null = Wait-TestBandwidthReading $dialer { param($row) $row.Status -eq 'Finished' }
+            $second = Start-TestInstance $listen -InboundControlOnly
+            $null = Wait-TestBandwidthReading $dialer $measuring
+            $dialerStop.Cancel()
+            $null = Wait-TestInstance $dialer
+            $dialer.Warnings | Should -BeNullOrEmpty
+            $null = Wait-TestBandwidthReading $second { param($row) $row.Status -eq 'Finished' }
+        } finally {
+            $dialerStop.Cancel()
+            $listenerStop.Cancel()
+            $dialerStop.Dispose()
+            $listenerStop.Dispose()
         }
     }
 
@@ -22848,6 +23197,40 @@ Describe 'Connected peer reset on loopback' {
                 $peer.NextConnect | Should -Be 11
             }
         } finally { $client.Dispose() }
+    }
+
+    It 'limits rapid bandwidth control redials without delaying an eligible dial' {
+        InModuleScope Network-Tools {
+            $engine = Initialize-BandwidthTestEngine
+            Mock Add-BandwidthTestControlChannel { $true }
+            $address = [ipaddress]::Loopback
+            $listener = [Net.Sockets.TcpListener]::new($address, 0)
+            $socket = $null
+            try {
+                $listener.Start()
+                $peer = @{ Port = $listener.LocalEndpoint.Port; Addresses = @($address); NextAddress = 0
+                    NextConnect = 0.0; Channels = @() }
+                $state = @{ Engine = $engine; Peers = @($peer) }
+                # Dial immediately, then retry at the next eligible tick after a quick close or a long session.
+                foreach ($now in 10.0, 11.0, 20.0) {
+                    Update-BandwidthTestConnect $state $peer $now
+                    $socket = $peer.Connect.Socket
+                    $peer.Connect.Task.Wait(3000) | Should -BeTrue
+                    $listener.AcceptSocket().Dispose()
+                    Update-BandwidthTestConnect $state $peer ($now + 0.1)
+                    $socket.Dispose()
+                    $socket = $null
+                    $peer.Connect | Should -BeNullOrEmpty
+                    $peer.NextConnect | Should -Be ($now + 1.0)
+                    Update-BandwidthTestConnect $state $peer ($now + 0.5)
+                    $peer.Connect | Should -BeNullOrEmpty
+                }
+            } finally {
+                if ($socket) { $socket.Dispose() }
+                if ($peer.Connect) { $peer.Connect.Socket.Dispose() }
+                $listener.Stop()
+            }
+        }
     }
 
     It 'returns a connection error for a reset iperf control socket' -Skip:(!$IsLinux) {

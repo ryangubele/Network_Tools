@@ -273,6 +273,18 @@ function testBandwidth({find, update, events}) {
     const headings = () => Array.from(find('.live-bandwidth').querySelectorAll('article h3'), heading => heading.textContent);
     const upCount = () => find('.live-bandwidth .reading-meta span:last-child').textContent;
 
+    const finished = row(up.Peer,'Peer','Finished');
+    deliver(firstReading,1,[finished,lost,total]);
+    assert.match(upCount(),/^0\/1 up · 1 finished\b/,'Finished peers leave the live count');
+    deliver(firstReading,1,[finished,total]);
+    assert.match(upCount(),/^1 finished\b/,'A finished peer does not look like a failed connection');
+    assert.match(find('.live-bandwidth article .flow-heading').textContent,/Finished/);
+    assert.match(find('.live-bandwidth article .flow-rates').textContent,/2 Mbps.*1 Mbps/);
+
+    deliver(firstReading,1,[finished,row(lost.Peer,'Peer','Finished'),row('Total','Total','Finished')]);
+    assert.match(find('.live-bandwidth article .flow-heading').textContent,/Total.*Finished/);
+    assert.match(find('.live-bandwidth article .flow-rates').textContent,/2 Mbps.*1 Mbps/);
+
     deliver(firstReading,1,[up,total]);
     assert.deepEqual(headings(),[up.Peer],'A single peer is displayed without a redundant Total');
     assert.match(upCount(),/^1\/1 up\b/);

@@ -19,6 +19,7 @@ $script:BandwidthTestInFlightSeconds = 0.1
 $script:BandwidthTestJitterFreshUs = 5000000
 
 $script:BandwidthTestReportFreshSeconds = 5.0
+$script:BandwidthTestTcpDropGraceSeconds = 2.0
 
 $script:BandwidthTestStabilitySeconds = 30.0
 $script:BandwidthTestSmallerCountEvidenceSeconds = 240.0
@@ -2277,10 +2278,13 @@ function Get-BandwidthTestLossCode {
 function Get-BandwidthTestPeerStatus {
     param ($View)
 
-    if (-not $View.Peer) { return 'Up' }
     if ($View.Peer.DuplicateOf) { return 'Duplicate' }
-    if ($View.Peer.Up) { return 'Up' }
-    if ($View.Peer.EverUp) { return 'Lost' }
+    if ($View.Finished -or $View.Peer.Finished) { return 'Finished' }
+    if (-not $View.Peer -or $View.Peer.Up) { return 'Up' }
+    if ($View.Peer.EverUp) {
+        if ($View.Peer.FinishCapable) { return 'Lost' }
+        return 'Disconnected'
+    }
     return 'Connecting'
 }
 
@@ -2307,6 +2311,19 @@ function Get-BandwidthTestTcpStatus {
     return $message
 }
 
+function Get-BandwidthTestTcpDropWarning {
+    param ($Peer, [double]$Now)
+
+    if (!$Peer.FinishCapable) { return }
+    $end = if ($Peer.Finished) { [Math]::Min($Peer.DownSince, $Now) } else { $Now }
+    $inDropped = $null -ne $Peer.TcpInMissingSince -and $end - $Peer.TcpInMissingSince -ge $script:BandwidthTestTcpDropGraceSeconds
+    $outDropped = $null -ne $Peer.TcpOutMissingSince -and $end - $Peer.TcpOutMissingSince -ge $script:BandwidthTestTcpDropGraceSeconds
+    if ($inDropped -or $outDropped) {
+        $direction = if ($inDropped -and $outDropped) { 'in/out' } elseif ($inDropped) { 'in' } else { 'out' }
+        return "TCP $direction data dropped and did not recover"
+    }
+}
+
 function Format-BandwidthTestRow {
     param ($State, $View, [int]$Width, [int]$LabelWidth, [int]$BarWidth, $Columns, [string]$Gap, [switch]$NoColor)
 
@@ -2319,7 +2336,7 @@ function Format-BandwidthTestRow {
     $label = (Format-SnmpInterfaceLabel -Name $View.Name -Width $LabelWidth).PadRight($LabelWidth)
     $inText = ''
     $outText = ''
-    if ($status -eq 'Up') {
+    if ($status -in 'Up', 'Finished') {
         $inText = Format-SnmpBitRateShort $rates.In
         if ($View.Kind -ne 'Source') {
             $outText = Format-SnmpBitRateShort $rates.Out
@@ -2335,11 +2352,12 @@ function Format-BandwidthTestRow {
         }
     }
     if ($BarWidth -le 0) {
+        if ($status -in 'Finished', 'Disconnected') { return (Get-SnmpFitText "$label $status $inText $outText" ($Width - 1)) }
         return (Get-SnmpFitText "$label $inText $outText" ($Width - 1))
     }
     $bar = ' ' * $BarWidth
     $combined = $rates.In + $rates.Out
-    if ($status -eq 'Up' -and $combined -gt 0) {
+    if ($status -in 'Up', 'Finished' -and $combined -gt 0) {
         $inWidth = [int][Math]::Round($BarWidth * $rates.In / $combined)
         $inGlyph, $outGlyph = if ($State.BarStyle -eq 'Ascii') { '#', ':' } else { '█', '░' }
         $inBar = $inGlyph * $inWidth
@@ -2352,6 +2370,8 @@ function Format-BandwidthTestRow {
         'Duplicate' { '1;31' }
         'Lost' { '1;31' }
         'Connecting' { '2' }
+        'Disconnected' { '2' }
+        'Finished' { '2' }
         default { if ($worst.Count -gt 0 -and $worst.Maximum -ge 1) { '1;31' } elseif ($worst.Count -gt 0 -and $worst.Maximum -gt 0) { '33' } else { '' } }
     }
     $open = if ($NoColor -or -not $bracketCode) { '[' } else { "$escape[0;${bracketCode}m[$escape[0m" }
@@ -2361,6 +2381,7 @@ function Format-BandwidthTestRow {
         return $line + $Gap + $(if ($NoColor) { $tcpStatus } else { "$escape[33m$tcpStatus$escape[0m" })
     }
     if (-not $Columns.Count) {
+        if ($status -in 'Finished', 'Disconnected') { return (Get-SnmpFitText "$label $status $inText $outText" ($Width - 1)) }
         return $line
     }
 
@@ -2368,6 +2389,8 @@ function Format-BandwidthTestRow {
         $message = switch ($status) {
             'Duplicate' { 'duplicate peer' }
             'Lost' { 'lost ' + (Format-BandwidthAge ($State.Clock.Elapsed.TotalSeconds - $View.Peer.DownSince)) }
+            'Disconnected' { 'disconnected' }
+            'Finished' { 'finished' }
             default { 'connecting' }
         }
         return $line + $Gap + $(if ($NoColor) { $message } else { "$escape[0;${bracketCode}m$message$escape[0m" })
@@ -2411,7 +2434,7 @@ function Get-BandwidthTestLiveSnapshot {
         if ($status -eq 'Up' -and $view.Peer) {
             $row.TcpStatus = Get-BandwidthTestTcpStatus $view.Peer
         }
-        if ($status -eq 'Up' -and $view.Recent.Count) {
+        if ($status -in 'Up', 'Finished' -and $view.Recent.Count) {
             $rates = Get-BandwidthTestViewRates $view
             $loss = Get-BandwidthTestViewLoss $view
             $timing = Get-BandwidthTestViewTiming $view
@@ -2500,8 +2523,19 @@ function Format-BandwidthTestFrame {
         $sources = @($State.Views.Values | Where-Object { $_.Kind -eq 'Source' }).Count
         $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart "senders $sources")) -Priority 3
     } else {
-        $up = @($State.Peers | Where-Object { $_.Up }).Count
-        $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart "control up $up/$($State.Peers.Count)" $(if ($up -lt $State.Peers.Count) { '33' } else { '' }))) -Priority 2
+        $up = 0
+        $finished = 0
+        foreach ($peer in $State.Peers) {
+            if ($peer.Up) { $up++ }
+            if ($peer.Finished) { $finished++ }
+        }
+        $remaining = $State.Peers.Count - $finished
+        if ($remaining) {
+            $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart "control up $up/$remaining" $(if ($up -lt $remaining) { '33' } else { '' }))) -Priority 2
+        }
+        if ($finished) {
+            $left2 += New-BandwidthSegment -Parts @((New-BandwidthPart "$finished finished" '2')) -Priority 2
+        }
     }
     $right2 = @()
     $recent = @($State.Events | Where-Object { $now - $_.Time -lt 30 })
@@ -2618,7 +2652,7 @@ function ConvertFrom-BandwidthTestMessage {
         return $null
     }
     if ($message -isnot [PSCustomObject] -or $message.type -isnot [string] -or
-        $message.type -cnotmatch '\A(?:hello|data|stats|stream_reject|peer_busy|bye|reverse_open|reverse_data|reverse_ready|reverse_failed)\z') {
+        $message.type -cnotmatch '\A(?:hello|data|stats|stream_reject|peer_busy|bye|finish|reverse_open|reverse_data|reverse_ready|reverse_failed)\z') {
         return $null
     }
     return $message
@@ -2651,6 +2685,7 @@ function New-BandwidthTestHello {
         transport = if ($State.Mode -eq 'Udp') { 'udp' } else { 'tcp' }
         steer     = 1
         reverse_tcp = 1
+        finish    = 1
         stream_limit = $limit
         stream_want = if ($State.Direction -eq 'Receive' -or $State.Mode -eq 'Udp') { 0 } elseif ($State.Streams) {
             [Math]::Min($State.Streams, $limit)
@@ -2714,6 +2749,15 @@ function Get-BandwidthTestLiveChannel {
             $wrapper.Key -eq $fallback.Key -and $wrapper.Token -eq $fallback.Token) { return $wrapper }
     }
     return $fallback
+}
+
+function Test-BandwidthTestFinishChannel {
+    param ($Peer, $Wrapper)
+
+    return ($Wrapper.Hello.id -ceq $Peer.PeerId -and
+        $Wrapper.Key -eq $Peer.PeerKey -and $Wrapper.Token -eq $Peer.PeerToken -and
+        $Peer.Endpoint.Address.Equals($Wrapper.RemoteAddress) -and
+        (Test-BandwidthTestInteger $Wrapper.Hello.finish) -and $Wrapper.Hello.finish -eq 1)
 }
 
 function Set-BandwidthTestBudgetShares {
@@ -2995,6 +3039,10 @@ function Receive-BandwidthTestConnection {
         if (-not $target) {
             return
         }
+        # A new invocation can start here while the local test is still running.
+        if ($target.Finished -and ($message.type -cne 'hello' -or $message.id -eq $target.PeerId)) {
+            return
+        }
         if ($message.type -ceq 'hello' -and (Test-BandwidthTestHello $State $target $message)) {
             $keep = Add-BandwidthTestControlChannel $State $target $Socket $message $Now
         } elseif ($message.type -ceq 'data' -and (Test-BandwidthTestDataHello $State $target $message)) {
@@ -3049,6 +3097,7 @@ function Update-BandwidthTestConnect {
     }
     if ($Peer.Channels.Count -eq 0 -and $Now -ge $Peer.NextConnect -and
         (Test-BandwidthTestControlCapacity $State $Peer)) {
+        $Peer.NextConnect = $Now + 1
         $address = $Peer.Addresses[$Peer.NextAddress]
         $Peer.NextAddress = ($Peer.NextAddress + 1) % $Peer.Addresses.Count
         $target = [net.IPEndPoint]::new($address, $Peer.Port)
@@ -3058,7 +3107,6 @@ function Update-BandwidthTestConnect {
             $Peer.Connect = @{ Socket = $socket; Task = [Net.Sockets.SocketTaskExtensions]::ConnectAsync($socket, $target); Started = $Now }
         } catch [net.sockets.SocketException] {
             if ($socket) { $socket.Dispose() }
-            $Peer.NextConnect = $Now + 1
         }
     }
 }
@@ -3267,6 +3315,7 @@ function Set-BandwidthTestPumpCount {
     }
     $available = Get-BandwidthTestPumpLimit $State $Peer
     $target = [Math]::Min($available, $Count)
+    $Peer.TcpOutPaused = $target -le 0
     $blocked = $available -eq 0 -and $Peer.Plan.StreamWant -gt 0
     if ($blocked -and -not $Peer.BudgetBlocked) {
         Add-BandwidthTestEvent $State "$($Peer.Name) waiting for an outbound stream slot"
@@ -3447,6 +3496,35 @@ function Stop-BandwidthTestPeerTraffic {
     if ($Peer.DeliveryTracker) { $Peer.DeliveryTracker.Clear() }
 }
 
+function Send-BandwidthTestFinish {
+    param ($State)
+
+    $closing = [Collections.Generic.List[Threading.Tasks.Task]]::new()
+    foreach ($peer in $State.Peers) {
+        if (!$peer.Up -or !$peer.FinishCapable) { continue }
+        foreach ($wrapper in $peer.Channels) {
+            if (Test-BandwidthTestFinishChannel $peer $wrapper) {
+                $closing.Add($wrapper.Channel.SendFinish())
+            }
+        }
+    }
+    # Give every channel the same short deadline, including those with a blocked writer.
+    if ($closing.Count) { [void][Threading.Tasks.Task]::WhenAll($closing.ToArray()).Wait(250) }
+
+    # The peer can confirm TCP reception in a report that arrived during shutdown.
+    $now = $State.Clock.Elapsed.TotalSeconds
+    foreach ($peer in $State.Peers) {
+        if (!$peer.Up -or !$peer.FinishCapable -or !$peer.ExpectTcpOut -or $peer.TcpOutEverUp) { continue }
+        foreach ($wrapper in $peer.Channels) {
+            if (Test-BandwidthTestFinishChannel $peer $wrapper) {
+                Update-BandwidthTestControlChannel $State $peer $wrapper $now -FinishReports
+                if ($wrapper.RemoteStats) { Set-BandwidthTestRemoteReport $peer $wrapper.RemoteStats }
+                if ($peer.TcpOutEverUp) { break }
+            }
+        }
+    }
+}
+
 function Set-BandwidthTestMeasurementEpoch {
     param ($Measurement, $Previous)
 
@@ -3459,20 +3537,37 @@ function Set-BandwidthTestMeasurementEpoch {
 }
 
 function Update-BandwidthTestControlChannel {
-    param ($State, $Peer, $Wrapper, [double]$Now, $ReadReports)
+    param ($State, $Peer, $Wrapper, [double]$Now, $ReadReports, [bool]$ClosedAtRead = $Wrapper.Channel.Closed, [switch]$FinishReports)
 
-    if ($Wrapper.Channel.Closed -and $Wrapper.Hello) {
-        return
-    }
+    $closed = $ClosedAtRead -and $Wrapper.Hello
     foreach ($line in $Wrapper.Channel.ReadLines()) {
         $message = ConvertFrom-BandwidthTestMessage $line
+        if ($FinishReports -and $message.type -cne 'stats') { continue }
+        if ($message.type -ceq 'finish') {
+            if ($Peer.Up -and !$Peer.Finished -and $Peer.FinishCapable -and
+                (Test-BandwidthTestFinishChannel $Peer $Wrapper)) {
+                $Peer.Finished = $true
+                return
+            }
+            continue
+        }
+        if ($closed -and !$FinishReports) { continue }
         if ($message.type -ceq 'peer_busy' -and !$Wrapper.Hello -and $message.id -is [string] -and
             $message.id -cmatch '\A[0-9a-fA-F]{32}\z') {
-            $Wrapper.BusyId = $message.id
+            if ($Peer.Finished -and $message.id -eq $Peer.PeerId) {
+                $Peer.NextConnect = $Now + 1
+            } else {
+                $Wrapper.BusyId = $message.id
+            }
             $Wrapper.Channel.Close()
             return
         } elseif ($message.type -ceq 'hello' -and -not $Wrapper.Hello) {
             if (-not (Test-BandwidthTestHello $State $Peer $message)) {
+                $Wrapper.Channel.Close()
+                return
+            }
+            if ($Peer.Finished -and $message.id -eq $Peer.PeerId) {
+                $Peer.NextConnect = $Now + 1
                 $Wrapper.Channel.Close()
                 return
             }
@@ -3526,6 +3621,7 @@ function Update-BandwidthTestControlChannel {
                 Expected = $message.exp; Received = $message.rcv; Sent = $message.sent; Rate = $message.pps
                 InFlight = $message.flight
                 TcpMeasurement = $tcpMeasurement
+                TcpPaused = $message.tcp_paused -is [bool] -and $message.tcp_paused
                 StreamLimit = if ($tcpMeasurement -and (Test-BandwidthTestInteger $message.stream_room) -and
                     $message.stream_room -ge 0 -and $message.stream_room -le [int]::MaxValue - $tcpMeasurement.Streams) {
                     $message.stream_room + $tcpMeasurement.Streams
@@ -3555,6 +3651,7 @@ function Update-BandwidthTestControlChannel {
             return
         }
     }
+    if ($FinishReports) { return }
     $idleLimit = if ($Wrapper.Hello) { $script:BandwidthTestEngine.ControlChannel::IdleTimeoutSeconds } else { 5.0 }
     if ($Now - $Wrapper.LastValidMessage -gt $idleLimit) {
         $Wrapper.Channel.Close()
@@ -3618,24 +3715,41 @@ function Update-BandwidthTestPeer {
 
     if ($Peer.DuplicateOf) { return }
     Update-BandwidthTestConnect -State $State -Peer $Peer -Now $Now
+    if ($Peer.Finished -and !$Peer.Channels.Count) { return }
     if ($null -eq $Peer.ReadReports) { $Peer.ReadReports = [Collections.Generic.List[object]]::new() }
     $readReports = $Peer.ReadReports
     $readReports.Clear()
     $busy = $null
     foreach ($wrapper in @($Peer.Channels)) {
-        Update-BandwidthTestControlChannel $State $Peer $wrapper $Now $readReports
+        $closedAtRead = $wrapper.Channel.Closed
+        Update-BandwidthTestControlChannel $State $Peer $wrapper $Now $readReports $closedAtRead
+        if ($Peer.Up -and $Peer.Finished) { break }
         if ($wrapper.BusyId) { $busy = $wrapper }
-        if ($wrapper.Channel.Closed) {
+        if ($closedAtRead) {
             $wrapper.Channel.Dispose()
             [void]$Peer.Channels.Remove($wrapper)
         }
     }
+    if ($Peer.Up -and $Peer.Finished) {
+        foreach ($wrapper in $Peer.Channels) { $wrapper.Channel.Dispose() }
+        $Peer.Channels.Clear()
+        if ($Peer.Connect) { $Peer.Connect.Socket.Dispose(); $Peer.Connect = $null }
+        $Peer.NextConnect = $Now + 1
+    }
     $live = Get-BandwidthTestLiveChannel $Peer
+    if (!$live -and $Peer.Up -and !$Peer.Finished) {
+        foreach ($wrapper in $Peer.Channels) {
+            # EOF can follow ReadLines before channel selection. Drain that channel again before marking loss.
+            if ($wrapper.Channel.Closed -and $wrapper.Hello.id -ceq $Peer.PeerId -and
+                $wrapper.Key -eq $Peer.PeerKey -and $wrapper.Token -eq $Peer.PeerToken) { return }
+        }
+    }
     $claim = $live ?? $busy
     $remoteId = $live.Hello.id ?? $busy.BusyId
     if ($claim.RemoteAddress -and $remoteId -and (!$Peer.Up -or $Peer.PeerId -cne $remoteId)) {
         foreach ($owner in $State.Peers) {
-            if (!$owner.Up -or $owner.PeerId -cne $remoteId -or $owner.Port -ne $Peer.Port -or
+            if ([object]::ReferenceEquals($owner, $Peer) -or (!$owner.Up -and !$owner.Finished) -or
+                $owner.PeerId -cne $remoteId -or $owner.Port -ne $Peer.Port -or
                 !$owner.Endpoint.Address.Equals($claim.RemoteAddress)) { continue }
             $Peer.DuplicateOf = $owner.Name
             foreach ($channel in $Peer.Channels) { $channel.Channel.Dispose() }
@@ -3665,7 +3779,9 @@ function Update-BandwidthTestPeer {
                 if ($Peer.RxStream) { $State.Receiver.UnregisterPeer($Peer.PeerKey, $Peer.Endpoint.Address, $Peer.Port, $Peer.RxStream) }
             }
             if ($newSession) {
-
+                $Peer.Finished = $false
+                $Peer.TcpInMonitored = $Peer.TcpOutMonitored = $false
+                $Peer.TcpInMissingSince = $Peer.TcpOutMissingSince = $null
                 $Peer.Plan = $null
                 $Peer.RampPending = $false
                 $Peer.UdpSequence = [long]0
@@ -3694,6 +3810,7 @@ function Update-BandwidthTestPeer {
             $Peer.PeerId = $hello.id
             $Peer.PeerToken = $live.Token
             $Peer.PeerKey = $live.Key
+            $Peer.FinishCapable = (Test-BandwidthTestInteger $hello.finish) -and $hello.finish -eq 1
             $Peer.RejectedAtUs = $null
             $Peer.PairBudget = $Peer.PairOffer = $null
             $Peer.LegacyStreamLimit = $null
@@ -3712,6 +3829,7 @@ function Update-BandwidthTestPeer {
                 (-not $Peer.RemoteDataTransport -and $Peer.RemoteStreamWant -gt 0))
             $Peer.ExpectTcpOut = $State.Mode -ne 'Udp' -and $State.Direction -ne 'Receive' -and $Peer.Direction -ne 'Send'
             $Peer.TcpOutUp = $false
+            $Peer.TcpOutPaused = $false
             $Peer.PumpError = $null
             $Peer.ReverseInError = $null
             $Peer.Goodput = @{}
@@ -3747,7 +3865,9 @@ function Update-BandwidthTestPeer {
         if ($Peer.RxStream) { $State.Receiver.UnregisterPeer($Peer.PeerKey, $Peer.Endpoint.Address, $Peer.Port, $Peer.RxStream) }
         $Peer.Up = $false
         $Peer.DownSince = $Now
-        Add-BandwidthTestEvent $State "$($Peer.Name) lost" '1;31'
+        if ($Peer.Finished) { Add-BandwidthTestEvent $State "$($Peer.Name) finished" '2' }
+        elseif ($Peer.FinishCapable) { Add-BandwidthTestEvent $State "$($Peer.Name) lost" '1;31' }
+        else { Add-BandwidthTestEvent $State "$($Peer.Name) disconnected" '2' }
     }
 }
 
@@ -3859,10 +3979,13 @@ function Send-BandwidthTestStats {
             $flowBytes = $entry.Sink.Bytes
         }
     }
+    $Peer.TcpInUp = $tcpStreams -gt 0
     $tcpBytes = $Peer.RxCounter.Value
     $echo = [long]$Peer.RemoteStats.TcpProbe
     $want = [int]($Peer.Plan.StreamWant ?? $Peer.Plan.Count)
     $marker = "$Probe/$Focus/$echo/$flowId/$tcpStreams/$($WaitUs -gt 0)/$Active/$($StreamRoom -gt 0)/$want/$($Peer.PairOffer)"
+    $paused = $Peer.FinishCapable -and $Peer.TcpOutPaused
+    if ($paused) { $marker += '/paused' }
     $primary = Get-BandwidthTestLiveChannel $Peer
     $targets = @(foreach ($wrapper in $Peer.Channels) {
         if ($wrapper.Hello.id -eq $Peer.PeerId -and $wrapper.Key -eq $Peer.PeerKey -and -not $wrapper.Channel.Closed -and
@@ -3881,6 +4004,7 @@ function Send-BandwidthTestStats {
     if ($null -ne $Peer.PairOffer) { $report = $report.Substring(0, $report.Length - 1) + ',"stream_pair":' + $Peer.PairOffer + '}' }
     if ($WaitUs -gt 0) { $report = $report.Substring(0, $report.Length - 1) + ",`"tcp_wait`":$WaitUs}" }
     if ($Active) { $report = $report.Substring(0, $report.Length - 1) + ',"tcp_active":true}' }
+    if ($paused) { $report = $report.Substring(0, $report.Length - 1) + ',"tcp_paused":true}' }
     if ($PacketEpoch -gt 0) {
         $report = $report.Substring(0, $report.Length - 1) +
             ",`"tcp_net_rx`":$($Packets.InBytes),`"tcp_sink_rx`":$($Packets.TcpSinkIngressBytes),`"tcp_layer`":`"$($Packets.Layer)`",`"tcp_net_epoch`":$PacketEpoch}"
@@ -3892,12 +4016,42 @@ function Send-BandwidthTestStats {
     }
 }
 
+function Update-BandwidthTestTcpDrop {
+    param ($Peer, [int]$Streams, [bool]$StatsFresh, [double]$Now)
+
+    if (!$Peer.ExpectTcpIn -or $Peer.RemoteStats.TcpPaused) {
+        $Peer.TcpInMonitored = $false
+        $Peer.TcpInMissingSince = $null
+    } elseif ($Peer.Up -and $Peer.TcpInUp) {
+        $Peer.TcpInMonitored = $true
+        $Peer.TcpInMissingSince = $null
+    } elseif ($Peer.TcpInMonitored) {
+        $Peer.TcpInMissingSince ??= $Now
+    }
+
+    if (!$Peer.ExpectTcpOut -or $Peer.TcpOutPaused) {
+        $Peer.TcpOutMonitored = $false
+        $Peer.TcpOutMissingSince = $null
+    } elseif ($Peer.Up -and $Peer.TcpOutUp) {
+        $Peer.TcpOutMonitored = $true
+        $Peer.TcpOutMissingSince = $null
+    } elseif ($Peer.TcpOutMonitored) {
+        $measurement = $Peer.RemoteStats.TcpMeasurement
+        if (!$Peer.Up -or !$Streams -or ($StatsFresh -and $measurement -and $measurement.Streams -eq 0)) {
+            $Peer.TcpOutMissingSince ??= $Now
+        } else {
+            # A pump with no fresh report may still be delivering data.
+            $Peer.TcpOutMissingSince = $null
+        }
+    }
+}
+
 function Invoke-BandwidthTestTick {
 
     param ($State)
 
-    $now = $State.StartUnix + $State.Clock.Elapsed.TotalSeconds
     $monotonic = $State.Clock.Elapsed.TotalSeconds
+    $now = $State.StartUnix + $monotonic
     $start = $State.LastTick
     $dt = $now - $start
     $State.LastTick = $now
@@ -3909,6 +4063,7 @@ function Invoke-BandwidthTestTick {
 
     $samples = [ordered]@{}
     $counted = @{}
+    $allFinished = $false
     if ($State.Mode -eq 'Multicast') {
         $active = @{}
         foreach ($snapshot in $State.Receiver.Snapshot($nowUs)) {
@@ -3974,7 +4129,9 @@ function Invoke-BandwidthTestTick {
         }
     } else {
         Update-BandwidthTestBudgetShares $State
+        $allFinished = $State.Peers.Count -gt 0
         foreach ($entry in $State.Peers) {
+            if ($allFinished -and !$entry.Finished -and !$entry.DuplicateOf) { $allFinished = $false }
             $snapshot = if ($entry.RxStream) { $entry.RxStream.TakeSnapshot() } else { $null }
             $stats = $entry.RemoteStats
             $statsFresh = [bool]($stats -and $monotonic - $stats.Time -le $script:BandwidthTestReportFreshSeconds)
@@ -4052,13 +4209,15 @@ function Invoke-BandwidthTestTick {
             }
             if ($entry.Up -and $entry.ExpectTcpOut) {
                 # A pump can connect before the peer accepts its data hello.
-                $entry.TcpOutUp = $streams -gt 0 -and $stats -and
-                    $monotonic - $stats.Time -le $script:BandwidthTestReportFreshSeconds -and
+                $entry.TcpOutUp = $streams -gt 0 -and $statsFresh -and
                     (-not $stats.TcpMeasurement -or $stats.TcpMeasurement.Streams -gt 0)
                 if ($entry.TcpOutUp) {
                     $entry.TcpOutEverUp = $true
                     $entry.PumpError = $null
                 }
+            }
+            if ($entry.FinishCapable -and !$entry.Finished -and !$State.FinalSample) {
+                Update-BandwidthTestTcpDrop $entry $streams $statsFresh $monotonic
             }
             $transport = $entry.Transport.Read()
             $lossUsable = Update-BandwidthTestLossGate $entry $statsFresh
@@ -4189,10 +4348,16 @@ function Invoke-BandwidthTestTick {
     }
 
     foreach ($entry in $samples.GetEnumerator()) {
-        Add-BandwidthTestViewSample -View $State.Views[$entry.Key] -Sample $entry.Value -Count:$counted[$entry.Key]
+        $view = $State.Views[$entry.Key]
+        if (!$view.Peer.Finished) {
+            Add-BandwidthTestViewSample -View $view -Sample $entry.Value -Count:$counted[$entry.Key]
+        }
     }
     $anyCounted = @($counted.Values | Where-Object { $_ }).Count -gt 0
-    Add-BandwidthTestViewSample -View $State.TotalView -Sample $total -Count:($anyCounted -or $State.Mode -eq 'Multicast')
+    $State.TotalView.Finished = $allFinished
+    if (!$allFinished) {
+        Add-BandwidthTestViewSample -View $State.TotalView -Sample $total -Count:($anyCounted -or $State.Mode -eq 'Multicast')
+    }
     if ($State.ShowTotal -and ($samples.Count -gt 0 -or $State.Mode -eq 'Multicast')) {
         $samples[$script:BandwidthTestTotalName] = $total
     }
@@ -4201,6 +4366,7 @@ function Invoke-BandwidthTestTick {
     }
 
     Write-BandwidthTestSamples $State $samples $start $now
+    if (!$State.FinalSample) { $State.LastFullPass = $monotonic }
 }
 
 function Write-BandwidthTestSamples {
@@ -5679,6 +5845,7 @@ function Invoke-BandwidthTest {
     $savedTreatControlC = $false
     $savedEncoding = $null
     $completed = $false
+    $failed = $false
     try {
         if ($Interop) {
             $state.BandwidthInteropSession = $engine.BandwidthInteropSession::new($interopSettings)
@@ -5821,9 +5988,21 @@ function Invoke-BandwidthTest {
             }
             Start-Sleep -Milliseconds 10
         }
-        if ($StopToken.IsCancellationRequested) { Invoke-BandwidthTestTick -State $state }
+        if ($StopToken.IsCancellationRequested) {
+            $state.FinalSample = $true
+            Invoke-BandwidthTestTick -State $state
+        }
         $completed = $true
+    } catch {
+        $failed = $_.Exception -isnot [Management.Automation.PipelineStoppedException]
+        throw
     } finally {
+        # PowerShell can stop the pipeline without running catch, for example on Ctrl+C.
+        if (!$failed -and $peers.Count) {
+            try { Send-BandwidthTestFinish $state } catch {
+                # Even a failed notice must leave the local sockets and output files closed.
+            }
+        }
         if ($state.BandwidthInteropSession) {
             $state.BandwidthInteropSession.Dispose()
             Update-BandwidthInteropTest $state -DeferWarnings
@@ -5877,6 +6056,8 @@ function Invoke-BandwidthTest {
             }
             $tcpStatus = Get-BandwidthTestTcpStatus $entry -Final
             if ($tcpStatus) { Write-Warning "$($entry.Name) $tcpStatus" }
+            $tcpDrop = Get-BandwidthTestTcpDropWarning $entry $state.LastFullPass
+            if ($tcpDrop) { Write-Warning "$($entry.Name) $tcpDrop" }
         }
         if ($state.RunWindow) { Write-BandwidthTestRunNotice $state.RunWindow }
         if ($MemoryRecording) {

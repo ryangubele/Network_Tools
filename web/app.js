@@ -2620,6 +2620,35 @@ function renderScan(box,run) {
     omitted.hidden = !run.omitted;
     omitted.textContent = run.omitted ? 'Showing the latest ' + rows.length + ' rows.' : '';
 }
+function appendBandwidthRates(card,r) {
+    const numbers = el('div',undefined,'flow-rates');
+    for (const [direction,bps] of [['Inbound',r.InBps],['Outbound',r.OutBps]]) {
+        const value = el('div');
+        value.append(el('span',direction),el('strong',rate(bps)));
+        numbers.append(value);
+    }
+    const track = el('div',undefined,'ratio-track');
+    track.setAttribute('role','img');
+    const sum = r.InBps + r.OutBps;
+    if (r.InBps != null && r.OutBps != null && sum > 0) {
+        const share = 100 * r.InBps / sum;
+        track.classList.add('has-traffic');
+        const inbound = el('div',undefined,'ratio-in');
+        inbound.style.width = share + '%';
+        track.append(inbound);
+        track.title = 'Inbound ' + share.toFixed(1) + '% · Outbound ' + (100-share).toFixed(1) + '%';
+    } else { track.title = sum === 0 ? 'No traffic' : 'Traffic split unavailable'; }
+    track.setAttribute('aria-label',track.title);
+    card.append(numbers,track);
+    const details = el('dl',undefined,'flow-metrics');
+    for (const [label,key,unit] of [['In loss','InLossPct','%'],['Out loss','OutLossPct','%'],['RTT','RttMsAvg',' ms'],
+        ['In jitter','InJitterMs',' ms'],['Out jitter','OutJitterMs',' ms'],['Streams','Streams',''],['State','StreamState','']]) {
+        const metric = el('div');
+        metric.append(el('dt',label),el('dd',printable(key,r[key]) + (r[key] == null ? '' : unit)));
+        details.append(metric);
+    }
+    card.append(details);
+}
 function bandwidthReadings(snap,active) {
     const section = el('section',undefined,'live-bandwidth');
     const peers = snap.Rows.filter(r => r.Kind !== 'Total');
@@ -2629,6 +2658,12 @@ function bandwidthReadings(snap,active) {
     const meta = el('div',undefined,'reading-meta');
     meta.append(el('span',snap.Mode + ' · ' + snap.Listen),el('span',count + '/' + peers.length + ' up · ' + clock));
     section.append(meta);
+    const finished = peers.filter(r => r.Status === 'Finished').length;
+    if (finished) {
+        const remaining = peers.length - finished;
+        const connected = remaining ? count + '/' + remaining + ' up · ' : '';
+        meta.lastElementChild.textContent = connected + finished + ' finished · ' + clock;
+    }
     const rows = peers.length === 1 && peers[0].Kind === 'Peer' ? peers :
         [...snap.Rows.filter(r => r.Kind === 'Total'),...peers];
     for (const r of rows) {
@@ -2638,33 +2673,9 @@ function bandwidthReadings(snap,active) {
         card.append(heading);
         if (r.TcpStatus) card.append(el('p',r.TcpStatus,'flow-event'));
         if (r.Status === 'Up') {
-            const numbers = el('div',undefined,'flow-rates');
-            for (const [direction,bps] of [['Inbound',r.InBps],['Outbound',r.OutBps]]) {
-                const value = el('div');
-                value.append(el('span',direction),el('strong',rate(bps)));
-                numbers.append(value);
-            }
-            const track = el('div',undefined,'ratio-track');
-            track.setAttribute('role','img');
-            const sum = r.InBps + r.OutBps;
-            if (r.InBps != null && r.OutBps != null && sum > 0) {
-                const share = 100 * r.InBps / sum;
-                track.classList.add('has-traffic');
-                const inbound = el('div',undefined,'ratio-in');
-                inbound.style.width = share + '%';
-                track.append(inbound);
-                track.title = 'Inbound ' + share.toFixed(1) + '% · Outbound ' + (100-share).toFixed(1) + '%';
-            } else { track.title = sum === 0 ? 'No traffic' : 'Traffic split unavailable'; }
-            track.setAttribute('aria-label',track.title);
-            card.append(numbers,track);
-            const details = el('dl',undefined,'flow-metrics');
-            for (const [label,key,unit] of [['In loss','InLossPct','%'],['Out loss','OutLossPct','%'],['RTT','RttMsAvg',' ms'],
-                ['In jitter','InJitterMs',' ms'],['Out jitter','OutJitterMs',' ms'],['Streams','Streams',''],['State','StreamState','']]) {
-                const metric = el('div');
-                metric.append(el('dt',label),el('dd',printable(key,r[key]) + (r[key] == null ? '' : unit)));
-                details.append(metric);
-            }
-            card.append(details);
+            appendBandwidthRates(card,r);
+        } else if (r.Status === 'Finished' && r.InBps != null) {
+            appendBandwidthRates(card,r);
         }
         section.append(card);
     }
