@@ -11394,6 +11394,45 @@ Describe 'Bandwidth test plots and CSV' {
         }
     }
 
+    It 'saves the last CSV row and plot after a <Stage> error' -TestCases @(
+        @{ Stage = 'pending sample'; Message = '*pending sample*not a byte count*' }
+        @{ Stage = 'final interop update'; Message = '*interoperability*Interop fixture failure*' }
+    ) {
+        param ($Stage, $Message)
+        InModuleScope Network-Tools -Parameters @{ fixture = $fixture; folder = $TestDrive; stage = $Stage; message = $Message } {
+            . $fixture
+            $ErrorActionPreference = 'Stop'
+            $csvPath = Join-Path $folder "$stage.csv"
+            $plotPath = Join-Path $folder "$stage.svg"
+            $output = @{
+                Interval = 1; Aggregator = (New-BandwidthTestAggregator 1)
+                Csv = (Open-BandwidthTestCsv $csvPath); CsvPath = $csvPath
+                Plot = (New-BandwidthTestPlotStore 1 $plotPath)
+            }
+            $state = @{ Outputs = @($output); Clock = [Diagnostics.Stopwatch]::StartNew() }
+            try {
+                $sample = New-BandwidthTestSample -Dt 0.25 -InBytes 100
+                Write-BandwidthTestSamples $state @{ peer = $sample } 1000 1000.25
+                Write-BandwidthTestSamples $state @{ peer = $sample } 1001 1001.25
+                if ($stage -eq 'pending sample') {
+                    $bad = $sample.Clone()
+                    $bad.InBytes = 'not a byte count'
+                    { Write-BandwidthTestSamples $state @{ peer = $bad } 1001.25 1001.5 } | Should -Throw '*not a byte count*'
+                } else {
+                    $state.BandwidthInteropSession = [IO.MemoryStream]::new()
+                    Mock Update-BandwidthInteropTest { throw 'Interop fixture failure' }
+                }
+                $saveError = $null
+                try { Save-BandwidthTestOutputs $state -Final } catch { $saveError = $_.Exception.Message }
+                @(Import-Csv -LiteralPath $csvPath).Count | Should -Be 2
+                $plot = Open-BandwidthTestPlot 1 $plotPath
+                try { $plot.Series['peer'].Count | Should -Be 2 }
+                finally { $plot.Lock.Dispose() }
+                $saveError | Should -BeLike $message
+            } finally { Close-BandwidthTestOutputs $state.Outputs }
+        }
+    }
+
     It 'attempts every final plot save and releases locks after an independent CSV failure' {
         InModuleScope Network-Tools {
             Mock Write-BandwidthTestRow { throw 'Fixture row failure' }
@@ -11465,6 +11504,138 @@ Describe 'Bandwidth test plots and CSV' {
             $state.BufferedBytes | Should -Be 0
             $out.CsvError | Should -BeNullOrEmpty
             Invoke-BandwidthTestKey $state $ctrlC | Should -BeFalse
+        }
+    }
+
+    It 'saves every finished interval when a pipeline stops between its plot and <Recording> CSV writes' -TestCases @(
+        @{ Recording = 'disk' }
+        @{ Recording = 'memory' }
+    ) {
+        param ($Recording)
+        $capture = [hashtable]::Synchronized(@{})
+        $atCsv = [Threading.ManualResetEventSlim]::new()
+        $resume = [Threading.ManualResetEventSlim]::new()
+        $shell = [powershell]::Create()
+        try {
+            [void]$shell.AddScript({
+                [CmdletBinding()]
+                param ($ModulePath, $Folder, $Memory, $Capture, $AtCsv, $Resume)
+                $ErrorActionPreference = 'Stop'
+                $Capture.Caller = $PSCmdlet
+                $module = Import-Module $ModulePath -PassThru
+                & $module {
+                    param ($Folder, $Memory, $Capture, $AtCsv, $Resume)
+                    $engine = Initialize-BandwidthTestEngine
+                    $pauseCsv = {
+                        param ($AtCsv, $Resume)
+                        $script:OriginalCsvLine = ${function:ConvertTo-BandwidthTestCsvLine}
+                        $script:AtCsv = $AtCsv
+                        $script:ResumeCsv = $Resume
+                        function script:ConvertTo-BandwidthTestCsvLine {
+                            param ($Row)
+                            if (-not $script:AtCsv.IsSet) {
+                                $script:AtCsv.Set()
+                                if (-not $script:ResumeCsv.Wait(20000)) { throw 'Timed out waiting to resume the CSV write.' }
+                            }
+                            & $script:OriginalCsvLine $Row
+                        }
+                    }
+                    & $pauseCsv $AtCsv $Resume
+
+                    $state = @{
+                        Engine = $engine; Views = @{}; TotalView = (New-BandwidthTestView 'Total'); BufferedBytes = 0L
+                        MemoryRecording = $Memory; OutputLimit = 1MB; Clock = [Diagnostics.Stopwatch]::StartNew()
+                        Outputs = @(foreach ($interval in 1, 2) {
+                            $path = Join-Path $Folder "$interval.csv"
+                            $csv = if ($Memory) {
+                                $writer = [IO.StringWriter]::new()
+                                $writer.WriteLine($script:BandwidthTestCsvHeader)
+                                $writer
+                            } else { Open-BandwidthTestCsv $path }
+                            @{
+                                Interval = $interval; Aggregator = (New-BandwidthTestAggregator $interval)
+                                Plot = (New-BandwidthTestPlotStore $interval (Join-Path $Folder "$interval.svg"))
+                                Csv = $csv; CsvPath = $path; Summary = ($interval -eq 1)
+                            }
+                        })
+                    }
+                    $capture.State = $state
+                    try {
+                        $samples = [ordered]@{}
+                        foreach ($name in 'peer-a', 'peer-b', 'Total') {
+                            $state.Views[$name] = New-BandwidthTestView $name
+                            $samples[$name] = New-BandwidthTestSample -Dt 2 -InBytes 250000 -OutBytes 125000
+                        }
+                        Write-BandwidthTestSamples $state $samples 1000 1002
+                        foreach ($name in @($samples.Keys)) {
+                            $samples[$name] = New-BandwidthTestSample -Dt 0.25 -InBytes 10 -OutBytes 5
+                        }
+                        Write-BandwidthTestSamples $state $samples 1002 1002.25
+                    } finally {
+                        try { Save-BandwidthTestOutputs $state -Final }
+                        finally { Close-BandwidthTestOutputs $state.Outputs }
+                    }
+                } $Folder $Memory $Capture $AtCsv $Resume
+            }).AddArgument($modulePath).AddArgument($TestDrive).AddArgument($Recording -eq 'memory').AddArgument($capture).AddArgument($atCsv).AddArgument($resume)
+            $handle = $shell.BeginInvoke()
+            $atCsv.Wait(15000) | Should -BeTrue -Because 'the fixture must reach the first CSV write'
+            $capture.State.Outputs[0].Plot.Series['peer-a'].Count | Should -Be 1
+            $stop = $shell.BeginStop($null, $null)
+            $deadline = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $capture.Caller.Stopping -and $deadline.Elapsed.TotalSeconds -lt 5) {
+                Start-Sleep -Milliseconds 10
+            }
+            $capture.Caller.Stopping | Should -BeTrue
+            $resume.Set()
+            $stop.AsyncWaitHandle.WaitOne(15000) | Should -BeTrue -Because 'stopping must finish the final save promptly'
+            $shell.EndStop($stop)
+            { $shell.EndInvoke($handle) } | Should -Throw '*pipeline has been stopped*'
+
+            foreach ($output in $capture.State.Outputs) {
+                $rows = if ($Recording -eq 'memory') { $output.Csv.ToString() | ConvertFrom-Csv }
+                    else { Import-Csv -LiteralPath $output.CsvPath }
+                $rows.Count | Should -Be 6
+                $rows[0..2].Peer | Should -Be @('peer-a', 'peer-b', 'Total')
+                foreach ($name in 'peer-a', 'peer-b', 'Total') {
+                    $series = $output.Plot.Series[$name]
+                    $series.Count | Should -Be 2
+                    $expectedTimes = @($series.Time(0), $series.Time(1))
+                    $expectedTimes | Should -Be @(1000, 1002)
+                    $recordedTimes = @($rows | Where-Object Peer -eq $name | ForEach-Object { ([DateTimeOffset]$_.Time).ToUnixTimeSeconds() })
+                    $recordedTimes | Should -Be $expectedTimes
+                }
+            }
+            $capture.State.Views['peer-a'].PeakIn1s | Should -Be 1e6
+            $capture.State.Views['peer-b'].PeakOut1s | Should -Be 5e5
+            $capture.State.TotalView.PeakIn1s | Should -Be 1e6
+            $capture.State.Omitted | Should -BeNullOrEmpty
+        } finally {
+            $resume.Set()
+            $shell.Dispose()
+            $atCsv.Dispose()
+            $resume.Dispose()
+        }
+    }
+
+    It 'resumes a sample batch when another batch started at the same timestamp' {
+        InModuleScope Network-Tools {
+            $output = @{ Aggregator = (New-BandwidthTestAggregator 1) }
+            $state = @{ Outputs = @($output) }
+            $sample = New-BandwidthTestSample -Dt 0.25 -InBytes 50
+            Write-BandwidthTestSamples $state ([ordered]@{ continuing = $sample; departed = $sample }) 1000 1000.25
+            $state.SampleUpdate = @{
+                Id = [object]::new(); Start = 1000; Now = 1000.25
+                Samples = [ordered]@{ continuing = $sample; newcomer = $sample }
+            }
+            # Only the first peer had committed this update when the pipeline stopped.
+            [void](Add-BandwidthTestSample $output.Aggregator continuing 1000 $sample $state.SampleUpdate.Id)
+            Complete-BandwidthTestSampleUpdate $state
+
+            $rows = Complete-BandwidthTestAggregator $output.Aggregator
+            $rows.Count | Should -Be 3
+            ($rows | Where-Object Entity -eq 'continuing').Seconds | Should -Be 0.5
+            ($rows | Where-Object Entity -eq 'departed').Seconds | Should -Be 0.25
+            ($rows | Where-Object Entity -eq 'newcomer').Seconds | Should -Be 0.25
         }
     }
 
@@ -12357,6 +12528,84 @@ Describe 'Invoke-BandwidthTest on loopback' {
         $finalRows | Should -BeGreaterThan $before.Count
         $finalRows | Should -BeGreaterThan $beforeCsv
         @(Import-Csv -LiteralPath $csv).Count | Should -Be $finalRows
+    }
+
+    It 'finishes the recordings and releases the port when stopped during shutdown' {
+        $portA = Get-FreeTestPort
+        $portB = Get-FreeTestPort
+        $folder = Join-Path $TestDrive stop-during-shutdown
+        $plot = Join-Path $folder 'bwtest-1s.svg'
+        $csv = Join-Path $folder 'bwtest-1s.csv'
+        $shutdown = [hashtable]::Synchronized(@{
+            Reached = [Threading.ManualResetEventSlim]::new()
+            Resume = [Threading.ManualResetEventSlim]::new()
+        })
+        $shell = [powershell]::Create()
+        try {
+            $b = Start-TestInstance @{ Peer = "127.0.0.1:$portA"; Port = $portB; PacketRate = 50; NoPlot = $true }
+            [void]$shell.AddScript({
+                [CmdletBinding()]
+                param ($ModulePath, $Port, $PeerPort, $Folder, $Shutdown)
+                $ErrorActionPreference = 'Stop'
+                $Shutdown.Caller = $PSCmdlet
+                $module = Import-Module $ModulePath -PassThru
+                & $module {
+                    param ($Shutdown)
+                    $script:FixtureShutdown = $Shutdown
+                    $script:OriginalCloseConnections = ${function:Close-BandwidthTestConnections}
+                    function script:Close-BandwidthTestConnections {
+                        param ($State)
+                        if (-not $script:FixtureShutdown.Reached.IsSet) {
+                            $script:FixtureShutdown.Reached.Set()
+                            if (-not $script:FixtureShutdown.Resume.Wait(20000)) { throw 'Timed out waiting to stop during shutdown.' }
+                        }
+                        & $script:OriginalCloseConnections $State
+                    }
+                } $Shutdown
+                Invoke-BandwidthTest -Peer "127.0.0.1:$PeerPort" -Port $Port -LocalAddress 127.0.0.1 -PacketRate 50 -NoDisplay `
+                    -Duration 3.5 -OutputPath $Folder -CsvInterval 1 -CheckpointSeconds 60 -PlotFile 'bwtest-1s.svg' -CsvFile 'bwtest-1s.csv'
+            }).AddArgument($modulePath).AddArgument($portA).AddArgument($portB).AddArgument($folder).AddArgument($shutdown)
+            $inputBuffer = [Management.Automation.PSDataCollection[psobject]]::new()
+            $inputBuffer.Complete()
+            $output = [Management.Automation.PSDataCollection[psobject]]::new()
+            $handle = $shell.BeginInvoke($inputBuffer, $output)
+            $shutdown.Reached.Wait(15000) | Should -BeTrue
+            $plot | Should -Not -Exist
+            $before = @(Import-Csv -LiteralPath $csv).Count
+            $before | Should -BeGreaterThan 0
+            $stop = $shell.BeginStop($null, $null)
+            $deadline = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $shutdown.Caller.Stopping -and $deadline.Elapsed.TotalSeconds -lt 5) { Start-Sleep -Milliseconds 10 }
+            $shutdown.Caller.Stopping | Should -BeTrue
+            $shutdown.Resume.Set()
+            $stop.AsyncWaitHandle.WaitOne(15000) | Should -BeTrue
+            $shell.EndStop($stop)
+            { $shell.EndInvoke($handle) } | Should -Throw '*pipeline has been stopped*'
+            $output.Count | Should -Be 0
+
+            $rows = @(Import-Csv -LiteralPath $csv)
+            $rows.Count | Should -Be ($before + 1)
+            $points = [regex]::Matches([IO.File]::ReadAllText($plot), '(?m)^127[.]0[.]0[.]1:[0-9]+,([0-9.]+),')
+            $plotTimes = @($points | ForEach-Object { [double]$_.Groups[1].Value })
+            $csvTimes = @($rows | ForEach-Object { ([DateTimeOffset]$_.Time).ToUnixTimeMilliseconds() / 1000.0 })
+            $plotTimes | Should -Be $csvTimes
+            "$csv.lock" | Should -Not -Exist
+            "$plot.lock" | Should -Not -Exist
+            $tcp = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, $portA)
+            $udp = [Net.Sockets.UdpClient]::new()
+            try {
+                $tcp.Start()
+                $udp.Client.Bind([Net.IPEndPoint]::new([ipaddress]::Loopback, $portA))
+            } finally {
+                $udp.Dispose()
+                $tcp.Stop()
+            }
+        } finally {
+            $shutdown.Resume.Set()
+            $shell.Dispose()
+            $shutdown.Resume.Dispose()
+            $shutdown.Reached.Dispose()
+        }
     }
 
     It 'preserves the last checkpoint after an abrupt process kill and resumes the same series' {
