@@ -281,6 +281,47 @@ function testBandwidth({find, update, events}) {
     assert.deepEqual(headings(),['Total',up.Peer,lost.Peer],'Total appears first with two peers');
     assert.match(upCount(),/^1\/2 up\b/,'Only live peers count as up, excluding Total');
 
+    const live = {
+        Time:nextReading, Elapsed:2, Mode:'TCP', Listen:'0.0.0.0:5001',
+        Rows:[{...up,TcpStatus:'TCP in waiting',StreamState:'adapting'},total],
+        Events:[up.Peer + ' control up']
+    };
+    const tcpStatus = () => find('.flow .flow-event')?.textContent;
+    const publish = (status, fields = {}, reset = false) => events.onmessage({data:JSON.stringify({
+        reset,monitors:[],dnsTabs:[],runs:[{
+            tool:'bandwidth',slot:'bandwidth',status,rows:[],omitted:0,live,...fields
+        }]
+    })});
+    update(live);
+    assert.equal(tcpStatus(),'TCP in waiting');
+    publish('Stopping');
+    assert.equal(tcpStatus(),'TCP in waiting');
+
+    const time = new Date(live.Time).toLocaleTimeString();
+    const assertFinished = status => {
+        assert.equal(tcpStatus(),undefined,status + ' should not show the live TCP status');
+        assert.equal(find('.live-bandwidth .reading-meta span:first-child').textContent,
+            `Last reading ${time} · ${live.Mode} · ${live.Listen}`);
+        assert.equal(find('#state').textContent,status);
+    };
+    const summary = {rows:[{Peer:up.Peer,Seconds:2,InAvgBps:2000000,OutAvgBps:1000000}]};
+    for (const reset of [false,true]) {
+        publish('Completed',summary,reset);
+        assertFinished('Completed');
+        assert.equal(find('#results .subheading').textContent,'Run summary');
+        assert.match(find('.flow-metrics').textContent,/adapting/);
+        assert.equal(find('.live-bandwidth > .flow-event').textContent,live.Events[0]);
+    }
+
+    live.Rows[0].TcpStatus = 'TCP out retrying. Connection refused';
+    publish('Stopped');
+    assertFinished('Stopped');
+
+    live.Rows[0].TcpStatus = 'TCP in waiting, out retrying. Connection refused';
+    publish('Failed',{message:'The test failed.'});
+    assertFinished('Failed');
+    assert.equal(find('#problem').textContent,'The test failed.');
+
     const warnings = ['192.0.2.40','192.0.2.50'].map(address =>
         `Never connected to ${address} port 5301. Check that the test is running there, that both peers have the right address and port, and that a firewall isn't blocking the port.`);
     events.onmessage({data:JSON.stringify({

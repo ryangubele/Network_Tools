@@ -2626,8 +2626,10 @@ function bandwidthReadings(snap,active) {
     const count = peers.filter(r => r.Status === 'Up').length;
     const elapsed = Math.floor(snap.Elapsed);
     const clock = [Math.floor(elapsed / 3600),Math.floor(elapsed / 60) % 60,elapsed % 60].map(n => String(n).padStart(2,'0')).join(':');
+    const time = new Date(snap.Time).toLocaleTimeString();
     const meta = el('div',undefined,'reading-meta');
-    meta.append(el('span',snap.Mode + ' · ' + snap.Listen),el('span',count + '/' + peers.length + ' up · ' + clock));
+    const reading = (active ? '' : 'Last reading ' + time + ' · ') + snap.Mode + ' · ' + snap.Listen;
+    meta.append(el('span',reading),el('span',count + '/' + peers.length + ' up · ' + clock));
     section.append(meta);
     const rows = peers.length === 1 && peers[0].Kind === 'Peer' ? peers :
         [...snap.Rows.filter(r => r.Kind === 'Total'),...peers];
@@ -2636,7 +2638,7 @@ function bandwidthReadings(snap,active) {
         const heading = el('div',undefined,'flow-heading');
         heading.append(el('h3',r.Peer),el('span',[r.Status,r.Layer].filter(Boolean).join(' · ')));
         card.append(heading);
-        if (r.TcpStatus) card.append(el('p',r.TcpStatus,'flow-event'));
+        if (active && r.TcpStatus) card.append(el('p',r.TcpStatus,'flow-event'));
         if (r.Status === 'Up') {
             const numbers = el('div',undefined,'flow-rates');
             for (const [direction,bps] of [['Inbound',r.InBps],['Outbound',r.OutBps]]) {
@@ -2669,7 +2671,7 @@ function bandwidthReadings(snap,active) {
         section.append(card);
     }
     if (snap.Events?.length) section.append(el('p',snap.Events.at(-1),'flow-event'));
-    byId('updated').textContent = (active ? 'Updated ' : 'Last reading ') + new Date(snap.Time).toLocaleTimeString();
+    if (active) byId('updated').textContent = 'Updated ' + time;
     return section;
 }
 function updateDnsClock() {
