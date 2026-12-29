@@ -2419,11 +2419,27 @@ function dhcpReadings(run,box) {
     }
     return section;
 }
+function protectCsvText(text) {
+    // Keep this whitespace set and rule in sync with the discovery packet writer.
+    // Match each padding run once, then check the character after it.
+    const padding = /;?["\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+|;|^/g;
+    return text.replace(padding,(prefix,index) => {
+        const formula = /[=+@-]/.test(text.charAt(index + prefix.length));
+        const leading = index === 0 && (/^[\t\r\n]/.test(prefix) || (formula && !prefix.startsWith(';')));
+        return (leading ? "'" : '') + (formula ? prefix.replace(/[;\t\r\n]/g,"$&'") : prefix);
+    });
+}
 function downloadTable(columns,rows,file) {
     const cell = value => {
         if (value == null) return '';
-        let text = typeof value === 'object' ? JSON.stringify(value) : String(value);
-        if (typeof value === 'string' && /^[\s]*[=+@-]|^[\t\r\n]/.test(text)) text = "'" + text;
+        let text;
+        if (typeof value === 'string') text = protectCsvText(value);
+        else if (typeof value === 'object') {
+            text = JSON.stringify(value);
+            // For a JSON string, an added apostrophe belongs inside its quotes.
+            if (text.startsWith('"')) text = '"' + protectCsvText(text.slice(1,-1)) + '"';
+            else if (text.startsWith('{') || text.startsWith('[')) text = protectCsvText(text);
+        } else text = String(value);
         return '"' + text.replaceAll('"','""') + '"';
     };
     const lines = [columns,...rows.map(row => columns.map(key => row[key]))];

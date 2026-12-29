@@ -404,6 +404,21 @@ function Start-NetworkToolsWebUI {
     $packetWriter = {
         param ($response, $packets)
         $ErrorActionPreference = 'Stop'
+        # Keep this whitespace set and rule in sync with protectCsvText in web/app.js.
+        # Match each padding run once, then check the character after it.
+        $padding = [regex]::new(';?["\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+|;|^')
+        function Protect-CsvText([string]$Text) {
+            $padding.Replace($Text, {
+                param ($match)
+                $prefix = $match.Value
+                $end = $match.Index + $match.Length
+                $formula = $end -lt $Text.Length -and '=+@-'.IndexOf($Text[$end]) -ge 0
+                $leading = $match.Index -eq 0 -and ($prefix -match '^[\t\r\n]' -or ($formula -and !$prefix.StartsWith(';')))
+                $start = if ($leading) { "'" } else { '' }
+                if ($formula) { $prefix = $prefix -replace '[;\t\r\n]', '$0''' }
+                return $start + $prefix
+            })
+        }
         $columns = 'Time','InterfaceName','Protocol','Source','SourceMac','SourceMacOrigin','FrameSourceMac','IsLocal','MacVendor',
             'Destination','Name','PortId','TtlSeconds','Summary','Details'
         $writer = [IO.StreamWriter]::new($response.OutputStream, [Text.UTF8Encoding]::new($true), 65536, $true)
@@ -419,10 +434,16 @@ function Start-NetworkToolsWebUI {
                             if ($key -notin 'EntityId','GroupId') { $value[$key] = $packet.Details[$key] }
                         }
                     }
-                    [string]$cell = if ($column -eq 'Details') { ConvertTo-Json -InputObject $value -Depth 8 -Compress }
+                    [string]$cell = if ($column -eq 'Details') {
+                        $json = ConvertTo-Json -InputObject $value -Depth 8 -Compress
+                        # For a JSON string, an added apostrophe belongs inside its quotes.
+                        if ($json.StartsWith('"')) { '"' + (Protect-CsvText ($json.Substring(1, $json.Length - 2))) + '"' }
+                        elseif ($json[0] -in '{','[') { Protect-CsvText $json }
+                        else { $json }
+                    }
                         elseif ($value -is [datetime]) { $value.ToString('o') }
+                    elseif ($value -is [string]) { Protect-CsvText $value }
                         else { [string]$value }
-                    if ($cell -match '^\s*[=+@-]|^[\t\r\n]') { $cell = "'" + $cell }
                     '"' + $cell.Replace('"','""') + '"'
                 }
                 $writer.WriteLine($cells -join ',')
