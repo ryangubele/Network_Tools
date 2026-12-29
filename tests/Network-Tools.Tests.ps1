@@ -9052,14 +9052,22 @@ Describe 'Stream budget regressions' {
             $active = @{ Name = 'active'; Up = $true; Pumps = @(1,2); Sinks = @(); Plan = (New-BandwidthStreamPlan)
                 TcpTxCounter = @{ Value = 100 }; RemoteStats = @{ Time = 5; TcpMeasurement = @{ Streams = 2 } } }
             $state = @{ Peers = @($active,$peer); MaxStreams = 2; MaxPerPeer = 2; Clock = [Diagnostics.Stopwatch]::StartNew()
-                Events = [Collections.Generic.List[object]]::new(); RunWindow = (New-BandwidthTestRunWindow 10) }
+                Events = [Collections.Generic.List[object]]::new(); Views = [ordered]@{}; RunWindow = (New-BandwidthTestRunWindow 10) }
             Set-BandwidthTestPlanLimit $peer.Plan 0 4
             Set-BandwidthTestPumpCount $state $peer 0 4
             Set-BandwidthTestPumpCount $state $peer 0 5
             $state.Events.Text | Should -Be 'west waiting for an outbound stream slot'
+            (Get-BandwidthTestLiveSnapshot $state).Events | Should -Be 'west waiting for an outbound stream slot'
+            $state.Events[0].Time = -31
+            (Get-BandwidthTestLiveSnapshot $state).Events | Should -BeNullOrEmpty
+            $state.Events[0].Time = $state.Clock.Elapsed.TotalSeconds
             $active.Plan.VerifiedSteady = $true
             Add-BandwidthTestRunSample $state 4.9 5 @{ active = (New-BandwidthTestSample -Dt 0.1) }
             $state.RunWindow.Begin | Should -Be 5
+            $state.MaxStreams = 3
+            $peer.PairBudget = 1
+            Set-BandwidthTestPumpCount $state $peer 0 6
+            $state.Events | Should -BeNullOrEmpty
         }
     }
 

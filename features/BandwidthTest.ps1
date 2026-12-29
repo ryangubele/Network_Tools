@@ -20,6 +20,7 @@ $script:BandwidthTestJitterFreshUs = 5000000
 
 $script:BandwidthTestReportFreshSeconds = 5.0
 $script:BandwidthTestTcpDropGraceSeconds = 2.0
+$script:BandwidthTestEventSeconds = 30.0
 
 $script:BandwidthTestStabilitySeconds = 30.0
 $script:BandwidthTestSmallerCountEvidenceSeconds = 240.0
@@ -2451,14 +2452,16 @@ function Get-BandwidthTestLiveSnapshot {
         }
         [pscustomobject]$row
     }
+    $elapsed = $State.Clock.Elapsed.TotalSeconds
     [pscustomobject]@{
         PSTypeName = 'NetworkTools.BandwidthTestSnapshot'
         Time = [datetime]::UtcNow.ToString('o')
-        Elapsed = $State.Clock.Elapsed.TotalSeconds
+        Elapsed = $elapsed
         Mode = $State.ModeText
         Listen = $State.ListenText
         Rows = @($rows)
-        Events = @($State.Events | Select-Object -Last 5 | ForEach-Object { $_.Text })
+        Events = @($State.Events | Where-Object { $elapsed - $_.Time -lt $script:BandwidthTestEventSeconds } |
+            Select-Object -Last 5 | ForEach-Object { $_.Text })
         Error = $State.LastError
     }
 }
@@ -2538,7 +2541,7 @@ function Format-BandwidthTestFrame {
         }
     }
     $right2 = @()
-    $recent = @($State.Events | Where-Object { $now - $_.Time -lt 30 })
+    $recent = @($State.Events | Where-Object { $now - $_.Time -lt $script:BandwidthTestEventSeconds })
     if ($recent.Count) {
         $latest = $recent[-1]
         $right2 += New-BandwidthSegment -Parts @((New-BandwidthPart $latest.Text $latest.Code)) -Priority 0.5
@@ -3319,6 +3322,10 @@ function Set-BandwidthTestPumpCount {
     $blocked = $available -eq 0 -and $Peer.Plan.StreamWant -gt 0
     if ($blocked -and -not $Peer.BudgetBlocked) {
         Add-BandwidthTestEvent $State "$($Peer.Name) waiting for an outbound stream slot"
+        $Peer.BudgetWaitEvent = $State.Events[$State.Events.Count - 1]
+    } elseif (!$blocked -and $Peer.BudgetWaitEvent) {
+        [void]$State.Events.Remove($Peer.BudgetWaitEvent)
+        $Peer.BudgetWaitEvent = $null
     }
     $Peer.BudgetBlocked = $blocked
     $Peer.RampPending = $false
