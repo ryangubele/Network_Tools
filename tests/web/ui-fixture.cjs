@@ -2199,6 +2199,88 @@ async function exerciseUi(fixture, catalogSnapshot) {
             }
             return;
         }
+        if (fixture === 'snmp-version') {
+            const id = process.argv[3];
+            const requests = [];
+            const fetch = window.fetch;
+            window.fetch = async (path,options) => {
+                if (path === '/help/catalog') return {ok:true,json:async () => JSON.parse(readAsset('help-catalog.json'))};
+                if (path === '/tools/validate') return {ok:true,json:async () => ({ok:true})};
+                if (path === '/tools/' + id + '/start') {
+                    requests.push(JSON.parse(options.body));
+                    return {ok:true};
+                }
+                return fetch(path,options);
+            };
+            events.onmessage({data:JSON.stringify({monitors:['monitor'],snmpTabs:['snmp'],dnsTabs:[],runs:[]})});
+            await navigate(id);
+            const form = find('#settings'), {Version,Community,ComputerName,UserName} = form.elements;
+            const login = {UserName:'fixture-user',AuthProtocol:'SHA256',AuthPassword:'fixture-auth',
+                PrivProtocol:'AES',PrivPassword:'fixture-privacy',Context:'fixture-context'};
+            const assertFields = v3 => {
+                for (const name of Object.keys(login)) {
+                    const field = form.elements.namedItem(name);
+                    assert.equal(field.closest('.field').hidden,!v3,id + ': visibility of ' + name);
+                    assert.equal(field.disabled,!v3,id + ': availability of ' + name);
+                }
+                assert.equal(UserName.required,v3);
+                assert.equal(Community.closest('.field').hidden,v3);
+                assert.equal(Community.disabled,v3);
+            };
+            const selectVersion = version => {
+                Version.value = version;
+                Version.dispatchEvent(new window.Event('change',{bubbles:true}));
+            };
+            const start = async () => {
+                const before = requests.length;
+                form.requestSubmit();
+                await flush();
+                assert.equal(requests.length,before + 1,'A start request should reach the tool endpoint');
+                return requests.at(-1);
+            };
+            const copy = async selector => {
+                const button = find(selector);
+                assert.equal(button.closest('[hidden]'),null);
+                await button.onclick();
+                assert.ok(copied?.includes(catalog.tools.find(tool => tool.id === id).command),find('#problem').textContent);
+                return copied;
+            };
+            assert.equal(Version.value,'2c');
+            assertFields(false);
+            ComputerName.value = '192.0.2.5';
+            ComputerName.dispatchEvent(new window.Event('input',{bubbles:true}));
+            for (let i = 0; ComputerName.dataset.networkValidation === 'pending' && i < 40; i++) {
+                await new Promise(resolve => setTimeout(resolve,25));
+            }
+            assert.equal(ComputerName.dataset.networkValidation,undefined);
+            Community.value = 'fixture-community';
+            selectVersion('3');
+            assertFields(true);
+            assert.ok(UserName.closest('details').open);
+            for (const [name,value] of Object.entries(login)) form.elements.namedItem(name).value = value;
+            UserName.dispatchEvent(new window.Event('input',{bubbles:true}));
+            const v3 = await start();
+            assert.equal(v3.Version,'3');
+            assert.ok(!Object.hasOwn(v3,'Community'));
+            for (const [name,value] of Object.entries(login)) assert.equal(v3[name],value);
+            assert.doesNotMatch(await copy('#tool-copy-secrets [data-copy-part="all"]'),/fixture-community/);
+            assert.match(copied,/fixture-privacy/);
+
+            selectVersion('2c');
+            assertFields(false);
+            const v2c = await start();
+            assert.equal(v2c.Version,'2c');
+            assert.equal(v2c.Community,'fixture-community');
+            for (const name of Object.keys(login)) assert.ok(!Object.hasOwn(v2c,name),name);
+            const command = await copy('#tool-copy-command');
+            assert.match(command,/fixture-community/);
+            assert.doesNotMatch(command,/-UserName|-AuthProtocol|-AuthPassword|-PrivProtocol|-PrivPassword|-Context|fixture-(?:user|auth|privacy|context)/);
+            selectVersion('1');
+            assertFields(false);
+            selectVersion('3');
+            assert.equal(UserName.value,'fixture-user');
+            return;
+        }
         if (fixture === 'result-numbers') {
             const cells = (selector, columns) => {
                 const row = find(selector);

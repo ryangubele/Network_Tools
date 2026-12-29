@@ -51,6 +51,15 @@ Describe 'Web UI shared controls' -Tag 'WebUi' {
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
     }
 
+    It 'only sends and copies login fields for the selected SNMP version in <Tool>' -ForEach @(
+        @{ Tool = 'monitor' }
+        @{ Tool = 'interfaces' }
+        @{ Tool = 'snmp' }
+    ) {
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') snmp-version $Tool 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+
     It 'adds the UTC time to the name of each download' {
         $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') downloads 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
