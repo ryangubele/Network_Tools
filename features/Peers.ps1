@@ -20,7 +20,7 @@ function Initialize-NetworkTraceHub {
                 $parts = $source -split 'namespace NetworkTools\.Traces\s*\{', 2
                 "namespace $namespace {`n" + $parts[0] + $parts[1]
             }
-            Add-Type -TypeDefinition ($code -join "`n") -ErrorAction Stop
+            Import-NetworkToolsCompiledType -Engine trace-hub -TypeName "$namespace.TraceHub" -TypeDefinition ($code -join "`n")
         }
     } finally { [Threading.Monitor]::Exit($lock) }
     $namespace

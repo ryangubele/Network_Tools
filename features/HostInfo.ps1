@@ -47,7 +47,8 @@ function Get-NetworkHostRoutes {
                     [Threading.Monitor]::Enter($compileLock)
                     try {
                         if (!('NetworkTools.WindowsRouteTable' -as [type])) {
-                            Add-Type -Path (Join-Path $script:NetworkToolsRoot 'src/WindowsRouteTable.cs') -ErrorAction Stop
+                            $source = [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/WindowsRouteTable.cs'))
+                            Import-NetworkToolsCompiledType -Engine windows-routes -TypeName NetworkTools.WindowsRouteTable -TypeDefinition $source
                         }
                     } finally {
                         [Threading.Monitor]::Exit($compileLock)
@@ -350,7 +351,7 @@ function Get-NetworkHostSystem {
         } catch { Write-Verbose "Could not read the Windows processor name: $_" }
         if (!('NetworkTools.HostMemory' -as [type])) {
             try {
-                Add-Type -ErrorAction Stop -TypeDefinition @'
+                Import-NetworkToolsCompiledType -Engine host-memory -TypeName NetworkTools.HostMemory -TypeDefinition @'
 using System.Runtime.InteropServices;
 namespace NetworkTools {
     public static class HostMemory {

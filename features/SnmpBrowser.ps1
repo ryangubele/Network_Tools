@@ -41,7 +41,7 @@ function Get-SnmpMibCatalogType {
     $typeName = "$namespace.MibCatalog"
     [Threading.Monitor]::Enter([string]::Intern($typeName))
     try {
-        if (!($typeName -as [type])) { Add-Type -TypeDefinition ($source.Replace('__NAMESPACE__',$namespace)) -ErrorAction Stop }
+        if (!($typeName -as [type])) { Import-NetworkToolsCompiledType -Engine snmp-mib -TypeName $typeName -TypeDefinition ($source.Replace('__NAMESPACE__',$namespace)) }
         $script:SnmpMibCatalogType = $typeName -as [type]
     } finally { [Threading.Monitor]::Exit([string]::Intern($typeName)) }
     $script:SnmpMibCatalogType

@@ -74,7 +74,7 @@ function Initialize-BandwidthTestEngine {
             if ($missingReferences.Count) {
                 $compiler.ReferencedAssemblies = [IO.Directory]::GetFiles($referenceDir, '*.dll') + $missingReferences
             }
-            Add-Type -TypeDefinition $source -Language CSharp -ErrorAction Stop @compiler
+            Import-NetworkToolsCompiledType -Engine bandwidth -TypeName "$namespace.Wire" -TypeDefinition $source @compiler
         } catch {
 
             if (-not ("$namespace.Wire" -as [type])) {

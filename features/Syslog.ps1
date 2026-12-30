@@ -10,7 +10,7 @@ function Initialize-Syslog {
     [Threading.Monitor]::Enter($gate)
     try {
         if (!("$namespace.SyslogLog" -as [type])) {
-            Add-Type -TypeDefinition $source.Replace('namespace NetworkTools.Syslog', "namespace $namespace") -ErrorAction Stop
+            Import-NetworkToolsCompiledType -Engine syslog -TypeName "$namespace.SyslogLog" -TypeDefinition $source.Replace('namespace NetworkTools.Syslog', "namespace $namespace")
         }
     } finally { [Threading.Monitor]::Exit($gate) }
     $script:SyslogNamespace = $namespace

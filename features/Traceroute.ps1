@@ -82,7 +82,7 @@ function Initialize-NetworkTraceLists {
     [Threading.Monitor]::Enter($lock)
     try {
         if (!('NetworkTools.Traces.ResponderList' -as [type])) {
-            Add-Type -TypeDefinition @"
+            Import-NetworkToolsCompiledType -Engine trace-lists -TypeName NetworkTools.Traces.ResponderList -TypeDefinition @"
 using System.Collections.Generic;
 using System.Linq;
 using System.Management.Automation;
@@ -232,7 +232,7 @@ function Initialize-NetworkTraceProbe {
             })
             $compiler = @{}
             if ($missing.Count) { $compiler.ReferencedAssemblies = [IO.Directory]::GetFiles($ref, '*.dll') + $missing }
-            Add-Type -TypeDefinition $source.Replace('namespace NetworkTools', "namespace $namespace") -ErrorAction Stop @compiler
+            Import-NetworkToolsCompiledType -Engine "trace-probe-$($Class.ToLowerInvariant())" -TypeName "$namespace.$Class" -TypeDefinition $source.Replace('namespace NetworkTools', "namespace $namespace") @compiler
         }
     } finally { [Threading.Monitor]::Exit($lock) }
     "$namespace.$Class" -as [type]

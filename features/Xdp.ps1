@@ -160,7 +160,7 @@ $script:XdpSocketAccessCompiler = {
 function Initialize-NetworkToolsXdpSocketAccess {
     if ('NetworkToolsXdpSocketAccess' -as [type]) { return }
     $compiler = & $script:XdpSocketAccessCompiler
-    Add-Type -TypeDefinition $script:XdpSocketAccessSource -ErrorAction Stop @compiler
+    Import-NetworkToolsCompiledType -Engine xdp-access -TypeName NetworkToolsXdpSocketAccess -TypeDefinition $script:XdpSocketAccessSource @compiler
 }
 
 function Test-NetworkToolsXdpCurrentUserEntry {

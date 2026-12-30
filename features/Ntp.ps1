@@ -22,7 +22,7 @@ function Initialize-Ntp {
     [Threading.Monitor]::Enter($compileLock)
     try {
         if (!("$namespace.NtpServer" -as [type])) {
-            Add-Type -TypeDefinition $script:NtpSource.Replace('namespace NetworkTools.Ntp', "namespace $namespace") -ErrorAction Stop
+            Import-NetworkToolsCompiledType -Engine ntp -TypeName "$namespace.NtpServer" -TypeDefinition $script:NtpSource.Replace('namespace NetworkTools.Ntp', "namespace $namespace")
         }
     } finally { [Threading.Monitor]::Exit($compileLock) }
     $script:NtpNamespace = $namespace

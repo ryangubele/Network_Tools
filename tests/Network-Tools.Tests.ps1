@@ -382,6 +382,330 @@ Describe 'Strict network input' -Tag 'StrictNetworkInput' {
     }
 }
 
+Describe 'Compiled type cache' -Tag 'CompileCache' {
+    BeforeDiscovery {
+        $windowsAdministrator = $false
+        if ($IsWindows) {
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            try {
+                $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+                $windowsAdministrator = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            } finally { $identity.Dispose() }
+        }
+        $linuxPrivileged = $IsLinux -and ((id -u) -eq '0' -or (id -g) -eq '0' -or
+            [IO.File]::ReadAllText('/proc/thread-self/status') -match '(?m)^CapPrm:[ \t]+[0-9a-f]*[1-9a-f][0-9a-f]*$')
+        $withoutUserCache = $windowsAdministrator -or $linuxPrivileged
+        $canSudoCache = $IsLinux -and !$linuxPrivileged -and (Get-Command sudo -ErrorAction Ignore) -and $(sudo -n true 2>$null; $LASTEXITCODE -eq 0)
+    }
+
+    BeforeAll {
+        $fixture = Join-Path $TestDrive 'compile-cache.ps1'
+        [IO.File]::WriteAllText($fixture, @'
+param ([string]$Manifest, [int]$Version = 1, [switch]$Define, [switch]$ExplicitReferences, [string]$AssemblyPath, [switch]$AllEngines)
+$ErrorActionPreference = 'Stop'
+$module = Import-Module $Manifest -PassThru
+& $module {
+    param ($Version, $Define, $ExplicitReferences, $AssemblyPath, $AllEngines)
+    if ($AllEngines) {
+        $engines = [ordered]@{
+            'common' = { Initialize-NetworkToolsCommon }
+            'bandwidth' = { Initialize-BandwidthTestEngine }
+            'tls' = { Initialize-TlsInspector }
+            'certificates' = { Initialize-CertificateTools }
+            'dhcp' = { Initialize-DhcpClient }
+            'dns' = { Initialize-DnsClient }
+            'web-wakeup' = { Initialize-NetworkToolsWebWakeup }
+            'web-network-watch' = { Initialize-NetworkToolsWebNetworkWatch }
+            'local-sockets' = { Initialize-LocalSocketReader }
+            'ntp' = { Initialize-Ntp }
+            'syslog' = { Initialize-Syslog }
+            'tftp' = { Initialize-Tftp }
+            'snmp-mib' = { Get-SnmpMibCatalogType }
+            'trace-hub' = { Initialize-NetworkTraceHub }
+            'trace-lists' = { Initialize-NetworkTraceLists }
+            'trace-probe-linuxtraceprobe' = { Initialize-NetworkTraceProbe LinuxTraceProbe }
+            'trace-probe-windowstraceudp' = { Initialize-NetworkTraceProbe WindowsTraceUdp }
+            'xdp-access' = { Initialize-NetworkToolsXdpSocketAccess }
+            'scan-worker' = {
+                $worker = @{}
+                try { Start-NetworkScanWorker $worker ([Threading.CancellationToken]::new($true)) }
+                finally {
+                    if ($worker.Assembly) { [IO.File]::Delete($worker.Assembly) }
+                    if ($worker.Directory) { [IO.Directory]::Delete($worker.Directory) }
+                }
+            }
+        }
+        if ($IsWindows) {
+            # Exercise the real Windows host readers on Windows.
+            $engines['windows-routes'] = { Get-NetworkHostInfo }
+            $engines['host-memory'] = { Get-NetworkHostSystem }
+        } else {
+            # Compile the same Windows sources here without calling the native Windows APIs.
+            $engines['windows-routes'] = {
+                $source = [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/WindowsRouteTable.cs'))
+                Import-NetworkToolsCompiledType -Engine windows-routes -TypeName NetworkTools.WindowsRouteTable -TypeDefinition $source
+            }
+            $engines['host-memory'] = {
+                $path = Join-Path $script:NetworkToolsRoot 'features/HostInfo.ps1'
+                $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+                $compile = $ast.Find({
+                    param($node)
+                    $node -is [Management.Automation.Language.CommandAst] -and
+                        $node.GetCommandName() -eq 'Import-NetworkToolsCompiledType' -and $node.CommandElements[2].Value -eq 'host-memory'
+                }, $true)
+                Import-NetworkToolsCompiledType -Engine host-memory -TypeName NetworkTools.HostMemory -TypeDefinition $compile.CommandElements[-1].Value
+            }
+        }
+        foreach ($engine in $engines.Values) { $null = & $engine }
+        $cache = Get-NetworkToolsCachePath 'compiled'
+        [pscustomobject]@{
+            expected = @($engines.Keys | Sort-Object)
+            saved = @(Get-ChildItem -LiteralPath $cache -Filter '*.ntc' -File -Name | ForEach-Object {
+                $_ -replace '\.ps\d+\.\d+-[a-z]+-[a-z0-9]+\.ntc$', ''
+            } | Sort-Object)
+        } | ConvertTo-Json -Compress
+        return
+    }
+    $source = @"
+public static class NetworkToolsCacheFixture
+{
+    public static int Value()
+    {
+#if CACHE_TEST
+        return $Version + 10;
+#else
+        return $Version;
+#endif
+    }
+}
+"@
+    $flags = if ($Define) { '/define:CACHE_TEST', '/langversion:7.3' }
+    $references = if ($ExplicitReferences) {
+        $source += [Environment]::NewLine + 'public class NetworkToolsReferenceFixture { public static object Read() => typeof(Microsoft.PowerShell.Commands.GetChildItemCommand); }'
+        [IO.Directory]::GetFiles((Join-Path $PSHOME 'ref'), '*.dll') + [psobject].Assembly.Location +
+            (Join-Path $PSHOME 'Microsoft.PowerShell.Commands.Management.dll')
+    }
+    Import-NetworkToolsCompiledType -Engine fixture -TypeName NetworkToolsCacheFixture -TypeDefinition $source -CompilerOptions $flags -ReferencedAssemblies $references -OutputAssembly $AssemblyPath
+    $type = if ($AssemblyPath) {
+        [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($AssemblyPath)).GetType('NetworkToolsCacheFixture', $true)
+    } else { [NetworkToolsCacheFixture] }
+    [pscustomobject]@{
+        value = $type::Value()
+        id = $type.Assembly.ManifestModule.ModuleVersionId.ToString()
+        directory = Get-NetworkToolsCachePath 'compiled'
+    } | ConvertTo-Json -Compress
+} $Version $Define $ExplicitReferences $AssemblyPath $AllEngines
+'@)
+        $manifest = (Get-Module Network-Tools).Path -replace '\.psm1$', '.psd1'
+        $pwsh = (Get-Process -Id $PID).Path
+
+        function Start-CacheFixture([int]$Version = 1, [switch]$Define, [switch]$Disable, [switch]$ExplicitReferences,
+            [string]$AssemblyPath, [switch]$AllEngines) {
+            $start = [Diagnostics.ProcessStartInfo]::new($pwsh)
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $start.Environment['NETWORK_TOOLS_CACHE_DIR'] = $cache
+            $start.Environment['NETWORK_TOOLS_NO_COMPILE_CACHE'] = if ($Disable) { '1' } else { '0' }
+            foreach ($arg in '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $fixture, '-Manifest', $manifest, '-Version', "$Version") {
+                $start.ArgumentList.Add($arg)
+            }
+            if ($Define) { $start.ArgumentList.Add('-Define') }
+            if ($ExplicitReferences) { $start.ArgumentList.Add('-ExplicitReferences') }
+            if ($AssemblyPath) { $start.ArgumentList.Add('-AssemblyPath'); $start.ArgumentList.Add($AssemblyPath) }
+            if ($AllEngines) { $start.ArgumentList.Add('-AllEngines') }
+            [Diagnostics.Process]::Start($start)
+        }
+
+        function Receive-CacheFixture($Process) {
+            try {
+                $output = $Process.StandardOutput.ReadToEndAsync()
+                $errors = $Process.StandardError.ReadToEndAsync()
+                if (!$Process.WaitForExit(30000)) { throw 'The compile cache fixture timed out.' }
+                if ($Process.ExitCode) { throw $errors.GetAwaiter().GetResult() }
+                $output.GetAwaiter().GetResult() | ConvertFrom-Json
+            } finally {
+                if (!$Process.HasExited) { $Process.Kill($true); $Process.WaitForExit() }
+                $Process.Dispose()
+            }
+        }
+    }
+
+    BeforeEach {
+        $cache = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $compiled = Join-Path $cache 'compiled'
+    }
+
+    It 'loads the same assembly across processes and replaces it for source and define changes' -Skip:$withoutUserCache {
+        $initial = Receive-CacheFixture (Start-CacheFixture)
+        $initial.value | Should -Be 1
+        (Receive-CacheFixture (Start-CacheFixture)).id | Should -Be $initial.id
+        $changed = Receive-CacheFixture (Start-CacheFixture -Version 2)
+        $changed.value | Should -Be 2
+        $changed.id | Should -Not -Be $initial.id
+        $defined = Receive-CacheFixture (Start-CacheFixture -Version 2 -Define)
+        $defined.value | Should -Be 12
+        (Receive-CacheFixture (Start-CacheFixture -Version 2 -Define)).id | Should -Be $defined.id
+        @(Get-ChildItem -LiteralPath $compiled -File).Count | Should -Be 1
+    }
+
+    It 'publishes a cache miss without creating a DLL in the cache folder' -Skip:$withoutUserCache {
+        $null = [IO.Directory]::CreateDirectory($compiled)
+        $watcher = [IO.FileSystemWatcher]::new($compiled, '*.dll')
+        $eventName = 'compile-cache-' + [guid]::NewGuid()
+        try {
+            $null = Register-ObjectEvent $watcher Created -SourceIdentifier $eventName
+            $watcher.EnableRaisingEvents = $true
+            $result = Receive-CacheFixture (Start-CacheFixture -Define -ExplicitReferences)
+            $result.value | Should -Be 11
+            (Receive-CacheFixture (Start-CacheFixture -Define -ExplicitReferences)).id | Should -Be $result.id
+            Wait-Event -SourceIdentifier $eventName -Timeout 1 | Should -BeNullOrEmpty
+            @(Get-ChildItem -LiteralPath $compiled -File -Name) | Should -BeLike '*.ntc'
+            @(Get-ChildItem -LiteralPath $compiled -File).Count | Should -Be 1
+        } finally {
+            $watcher.Dispose()
+            Unregister-Event -SourceIdentifier $eventName -ErrorAction SilentlyContinue
+            Get-Event -SourceIdentifier $eventName -ErrorAction SilentlyContinue | Remove-Event
+        }
+    }
+
+    It 'publishes a compiled cache entry for every tool engine' -Skip:$withoutUserCache {
+        $result = Receive-CacheFixture (Start-CacheFixture -AllEngines)
+        $result.saved | Should -Be $result.expected
+    }
+
+    It 'writes the requested worker assembly on cache misses and hits' -Skip:$withoutUserCache {
+        $cold = Receive-CacheFixture (Start-CacheFixture -AssemblyPath (Join-Path $TestDrive 'worker-cold.dll'))
+        $warm = Receive-CacheFixture (Start-CacheFixture -AssemblyPath (Join-Path $TestDrive 'worker-warm.dll'))
+        $cold.value | Should -Be 1
+        $warm.id | Should -Be $cold.id
+        @(Get-ChildItem -LiteralPath $compiled -File).Count | Should -Be 1
+    }
+
+    It 'uses Add-Type in memory when the cache compiler is unavailable' -Skip:$withoutUserCache {
+        Mock New-NetworkToolsCompiledImage -ModuleName Network-Tools { throw 'The cache compiler is unavailable.' }
+        $saved = $env:NETWORK_TOOLS_CACHE_DIR
+        $env:NETWORK_TOOLS_CACHE_DIR = $cache
+        try {
+            & (Get-Module Network-Tools) {
+                Import-NetworkToolsCompiledType -Engine fallback -TypeName NetworkToolsCacheFallback -TypeDefinition 'public class NetworkToolsCacheFallback {}'
+                ('NetworkToolsCacheFallback' -as [type]).Name
+            } | Should -Be 'NetworkToolsCacheFallback'
+            Should -Invoke New-NetworkToolsCompiledImage -ModuleName Network-Tools -Exactly 1
+            @(Get-ChildItem -LiteralPath $compiled -File).Count | Should -Be 0
+        } finally { $env:NETWORK_TOOLS_CACHE_DIR = $saved }
+    }
+
+    It 'reports the same compiler error as Add-Type' -Skip:$withoutUserCache {
+        $saved = $env:NETWORK_TOOLS_CACHE_DIR
+        $env:NETWORK_TOOLS_CACHE_DIR = $cache
+        try {
+            & (Get-Module Network-Tools) {
+                $source = 'public class NetworkToolsInvalidCacheFixture { public string Read() => "abc"[1..]; }'
+                $flags = '/langversion:7.3'
+                try { Add-Type -TypeDefinition $source -CompilerOptions $flags -ErrorAction Stop } catch { $expected = $_ }
+                try {
+                    Import-NetworkToolsCompiledType -Engine invalid -TypeName NetworkToolsInvalidCacheFixture -TypeDefinition $source -CompilerOptions $flags
+                } catch { $actual = $_ }
+                $expected.FullyQualifiedErrorId | Should -Match '^SOURCE_CODE_ERROR'
+                $actual.FullyQualifiedErrorId | Should -Be $expected.FullyQualifiedErrorId
+                $actual.Exception.Message | Should -Be $expected.Exception.Message
+            }
+            @(Get-ChildItem -LiteralPath $compiled -File).Count | Should -Be 0
+        } finally { $env:NETWORK_TOOLS_CACHE_DIR = $saved }
+    }
+
+    It 'replaces a corrupt entry and does not leave scratch files' -Skip:$withoutUserCache {
+        $initial = Receive-CacheFixture (Start-CacheFixture)
+        $file = (Get-ChildItem -LiteralPath $compiled -Filter '*.ntc').FullName
+        $bytes = [IO.File]::ReadAllBytes($file)
+        $bytes[$bytes.Length - 1] = $bytes[$bytes.Length - 1] -bxor 1
+        [IO.File]::WriteAllBytes($file, $bytes)
+        $recovered = Receive-CacheFixture (Start-CacheFixture)
+        $recovered.value | Should -Be 1
+        $recovered.id | Should -Not -Be $initial.id
+        (Receive-CacheFixture (Start-CacheFixture)).id | Should -Be $recovered.id
+        @(Get-ChildItem -LiteralPath $compiled -File).Count | Should -Be 1
+    }
+
+    It 'publishes a complete entry when separate processes compile simultaneously' -Skip:$withoutUserCache {
+        $processes = @(1..3 | ForEach-Object { Start-CacheFixture })
+        $results = @($processes | ForEach-Object { Receive-CacheFixture $_ })
+        $results.value | Should -Be @(1,1,1)
+        $results.id | Should -Contain (Receive-CacheFixture (Start-CacheFixture)).id
+        @(Get-ChildItem -LiteralPath $compiled -File).Count | Should -Be 1
+    }
+
+    It 'compiles in memory when disabled or when the cache path cannot be created' {
+        (Receive-CacheFixture (Start-CacheFixture -Disable)).value | Should -Be 1
+        $compiled | Should -Not -Exist
+        [IO.File]::WriteAllText($cache, 'a file where the folder would be')
+        (Receive-CacheFixture (Start-CacheFixture)).value | Should -Be 1
+        $compiled | Should -Not -Exist
+    }
+
+    It 'cleans up expired entries and scratch files on a warm hit' -Skip:$withoutUserCache {
+        $warm = Receive-CacheFixture (Start-CacheFixture)
+        $entry = (Get-ChildItem -LiteralPath $compiled -Filter '*.ntc').FullName
+        [IO.File]::SetLastWriteTimeUtc($entry, [datetime]::UtcNow.AddDays(-200))
+        $stem = 'fixture.ps7.0-linux-x64.ntc'
+        $old = @('retired.ps1.0-linux-x64.ntc', "$stem.0123456789abcdef0123456789abcdef.dll",
+            "$stem.0123456789abcdef0123456789abcdef.tmp")
+        $keep = @('notes.txt', 'fixture.ps1.0-linux-x64.ntc.bak', 'fixture.ps1.0-linux-x64.ntc')
+        foreach ($name in $old + $keep) {
+            $path = Join-Path $compiled $name
+            [IO.File]::WriteAllText($path, 'test')
+            if ($name -ne $keep[-1]) { [IO.File]::SetLastWriteTimeUtc($path, [datetime]::UtcNow.AddDays(-200)) }
+        }
+        (Receive-CacheFixture (Start-CacheFixture)).id | Should -Be $warm.id
+        $entry | Should -Exist
+        [IO.File]::GetLastWriteTimeUtc($entry) | Should -BeGreaterThan ([datetime]::UtcNow.AddDays(-1))
+        foreach ($name in $old) { (Join-Path $compiled $name) | Should -Not -Exist }
+        foreach ($name in $keep) { (Join-Path $compiled $name) | Should -Exist }
+    }
+
+    It 'compiles without creating a cache under an administrator token' -Skip:(!$windowsAdministrator) {
+        (Receive-CacheFixture (Start-CacheFixture)).value | Should -Be 1
+        $compiled | Should -Not -Exist
+    }
+
+    It 'ignores a populated per-user cache when sudo retains HOME or XDG_CACHE_HOME' -Skip:(!$canSudoCache) {
+        $homePath = [IO.Directory]::CreateDirectory($cache).FullName
+        try {
+            foreach ($xdg in '', (Join-Path $homePath 'xdg')) {
+                $rootEnv = @('env', '-u', 'NETWORK_TOOLS_CACHE_DIR', "HOME=$homePath", "XDG_CACHE_HOME=$xdg", 'NETWORK_TOOLS_NO_COMPILE_CACHE=0')
+                $base = if ($xdg) { $xdg } else { Join-Path $homePath '.cache' }
+                $null = [IO.Directory]::CreateDirectory($base)
+                $cache = Join-Path $base 'Network-Tools'
+                $result = sudo -n @rootEnv $pwsh -NoProfile -NonInteractive -File $fixture -Manifest $manifest
+                $LASTEXITCODE | Should -Be 0
+                $data = $result | ConvertFrom-Json
+                $data.value | Should -Be 1
+                $data.directory | Should -Be (Join-Path $cache 'compiled')
+                $cache | Should -Not -Exist
+
+                $normal = Receive-CacheFixture (Start-CacheFixture)
+                $entry = (Get-ChildItem -LiteralPath $normal.directory -Filter '*.ntc').FullName
+                $old = [datetime]::UtcNow.AddDays(-45)
+                [IO.File]::SetLastWriteTimeUtc($entry, $old)
+                $before = [IO.File]::GetLastWriteTimeUtc($entry)
+                $beforeHash = (Get-FileHash -LiteralPath $entry).Hash
+                $result = sudo -n @rootEnv $pwsh -NoProfile -NonInteractive -File $fixture -Manifest $manifest
+                $LASTEXITCODE | Should -Be 0
+                $elevated = $result | ConvertFrom-Json
+                $elevated.value | Should -Be 1
+                $elevated.id | Should -Not -Be $normal.id
+                (Get-FileHash -LiteralPath $entry).Hash | Should -Be $beforeHash
+                [IO.File]::GetLastWriteTimeUtc($entry) | Should -Be $before
+            }
+        } finally {
+            # PowerShell and .NET can create their own directories in HOME during the sudo run.
+            sudo -n chown -R (id -u) $homePath
+        }
+    }
+}
+
 Describe 'Where files are saved' -Tag 'UserFiles' {
     BeforeDiscovery {
         $canSudo = $IsLinux -and (Get-Command sudo -ErrorAction Ignore) -and $(sudo -n true 2>$null; $LASTEXITCODE -eq 0)
@@ -469,12 +793,34 @@ Describe 'Where files are saved' -Tag 'UserFiles' {
             @($found | Sort-Object) | Should -Be @($covered | Sort-Object)
         }
 
+        It 'protects the compiled cache through its actual folder and an alias (<Mode>)' -ForEach @(
+            @{ Mode = 'ordinary'; Redirect = $false }
+            @{ Mode = 'redirected'; Redirect = $true }
+        ) {
+            $savedCache = $env:NETWORK_TOOLS_CACHE_DIR
+            $env:NETWORK_TOOLS_CACHE_DIR = New-TestFolder "compiled-cache-$Mode-root"
+            try {
+                $cachePath = Join-Path $env:NETWORK_TOOLS_CACHE_DIR 'compiled'
+                if ($Redirect) {
+                    $compiledFolder = New-TestFolder 'compiled-cache-target'
+                    $null = New-Item -ItemType $linkType -Path $cachePath -Target $compiledFolder
+                } else {
+                    $compiledFolder = [IO.Directory]::CreateDirectory($cachePath).FullName
+                }
+                $alias = Join-Path $TestDrive "compiled-cache-$Mode-alias"
+                $null = New-Item -ItemType $linkType -Path $alias -Target $compiledFolder
+                foreach ($path in $compiledFolder, $cachePath, $alias) {
+                    { Start-TftpServer $path -Port 0 -AllowWrite -StopToken $stopped } | Should -Throw '*holds Network Tools'' own files*'
+                }
+            } finally { $env:NETWORK_TOOLS_CACHE_DIR = $savedCache }
+        }
+
         It 'knows every place in the source that writes files' {
             # A change to a number here means a file gained or lost a call that can write to disk. If it saves a file for the
             # user or for another machine, check the path with Assert-NetworkToolsOutputPath first and add a refusal test. If it
-            # keeps a file for the module, use Save-NetworkToolsUserFile. Then update the number.
+            # keeps a file for the module, use Save-NetworkToolsUserFile or the bootstrap compiler's cache.
             $expected = [ordered]@{
-                'BandwidthTest.ps1' = 8; 'BandwidthTestEngine.ps1' = 4; 'Discovery.ps1' = 2; 'Dns.ps1' = 2; 'NetworkScan.ps1' = 1
+                'BandwidthTest.ps1' = 8; 'BandwidthTestEngine.ps1' = 4; 'Common.ps1' = 5; 'Discovery.ps1' = 2; 'Dns.ps1' = 2; 'NetworkScan.ps1' = 1
                 'SnmpBrowser.ps1' = 4; 'Syslog.ps1' = 1; 'Tftp.ps1' = 7; 'Traceroute.ps1' = 1; 'UserFiles.ps1' = 3; 'WebUI.ps1' = 2
                 'Xdp.ps1' = 3
                 'CertificateTools.cs' = 3; 'SnmpMibCatalog.cs' = 1; 'Syslog.cs' = 1; 'TraceGraph.cs' = 3; 'TraceRecording.cs' = 1

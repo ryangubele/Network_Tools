@@ -54,7 +54,9 @@ Commands save recordings, logs, certificates and downloads where you choose. For
 
 The folders that hold the module and its cache are only for Network Tools' own files. A command that would save your files there stops before it starts and suggests a path that works. The web UI still opens from the module folder, with saving to disk turned off. Start it with `-OutputPath` to choose another folder.
 
-If you use `sudo` on Linux with your own home folder, the module reads the lists it keeps there but doesn't update them, so root leaves no files that you can't delete.
+On first use, some tools compile their C# code. Network Tools saves the assemblies in the `compiled` subfolder of its per-user cache. Later PowerShell processes can load them from there. A missing or unusable cache falls back to compilation. Set `NETWORK_TOOLS_NO_COMPILE_CACHE=1` in the environment to disable reading and writing compiled assemblies.
+
+Elevated runs compile directly from the module source and leave the per-user assembly cache alone. If you use `sudo` on Linux with your own home folder, the module can still read the cached lists there without updating them.
 
 ## Run the tests
 
