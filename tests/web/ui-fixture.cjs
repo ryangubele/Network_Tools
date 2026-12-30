@@ -2190,12 +2190,14 @@ async function exerciseUi(fixture, catalogSnapshot) {
             }
 
             await navigate('tls');
-            const {TlsSource,TimeoutMs} = find('#settings').elements;
-            for (const [source,hidden] of [['Local file',true],['Server',false],['Pasted text',true]]) {
+            const {TlsSource,TimeoutMs,ExpiryWarningDays} = find('#settings').elements;
+            for (const source of ['Local file','Server','Pasted text']) {
                 TlsSource.value = source;
                 TlsSource.dispatchEvent(new window.Event('change',{bubbles:true}));
                 await flush();
-                assert.equal(TimeoutMs.closest('details').hidden,hidden,source);
+                assert.equal(TimeoutMs.closest('details').hidden,false,source);
+                assert.equal(ExpiryWarningDays.closest('.field').hidden,false,source + ' expiry warning');
+                assert.equal(TimeoutMs.closest('.field').hidden,source !== 'Server',source + ' timeout');
             }
             return;
         }
@@ -2509,7 +2511,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 assert.match(report.querySelector('pre').textContent,/BEGIN CERTIFICATE REQUEST/);
                 return;
             }
-            const leaf = {Name:'Loopback leaf',Fingerprint:'AA',Role:'Leaf',Source:'Trust path',PathPosition:1};
+            const leaf = {Name:'Loopback leaf',ExpiryWarning:'15.7 days before expiry (a third of its lifetime)',Fingerprint:'AA',Role:'Leaf',Source:'Trust path',PathPosition:1};
             const issuer = {Name:'Local issuer',Fingerprint:'BB',Source:'Trust path',PathPosition:2};
             const external = {Name:'External leaf',Endpoint:'tls-fixture.test:443',Certificates:[
                 {Name:'External leaf',Fingerprint:'CC'}, {Name:'External issuer',Fingerprint:'DD'}
@@ -2531,6 +2533,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 assert.match(chain.textContent,/External leaf.*External issuer/);
             } else if (tlsCase === 'leaf') {
                 const peer = find('.tls-chain');
+                for (const view of [find('.tls-view'),peer]) assert.match(view.textContent,/Expiry warning15\.7 days before expiry \(a third of its lifetime\)/);
                 assert.deepEqual(Array.from(peer.querySelectorAll('.tls-cert strong'),name => name.textContent),['Loopback leaf']);
                 assert.match(peer.textContent,/server.s certificate list was unavailable/i);
                 assert.match(peer.textContent,/local TLS provider/i);
@@ -2644,6 +2647,15 @@ async function exerciseUi(fixture, catalogSnapshot) {
         inspectorForm.elements.TlsSource.value = 'Local file';
         inspectorForm.elements.TlsSource.dispatchEvent(new window.Event('change',{bubbles:true}));
         const fileInput = inspectorForm.elements.CertificateData;
+        for (const source of ['Local file','Pasted text','Server']) {
+            inspectorForm.elements.TlsSource.value = source;
+            inspectorForm.elements.TlsSource.dispatchEvent(new window.Event('change',{bubbles:true}));
+            const shown = name => !inspectorForm.elements[name].disabled && !inspectorForm.elements[name].closest('[hidden]');
+            assert.equal(shown('ExpiryWarningDays'),true,source);
+            for (const name of ['ServerName','FetchIssuers','TimeoutMs','SkipKeyExchangeProbe']) assert.equal(shown(name),source === 'Server',source + ' ' + name);
+        }
+        inspectorForm.elements.TlsSource.value = 'Local file';
+        inspectorForm.elements.TlsSource.dispatchEvent(new window.Event('change',{bubbles:true}));
         assert.equal(externalOption.hidden,true);
         assert.equal(note.hidden,true);
         assert.match(fileInput.closest('.field').querySelector('.help-text').textContent,/2 MiB/);

@@ -232,6 +232,10 @@
                 <ScriptBlock>($_.File.Certificates | ForEach-Object { '{0} (expires {1:yyyy-MM-dd} UTC)' -f $_.Name, $_.ValidTo }) -join [Environment]::NewLine</ScriptBlock>
               </ListItem>
               <ListItem>
+                <Label>Expiry warning</Label>
+                <ScriptBlock>($_.File.Certificates | ForEach-Object { "$($_.Name) - $($_.ExpiryWarning)" }) -join [Environment]::NewLine</ScriptBlock>
+              </ListItem>
+              <ListItem>
                 <Label>Findings</Label>
                 <ItemSelectionCondition><ScriptBlock>[bool]($_.File.Certificates | Where-Object Issues)</ScriptBlock></ItemSelectionCondition>
                 <ScriptBlock>($_.File.Certificates | ForEach-Object { $name = $_.Name; $_.Issues | ForEach-Object { "$name - $($_.Message)" } }) -join [Environment]::NewLine</ScriptBlock>
@@ -272,6 +276,11 @@
                 <ScriptBlock>'{0:u} ({1} days left)' -f $_.Local.Leaf.ValidTo, $_.Local.Leaf.DaysUntilExpiry</ScriptBlock>
               </ListItem>
               <ListItem>
+                <Label>Expiry warning</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]$_.Local.Leaf</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>$_.Local.Leaf.ExpiryWarning</ScriptBlock>
+              </ListItem>
+              <ListItem>
                 <Label>Name match</Label>
                 <ItemSelectionCondition><ScriptBlock>$null -ne $_.Local.NameMatches</ScriptBlock></ItemSelectionCondition>
                 <ScriptBlock>$_.Local.NameMatches</ScriptBlock>
@@ -300,6 +309,11 @@
                 <Label>External</Label>
                 <ItemSelectionCondition><ScriptBlock>$_.External -or $_.ExternalError</ScriptBlock></ItemSelectionCondition>
                 <ScriptBlock>if ($_.External) { "$($_.External.IssuerName) (Domainee)" } else { $_.ExternalError }</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>External expiry warning</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]$_.External</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>$_.External.ExpiryWarning</ScriptBlock>
               </ListItem>
               <ListItem>
                 <Label>Leaf comparison</Label>

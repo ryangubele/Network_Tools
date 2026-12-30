@@ -404,6 +404,7 @@ function commandFromTool(command,tool,form,action,traceArgs) {
         const file = formField('CertificateData').files[0];
         expressions.LiteralPath = pathPrompt(file ? 'Path to ' + file.name : 'Local certificate path');
         args = {};
+        if (formField('ExpiryWarningDays').value) args.ExpiryWarningDays = formField('ExpiryWarningDays').value;
     } else if (tool.id === 'tftpclient') {
         const remote = formField('TftpRemoteFile').value;
         const source = formField('TftpUpload');
@@ -427,6 +428,13 @@ function commandFromTool(command,tool,form,action,traceArgs) {
         const draft = readToolForm(tool,form);
         if (draft.emptyPicker) throw Error('Select a protocol or choose Automatic.');
         args = draft.args;
+        if (tool.id === 'tls' && args.CertificateText) args.InputText = args.CertificateText;
+    }
+    if (tool.id === 'tls' && Object.hasOwn(args,'ExpiryWarningDays')) {
+        const days = Number(args.ExpiryWarningDays);
+        if (!Number.isInteger(days) || days < 0 || days > 365) {
+            throw Error('Enter an expiry warning in whole days, from 0 to 365.');
+        }
     }
     for (const parameter of command.parameters) {
         const name = [parameter.name,...parameter.aliases].find(key => Object.hasOwn(args,key));

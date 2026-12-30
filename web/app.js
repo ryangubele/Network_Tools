@@ -1504,7 +1504,7 @@ function buildForm(t,slot) {
         syncVersion();
     }
     if (t.id === 'tls') {
-        const {TlsSource,ComputerName,External,ServerName,FetchIssuers,TimeoutMs,CertificateData,CertificateText,Password} = form.elements;
+        const {TlsSource,ComputerName,External,ServerName,FetchIssuers,TimeoutMs,SkipKeyExchangeProbe,CertificateData,CertificateText,Password} = form.elements;
         const fileProblem = el('p',undefined,'field-note');
         fileProblem.id = 'tls-file-problem';
         fileProblem.setAttribute('role','status');
@@ -1516,7 +1516,7 @@ function buildForm(t,slot) {
             const pasted = TlsSource.value === 'Pasted text';
             const server = !fromFile && !pasted;
             (pasted ? CertificateText : CertificateData).after(fileProblem);
-            for (const [input,visible] of [...[ComputerName,External,ServerName,FetchIssuers,TimeoutMs].map(input => [input,server]),
+            for (const [input,visible] of [...[ComputerName,External,ServerName,FetchIssuers,TimeoutMs,SkipKeyExchangeProbe].map(input => [input,server]),
                 [CertificateData,fromFile],[Password,fromFile],[CertificateText,pasted]]) {
                 input.disabled = !visible;
                 input.closest('.field,.switch-option').hidden = input.disabled;
@@ -1952,6 +1952,8 @@ async function submitTlsFile(t,slot,form) {
     }
     const password = form.elements.Password;
     const args = {TlsSource:source,FileName:pasted ? 'Pasted text' : file.name,Password:password.value};
+    const warningDays = form.elements.ExpiryWarningDays.value;
+    if (warningDays) args.ExpiryWarningDays = Number(warningDays);
     password.value = '';
     password.dispatchEvent(new Event('input',{bubbles:true}));
     pending = true;
@@ -3342,6 +3344,7 @@ function tlsHandshakeFields(handshake,leaf) {
         ['Leaf issuer',leaf.IssuerName],
         ['Leaf valid from',tlsDate(leaf.ValidFrom)],
         ['Leaf expires',tlsDate(leaf.ValidTo)],
+        ['Expiry warning',leaf.ExpiryWarning],
         ['Leaf SHA-256',tlsFingerprint(leaf.Fingerprint)]
     ];
     return tlsFields(fields.map(([label,value]) => [label,value || 'Unavailable']));
@@ -3418,6 +3421,7 @@ function tlsCertificate(cert,open,runId,index,view='') {
     details.append(tlsFields([
         ['Subject',cert.Subject], ['Issuer',cert.Issuer], ['Sent position',positions], ['Trust path position',cert.PathPosition],
         ['Valid from',tlsDate(cert.ValidFrom)], ['Valid until',tlsDate(cert.ValidTo)],
+        ['Expiry warning',cert.ExpiryWarning],
         ['Subject alternative names',cert.SubjectAltNames], ['Public key',[cert.KeyAlgorithm,cert.KeySize && cert.KeySize + ' bits'].filter(Boolean).join(' · ')],
         ['Signature',cert.SignatureAlgorithm], ['Basic constraints',cert.BasicConstraints], ['Key usage',cert.KeyUsage],
         ['Extended key usage',cert.ExtendedKeyUsage], ['Issuer and OCSP URLs',cert.AuthorityInformationAccess],

@@ -194,17 +194,17 @@
         },
         {
           "name": "ExpiryWarningDays",
-          "type": "Int32",
+          "type": "Double",
           "kind": "number",
           "array": false,
           "multiline": false,
           "switch": false,
-          "default": "30",
+          "default": "",
           "aliases": [],
-          "description": "",
+          "description": "Warn when fewer than this many whole days remain. By default, the warning starts when a third of the\ncertificate's lifetime remains, or half for a lifetime under 10 days, and never more than\n30 days before expiry. Use 0 to turn the warning off.",
           "choices": [],
           "validation": [
-            "[ValidateRange(0, 365)]"
+            "[ValidateRange(0.0, 365.0)]"
           ],
           "sets": [
             "Server",

@@ -87,7 +87,8 @@ function ConvertTo-TlsInspectorText {
 }
 
 function Get-TlsInspectorValidity {
-    param ([datetime]$Now, $ValidFrom, $ValidTo, [int]$ExpiryWarningDays)
+    # DaysRemaining stands in for a missing ValidTo. Without ExpiryWarningDays, the certificate's lifetime sets the warning.
+    param ([datetime]$Now, $ValidFrom, $ValidTo, [Nullable[int]]$ExpiryWarningDays, [Nullable[double]]$DaysRemaining)
 
     if ($ValidFrom -is [datetime]) { $ValidFrom = $ValidFrom.ToString('o') }
     if ($ValidTo -is [datetime]) { $ValidTo = $ValidTo.ToString('o') }
@@ -97,16 +98,49 @@ function Get-TlsInspectorValidity {
         [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$from)
     $hasUntil = [datetimeoffset]::TryParse([string]$ValidTo, [Globalization.CultureInfo]::InvariantCulture,
         [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$until)
-    $days = if ($hasUntil) { [int][math]::Floor(($until.UtcDateTime - $Now).TotalDays) }
-    $status = if ($hasUntil -and $until.UtcDateTime -le $Now) { 'Expired' }
+    $remaining = if ($hasUntil) { ($until.UtcDateTime - $Now).TotalDays } else { $DaysRemaining }
+    $lifetime = if ($hasFrom -and $hasUntil) { ($until.UtcDateTime - $from.UtcDateTime).TotalDays } else { 0.0 }
+
+    if ($null -ne $ExpiryWarningDays) {
+        $warning = [double]$ExpiryWarningDays
+        $reason = 'as requested'
+    } elseif ($lifetime -le 0) {
+        $warning = 30.0
+        $reason = 'the default for an unknown lifetime'
+    } elseif ($lifetime -lt 10) {
+        $warning = $lifetime / 2
+        $reason = 'half of its lifetime'
+    } elseif ($lifetime -lt 90) {
+        $warning = $lifetime / 3
+        $reason = 'a third of its lifetime'
+    } else {
+        $warning = 30.0
+        $reason = 'the maximum'
+    }
+    $status = if ($hasUntil -and $remaining -le 0) { 'Expired' }
+        elseif (!$hasUntil -and $null -ne $remaining -and $remaining -lt 0) { 'Expired' }
         elseif ($hasFrom -and $from.UtcDateTime -gt $Now) { 'NotYetValid' }
-        elseif ($hasUntil -and $ExpiryWarningDays -gt 0 -and $days -lt $ExpiryWarningDays) { 'ExpiresSoon' }
-    @{ Status = $status; DaysUntilExpiry = $days }
+        elseif ($null -ne $remaining -and $remaining -lt $warning) { 'ExpiresSoon' }
+    $description = if ($warning -gt 0) {
+        $amount, $unit = if ($warning -ge 1) { $warning, 'day' }
+            elseif ($warning * 24 -ge 1) { ($warning * 24), 'hour' }
+            elseif ($warning * 1440 -ge 1) { ($warning * 1440), 'minute' }
+            else { ($warning * 86400), 'second' }
+        $number = $amount.ToString('0.#', [Globalization.CultureInfo]::InvariantCulture)
+        "$number $unit$(if ($number -ne '1') { 's' }) before expiry ($reason)"
+    } else { 'Off' }
+    @{
+        Status = $status
+        DaysUntilExpiry = if ($null -ne $remaining) { [int][math]::Floor($remaining) }
+        ExpiryWarningDays = $warning
+        ExpiryWarning = $description
+        HasExpiryDate = $hasUntil
+    }
 }
 
 function Get-TlsInspectorCertificate {
     param ($Certificate, [type]$DetailType,
-        [datetime]$Now, [int]$ExpiryWarningDays, [string[]]$ChainStatus)
+        [datetime]$Now, [Nullable[int]]$ExpiryWarningDays, [string[]]$ChainStatus)
 
     $subject = $Certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
     $issuer = $Certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $true)
@@ -150,6 +184,7 @@ function Get-TlsInspectorCertificate {
         Subject = ConvertTo-TlsInspectorText $Certificate.Subject
         Issuer = ConvertTo-TlsInspectorText $Certificate.Issuer
         ValidFrom = $from; ValidTo = $until; DaysUntilExpiry = $days; ValidityStatus = $validity.Status
+        ExpiryWarningDays = $validity.ExpiryWarningDays; ExpiryWarning = $validity.ExpiryWarning
         SerialNumber = $Certificate.SerialNumber
         Fingerprint = $Certificate.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256)
         KeyAlgorithm = $key; KeySize = $bits; SignatureAlgorithm = $signature
@@ -196,7 +231,7 @@ function Read-TlsInspectorCsr {
 
 function Get-TlsInspectorFileReport {
     param ([byte[]]$CertificateData, [string]$FileName, [Security.SecureString]$Password,
-        [int]$ExpiryWarningDays = 30,
+        [Nullable[int]]$ExpiryWarningDays,
         [Threading.CancellationToken]$StopToken)
 
     $certificates = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
@@ -316,7 +351,7 @@ function Export-TlsInspectorCertificates {
 }
 
 function Get-TlsInspectorLocalView {
-    param ([string]$ComputerName, [string]$ServerName, [int]$Port, [int]$TimeoutMs, [int]$ExpiryWarningDays,
+    param ([string]$ComputerName, [string]$ServerName, [int]$Port, [int]$TimeoutMs, [Nullable[int]]$ExpiryWarningDays,
         [bool]$FetchIssuers, [Threading.CancellationToken]$StopToken)
 
     $namespace = Initialize-TlsInspector
@@ -439,7 +474,7 @@ function Test-TlsInspectorPublicName {
 }
 
 function Get-TlsInspectorExternalView {
-    param ([string]$ServerName, [int]$Port, [int]$TimeoutMs, [int]$ExpiryWarningDays)
+    param ([string]$ServerName, [int]$Port, [int]$TimeoutMs, [Nullable[int]]$ExpiryWarningDays)
 
     if (!(Test-TlsInspectorPublicName $ServerName)) { throw 'The external check requires a public DNS hostname.' }
     $target = [uri]::EscapeDataString("${ServerName}:$Port")
@@ -450,13 +485,10 @@ function Get-TlsInspectorExternalView {
     if ($response.ok -ne $true -or $data.host -ine $ServerName -or $data.port -ne $Port -or $fingerprint -cnotmatch '^[0-9A-F]{64}$') {
         throw 'Domainee did not return a certificate for the requested host and port.'
     }
-    $validity = Get-TlsInspectorValidity ([datetime]::UtcNow) $data.validFrom $data.validTo $ExpiryWarningDays
-    if ($null -eq $validity.DaysUntilExpiry -and !$validity.Status) {
-        if ($data.expired -eq $true -or ($null -ne $data.daysUntilExpiry -and $data.daysUntilExpiry -lt 0)) { $validity.Status = 'Expired' }
-        elseif ($null -ne $data.daysUntilExpiry -and $ExpiryWarningDays -gt 0 -and $data.daysUntilExpiry -lt $ExpiryWarningDays) {
-            $validity.Status = 'ExpiresSoon'
-        }
-    }
+    # Converting null would give 0, which means the certificate is about to expire.
+    $daysRemaining = if ($null -ne $data.daysUntilExpiry) { $data.daysUntilExpiry -as [int] }
+    $validity = Get-TlsInspectorValidity ([datetime]::UtcNow) $data.validFrom $data.validTo $ExpiryWarningDays $daysRemaining
+    if ($data.expired -eq $true -and !$validity.HasExpiryDate) { $validity.Status = 'Expired' }
     $certificates = @(foreach ($cert in $data.chain) {
         [pscustomobject]@{
             Name = ConvertTo-TlsInspectorText $cert.subject.CN; IssuerName = ConvertTo-TlsInspectorText $cert.issuer.CN
@@ -468,7 +500,8 @@ function Get-TlsInspectorExternalView {
         Provider = 'Domainee'; Endpoint = "${ServerName}:$Port"; Protocol = $data.protocol; CipherSuite = $data.cipher.name
         Authorized = $data.authorized; AuthorizationError = ConvertTo-TlsInspectorText $data.authorizationError
         Name = ConvertTo-TlsInspectorText $data.subject.CN; IssuerName = ConvertTo-TlsInspectorText $data.issuer.CN
-        DaysUntilExpiry = $validity.DaysUntilExpiry ?? $data.daysUntilExpiry; ValidityStatus = $validity.Status
+        DaysUntilExpiry = $validity.DaysUntilExpiry; ValidityStatus = $validity.Status
+        ExpiryWarningDays = $validity.ExpiryWarningDays; ExpiryWarning = $validity.ExpiryWarning
         ValidFrom = $data.validFrom; ValidTo = $data.validTo
         Fingerprint = $fingerprint; SubjectAltNames = @($data.altNames | ForEach-Object { ConvertTo-TlsInspectorText $_ })
         Certificates = $certificates
@@ -782,7 +815,7 @@ function New-TlsInspectorReadiness {
 
 function Get-TlsInspectorServerReport {
     param ([string]$ComputerName, [int]$Port, [string]$ServerName, [int]$TimeoutMs,
-        [int]$ExpiryWarningDays, [bool]$FetchIssuers, [bool]$External, [Threading.CancellationToken]$StopToken,
+        [Nullable[int]]$ExpiryWarningDays, [bool]$FetchIssuers, [bool]$External, [Threading.CancellationToken]$StopToken,
         [bool]$ProbeKeyExchange = $true)
 
     $ErrorActionPreference = 'Stop'
@@ -848,6 +881,10 @@ function Get-TlsCertificate {
     certificate object. Certificates returns each local handshake or file certificate object.
     Pem and Text return strings for the server leaf or for each certificate in a file.
     Use Report to see the external check.
+    .PARAMETER ExpiryWarningDays
+    Warn when fewer than this many whole days remain. By default, the warning starts when a third of the
+    certificate's lifetime remains, or half for a lifetime under 10 days, and never more than
+    30 days before expiry. Use 0 to turn the warning off.
     .PARAMETER FetchIssuers
     Allow the operating system to download missing issuer certificates from URLs in the chain.
     .PARAMETER External
@@ -877,7 +914,7 @@ function Get-TlsCertificate {
         [Parameter(Mandatory, ParameterSetName = 'Text')][ValidateNotNullOrEmpty()][string]$InputText,
         [ValidateSet('Report', 'Leaf', 'Certificates', 'Pem', 'Text')][string]$As = 'Report',
         [ValidateRange(100, 60000)][int]$TimeoutMs = 10000,
-        [ValidateRange(0, 365)][int]$ExpiryWarningDays = 30,
+        [ValidateRange(0.0, 365.0)][double]$ExpiryWarningDays,
         [Parameter(ParameterSetName = 'Server')][switch]$FetchIssuers,
         [Parameter(ParameterSetName = 'Server')][switch]$External,
         [Parameter(ParameterSetName = 'Server')][switch]$SkipKeyExchangeProbe,
@@ -886,22 +923,26 @@ function Get-TlsCertificate {
 
     begin {
         if ($External -and $As -ne 'Report') { throw '-External requires -As Report.' }
+        if ($ExpiryWarningDays -ne [math]::Truncate($ExpiryWarningDays)) {
+            throw 'Enter an expiry warning in whole days, from 0 to 365.'
+        }
     }
 
     process {
         $fromFile = $PSCmdlet.ParameterSetName -ne 'Server'
+        $warningDays = if ($PSBoundParameters.ContainsKey('ExpiryWarningDays')) { $ExpiryWarningDays }
         $report = if ($fromFile) {
             if ($As -eq 'Leaf') { throw '-As Leaf requires a TLS server. Use -As Certificates to inspect a file.' }
             if ($PSCmdlet.ParameterSetName -eq 'Text') {
                 if ([Text.Encoding]::UTF8.GetByteCount($InputText) -gt 2MB) { throw 'Paste up to 2 MiB of certificate or CSR text.' }
-                Get-TlsInspectorFileReport ([Text.Encoding]::UTF8.GetBytes($InputText)) 'Pasted text' $null $ExpiryWarningDays $StopToken
+                Get-TlsInspectorFileReport ([Text.Encoding]::UTF8.GetBytes($InputText)) 'Pasted text' $null $warningDays $StopToken
             } else {
                 $item = Get-Item -LiteralPath $LiteralPath -ErrorAction Stop
                 if ($item -isnot [IO.FileInfo] -or $item.Length -gt 2MB) { throw 'Choose a certificate or CSR file up to 2 MiB.' }
-                Get-TlsInspectorFileReport ([IO.File]::ReadAllBytes($item.FullName)) $item.Name $Password $ExpiryWarningDays $StopToken
+                Get-TlsInspectorFileReport ([IO.File]::ReadAllBytes($item.FullName)) $item.Name $Password $warningDays $StopToken
             }
         } else {
-            Get-TlsInspectorServerReport $ComputerName $Port $ServerName $TimeoutMs $ExpiryWarningDays $FetchIssuers $External $StopToken `
+            Get-TlsInspectorServerReport $ComputerName $Port $ServerName $TimeoutMs $warningDays $FetchIssuers $External $StopToken `
                 ($As -eq 'Report' -and !$SkipKeyExchangeProbe)
         }
 
