@@ -141,7 +141,7 @@
   "certificate-tools": {
     "section": "certificate-tools",
     "options": [
-      "Convert certificates, bundles or keys, or open Generate CSR to build a signing request and download it with a generated key."
+      "Convert certificates, bundles or keys, check a passphrase for a PFX or private key, or generate a certificate signing request."
     ],
     "requirements": [
       "Certificate tools require PowerShell 7.1 or later. Files are processed on the local dashboard host."

@@ -37,6 +37,7 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
         'Get-TlsCertificate',
         'New-CertificateRequest',
         'Convert-Certificate',
+        'Test-CertificatePassword',
         'Get-NetworkHostInfo',
         'Send-Stimulus',
         'Test-TcpPort',

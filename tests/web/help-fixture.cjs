@@ -330,6 +330,12 @@ async function run() {
         assert.equal(find('#certificate-converter .command-copy-actions').hidden,true);
         await copyTool(certificateCopy);
         assert.doesNotMatch(clipboard,/-InputPassword/);
+        find('#certificate-show-check').click();
+        set(find('#certificate-check-password'),'fixture-check-secret');
+        await copyTool(find('#certificate-check-copy'));
+        assert.equal(clipboard,"Test-CertificatePassword -LiteralPath (Read-Host 'Path to the PFX or private key')");
+        find('#certificate-show-convert').click();
+        assert.equal(find('#certificate-check-password').value,'');
         const malicious = '<img src=x onerror=alert(1)>\n\n' +
             '[JavaScript](javascript:alert(1)) [Other host](//example.com) ' +
             '[Escaped](javascript&#58;alert(1)) [Good](https://example.com/) ' +

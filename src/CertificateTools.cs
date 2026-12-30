@@ -86,6 +86,7 @@ namespace NetworkTools
                 var template = request.Headers["X-Csr-Template"];
                 var csrKey = request.Headers["X-Csr-Key"];
                 bool csr = operation == "csr";
+                bool checkPassword = operation == "check-password";
                 bool csrSource = operation == "csr-source";
                 bool csrPrepareWithKey = operation == "csr-prepare" && csrKey == "existing";
                 bool csrSettings = csrSource || operation is "csr-import" or "csr-prepare" or "csr-profiles" or "csr-profile";
@@ -96,7 +97,7 @@ namespace NetworkTools
                     protection = format;
                     format = operation == "assemble" || operation == "repack" ? "pfx" : "key-pem";
                 }
-                string filename = csrSettings ? null : csr ? CsrDownloadName(format, protection, template, csrKey) :
+                string filename = csrSettings || checkPassword ? null : csr ? CsrDownloadName(format, protection, template, csrKey) :
                     DownloadName(operation, format, protection);
                 var header = new byte[HeaderSize];
                 await ReadExactly(request.InputStream, header, deadline.Token).ConfigureAwait(false);
@@ -116,6 +117,7 @@ namespace NetworkTools
                         (csrKey == "existing" ? sizes[1] == 0 : sizes[1] != 0 || sizes[3] != 0))) ||
                     (csrSettings && (sizes[0] > (csrSource ? 2 * 1024 * 1024 : CsrTemplateLimit) ||
                         (!csrPrepareWithKey && sizes[3] != 0) || sizes[4] != 0 || protection != null)) ||
+                    (checkPassword && (sizes[4] != 0 || format != null || protection != null)) ||
                     ((operation == "convert" || (operation == "assemble" && sizes[1] == 0)) && sizes[3] != 0) ||
                     ((protection == null || protection == "plain") && sizes[4] != 0))
                     throw new InputError("The submitted files or passphrases do not match the selected operation.");
@@ -129,6 +131,7 @@ namespace NetworkTools
                 outputPassword = Utf8.GetChars(fields[4]);
                 output = operation switch
                 {
+                    "check-password" => JsonSerializer.SerializeToUtf8Bytes(CheckPassword(fields[0], inputPassword, deadline.Token)),
                     "csr-source" => Utf8.GetBytes(CsrFromSource(readLeaf == null ? fields[0] : FetchCsrLeaf(readLeaf, host, serverName, port, deadline.Token))),
                     "csr-profiles" => ListCsrProfiles(),
                     "csr-profile" => Utf8.GetBytes(StartCsr(template, csrKey)),
@@ -136,7 +139,8 @@ namespace NetworkTools
                     "csr-prepare" => PrepareCsr(fields[0], "form", csrPrepareWithKey ? fields[1] : null, inputPassword),
                     _ => Process(operation, format, protection, fields, inputPassword, outputPassword, csrKey)
                 };
-                response.ContentType = csrSettings ? "application/json; charset=utf-8" : "application/octet-stream";
+                response.ContentType = csrSettings || checkPassword ? "application/json; charset=utf-8" : "application/octet-stream";
+                if (checkPassword) response.Headers["Cache-Control"] = "no-store";
                 if (filename != null) response.Headers["Content-Disposition"] = "attachment; filename=\"" + filename + "\"";
                 response.ContentLength64 = output.Length;
                 await response.OutputStream.WriteAsync(output, 0, output.Length, deadline.Token).ConfigureAwait(false);

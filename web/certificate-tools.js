@@ -51,6 +51,7 @@ function createCertificateTools(panel) {
         <div class="certificate-mode" role="group" aria-label="Certificate tools">
             <button type="button" id="certificate-show-convert" aria-pressed="true">Convert files</button>
             <button type="button" id="certificate-show-csr" aria-pressed="false">Generate CSR</button>
+            <button type="button" id="certificate-show-check" aria-pressed="false">Check password</button>
         </div>
         <form id="certificate-converter" autocomplete="off">
             <button id="certificate-copy-command" class="copy-command-link" type="button"><span>Copy as command</span><span>Copied</span></button>
@@ -109,13 +110,33 @@ function createCertificateTools(panel) {
                 </div>
             </details>
         </form>
-        <div id="certificate-csr" hidden></div>`;
+        <div id="certificate-csr" hidden></div>
+        <form id="certificate-check" autocomplete="off" hidden>
+            <button id="certificate-check-copy" class="copy-command-link" type="button" value="check-password"><span>Copy as command</span><span>Copied</span></button>
+            <label class="field"><span>PFX or private key</span><input id="certificate-check-file" type="file" required></label>
+            <label class="field">
+                <span>Passphrase</span>
+                <input id="certificate-check-password" type="password" autocomplete="new-password" maxlength="1024" aria-describedby="certificate-check-hint">
+                <small id="certificate-check-hint">Leave blank to check an empty passphrase.</small>
+            </label>
+            <button id="certificate-check-submit" type="submit">Check</button>
+            <p id="certificate-check-status" role="status"></p>
+            <ul id="certificate-check-parts" hidden></ul>
+        </form>`;
 
     const field = name => panel.querySelector('#certificate-' + name);
     const form = field('converter');
     const csrPanel = field('csr');
     const csr = createCertificateRequestTools(csrPanel);
-    const tabs = [field('show-convert'),field('show-csr')];
+    const tabs = [field('show-convert'),field('show-csr'),field('show-check')];
+    const checkForm = field('check');
+    const checkFile = field('check-file');
+    const checkPassword = field('check-password');
+    const checkSubmit = field('check-submit');
+    const checkStatus = field('check-status');
+    const checkParts = field('check-parts');
+    const checkCopy = field('check-copy');
+    checkCopy.onclick = () => copyCurrentToolCommand(checkCopy,checkForm,checkStatus);
     const source = field('source');
     const input = field('input');
     const companion = field('companion');
@@ -141,9 +162,70 @@ function createCertificateTools(panel) {
     const save = field('save');
     save.hidden = typeof window.showSaveFilePicker !== 'function';
     let request;
+    let checkRequest;
     let online = false;
     let detection = 0;
     let requireCompanion = false;
+
+    function clearCheckResult() {
+        checkStatus.textContent = '';
+        checkParts.replaceChildren();
+        checkParts.hidden = true;
+    }
+    function resetCheck() {
+        checkRequest?.abort();
+        checkRequest = null;
+        checkPassword.value = checkFile.value = '';
+        checkFile.disabled = checkPassword.disabled = false;
+        checkSubmit.disabled = !online;
+        clearCheckResult();
+    }
+    checkFile.onchange = () => {
+        checkPassword.value = '';
+        clearCheckResult();
+    };
+    checkForm.onsubmit = async event => {
+        event.preventDefault();
+        const file = checkFile.files[0];
+        if (!online || checkRequest || !file) return;
+        clearCheckResult();
+        if (!file.size || file.size > 4 * 1024 * 1024) {
+            checkPassword.value = '';
+            checkStatus.textContent = 'Choose a nonempty file of 4 MiB or less.';
+            return;
+        }
+        const controller = checkRequest = new AbortController();
+        checkSubmit.disabled = checkFile.disabled = checkPassword.disabled = true;
+        checkStatus.textContent = 'Checking passphrase…';
+        const pending = requestCertificateFile([file, undefined, undefined], [checkPassword.value, ''],
+            {'X-Certificate-Operation':'check-password'}, controller.signal);
+        checkPassword.value = '';
+        try {
+            const {data} = await pending;
+            const result = JSON.parse(await data.text());
+            if (checkRequest !== controller) return;
+            checkStatus.textContent = result.Format ? result.Format + ' — ' + result.Message : result.Message;
+            const states = {
+                Opened:'Opened', NotOpened:'Could not open', NoPassword:'Opens without a passphrase',
+                Unprotected:'Unprotected', Unsupported:'Unsupported', Damaged:'Damaged'
+            };
+            for (const part of result.Parts) {
+                const item = document.createElement('li');
+                item.textContent = part.Part + ' — ' + states[part.State] + (part.Details ? ' (' + part.Details + ')' : '');
+                checkParts.append(item);
+            }
+            checkParts.hidden = !result.Parts.length;
+        } catch (error) {
+            if (checkRequest === controller && error.name !== 'AbortError')
+                checkStatus.textContent = error.message || 'The passphrase check failed.';
+        } finally {
+            if (checkRequest === controller) {
+                checkRequest = null;
+                checkFile.disabled = checkPassword.disabled = false;
+                checkSubmit.disabled = !online;
+            }
+        }
+    };
 
     function clearPasswords() {
         oldPassword.value = newPassword.value = confirm.value = '';
@@ -333,26 +415,29 @@ function createCertificateTools(panel) {
             }
         }
     };
-    function selectMode(generate) {
-        if (generate) reset();
-        else csr.reset();
-        form.hidden = generate;
-        csrPanel.hidden = !generate;
-        if (generate) csr.open();
-        tabs.forEach((tab,index) => tab.setAttribute('aria-pressed',String(index === Number(generate))));
+    function selectMode(mode) {
+        if (mode !== 0) reset();
+        if (mode !== 1) csr.reset();
+        if (mode !== 2) resetCheck();
+        form.hidden = mode !== 0;
+        csrPanel.hidden = mode !== 1;
+        checkForm.hidden = mode !== 2;
+        if (mode === 1) csr.open();
+        tabs.forEach((tab,index) => tab.setAttribute('aria-pressed',String(index === mode)));
     }
-    tabs[0].onclick = () => selectMode(false);
-    tabs[1].onclick = () => selectMode(true);
-    window.addEventListener('pagehide', () => { reset(); csr.reset(); });
+    tabs.forEach((tab,index) => { tab.onclick = () => selectMode(index); });
+    window.addEventListener('pagehide', () => { reset(); csr.reset(); resetCheck(); });
     reset();
+    resetCheck();
     return {
         setActive(active) {
             panel.hidden = !active;
-            if (!active) { reset(); csr.reset(); }
+            if (!active) { reset(); csr.reset(); resetCheck(); }
             else if (!csrPanel.hidden) csr.open();
         },
         setOnline(connected) {
             online = connected;
+            checkSubmit.disabled = !connected || Boolean(checkRequest);
             updateButtons();
             csr.setOnline(connected);
         }

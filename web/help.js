@@ -337,7 +337,8 @@ function createToolkitHelp() {
         },
         async toolCommand(tool,form,action,traceArgs) {
             const {commands,tools} = await load();
-            const name = tools.find(entry => entry.id === tool.id)?.command;
+            const name = tool.id === 'certificate-tools' && action === 'check-password'
+                ? 'Test-CertificatePassword' : tools.find(entry => entry.id === tool.id)?.command;
             return commandFromTool(commands.find(item => item.name === name),tool,form,action,traceArgs);
         }
     };
@@ -374,11 +375,15 @@ function appendHelpDescription(container,description) {
 
 function commandFromTool(command,tool,form,action,traceArgs) {
     if (!command) throw Error('This tool has no PowerShell command.');
-    const expressions = {}, values = {}, secrets = configuredToolSecrets(tool,form);
+    const checkingPassword = tool.id === 'certificate-tools' && action === 'check-password';
+    const expressions = {}, values = {}, secrets = checkingPassword ? {} : configuredToolSecrets(tool,form);
     const pathPrompt = name => '(Read-Host ' + quotePowerShell(name) + ')';
     const formField = key => form.elements.namedItem(key);
     let args;
-    if (tool.id === 'certificate-tools') {
+    if (checkingPassword) {
+        expressions.LiteralPath = pathPrompt('Path to the PFX or private key');
+        args = {};
+    } else if (tool.id === 'certificate-tools') {
         const field = name => form.querySelector('#certificate-' + name);
         const format = field('format').value;
         if (!format) throw Error('Choose a certificate output format.');

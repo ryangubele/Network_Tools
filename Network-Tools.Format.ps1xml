@@ -2,6 +2,32 @@
 <Configuration>
   <ViewDefinitions>
     <View>
+      <Name>NetworkToolsCertificatePasswordResult</Name>
+      <ViewSelectedBy><TypeName>NetworkTools.CertificatePasswordResult</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Result</Label><Width>15</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Format</Label><Width>19</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Details</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <Wrap/>
+            <TableColumnItems>
+              <TableColumnItem><PropertyName>Result</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Format</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>
+                $details = foreach ($part in $_.Parts) {
+                    "$($part.Part): $($part.State)" + $(if ($part.Details) { " ($($part.Details))" })
+                }
+                (@($_.Message) + $details) -join [Environment]::NewLine
+              </ScriptBlock></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+    <View>
       <Name>NetworkToolsTraceComparisonHopResult</Name>
       <ViewSelectedBy><TypeName>NetworkTools.TraceComparisonHopResult</TypeName></ViewSelectedBy>
       <TableControl>

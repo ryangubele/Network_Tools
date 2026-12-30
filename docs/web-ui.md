@@ -133,6 +133,10 @@ When assembling a PFX with a key, the tool requires exactly one matching input c
 
 Private keys can be written with AES-256, AES-128, or no passphrase. Encrypted inputs use PKCS#8. Unencrypted RSA PKCS#1 and EC SEC 1 PEM inputs are also accepted. **Download** creates a new file. Where the browser offers **Save as**, you can select an existing file and confirm replacement in the browser's file picker.
 
+#### Check a PFX or private-key passphrase
+
+Select **Check password**, choose a PFX or private-key file, enter its passphrase, then select **Check**. Leave the passphrase blank to check an empty passphrase. The form clears the passphrase after submission and keeps the selected file. For a PFX, the result shows which parts opened, including the integrity check, any encrypted safe contents, and individual private keys. **Copy as command** gives you the PowerShell command with prompts for the file and passphrase. [Supported formats and result meanings](tools/test-certificatepassword.md)
+
 #### Generate a certificate signing request
 
 In **Certificate tools**, select **Generate CSR**. Enter at least one subject value, then add as many subject fields and alternative names as the request needs. Open **Request extensions and signing options** for key usage, extended key usage, basic constraints, the subject key identifier, the signing digest, and the size of a new RSA key.
