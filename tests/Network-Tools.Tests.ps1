@@ -13153,7 +13153,8 @@ Describe 'Invoke-BandwidthTest on loopback' {
         $portA = Get-FreeTestPort
         $portB = Get-FreeTestPort
         $refusedPort = Get-FreeTestPort
-        $common = @{ Bandwidth = '500k'; Streams = 2; MaxStreams = 4; MaxPerPeer = 4; Duration = $Duration; NoPlot = $true; LiveSnapshot = $true }
+        $common = @{ Bandwidth = '500k'; Streams = 2; MaxStreams = 4; MaxPerPeer = 4
+            Duration = $Duration; NoPlot = $true; LiveSnapshot = $true }
         $reversePort = if ($ReverseFails) { $refusedPort } else { 0 }
         $a = Start-TestInstance (@{ Peer = "127.0.0.1:$portB"; Port = $portA } + $common) -FailedReversePort $reversePort -LegacyTcp:$Legacy
         $b = Start-TestInstance (@{ Peer = "127.0.0.1:$portA"; Port = $portB } + $common) -FailedDirectPort $refusedPort -TrackStreams
@@ -13172,8 +13173,8 @@ Describe 'Invoke-BandwidthTest on loopback' {
             if ($ReverseFails) {
                 $b.Warnings[0] | Should -Match 'Reverse TCP failed: peer could not open the data socket'
                 $a.Warnings[0] | Should -Match 'TCP in data never came up\. Reverse TCP could not open the data socket'
-                $snapshotsB[-1].TcpStatus | Should -Match 'Reverse TCP failed'
-                $snapshotsA[-1].TcpStatus | Should -Match 'Reverse TCP could not open the data socket'
+                ($snapshotsB.TcpStatus -join "`n") | Should -Match 'Reverse TCP failed'
+                ($snapshotsA.TcpStatus -join "`n") | Should -Match 'Reverse TCP could not open the data socket'
             } else {
                 $b.Warnings[0] | Should -Not -Match 'Reverse TCP'
             }
@@ -13183,7 +13184,17 @@ Describe 'Invoke-BandwidthTest on loopback' {
             $b.Metrics.Keys | Should -Contain '2/2/2'
             foreach ($snapshots in @($snapshotsA, $snapshotsB)) {
                 $snapshots[0].TcpStatus | Should -Match '(waiting|retrying)'
-                $snapshots[-1].TcpStatus | Should -BeNullOrEmpty
+                $snapshots.Where({ -not $_.TcpStatus }, 'First').Count | Should -Be 1 -Because 'the live TCP status should clear after reverse setup'
+            }
+            $liveA = $recordsA.Where({ $_.Rows })
+            $liveB = $recordsB.Where({ $_.Rows })
+            foreach ($pair in @(@{ Own = $liveA; Other = $liveB }, @{ Own = $liveB; Other = $liveA })) {
+                # The other peer timestamps its last snapshot before closing its data sockets.
+                $cutoff = $pair.Other[-1].Time
+                $lastWhileBothRunning = $pair.Own.Where({ $_.Time -le $cutoff }, 'Last')
+                $row = $lastWhileBothRunning.Rows | Where-Object Kind -eq 'Peer'
+                $row.Status | Should -Be 'Up' -Because 'the control connection should stay up while both peers are running'
+                $row.TcpStatus | Should -BeNullOrEmpty -Because 'TCP should stay up while both peers are running'
             }
             @($a.Warnings + $b.Warnings) | Should -BeNullOrEmpty
         }
