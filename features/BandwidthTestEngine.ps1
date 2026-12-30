@@ -4218,6 +4218,7 @@ namespace NetworkTools.BandwidthTest
     {
         public const int IdleTimeoutSeconds = 30;
         private const int MaxQueued = 16;
+        private const string FinishLine = "{\"type\":\"finish\"}";
         private readonly Socket _socket;
         private readonly Queue<string> _lines = new Queue<string>(MaxQueued);
         private readonly Queue<byte[]> _outbound = new Queue<byte[]>(MaxQueued);
@@ -4226,8 +4227,10 @@ namespace NetworkTools.BandwidthTest
         private readonly TransportMeter.Flow _transportFlow;
         private readonly IDisposable _observation;
         private volatile bool _closed;
-        private bool _started, _writing;
+        private bool _started, _writing, _finishQueued;
         private byte[] _latestRefusal;
+        private byte[] _finalLine;
+        private TaskCompletionSource<bool> _finalClose;
         private Thread _thread;
 
         public ControlChannel(Socket socket, TransportMeter meter = null, PacketObservation observer = null, string owner = null)
@@ -4278,7 +4281,16 @@ namespace NetworkTools.BandwidthTest
                         {
                             lock (_receiveGate)
                             {
-                                if (_lines.Count < MaxQueued) { _lines.Enqueue(Encoding.UTF8.GetString(line.ToArray())); }
+                                string message = Encoding.UTF8.GetString(line.ToArray());
+                                // Reserve one slot for the finish notice without changing the order of the hello.
+                                if (message == FinishLine)
+                                {
+                                    if (!_finishQueued) { _lines.Enqueue(message); _finishQueued = true; }
+                                }
+                                else if (_lines.Count < MaxQueued + (_finishQueued ? 1 : 0))
+                                {
+                                    _lines.Enqueue(message);
+                                }
                             }
                             line.Clear();
                         }
@@ -4304,6 +4316,7 @@ namespace NetworkTools.BandwidthTest
                 if (_lines.Count == 0) { return Array.Empty<string>(); }
                 var lines = _lines.ToArray();
                 _lines.Clear();
+                _finishQueued = false;
                 return lines;
             }
         }
@@ -4313,7 +4326,7 @@ namespace NetworkTools.BandwidthTest
             bool startWriter;
             lock (_sendGate)
             {
-                if (_closed || _outbound.Count >= MaxQueued) { return false; }
+                if (_closed || _finalClose != null || _outbound.Count >= MaxQueued) { return false; }
                 _outbound.Enqueue(Encoding.UTF8.GetBytes(line + "\n"));
                 startWriter = TryStartWriter();
             }
@@ -4326,7 +4339,7 @@ namespace NetworkTools.BandwidthTest
             bool startWriter;
             lock (_sendGate)
             {
-                if (_closed) { return false; }
+                if (_closed || _finalClose != null) { return false; }
                 _latestRefusal = Encoding.UTF8.GetBytes(line + "\n");
                 startWriter = TryStartWriter();
             }
@@ -4334,9 +4347,25 @@ namespace NetworkTools.BandwidthTest
             return true;
         }
 
+        public Task SendFinish()
+        {
+            bool startWriter;
+            lock (_sendGate)
+            {
+                if (_finalClose != null) { return _finalClose.Task; }
+                if (_closed) { return Task.CompletedTask; }
+                _finalClose = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _finalLine = Encoding.UTF8.GetBytes(FinishLine + "\n");
+                _latestRefusal = null;
+                startWriter = TryStartWriter();
+            }
+            if (startWriter) { _ = WriteAsync(); }
+            return _finalClose.Task;
+        }
+
         private bool TryStartWriter()
         {
-            if (!_started || _closed || _writing || (_outbound.Count == 0 && _latestRefusal == null)) { return false; }
+            if (!_started || _closed || _writing || (_outbound.Count == 0 && _latestRefusal == null && _finalLine == null)) { return false; }
             _writing = true;
             return true;
         }
@@ -4348,14 +4377,21 @@ namespace NetworkTools.BandwidthTest
                 while (true)
                 {
                     byte[] bytes;
+                    bool final = false;
                     lock (_sendGate)
                     {
-                        if (_closed || (_outbound.Count == 0 && _latestRefusal == null))
+                        if (_closed || (_outbound.Count == 0 && _latestRefusal == null && _finalLine == null))
                         {
                             _writing = false;
                             return;
                         }
                         if (_outbound.Count > 0) { bytes = _outbound.Dequeue(); }
+                        else if (_finalLine != null)
+                        {
+                            bytes = _finalLine;
+                            _finalLine = null;
+                            final = true;
+                        }
                         else
                         {
                             bytes = _latestRefusal;
@@ -4382,6 +4418,12 @@ namespace NetworkTools.BandwidthTest
                         _transportFlow?.AddTx(sent);
                         offset += sent;
                     }
+                    if (final)
+                    {
+                        // Send EOF after the notice and keep receiving until the peer closes.
+                        _socket.Shutdown(SocketShutdown.Send);
+                        return;
+                    }
                 }
             }
             catch (Exception) { Close(); }
@@ -4395,11 +4437,13 @@ namespace NetworkTools.BandwidthTest
                 _closed = true;
                 _outbound.Clear();
                 _latestRefusal = null;
+                _finalLine = null;
             }
             _transportFlow?.Dispose();
             try { _socket.Shutdown(SocketShutdown.Both); } catch (Exception) { }
             try { _socket.Dispose(); } catch (Exception) { }
             _observation?.Dispose();
+            _finalClose?.TrySetResult(true);
         }
 
         public void Dispose()

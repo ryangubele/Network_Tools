@@ -26,6 +26,10 @@ The default test drives traffic in both directions until you press Ctrl+C. Each 
 
 If both peers support reverse TCP, a sender that cannot open a data connection can ask the other peer to open it over the existing control channel. One host must be able to open new TCP connections to the other host's configured test port. The dashboard shows any expected TCP direction that is still waiting, and the test warns at exit if that direction never came up. Allow time for the initial connection attempt and any reverse retries when setting a short duration. UDP probes still require their own network path.
 
+With peers that report a normal finish, the test warns at exit if all TCP streams in a direction had been down for at least two seconds and never recovered before measurement ended. Changes in the planned stream count can pause a direction without triggering this warning. If a connection goes silent, such as when a cable is unplugged, it counts as dropped only after it times out, so a test that ends sooner may show no warning.
+
+**Finished** means the peer stopped normally. Its last rates stay visible while the other peers run. When all peers finish, the total keeps its last measured rates too. A new test at that endpoint can start a fresh session. **Lost** means the connection to a peer that reports normal finishes went away without a finish notice. **Disconnected** means the connection to an older peer went away and the reason is unknown. Tests with older peers still warn when an expected TCP direction never comes up.
+
 Automatic stream selection is experimental. On lossy paths it can report **steady** even when more streams would deliver higher throughput. After conditions improve, it can also keep more streams than the link needs. PRs that improve either behavior are welcome. A comparison of automatic mode and a fixed `-Streams` count on the same path is especially useful.
 
 The minimum supported link speed is 64 kbit/s. We hope to support slower links in a future release.

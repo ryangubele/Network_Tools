@@ -62,6 +62,10 @@ If your environment limits how long a command can run, end the wait before that 
 
 Some tools, such as the bandwidth monitor and DNS watches, run until someone stops them.
 
+For a finished bandwidth test, `live` is the last reading before the run ended. Use the run's results and warnings to report the outcome.
+
+In peer rows, **Finished** means the peer stopped normally, **Lost** means a peer that supports finish notices went away without one, and **Disconnected** means an older peer's connection went away for an unknown reason.
+
 ## When access is blocked
 
 The web UI header has an agent light with a **Block agents** switch. While the switch is on, every tool except `stop_run` and `stop_all` returns a message saying that access is blocked, and the wait commands exit. Stopping still works (see "When the user wants something stopped"). For anything else, tell the user that access is blocked and ask them to turn the switch off if they want more help.
