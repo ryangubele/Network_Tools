@@ -1754,6 +1754,13 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 }
             }
             if (path === '/certificate-tools/convert') return {ok:false,status:400,text:async () => truncationError};
+            if (path === '/ntp/dhcp-servers') return {ok:true,json:async () => ({
+                servers:[{Server:'192.0.2.123',Source:'DHCP on Test adapter'}],problem:null
+            })};
+            if (path === '/tools/ntp/start') {
+                launches.push({path,args:JSON.parse(options.body)});
+                return {ok:true};
+            }
             if (linux && path === '/tools/validate') return {ok:true,json:async () => ({ok:true})};
             if (linux && path.endsWith('/elevate')) {
                 launches.push({path,headers:options.headers,args:JSON.parse(options.body)});
@@ -2575,6 +2582,32 @@ async function exerciseUi(fixture, catalogSnapshot) {
                 assert.equal(copied,tool.command);
             }
         }
+
+        await navigate('ntp');
+        const ntpClient = find('#settings');
+        const fetchIssuers = ntpClient.elements.FetchIssuers;
+        assert.ok(fetchIssuers,'NTS issuer opt-in is available in the web form');
+        ntpClient.elements.Nts.checked = false;
+        ntpClient.elements.Nts.dispatchEvent(new window.Event('change',{bubbles:true}));
+        assert.equal(fetchIssuers.closest('.field, .check').hidden,true);
+        ntpClient.elements.Nts.click();
+        assert.equal(fetchIssuers.closest('.field, .check').hidden,false);
+        fetchIssuers.click();
+        assert.equal(fetchIssuers.checked,true);
+        ntpClient.elements.Nts.click();
+        assert.equal(fetchIssuers.checked,false,'A hidden issuer option cannot accompany a plain NTP request');
+        ntpClient.elements.Nts.click();
+        fetchIssuers.click();
+        ntpClient.requestSubmit();
+        await flush();
+        assert.equal(launches.pop().args.FetchIssuers,true,'The explicit first NTS query may fetch issuers');
+        assert.equal(fetchIssuers.checked,false,'Successful submission clears the issuer opt-in');
+        find('#tool-copy-command').click();
+        await flush();
+        assert.doesNotMatch(copied,/-FetchIssuers\b/,'Copy as command defaults to offline validation for the next query');
+        ntpClient.requestSubmit();
+        await flush();
+        assert.notEqual(launches.pop().args.FetchIssuers,true,'The next NTS query stays offline without a new opt-in');
 
         await navigate('certificate-tools');
         const input = find('#certificate-input');

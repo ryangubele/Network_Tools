@@ -7698,6 +7698,24 @@
           "advanced": false
         },
         {
+          "name": "FetchIssuers",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "Allow the operating system to download missing issuer certificates during NTS validation. The report also shows whether the server's own chain was incomplete.",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
           "name": "Count",
           "type": "Int32",
           "kind": "number",

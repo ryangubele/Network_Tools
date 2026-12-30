@@ -952,7 +952,7 @@
       "description": "Collect samples from NTP servers and report the combined offset, jitter, and root distance.",
       "group": "Discover",
       "action": "Query servers",
-      "fields": ["Server", "UseDhcp", "Sntp", "Nts", "Count", "IntervalSeconds", "Port", "Version", "TimeoutMs", "LocalAddress", "NtsPort", "CertificateFingerprint", "SkipCertificateCheck", "Key", "KeyId", "Fault"],
+      "fields": ["Server", "UseDhcp", "Sntp", "Nts", "Count", "IntervalSeconds", "Port", "Version", "TimeoutMs", "LocalAddress", "NtsPort", "CertificateFingerprint", "SkipCertificateCheck", "FetchIssuers", "Key", "KeyId", "Fault"],
       "required": [],
       "advanced": 5,
       "overrides": {
@@ -969,6 +969,7 @@
         "NtsPort": {"label": "NTS key exchange port (TCP)", "type": "number", "min": 1, "max": 65535, "placeholder": "4460"},
         "CertificateFingerprint": {"label": "Trusted certificate fingerprint (SHA-256)", "type": "text", "placeholder": "Check the chain and name instead"},
         "SkipCertificateCheck": {"label": "Accept any NTS certificate (lab servers only)", "type": "switch"},
+        "FetchIssuers": {"label": "Download missing issuer certificates", "type": "switch", "help": "Lets the operating system contact issuer URLs listed in the certificates. The report keeps the offline chain result separate."},
         "Key": {"label": "Symmetric key", "type": "password", "placeholder": "1 SHA1 HEX:0123…",
           "help": "ID TYPE SECRET. Types: MD5, SHA1, SHA256, AES128CMAC, AES256CMAC. Separate several keys with ; and pick one with the key ID."},
         "KeyId": {"label": "Key ID", "type": "number", "min": 1, "placeholder": "The only key"},

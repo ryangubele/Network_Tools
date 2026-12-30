@@ -35,6 +35,7 @@ namespace __NAMESPACE__
         public bool Succeeded { get; internal set; }
         public string Error { get; internal set; }
         public string CaptureError { get; internal set; }
+        public bool HandshakeMayFetchIssuers { get; internal set; }
 
         public static Handshake Inspect(string host, string serverName, int port, int timeoutMs, CancellationToken stop)
         {
@@ -99,6 +100,7 @@ namespace __NAMESPACE__
                     policy.RevocationMode = X509RevocationMode.NoCheck;
                     chainPolicy.SetValue(options, policy);
                 }
+                else result.HandshakeMayFetchIssuers = true;
                 typeof(SslClientAuthenticationOptions).GetProperty("AllowTlsResume")?.SetValue(options, false);
 
                 try
