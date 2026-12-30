@@ -307,6 +307,7 @@ function Complete-BandwidthTestBucket {
         SampleStart = $Bucket.SampleStart
         Interval   = $Interval
         Entity     = $Entity
+        Saved      = @{ Plot = @{}; Csv = @{} }
         Seconds    = $seconds
         InLayer    = $Bucket.InLayer
         OutLayer   = $Bucket.OutLayer
@@ -344,16 +345,20 @@ function Complete-BandwidthTestBucket {
 
 function Add-BandwidthTestSample {
 
-    param ($Aggregator, [string]$Entity, [double]$Time, $Sample)
+    param ($Aggregator, [string]$Entity, [double]$Time, $Sample, $UpdateId)
 
-    $rows = [System.Collections.Generic.List[object]]::new()
     if (-not ($Sample.Dt -gt 0)) {
-        return , $rows.ToArray()
+        return , @()
     }
     $index = [long][Math]::Floor($Time / $Aggregator.Interval + 1e-9)
     $bucket = $Aggregator.Buckets[$Entity]
+    if ($UpdateId -and [object]::ReferenceEquals($bucket.UpdateId, $UpdateId)) {
+        if ($bucket.FinishedRow) { return , @($bucket.FinishedRow) }
+        return , @()
+    }
+    $finished = $null
     if ($bucket -and $bucket.Index -ne $index) {
-        $rows.Add((Complete-BandwidthTestBucket -Bucket $bucket -Interval $Aggregator.Interval -Entity $Entity))
+        $finished = Complete-BandwidthTestBucket -Bucket $bucket -Interval $Aggregator.Interval -Entity $Entity
         $bucket = $null
     }
     if (-not $bucket) {
@@ -365,7 +370,9 @@ function Add-BandwidthTestSample {
             InLossMin = $null; InLossMax = $null; OutLossMin = $null; OutLossMax = $null
             Timing = @{}
         }
-        $Aggregator.Buckets[$Entity] = $bucket
+    } elseif ($UpdateId) {
+        $bucket = $bucket.Clone()
+        $bucket.Timing = $bucket.Timing.Clone()
     }
 
     $bucket.InLayer = Merge-BandwidthTestLayer $bucket.InLayer $Sample.InLayer
@@ -405,7 +412,15 @@ function Add-BandwidthTestSample {
             Update-BandwidthTestRange $bucket 'OutLoss' (Get-BandwidthTestLossPercent $Sample.OutExpected $Sample.OutReceived)
         }
     }
-    return , $rows.ToArray()
+    if ($UpdateId) {
+        $bucket.UpdateId = $UpdateId
+        $bucket.FinishedRow = $finished
+        $bucket.StreamWrite = $null
+    }
+    # Publish the new bucket and its finished row together.
+    $Aggregator.Buckets[$Entity] = $bucket
+    if ($finished) { return , @($finished) }
+    return , @()
 }
 
 function Complete-BandwidthTestAggregator {
@@ -1576,12 +1591,15 @@ function Add-BandwidthTestPlotRow {
         $value = $Row.($script:BandwidthTestPlotColumns[$i])
         $values[$i] = if ($null -eq $value) { [double]::NaN } else { [double]$value }
     }
-    $time = [double]$Row.Time
-    if ($time -le $series.LastTime -and $null -ne $Row.SampleStart) {
-        $time = [double]$Row.SampleStart
+    $saved = $Row.Saved.Plot ?? @{}
+    if ($null -eq $saved.RowCount) {
+        $time = [double]$Row.Time
+        if ($time -le $series.LastTime -and $null -ne $Row.SampleStart) { $time = [double]$Row.SampleStart }
+        $saved.Time = $time
+        $saved.RowCount = $series.Count
     }
-    if (-not $series.Add($time, $values)) {
-        throw "Can't append a measurement at $time to $($Store.Path) because it overlaps existing data. Choose another -OutputPrefix."
+    if ($series.Count -eq $saved.RowCount -and -not $series.Add($saved.Time, $values)) {
+        throw "Can't append a measurement at $($saved.Time) to $($Store.Path) because it overlaps existing data. Choose another -OutputPrefix."
     }
     if ($Row.InLayer -or $Row.OutLayer) {
         $layers = $Store.Layers[$series.Name]
@@ -1591,10 +1609,10 @@ function Add-BandwidthTestPlotRow {
         }
         $previous = $layers.Changes[-1]
         if (-not $previous -or $previous.In -cne $Row.InLayer -or $previous.Out -cne $Row.OutLayer) {
-            $layers.Changes.Add(@{ Time = $time; In = $Row.InLayer; Out = $Row.OutLayer })
-            $layers.In = Merge-BandwidthTestLayer $layers.In $Row.InLayer
-            $layers.Out = Merge-BandwidthTestLayer $layers.Out $Row.OutLayer
+            $layers.Changes.Add(@{ Time = $saved.Time; In = $Row.InLayer; Out = $Row.OutLayer })
         }
+        $layers.In = Merge-BandwidthTestLayer $layers.In $Row.InLayer
+        $layers.Out = Merge-BandwidthTestLayer $layers.Out $Row.OutLayer
     }
 }
 
@@ -4082,8 +4100,7 @@ function Invoke-BandwidthTestTick {
             foreach ($output in $State.Outputs) {
                 $bucket = $output.Aggregator.Buckets[$name]
                 if ($bucket) {
-                    Write-BandwidthTestRow $State $output (Complete-BandwidthTestBucket $bucket $output.Interval $name)
-                    $output.Aggregator.Buckets.Remove($name)
+                    Write-BandwidthTestLastBucket $State $output $name $bucket
                 }
             }
             if ($State.Sources[$key].Observation) { $State.Sources[$key].Observation.Dispose() }
@@ -4377,39 +4394,76 @@ function Invoke-BandwidthTestTick {
 }
 
 function Write-BandwidthTestSamples {
-    param ($State, $Samples, [double]$Start, [double]$Now)
+    param ($State, $Samples, [double]$Start, [double]$Now, $Interop)
 
+    $State.SampleUpdate = @{ Id = [object]::new(); Samples = $Samples; Start = $Start; Now = $Now; Interop = $Interop }
+    Complete-BandwidthTestSampleUpdate $State
+}
+
+function Complete-BandwidthTestSampleUpdate {
+    param ($State)
+
+    $update = $State.SampleUpdate
+    if ($update.Interop) { $State.BandwidthInteropRun = $update.Interop }
     foreach ($output in $State.Outputs) {
-        foreach ($entry in $Samples.GetEnumerator()) {
-            if ($output.Plot -and $entry.Value.StreamState) {
-                $bounded = $State.MemoryRecording -or $output.PlotError
-                $allow = -not $bounded -or $State.BufferedBytes + 128 -le $State.OutputLimit
-                $series = if ($allow) { Get-BandwidthTestPlotSeries $output.Plot $entry.Key }
-                    else { $output.Plot.Series[(ConvertTo-BandwidthTestSeriesName $entry.Key)] }
-                $added = -1
-                if ($series) {
-                    try { $added = $series.TryRecordStreams($start, $now, $entry.Value.Streams, $entry.Value.StreamState, $allow) }
-                    catch { $State.LastError = "$($output.Plot.Path): $($_.Exception.GetBaseException().Message)" }
-                }
-                if ($added -lt 0) { Add-BandwidthTestOmission $State $output.Plot.Path }
-                elseif ($bounded -and $added) {
-                    $output.PlotBufferedBytes += 128L
-                    $State.BufferedBytes += 128L
-                }
+        foreach ($entry in $update.Samples.GetEnumerator()) {
+            $rows = Add-BandwidthTestSample $output.Aggregator $entry.Key $update.Start $entry.Value $update.Id
+            $bucket = $output.Aggregator.Buckets[$entry.Key]
+            if ($output.Plot -and $entry.Value.StreamState -and $entry.Value.Dt -gt 0) {
+                Write-BandwidthTestStreamSample $State $output $entry $bucket $update
             }
-            $rows = Add-BandwidthTestSample -Aggregator $output.Aggregator -Entity $entry.Key -Time $start -Sample $entry.Value
             foreach ($row in $rows) {
                 Write-BandwidthTestRow -State $State -Output $output -Row $row
+                $bucket.FinishedRow = $null
             }
         }
     }
+    $State.SampleUpdate = $null
+}
+
+function Write-BandwidthTestStreamSample {
+    param ($State, $Output, $Entry, $Bucket, $Update)
+
+    if ($Bucket.StreamWrite.Done) { return }
+    if (-not $Bucket.StreamWrite) {
+        $bounded = $State.MemoryRecording -or $Output.PlotError
+        $Bucket.StreamWrite = @{
+            Bounded = $bounded; Allow = -not $bounded -or $State.BufferedBytes + 128 -le $State.OutputLimit
+            PlotBytes = $Output.PlotBufferedBytes + 128L; TotalBytes = $State.BufferedBytes + 128L
+        }
+    }
+    $saved = $Bucket.StreamWrite
+    if ($null -eq $saved.Added) {
+        $series = if ($saved.Allow) { Get-BandwidthTestPlotSeries $Output.Plot $Entry.Key }
+            else { $Output.Plot.Series[(ConvertTo-BandwidthTestSeriesName $Entry.Key)] }
+        if ($series) {
+            try { $saved.Added = $series.TryRecordStreams($Update.Start, $Update.Now, $Entry.Value.Streams, $Entry.Value.StreamState, $saved.Allow) }
+            catch { $State.LastError = "$($Output.Plot.Path): $($_.Exception.GetBaseException().Message)"; $saved.Added = -1 }
+        } else { $saved.Added = -1 }
+    }
+    if ($saved.Added -lt 0) { Add-BandwidthTestOmission $State $Output.Plot.Path $saved }
+    elseif ($saved.Bounded -and $saved.Added) {
+        $Output.PlotBufferedBytes = $saved.PlotBytes
+        $State.BufferedBytes = $saved.TotalBytes
+    }
+    $saved.Done = $true
+}
+
+function Write-BandwidthTestLastBucket {
+    param ($State, $Output, [string]$Name, $Bucket)
+
+    if (-not $Bucket.FinalRow) { $Bucket.FinalRow = Complete-BandwidthTestBucket $Bucket $Output.Interval $Name }
+    Write-BandwidthTestRow $State $Output $Bucket.FinalRow
+    $Output.Aggregator.Buckets.Remove($Name)
 }
 
 function Add-BandwidthTestOmission {
-    param ($State, $Path)
+    param ($State, $Path, $Saved = @{})
 
-    $State.Omitted++
-    if ($State.Omitted -eq 1 -and $State.Interactive -eq $false) {
+    if ($null -eq $Saved.OmittedAt) { $Saved.OmittedAt = $State.Omitted + 1L }
+    $State.Omitted = $Saved.OmittedAt
+    if ($State.Omitted -eq 1 -and $State.Interactive -eq $false -and -not $Saved.Warned) {
+        $Saved.Warned = $true
         Write-Warning "Output records are being omitted. First affected output: $Path"
     }
 }
@@ -4436,38 +4490,66 @@ function Restore-BandwidthTestCsv {
     }
 }
 
+function Write-BandwidthTestCsvLine {
+    param ($Csv, [string]$Line, $Saved)
+
+    if ($Saved.Written) { return }
+    if ($Csv -is [IO.StringWriter]) {
+        $locked = $false
+        try {
+            [Threading.Monitor]::Enter($Csv, [ref]$locked)
+            $length = $Csv.GetStringBuilder().Length
+            if ($null -eq $Saved.Offset) { $Saved.Offset = $length }
+            if ($length -eq $Saved.Offset) { $Csv.WriteLine($Line) }
+        } finally {
+            if ($locked) { [Threading.Monitor]::Exit($Csv) }
+        }
+    } elseif ($null -ne $Csv.CommittedLength) {
+        # A successful file write advances this offset within the same .NET call as the write.
+        if ($null -eq $Saved.Offset) { $Saved.Offset = $Csv.CommittedLength }
+        if ($Csv.CommittedLength -eq $Saved.Offset) { $Csv.WriteLine($Line) }
+    } else {
+        $Csv.WriteLine($Line)
+    }
+    $Saved.Written = $true
+}
+
 function Write-BandwidthTestCsvRow {
-    param ($State, $Output, [string]$Line)
+    param ($State, $Output, [string]$Line, $Saved)
 
     if ($State.MemoryRecording) {
-        $bytes = 64L + 2L * $Line.Length
-        if ($State.BufferedBytes + $bytes -gt $State.OutputLimit) {
-            Add-BandwidthTestOmission $State $Output.CsvPath
+        if ($null -eq $Saved.BufferedBytes) { $Saved.BufferedBytes = $State.BufferedBytes + 64L + 2L * $Line.Length }
+        if ($Saved.BufferedBytes -gt $State.OutputLimit) {
+            Add-BandwidthTestOmission $State $Output.CsvPath $Saved
             return
         }
-        [Threading.Monitor]::Enter($Output.Csv)
-        try { $Output.Csv.WriteLine($Line) } finally { [Threading.Monitor]::Exit($Output.Csv) }
-        $State.BufferedBytes += $bytes
+        Write-BandwidthTestCsvLine $Output.Csv $Line $Saved
+        $State.BufferedBytes = $Saved.BufferedBytes
         return
     }
     if (-not $Output.CsvError) {
         try {
-            $Output.Csv.WriteLine($Line)
+            Write-BandwidthTestCsvLine $Output.Csv $Line $Saved
             return
         } catch {
             $Output.CsvError = $_.Exception.GetBaseException().Message
             $Output.CsvRetry = $State.Clock.Elapsed.TotalSeconds + 2
-            if ($State.Interactive -eq $false) { Write-Warning "$($Output.CsvPath): $($Output.CsvError). Buffering and retrying." }
+            $Saved.Warning = "$($Output.CsvPath): $($Output.CsvError). Buffering and retrying."
         }
     }
-    $bytes = 64L + 2L * $Line.Length
-    if ($State.BufferedBytes + $bytes -gt $State.OutputLimit) {
-        Add-BandwidthTestOmission $State $Output.CsvPath
-        return
+    if ($null -eq $Saved.BufferedBytes) { $Saved.BufferedBytes = $State.BufferedBytes + 64L + 2L * $Line.Length }
+    if ($Saved.BufferedBytes -gt $State.OutputLimit) {
+        Add-BandwidthTestOmission $State $Output.CsvPath $Saved
+    } else {
+        if ($null -eq $Output.PendingCsv) { $Output.PendingCsv = [Collections.Generic.Queue[string]]::new() }
+        if ($null -eq $Saved.QueueCount) { $Saved.QueueCount = $Output.PendingCsv.Count }
+        if ($Output.PendingCsv.Count -eq $Saved.QueueCount) { $Output.PendingCsv.Enqueue($Line) }
+        $State.BufferedBytes = $Saved.BufferedBytes
     }
-    if ($null -eq $Output.PendingCsv) { $Output.PendingCsv = [Collections.Generic.Queue[string]]::new() }
-    $Output.PendingCsv.Enqueue($Line)
-    $State.BufferedBytes += $bytes
+    if ($Saved.Warning -and $State.Interactive -eq $false -and -not $Saved.WarnedOfFailure) {
+        $Saved.WarnedOfFailure = $true
+        Write-Warning $Saved.Warning
+    }
 }
 
 function Get-BandwidthTestOutputStatus {
@@ -4483,26 +4565,34 @@ function Get-BandwidthTestOutputStatus {
 function Write-BandwidthTestRow {
     param ($State, $Output, $Row)
 
-    if ($Output.Plot) {
-        $bytes = 512L + 2L * $Row.Entity.Length
-        $bounded = $State.MemoryRecording -or $Output.PlotError
-        if ($bounded -and $State.BufferedBytes + $bytes -gt $State.OutputLimit) {
-            Add-BandwidthTestOmission $State $Output.Plot.Path
+    $plot = $Row.Saved.Plot ?? @{}
+    if ($Output.Plot -and -not $plot.Done) {
+        if ($null -eq $plot.TotalBytes) {
+            $bytes = 512L + 2L * $Row.Entity.Length
+            $plot.Bounded = $State.MemoryRecording -or $Output.PlotError
+            $plot.PlotBytes = $Output.PlotBufferedBytes + $bytes
+            $plot.TotalBytes = $State.BufferedBytes + $bytes
+        }
+        if ($plot.Bounded -and $plot.TotalBytes -gt $State.OutputLimit) {
+            Add-BandwidthTestOmission $State $Output.Plot.Path $plot
         } else {
             try {
                 Add-BandwidthTestPlotRow -Store $Output.Plot -Row $Row
-                if ($bounded) {
-                    $Output.PlotBufferedBytes += $bytes
-                    $State.BufferedBytes += $bytes
+                if ($plot.Bounded) {
+                    $Output.PlotBufferedBytes = $plot.PlotBytes
+                    $State.BufferedBytes = $plot.TotalBytes
                 }
             } catch {
                 $State.LastError = "$($Output.Plot.Path): $($_.Exception.GetBaseException().Message)"
-                Add-BandwidthTestOmission $State $Output.Plot.Path
+                Add-BandwidthTestOmission $State $Output.Plot.Path $plot
             }
         }
+        $plot.Done = $true
     }
-    if ($Output.Csv) {
-        Write-BandwidthTestCsvRow $State $Output (ConvertTo-BandwidthTestCsvLine $Row)
+    $csv = $Row.Saved.Csv ?? @{}
+    if ($Output.Csv -and -not $csv.Done) {
+        Write-BandwidthTestCsvRow $State $Output (ConvertTo-BandwidthTestCsvLine $Row) $csv
+        $csv.Done = $true
     }
     if ($Output.Summary) {
         $view = if ($Row.Entity -eq $script:BandwidthTestTotalName) { $State.TotalView } else { $State.Views[$Row.Entity] }
@@ -4619,12 +4709,25 @@ function Save-BandwidthTestOutputs {
         Start-BandwidthTestPlotCheckpoint $State
         return
     }
-    Complete-BandwidthTestPlotCheckpoint $State -Wait | Out-Null
     $failures = @()
+    if ($State.SampleUpdate) {
+        try { Complete-BandwidthTestSampleUpdate $State }
+        catch { $failures += "Couldn't record the pending sample: $($_.Exception.Message)" }
+    }
+    if ($State.BandwidthInteropSession) {
+        try {
+            $State.BandwidthInteropSession.Dispose()
+            Update-BandwidthInteropTest $State -DeferWarnings
+            $State.BandwidthInteropSession = $null
+        } catch {
+            $failures += "Couldn't finish the interoperability recording: $($_.Exception.Message)"
+        }
+    }
+    Complete-BandwidthTestPlotCheckpoint $State -Wait | Out-Null
     foreach ($output in $State.Outputs) {
-        foreach ($row in (Complete-BandwidthTestAggregator -Aggregator $output.Aggregator)) {
+        foreach ($entry in @($output.Aggregator.Buckets.GetEnumerator() | Sort-Object { $_.Value.Index })) {
             try {
-                Write-BandwidthTestRow -State $State -Output $output -Row $row
+                Write-BandwidthTestLastBucket $State $output $entry.Key $entry.Value
             } catch {
                 $failures += "Couldn't write the final $(Format-BandwidthTestInterval $output.Interval) bucket: $($_.Exception.Message)"
             }
@@ -4647,6 +4750,7 @@ function Save-BandwidthTestOutputs {
     }
     if ($failures.Count) { throw ($failures -join [Environment]::NewLine) }
     $State.LastSave = $State.Clock.Elapsed.TotalSeconds
+    $State.OutputSaveFinished = $true
 }
 
 function Complete-BandwidthTestOutputSave {
@@ -4680,6 +4784,24 @@ function Complete-BandwidthTestOutputSave {
         } while (-not $State.DiscardConfirmed -and $State.Clock.Elapsed.TotalSeconds -lt $until)
     }
     if ($State.Omitted) { "$($State.Omitted) output records were omitted during this run." }
+}
+
+function Close-BandwidthTestConnections {
+    param ($State)
+
+    foreach ($entry in $State.Peers) {
+        Stop-BandwidthTestPeerTraffic -Peer $entry
+        if ($entry.Connect) { $entry.Connect.Socket.Dispose() }
+        foreach ($wrapper in $entry.Channels) { $wrapper.Channel.Dispose() }
+        foreach ($sink in $entry.Sinks) { $sink.Sink.Dispose() }
+    }
+    foreach ($pending in $State.Pending) { $pending.Socket.Dispose() }
+    if ($State.PacketObserver) { $State.PacketObserver.Dispose() }
+    if ($State.MulticastSender) { $State.MulticastSender.Dispose() }
+    if ($State.Listener) { $State.Listener.Stop() }
+    if ($State.Udp) { $State.Udp.Dispose() }
+    if ($State.Receiver) { $State.Receiver.Dispose() }
+    $State.ConnectionsClosed = $true
 }
 
 function Close-BandwidthTestOutputs {
@@ -5263,6 +5385,7 @@ function Get-BandwidthInteropSettings {
 function Update-BandwidthInteropTest {
     param ($State, [switch]$DeferWarnings)
 
+    if ($State.SampleUpdate) { Complete-BandwidthTestSampleUpdate $State }
     $session = $State.BandwidthInteropSession
     $errorText = $session.Error
     if ($errorText -and $errorText -ne $State.LastError) {
@@ -5301,6 +5424,12 @@ function Update-BandwidthInteropTest {
         if (-not $State.BandwidthInteropRun) {
             $run = $session.TakeRun()
             if (-not $run) { break }
+            $State.BandwidthInteropRun = @{ Test = $run; At = $run.StartUs; In = 0L; Out = 0L; Expected = 0L; Received = 0L }
+        }
+
+        $current = $State.BandwidthInteropRun
+        $run = $current.Test
+        if (-not $current.Announced) {
             $view = $State.Views[$run.Peer]
             if (-not $view) {
                 $view = New-BandwidthTestView $run.Peer
@@ -5310,11 +5439,9 @@ function Update-BandwidthInteropTest {
                 $view.RecentSpan = 0.0
             }
             Add-BandwidthTestEvent $State "$($run.Protocol) connected to $($run.Peer)" '32'
-            $State.BandwidthInteropRun = @{ Test = $run; At = $run.StartUs; In = 0L; Out = 0L; Expected = 0L; Received = 0L }
+            $current.Announced = $true
         }
 
-        $current = $State.BandwidthInteropRun
-        $run = $current.Test
         $end = $run.EndUs
         if (-not $end -and $run.Finishing) { break }
         $at = if ($end) { $end } else { $State.Engine.Wire::NowMicroseconds() }
@@ -5339,18 +5466,14 @@ function Update-BandwidthInteropTest {
             $layer = if ($run.IsUdp) { 'UDP payload' } else { 'TCP payload' }
             if ($run.Receives) { $sample.InLayer = $layer }
             if ($run.Sends) { $sample.OutLayer = $layer }
-            $current.Expected = $expected
-            $current.Received = $accepted
             if ($run.Receives -and $State.Goodput) {
                 $sample.InGoodput = @{ Rate = $sample.InBytes * 8 / $span; Seconds = $span }
             }
             Add-BandwidthTestViewSample $State.Views[$run.Peer] $sample -Count
             Add-BandwidthTestViewSample $State.TotalView $sample -Count
             $sampleEnd = $State.StartUnix + ($at - $State.BandwidthInteropEpoch) / 1000000.0
-            Write-BandwidthTestSamples $State @{ $run.Peer = $sample } $start $sampleEnd
-            $current.At = $at
-            $current.In = $received
-            $current.Out = $sent
+            $next = @{ Test = $run; At = $at; In = $received; Out = $sent; Expected = $expected; Received = $accepted; Announced = $true }
+            Write-BandwidthTestSamples $State @{ $run.Peer = $sample } $start $sampleEnd -Interop $next
         }
         if (-not $end) { break }
         $State.BandwidthInteropRun = $null
@@ -5847,6 +5970,10 @@ function Invoke-BandwidthTest {
         MulticastTxLast = 0.0
     }
 
+    $outputFailures = @()
+    $outputsClosed = $false
+    # Keep the measurement and its normal shutdown in one scope so a stop in either can finish saving.
+    try {
     $escape = [char]27
     $screenActive = $false
     $savedTreatControlC = $false
@@ -6013,36 +6140,25 @@ function Invoke-BandwidthTest {
         if ($state.BandwidthInteropSession) {
             $state.BandwidthInteropSession.Dispose()
             Update-BandwidthInteropTest $state -DeferWarnings
+            $state.BandwidthInteropSession = $null
         }
-        foreach ($entry in $peers) {
-            Stop-BandwidthTestPeerTraffic -Peer $entry
-            if ($entry.Connect) {
-                $entry.Connect.Socket.Dispose()
-            }
-            foreach ($wrapper in $entry.Channels) {
-                $wrapper.Channel.Dispose()
-            }
-            foreach ($sink in $entry.Sinks) {
-                $sink.Sink.Dispose()
-            }
-        }
-        foreach ($pending in $state.Pending) {
-            $pending.Socket.Dispose()
-        }
-        if ($state.PacketObserver) { $state.PacketObserver.Dispose() }
-        if ($state.MulticastSender) { $state.MulticastSender.Dispose() }
-        if ($state.Listener) { $state.Listener.Stop() }
-        if ($state.Udp) { $state.Udp.Dispose() }
-        if ($state.Receiver) { $state.Receiver.Dispose() }
-        $outputFailures = @()
+        Close-BandwidthTestConnections $state
+        $outputFailures += @(Complete-BandwidthTestOutputSave $state ($screenActive -and $completed))
+        $state.OutputSaveFinished = $true
+    }
+    } finally {
         try {
-            $outputFailures += @(Complete-BandwidthTestOutputSave $state ($screenActive -and $completed))
-        } catch {
-            $outputFailures += $_.Exception.Message
+            try {
+                if (-not $state.ConnectionsClosed) { Close-BandwidthTestConnections $state }
+            } finally {
+                if (-not $state.OutputSaveFinished) { $outputFailures += @(Complete-BandwidthTestOutputSave $state $false) }
+            }
         } finally {
             try {
                 $outputFailures += @(Close-BandwidthTestOutputs $outputs)
+                $outputsClosed = $true
             } finally {
+                if (-not $outputsClosed) { $outputFailures += @(Close-BandwidthTestOutputs $outputs) }
                 if ($screenActive) {
                     [Console]::Write("$escape[0m$escape[?25h$escape[?1049l")
                     [Console]::TreatControlCAsInput = $savedTreatControlC

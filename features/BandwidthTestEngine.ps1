@@ -1325,8 +1325,11 @@ namespace NetworkTools.BandwidthTest
             _results.Enqueue(run);
         }
 
+        private int _disposed;
+
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             _cancel.Cancel();
             _listener?.Stop();
             _iperf2UdpListener?.Dispose();
@@ -5203,6 +5206,7 @@ namespace NetworkTools.BandwidthTest
         private bool interrupted;
 
         public string FilePath { get; }
+        public long CommittedLength { get { return committed; } }
 
         public CsvFile(string path, string header) : this(path, header, null) { }
 
