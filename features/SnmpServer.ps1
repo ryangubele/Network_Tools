@@ -522,6 +522,7 @@ function Invoke-SnmpServer {
     The same JSON array as an inline string.
     .PARAMETER ListenAddress
     Local IP address. Defaults to 127.0.0.1.
+    Enter all four decimal octets for IPv4, without leading zeros.
     .PARAMETER Port
     UDP port. Defaults to 161. Use 0 to allocate a free port.
     .PARAMETER Community
@@ -568,7 +569,7 @@ function Invoke-SnmpServer {
         [string]$PrivProtocol,
         [object]$PrivPassword,
         [string]$Context,
-        [ipaddress]$ListenAddress = [ipaddress]::Loopback,
+        [string]$ListenAddress = '127.0.0.1',
         [ValidateRange(0,65535)][int]$Port = 161,
         [ValidateNotNullOrEmpty()][string]$Community = 'public',
         [Parameter(Mandatory,ParameterSetName='Objects')][hashtable[]]$Object,
@@ -579,6 +580,7 @@ function Invoke-SnmpServer {
     )
 
     $ErrorActionPreference = 'Stop'
+    $listenIP = ConvertTo-NetworkInput $ListenAddress '-ListenAddress'
     $custom = $PSCmdlet.ParameterSetName -ne 'Host' -or ($Mode -eq 'Custom' -and $AllowWrite)
     if ($AllowWrite -and !$custom) { throw 'AllowWrite requires Custom mode. Host data is read-only.' }
     if ($AllowFaults -and !$custom) { throw 'Use -AllowFaults with Custom mode and supply the OID records to serve.' }
@@ -596,13 +598,13 @@ function Invoke-SnmpServer {
             # processing records, deriving keys or receiving any network data.
             $namespace = Initialize-Tftp
             $serverType = "$namespace.Server" -as [type]
-            $udp = $serverType::BindUdpListener($ListenAddress, $Port, $BindIdentity)
+            $udp = $serverType::BindUdpListener($listenIP, $Port, $BindIdentity)
         }
         if ($Path) { $OidJson = Get-Content -LiteralPath $Path -Raw -Encoding utf8 }
         if ($PSCmdlet.ParameterSetName -in 'Json','File') { $Object = @(Read-SnmpServerObjects $OidJson) }
         $session = New-SnmpSession -ComputerName '127.0.0.1' -NoSocket @options
         $v3Only = $session.Version -eq 3
-        if ($AllowWrite -and ![ipaddress]::IsLoopback($ListenAddress) -and (!$v3Only -or $session.SecurityLevel -eq 'NoAuthNoPriv')) {
+        if ($AllowWrite -and ![ipaddress]::IsLoopback($listenIP) -and (!$v3Only -or $session.SecurityLevel -eq 'NoAuthNoPriv')) {
             Write-Warning 'SET is enabled without authenticated SNMPv3. Use an isolated test network.'
         }
         if ($v3Only) {
@@ -623,11 +625,11 @@ function Invoke-SnmpServer {
         else { $table = New-SnmpServerTable @(Get-SnmpServerHostObjects 0) $StopToken }
         $refresh = $clock.ElapsedMilliseconds + 1000
         if (!$udp) {
-            try { $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new($ListenAddress, $Port)) }
+            try { $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new($listenIP, $Port)) }
             catch {
                 $cause = $_.Exception.GetBaseException()
                 if ($cause -is [Net.Sockets.SocketException] -and $cause.SocketErrorCode -eq 'AddressAlreadyInUse') {
-                    throw "SNMP could not start because UDP port $Port on $ListenAddress is already in use. Choose another port or use 0 for a free port."
+                    throw "SNMP could not start because UDP port $Port on $listenIP is already in use. Choose another port or use 0 for a free port."
                 }
                 if ($IsLinux -and $cause -is [Net.Sockets.SocketException] -and $cause.SocketErrorCode -eq 'AccessDenied') {
                     $access = Get-UdpServerBindAccess

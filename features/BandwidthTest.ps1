@@ -120,23 +120,16 @@ function ConvertTo-BandwidthTestEndpoint {
     param ([string]$Spec, [int]$DefaultPort, [string]$Field = '-Peer')
 
     $text = "$Spec".Trim()
-    $hostPart = $text
-    $portText = ''
-    if ($text -match '^\[(?<h>[^\]]+)\](?::(?<p>\d+))?$') {
-        $hostPart = $Matches['h']
-        $portText = $Matches['p']
-    } elseif ($text -match '^(?<h>[^:]+):(?<p>\d+)$') {
-        $hostPart = $Matches['h']
-        $portText = $Matches['p']
-    }
+    $parts = Split-NetworkEndpoint $text -AllowBracketsInHost -UnicodePortDigits
+    $portText = $parts.PortText
     $portNumber = [long]$DefaultPort
     if ($portText) {
         $portNumber = if ($portText.Length -le 5) { [long]$portText } else { 0 }
     }
-    if (-not $hostPart -or $portNumber -lt 1 -or $portNumber -gt 65535) {
+    if (-not $parts.Host -or $portNumber -lt 1 -or $portNumber -gt 65535) {
         throw "$Field '$Spec' needs a host, host:port, or [IPv6]:port with a port from 1 to 65535."
     }
-    [PSCustomObject]@{ Spec = $text; Host = $hostPart; Port = [int]$portNumber }
+    [PSCustomObject]@{ Spec = $text; Host = $parts.Host; Port = [int]$portNumber }
 }
 
 function Get-BandwidthTestAddressText {

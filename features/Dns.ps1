@@ -2490,9 +2490,10 @@ function Get-DnsSources {
         } else {
             $hostText = $value
             $port = 53
-            if ($value -match '^(?<host>\[[^\]]+\]|[^:\[\]]+):(?<port>[0-9]+)$') {
-                $hostText = $Matches.host
-                if (![int]::TryParse($Matches.port, [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
+            $parts = Split-NetworkEndpoint $value
+            if ($parts.PortText) {
+                $hostText = if ($parts.Bracketed) { "[$($parts.Host)]" } else { $parts.Host }
+                if (![int]::TryParse($parts.PortText, [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
                     throw "$Field '$source' has an invalid port. Use a port from 1 to 65535."
                 }
             }

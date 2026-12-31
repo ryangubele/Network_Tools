@@ -62,11 +62,9 @@ function Test-NtpIPv4Literal {
 
 function Split-NtpServerText {
     param ([string]$Text, [int]$DefaultPort)
-    $value = $Text.Trim()
-    $hostName = $value
-    $portText = $null
-    if ($value -match '^\[([^\]]+)\](?::([0-9]+))?$') { $hostName = $Matches[1]; $portText = $Matches[2] }
-    elseif ($value -match '^([^:]+):([0-9]+)$') { $hostName = $Matches[1]; $portText = $Matches[2] }
+    $parts = Split-NetworkEndpoint $Text.Trim() -AllowBracketsInHost
+    $hostName = $parts.Host
+    $portText = $parts.PortText
     $port = $DefaultPort
     if ($portText) {
         if ($portText.Length -gt 5 -or [int]$portText -lt 1 -or [int]$portText -gt 65535) { throw "'$Text' has an invalid port. Use 1 to 65535." }
@@ -76,15 +74,31 @@ function Split-NtpServerText {
     @{ Host = $hostName; Port = $port }
 }
 
-function Resolve-NtpEndpoint {
-    param ([string]$Text, [int]$DefaultPort)
+function Get-NtpEndpointSpec {
+    param ([string]$Text, [int]$DefaultPort, [string]$LiteralPurpose)
+
     $spec = Split-NtpServerText $Text $DefaultPort
     $address = $null
     if ($spec.Host.Contains(':')) {
-        if (![Net.IPAddress]::TryParse($spec.Host, [ref]$address)) { throw "'$($spec.Host)' isn't a valid IPv6 address." }
+        if (![Net.IPAddress]::TryParse($spec.Host, [ref]$address)) {
+            if ($LiteralPurpose) { throw "'$($spec.Host)' isn't a valid IPv6 address for $LiteralPurpose." }
+            throw "'$($spec.Host)' isn't a valid IPv6 address."
+        }
     } elseif (Test-NtpIPv4Literal $spec.Host) {
         $address = [Net.IPAddress]::Parse($spec.Host)
-    } else {
+    } elseif ($LiteralPurpose) {
+        throw "Enter an IP address for $LiteralPurpose, such as 192.0.2.255 or 224.0.1.1. Host names aren't accepted here."
+    }
+    $spec.Address = $address
+    $spec
+}
+
+function Resolve-NtpEndpoint {
+    param ([string]$Text, [int]$DefaultPort)
+
+    $spec = Get-NtpEndpointSpec $Text $DefaultPort
+    $address = $spec.Address
+    if (!$address) {
         try { $addresses = [Net.Dns]::GetHostAddresses($spec.Host) }
         catch { throw "Could not resolve NTP server '$($spec.Host)'. $($_.Exception.GetBaseException().Message)" }
         $address = @($addresses.Where({ $_.AddressFamily -eq 'InterNetwork' }) + $addresses.Where({ $_.AddressFamily -eq 'InterNetworkV6' }))[0]
@@ -680,13 +694,19 @@ function Test-NtpPrivateAddress {
 function Resolve-NtpLiteralEndpoint {
     # An IP address with an optional port, for broadcast destinations and multicast groups. Host names aren't resolved.
     param ([string]$Text, [int]$DefaultPort, [string]$Purpose)
-    $spec = Split-NtpServerText $Text $DefaultPort
-    $address = $null
-    if ($spec.Host.Contains(':')) {
-        if (![Net.IPAddress]::TryParse($spec.Host, [ref]$address)) { throw "'$($spec.Host)' isn't a valid IPv6 address for $Purpose." }
-    } elseif ((Test-NtpIPv4Literal $spec.Host)) { $address = [Net.IPAddress]::Parse($spec.Host) }
-    else { throw "Enter an IP address for $Purpose, such as 192.0.2.255 or 224.0.1.1. Host names aren't accepted here." }
-    [Net.IPEndPoint]::new($address, $spec.Port)
+    $spec = Get-NtpEndpointSpec $Text $DefaultPort $Purpose
+    [Net.IPEndPoint]::new($spec.Address, $spec.Port)
+}
+
+function Resolve-NtpMulticastGroup {
+    param ([string]$Text, [int]$Port)
+
+    $group = (Resolve-NtpLiteralEndpoint $Text $Port 'a multicast group').Address
+    if (!$group.IsIPv6Multicast -and ($group.AddressFamily -ne 'InterNetwork' -or
+        ($group.GetAddressBytes()[0] -band 0xF0) -ne 0xE0)) {
+        throw "$group isn't a multicast address. NTP uses 224.0.1.1 and ff0X::101."
+    }
+    $group
 }
 
 function New-NtpServerSettings {
@@ -854,6 +874,7 @@ function Invoke-NtpServer {
     Press Ctrl+C to stop the server.
     .PARAMETER ListenAddress
     IPv4 or IPv6 address of a local interface. Defaults to 127.0.0.1. Use 0.0.0.0 or :: to answer on every interface.
+    Enter all four decimal octets for IPv4, without leading zeros.
     .PARAMETER Port
     UDP port. Defaults to 123. Use 0 to have the operating system choose one.
     .PARAMETER TimeSource
@@ -926,7 +947,7 @@ function Invoke-NtpServer {
     #>
     [CmdletBinding()]
     param (
-        [Net.IPAddress]$ListenAddress = [Net.IPAddress]::Loopback,
+        [string]$ListenAddress = '127.0.0.1',
         [ValidateRange(0, 65535)][int]$Port = 123,
         [ValidateSet('System', 'Upstream', 'Custom')][string]$TimeSource,
         [string[]]$Upstream,
@@ -965,42 +986,43 @@ function Invoke-NtpServer {
         if ($null -eq $value -or ($value -is [string] -and $value -eq '') -or ($value -is [switch] -and !$value)) { continue }
         $bound[$parameter] = $value
     }
+    $listenIP = ConvertTo-NetworkInput $ListenAddress '-ListenAddress'
     $Upstream = @($Upstream | ForEach-Object { $_ -split ',' } | ForEach-Object Trim | Where-Object { $_ })
     $preBound = $null
     try {
         if ($null -ne $BindIdentity) {
             # Only the isolated Linux helper binds as root. It drops to the requesting account before it reads any key or certificate file.
             $tftpType = "$(Initialize-Tftp).Server" -as [type]
-            $preBound = $tftpType::BindUdpListener($ListenAddress, $Port, $BindIdentity)
+            $preBound = $tftpType::BindUdpListener($listenIP, $Port, $BindIdentity)
         }
         $config = New-NtpServerSettings -TimeSource $TimeSource -Upstream $Upstream -Stratum $Stratum -ReferenceId $ReferenceId `
             -ClockOffsetSeconds $ClockOffsetSeconds -StartTime $StartTime -Frozen $Frozen.IsPresent -ClockRatePpm $ClockRatePpm `
             -UpstreamPollSeconds $UpstreamPollSeconds -Fault $Fault -FaultClient $FaultClient -Bound $bound -Port $Port `
             -Key $Key -KeyFile $KeyFile -RequireAuthentication $RequireAuthentication.IsPresent -Nts $Nts.IsPresent -NtsPort $NtsPort `
-            -Certificate $Certificate -CertificateKey $CertificateKey -CertificatePassword $CertificatePassword -ListenAddress $ListenAddress `
+            -Certificate $Certificate -CertificateKey $CertificateKey -CertificatePassword $CertificatePassword -ListenAddress $listenIP `
             -ControlQueries $ControlQueries.IsPresent -Broadcast $Broadcast -BroadcastIntervalSeconds $BroadcastIntervalSeconds -BroadcastTtl $BroadcastTtl `
             -BroadcastKeyId $BroadcastKeyId -BroadcastFault $BroadcastFault
         $namespace = Initialize-Ntp
         foreach ($endpoint in $config.Settings.Upstreams) {
-            $self = $endpoint.Port -eq $Port -and ($endpoint.Address.Equals($ListenAddress) -or
-                ([Net.IPAddress]::IsLoopback($endpoint.Address) -and ([Net.IPAddress]::IsLoopback($ListenAddress) -or $ListenAddress.Equals([Net.IPAddress]::Any) -or $ListenAddress.Equals([Net.IPAddress]::IPv6Any))))
+            $self = $endpoint.Port -eq $Port -and ($endpoint.Address.Equals($listenIP) -or
+                ([Net.IPAddress]::IsLoopback($endpoint.Address) -and ([Net.IPAddress]::IsLoopback($listenIP) -or $listenIP.Equals([Net.IPAddress]::Any) -or $listenIP.Equals([Net.IPAddress]::IPv6Any))))
             if ($self) { throw "The upstream server $endpoint is this server. Choose a different upstream server or port." }
         }
         if (!$AsObject) { foreach ($warning in $config.Warnings) { Write-Warning $warning } }
         $serverType = "$namespace.NtpServer" -as [type]
-        if ($preBound) { $server = $serverType::new($ListenAddress, $Port, $config.Settings, $preBound.Client) }
-        else { $server = $serverType::new($ListenAddress, $Port, $config.Settings) }
+        if ($preBound) { $server = $serverType::new($listenIP, $Port, $config.Settings, $preBound.Client) }
+        else { $server = $serverType::new($listenIP, $Port, $config.Settings) }
     }
     catch {
         if ($preBound) { $preBound.Dispose() }
         $cause = $_.Exception.GetBaseException()
         if ($cause -is [Net.Sockets.SocketException]) {
-            $endpointText = [Net.IPEndPoint]::new($ListenAddress, $Port)
+            $endpointText = [Net.IPEndPoint]::new($listenIP, $Port)
             switch ($cause.SocketErrorCode) {
                 'AddressAlreadyInUse' {
                     $udpFree = $true
-                    try { $probe = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new($ListenAddress, $Port)); $probe.Dispose() } catch { $udpFree = $Port -eq 0 }
-                    if ($Nts -and $udpFree) { throw "Could not start NTS key exchange on TCP $([Net.IPEndPoint]::new($ListenAddress, $NtsPort)). Another program is using the port. Choose a different -NtsPort." }
+                    try { $probe = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new($listenIP, $Port)); $probe.Dispose() } catch { $udpFree = $Port -eq 0 }
+                    if ($Nts -and $udpFree) { throw "Could not start NTS key exchange on TCP $([Net.IPEndPoint]::new($listenIP, $NtsPort)). Another program is using the port. Choose a different -NtsPort." }
                     throw "Could not start NTP on $endpointText. $(Get-NtpPortOwnerMessage $Port) Or choose a different -Port."
                 }
                 'AccessDenied' {
@@ -1010,7 +1032,7 @@ function Invoke-NtpServer {
                     }
                     throw "Could not start NTP on $endpointText. $(Get-NtpPortOwnerMessage $Port)"
                 }
-                'AddressNotAvailable' { throw "$ListenAddress isn't an address on this computer. Choose a local interface address, or 127.0.0.1." }
+                'AddressNotAvailable' { throw "$listenIP isn't an address on this computer. Choose a local interface address, or 127.0.0.1." }
             }
             throw "Could not start NTP on $endpointText. $($cause.Message)"
         }
@@ -1154,6 +1176,7 @@ function Invoke-NtpListener {
     receive time, without a delay correction. The local clock is never changed. Press Ctrl+C to stop.
     .PARAMETER ListenAddress
     Local address to receive on. Defaults to 0.0.0.0, which receives broadcasts on every IPv4 interface.
+    Enter all four decimal octets for IPv4, without leading zeros.
     .PARAMETER Port
     UDP port. Defaults to 123.
     .PARAMETER MulticastGroup
@@ -1175,7 +1198,7 @@ function Invoke-NtpListener {
     #>
     [CmdletBinding()]
     param (
-        [Net.IPAddress]$ListenAddress = [Net.IPAddress]::Any,
+        [string]$ListenAddress = '0.0.0.0',
         [ValidateRange(0, 65535)][int]$Port = 123,
         [string[]]$MulticastGroup,
         [Net.IPAddress]$InterfaceAddress,
@@ -1188,14 +1211,13 @@ function Invoke-NtpListener {
     )
 
     $ErrorActionPreference = 'Stop'
+    $listenIP = ConvertTo-NetworkInput $ListenAddress '-ListenAddress'
     $namespace = Initialize-Ntp
     $groups = @(foreach ($entry in $MulticastGroup) {
         foreach ($item in $entry -split ',') {
             if (!$item.Trim()) { continue }
-            $group = (Resolve-NtpLiteralEndpoint $item.Trim() $Port 'a multicast group').Address
-            $multicast = $group.IsIPv6Multicast -or ($group.AddressFamily -eq 'InterNetwork' -and ($group.GetAddressBytes()[0] -band 0xF0) -eq 0xE0)
-            if (!$multicast) { throw "$group isn't a multicast address. NTP uses 224.0.1.1 and ff0X::101." }
-            if ($group.AddressFamily -ne $ListenAddress.AddressFamily) { throw "Listen on an IPv6 address such as :: to join $group." }
+            $group = Resolve-NtpMulticastGroup $item.Trim() $Port
+            if ($group.AddressFamily -ne $listenIP.AddressFamily) { throw "Listen on an IPv6 address such as :: to join $group." }
             $group
         }
     })
@@ -1205,16 +1227,16 @@ function Invoke-NtpListener {
         if ($null -ne $BindIdentity) {
             # Only the isolated Linux helper binds as root. It drops to the requesting account before it reads the key file.
             $tftpType = "$(Initialize-Tftp).Server" -as [type]
-            $preBound = ($tftpType::BindUdpListener($ListenAddress, $Port, $BindIdentity)).Client
+            $preBound = ($tftpType::BindUdpListener($listenIP, $Port, $BindIdentity)).Client
         }
         $keys = if ($Key -or $KeyFile) { Read-NtpKeys -Key $Key -KeyFile $KeyFile } else { $null }
-        $listener = $listenerType::new($ListenAddress, $Port, [Net.IPAddress[]]$groups, $InterfaceAddress, $keys, $preBound)
+        $listener = $listenerType::new($listenIP, $Port, [Net.IPAddress[]]$groups, $InterfaceAddress, $keys, $preBound)
     }
     catch {
         if ($preBound) { $preBound.Dispose() }
         $cause = $_.Exception.GetBaseException()
         if ($cause -is [Net.Sockets.SocketException]) {
-            $endpointText = [Net.IPEndPoint]::new($ListenAddress, $Port)
+            $endpointText = [Net.IPEndPoint]::new($listenIP, $Port)
             if ($IsLinux -and $cause.SocketErrorCode -eq 'AccessDenied') {
                 $access = Get-UdpServerBindAccess
                 throw (Get-UdpServerBindMessage $Port $access.firstUnprivilegedPort)

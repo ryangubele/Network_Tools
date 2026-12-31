@@ -716,7 +716,7 @@ function createTraceWorkspace() {
     }
     for (const form of [connections,listen]) {
         const button = form.querySelector('button');
-        validateAddress(form,form.elements.address,form === listen ? 'address' : 'host',form === listen ? updateListenButton : () => {
+        validateAddress(form,form.elements.address,form === listen ? 'address' : 'peer-host',form === listen ? updateListenButton : () => {
             button.disabled = networkInputBlocked(form);
         });
         form.onsubmit = event => {

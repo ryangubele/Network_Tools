@@ -42,6 +42,18 @@ function Test-NetworkToolsWebInput {
             }
             'tls-endpoint' { $null = Resolve-TlsInspectorEndpoint $value }
             'tls-name' { $null = Resolve-TlsInspectorHost $value 'TLS server name' -NoScope }
+            'ntp-server' { $null = Get-NtpEndpointSpec $value 123 }
+            { $_ -cin 'ntp-servers','ntp-broadcasts','ntp-multicast-groups' } {
+                foreach ($entry in (($value -split '[\s,]+') -ne '')) {
+                    $null = switch -CaseSensitive ($Kind) {
+                        'ntp-servers' { Get-NtpEndpointSpec $entry 123 }
+                        'ntp-broadcasts' { Resolve-NtpLiteralEndpoint $entry 123 'a broadcast destination' }
+                        'ntp-multicast-groups' { Resolve-NtpMulticastGroup $entry 123 }
+                    }
+                }
+            }
+            'ntp-local-address' { $null = [Net.IPAddress]$value }
+            'peer-host' { $null = ConvertTo-NetworkInput $value 'Peer address' -AllowHostname -NormalizeHostname }
             'peer-list' {
                 $entries = ($value -split '[\s,]+') -ne ''
                 if (!$entries) { throw 'Enter at least one peer hostname or address.' }

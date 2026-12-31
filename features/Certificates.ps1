@@ -22,13 +22,14 @@ function Resolve-TlsInspectorEndpoint {
 
     $explicitPort = $null
     if ($Address.StartsWith('[') -or $Address.IndexOf(':') -eq $Address.LastIndexOf(':')) {
-        if ($Address -notmatch '^(?<host>\[[^\]]+\]|[^:\[\]]+)(?::(?<port>[0-9]+))?$') {
+        $parts = Split-NetworkEndpoint $Address
+        if (!$parts.Bracketed -and (!$parts.Host -or $parts.Host -match '[:\[\]]')) {
             throw "-ComputerName '$Address' is not a hostname, address, or host:port. Use brackets around IPv6 with a port."
         }
-        $Address = $Matches.host
-        if ($Matches.port) {
+        $Address = if ($parts.Bracketed) { "[$($parts.Host)]" } else { $parts.Host }
+        if ($parts.PortText) {
             $number = 0
-            if (![int]::TryParse($Matches.port, [ref]$number) -or $number -lt 1 -or $number -gt 65535) {
+            if (![int]::TryParse($parts.PortText, [ref]$number) -or $number -lt 1 -or $number -gt 65535) {
                 throw "-ComputerName '$Address' must use a port from 1 to 65535."
             }
             $explicitPort = $number
