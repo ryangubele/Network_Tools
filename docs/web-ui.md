@@ -95,6 +95,10 @@ Select a column header to sort by that field. Use **Download table CSV** to save
 
 See [DNS client](tools/invoke-dnsquery.md#watch-queries-in-the-web-ui) for using and refreshing query watches.
 
+### WHOIS and RDAP
+
+Enter a domain, IP address, CIDR prefix, or ASN. Open **More options** to choose a protocol or specify a server. The result shows the registration fields the server publishes and the referral chain. Open **Raw response** to read or copy the original fields. See [WHOIS and RDAP](tools/whois.md) for command examples.
+
 ### TCP ports
 
 Enter a hostname or IP address and the ports to check. The results show whether each connection opened and how long it took. [TCP port reference](tools/test-tcpport.md)

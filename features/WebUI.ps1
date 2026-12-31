@@ -86,6 +86,22 @@ function Test-NetworkToolsWebInput {
             }
             'san-uri' { $null = ConvertTo-NetworkInput $value 'URI SAN' -Uri }
             'san-other' { $null = (Initialize-CertificateTools)::ReadOtherSan($value) }
+            'whois-target' { $null = ConvertTo-WhoisTarget $value }
+            'whois-server' { $null = Get-WhoisEndpoint $value }
+            'whois-endpoint' {
+                $endpoint = ConvertFrom-Json -InputObject $value -AsHashtable -Depth 2 -ErrorAction Stop
+                if ($endpoint -isnot [Collections.IDictionary] -or $endpoint.server -isnot [string] -or
+                    $endpoint.protocol -isnot [string] -or $endpoint.port -isnot [string]) {
+                    throw 'Enter a server, select a protocol, and use a whole-number port if needed.'
+                }
+                $value = $endpoint.server.Trim()
+                $port = 0.0
+                if ($endpoint.port -and ![double]::TryParse($endpoint.port, [Globalization.NumberStyles]::Float,
+                        [Globalization.CultureInfo]::InvariantCulture, [ref]$port)) {
+                    throw 'Enter a whole-number port from 1 to 65535.'
+                }
+                $null = Resolve-WhoisRequestEndpoint $value $endpoint.protocol $(if ($endpoint.port) { $port })
+            }
             default { throw 'Unknown address validation kind.' }
         }
         @{ ok = $true }
@@ -2482,6 +2498,14 @@ function Start-NetworkToolsWebUI {
                             [void]$argsMap.Remove('SaveRecordings')
                         }
                         $settings = @{}
+                        if ($id -eq 'whois') {
+                            $null = ConvertTo-WhoisTarget $argsMap.Target
+                            $null = Resolve-WhoisRequestEndpoint $argsMap.Server ($argsMap.Protocol ?? 'Auto') $argsMap.Port $argsMap.TimeoutSeconds
+                            foreach ($key in $argsMap.Keys) { $settings[$key] = $argsMap[$key] }
+                            $argsMap.AsObject = $true
+                            $stopSource = [Threading.CancellationTokenSource]::new()
+                            $argsMap.StopToken = $stopSource.Token
+                        }
                         if ($id -eq 'snmpserver') {
                             # Synchronize the locked tab after a reload without broadcasting credentials or custom data.
                             $settings.Mode = $argsMap.Mode
@@ -2663,7 +2687,7 @@ function Start-NetworkToolsWebUI {
         }
         foreach ($wait in $agentWaits) { try { $wait.Response.Abort() } catch {} }
         foreach ($stream in $agentStreams) { try { $stream.Response.Abort() } catch {} }
-        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','traceroute','discovery','discovery-sender','tls','snmpserver','snmp','ntp','ntpserver','ntplistener','syslog','bandwidth','ntpcontrol') }))
+        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','traceroute','discovery','discovery-sender','tls','snmpserver','snmp','ntp','ntpserver','ntplistener','syslog','bandwidth','ntpcontrol','whois') }))
         foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }
