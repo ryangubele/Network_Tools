@@ -3373,7 +3373,10 @@ function appendTlsValidity(badges,cert) {
         NotYetValid:['Not yet valid','Error'],
         ExpiresSoon:['Expires soon','Warning']
     }[cert.ValidityStatus];
-    if (badge) badges.append(tlsBadge(...badge));
+    if (badge) {
+        const severity = cert.Issues?.find(issue => issue.Validity)?.Severity ?? badge[1];
+        badges.append(tlsBadge(badge[0],severity));
+    }
 }
 
 function tlsBadge(text,tone) {
@@ -3459,6 +3462,50 @@ function tlsCertificate(cert,open,runId,index,view='') {
     return card;
 }
 
+function tlsReportActions(runId) {
+    const actions = el('div',undefined,'tls-report-actions');
+    const format = el('select');
+    format.setAttribute('aria-label','Report format');
+    for (const [value,label] of [['text','Plain text'],['markdown','Markdown'],['html','HTML'],['json','JSON']]) {
+        const option = el('option',label);
+        option.value = value;
+        format.append(option);
+    }
+    actions.append(format);
+    const flags = new Map();
+    for (const [key,label] of [['details','Full details'],['pem','Include PEM'],['raw','Include raw details']]) {
+        const wrapper = el('label');
+        const checkbox = el('input');
+        checkbox.type = 'checkbox';
+        wrapper.append(checkbox,document.createTextNode(label));
+        actions.append(wrapper);
+        flags.set(key,checkbox);
+    }
+    const copy = el('button','Copy report');
+    copy.type = 'button';
+    const download = el('a','Download report');
+    download.download = '';
+    const update = () => {
+        const query = new URLSearchParams();
+        for (const [key,checkbox] of flags) if (checkbox.checked) query.set(key,'1');
+        const settings = query.toString();
+        download.href = '/tools/tls/report/' + runId + '/' + format.value + (settings ? '?' + settings : '');
+    };
+    actions.addEventListener('change',update);
+    update();
+    copy.onclick = async () => {
+        try {
+            const response = await fetch(download.getAttribute('href'),{cache:'no-store'});
+            if (!response.ok) throw Error();
+            await copyToClipboard(copy,await response.text());
+        } catch {
+            showCopyNotice(copy,'Report unavailable');
+        }
+    };
+    actions.append(copy,download);
+    return actions;
+}
+
 function renderTls(box,run) {
     const report = run.tls;
     const previous = box.querySelector('.tls-results');
@@ -3466,6 +3513,7 @@ function renderTls(box,run) {
         ? new Map(Array.from(previous.querySelectorAll('details[data-detail]'),node => [node.dataset.detail,node.open])) : null;
     const panel = el('div',undefined,'tls-results');
     panel.dataset.run = run.id;
+    panel.append((priorDetails && previous.querySelector('.tls-report-actions')) || tlsReportActions(run.id));
     if (report.File?.Request) {
         const {Name,Format,Request} = report.File;
         const card = el('section',undefined,'tls-chain');

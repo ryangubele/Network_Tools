@@ -225,6 +225,7 @@ function Read-TlsInspectorCsr {
     ) -join [Environment]::NewLine)
     [pscustomobject]@{
         PSTypeName = 'NetworkTools.TlsCertificateReport'
+        InspectedAt = [datetime]::UtcNow
         File = [pscustomobject]@{ Name = $Name; Format = $Format; Certificates = @(); Request = $request }
     }
 }
@@ -321,8 +322,10 @@ function Get-TlsInspectorFileReport {
         })
         [pscustomobject]@{
             PSTypeName = 'NetworkTools.TlsCertificateReport'
+            InspectedAt = $now
             File = [pscustomobject]@{ Name = $FileName; Format = $format; Certificates = $rows }
             PostQuantum = New-TlsInspectorReadiness $null (Get-TlsInspectorChainReadiness $rows)
+            Options = [ordered]@{ ExpiryWarningDays = $ExpiryWarningDays }
         }
     } finally {
         foreach ($cert in $certificates) { $cert.Dispose() }
@@ -348,6 +351,16 @@ function Export-TlsInspectorCertificates {
         if ($Format -eq 'pkcs7') { return ,($bundle.Export('Pkcs7')) }
         if ($Format -eq 'pkcs12') { return ,($bundle.Export('Pfx', '')) }
     } finally { foreach ($cert in $bundle) { $cert.Dispose() } }
+}
+
+function Set-TlsInspectorExtraCertificateFinding {
+    param ($Certificate, [bool]$ExcludedFromValidPath)
+
+    if ($ExcludedFromValidPath -and $Certificate.Role -eq 'Extra certificate' -and $Certificate.ValidityStatus -eq 'Expired') {
+        $expiryIssue = $Certificate.Issues | Where-Object { $_.Validity }
+        $expiryIssue.Severity = 'Warning'
+        $expiryIssue.Message = 'An extra certificate sent by the server has expired. The trust path is valid without it.'
+    }
 }
 
 function Get-TlsInspectorLocalView {
@@ -417,6 +430,7 @@ function Get-TlsInspectorLocalView {
                 if (!$row -or $row.PresentedPosition) {
                     $row = Get-TlsInspectorCertificate $cert $detailType $now $ExpiryWarningDays @()
                     $row.Role = if ($i -eq 0) { 'Leaf' } else { 'Extra certificate' }
+                    Set-TlsInspectorExtraCertificateFinding $row ($trusted -and !$onPath.ContainsKey($cert.Thumbprint))
                 }
                 $row.Source = 'Presented'
                 $row.PresentedPosition = @($i + 1)
@@ -831,6 +845,9 @@ function Get-TlsInspectorServerReport {
     $report = [pscustomobject]@{
         PSTypeName = 'NetworkTools.TlsCertificateReport'; ComputerName = $ComputerName; Port = $Port; ServerName = $ServerName
         Local = $null; LocalError = $null; External = $null; ExternalError = $null; Comparison = $null; PostQuantum = $null
+        InspectedAt = [datetime]::UtcNow
+        Options = [ordered]@{ TimeoutMs = $TimeoutMs; ExpiryWarningDays = $ExpiryWarningDays
+            FetchIssuers = $FetchIssuers; External = $External; ProbeKeyExchange = $ProbeKeyExchange }
     }
     try { $report.Local = Get-TlsInspectorLocalView $ComputerName $ServerName $Port $TimeoutMs $ExpiryWarningDays $FetchIssuers $StopToken }
     catch {
@@ -885,6 +902,16 @@ function Get-TlsCertificate {
     certificate object. Certificates returns each local handshake or file certificate object.
     Pem and Text return strings for the server leaf or for each certificate in a file.
     Use Report to see the external check.
+    .PARAMETER ReportFormat
+    Format the inspection as Text, Markdown, Html, or Json. Use with -As Report.
+    .PARAMETER OutFile
+    Save one report to a new file. Defaults to plain text unless -ReportFormat is specified.
+    .PARAMETER Detailed
+    Include full certificate and handshake details in the formatted report.
+    .PARAMETER IncludePem
+    Include certificate or signing request PEM in the formatted report.
+    .PARAMETER IncludeRaw
+    Include the raw X.509 certificate or signing request details in the formatted report.
     .PARAMETER ExpiryWarningDays
     Warn when fewer than this many whole days remain. By default, the warning starts when a third of the
     certificate's lifetime remains, or half for a lifetime under 10 days, and never more than
@@ -905,6 +932,8 @@ function Get-TlsCertificate {
     Get-ChildItem ./certs -File -Filter '*.pem' | Get-TlsCertificate -As Certificates
     .EXAMPLE
     'example.org', 'example.net' | Get-TlsCertificate
+    .EXAMPLE
+    Get-TlsCertificate example.org -ReportFormat Markdown -Detailed -OutFile ./certificate-report.md
     #>
     [CmdletBinding(DefaultParameterSetName = 'Server')]
     param (
@@ -917,6 +946,11 @@ function Get-TlsCertificate {
         [Parameter(ParameterSetName = 'File')][Security.SecureString]$Password,
         [Parameter(Mandatory, ParameterSetName = 'Text')][ValidateNotNullOrEmpty()][string]$InputText,
         [ValidateSet('Report', 'Leaf', 'Certificates', 'Pem', 'Text')][string]$As = 'Report',
+        [ValidateSet('Text', 'Markdown', 'Html', 'Json')][string]$ReportFormat,
+        [ValidateNotNullOrEmpty()][string]$OutFile,
+        [switch]$Detailed,
+        [switch]$IncludePem,
+        [switch]$IncludeRaw,
         [ValidateRange(100, 60000)][int]$TimeoutMs = 10000,
         [ValidateRange(0.0, 365.0)][double]$ExpiryWarningDays,
         [Parameter(ParameterSetName = 'Server')][switch]$FetchIssuers,
@@ -927,12 +961,25 @@ function Get-TlsCertificate {
 
     begin {
         if ($External -and $As -ne 'Report') { throw '-External requires -As Report.' }
+        $formatReport = $ReportFormat -or $OutFile -or $Detailed -or $IncludePem -or $IncludeRaw
+        if ($formatReport -and $As -ne 'Report') { throw 'Report formatting and saving options require -As Report.' }
+        if (!$ReportFormat) { $ReportFormat = 'Text' }
+        $reportToSave = $null
+        if ($OutFile) {
+            $provider = $null
+            $drive = $null
+            $reportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile, [ref]$provider, [ref]$drive)
+            if ($provider.Name -ne 'FileSystem') { throw 'Choose a filesystem path for the report.' }
+            Assert-NetworkToolsOutputPath $reportPath -Command $MyInvocation.MyCommand.Name -Bound $PSBoundParameters -Parameter OutFile
+            if (Test-Path -LiteralPath $reportPath) { throw 'Choose a new report filename.' }
+        }
         if ($ExpiryWarningDays -ne [math]::Truncate($ExpiryWarningDays)) {
             throw 'Enter an expiry warning in whole days, from 0 to 365.'
         }
     }
 
     process {
+        if ($OutFile -and $reportToSave) { throw '-OutFile saves one inspection. Supply one server, file, or pasted input.' }
         $fromFile = $PSCmdlet.ParameterSetName -ne 'Server'
         $warningDays = if ($PSBoundParameters.ContainsKey('ExpiryWarningDays')) { $ExpiryWarningDays }
         $report = if ($fromFile) {
@@ -950,7 +997,10 @@ function Get-TlsCertificate {
                 ($As -eq 'Report' -and !$SkipKeyExchangeProbe)
         }
 
-        if ($As -eq 'Report') {
+        if ($formatReport) {
+            $content = ConvertTo-TlsInspectionReport $report $ReportFormat -Detailed:$Detailed -IncludePem:$IncludePem -IncludeRaw:$IncludeRaw
+            if ($OutFile) { $reportToSave = $content } else { $content }
+        } elseif ($As -eq 'Report') {
             $report
         } elseif ($report.LocalError) {
             Write-Error -Message $report.LocalError -ErrorId 'TlsCertificateUnavailable' -Category ConnectionError -TargetObject $ComputerName
@@ -967,6 +1017,19 @@ function Get-TlsCertificate {
                 'Certificates' { if ($fromFile) { $certificates } else { $report.Local.Certificates } }
                 'Pem' { $certificates.Pem }
                 'Text' { $certificates.CertificateText }
+            }
+        }
+    }
+
+    end {
+        if ($reportToSave) {
+            try {
+                Assert-NetworkToolsOutputPath $reportPath -Command $MyInvocation.MyCommand.Name -Bound $PSBoundParameters -Parameter OutFile
+                (Get-NetworkToolsUserFiles)::Save($reportPath, $reportToSave, $false)
+                Get-Item -LiteralPath $reportPath -ErrorAction Stop
+            } catch {
+                Write-Warning "Could not save the report. $($_.Exception.GetBaseException().Message)"
+                $reportToSave
             }
         }
     }
