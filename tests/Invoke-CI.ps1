@@ -111,6 +111,7 @@ function Get-PesterPaths {
         'tests/Network-Tools.Tests.ps1'
         $inventory -cmatch '^tests/Trace[^/]*\.Tests\.ps1$'
         $inventory -cmatch '^tests/web/.+\.Tests\.ps1$'
+        'tests/Whois.Tests.ps1'
         'tests/StartupSpeed.Tests.ps1'
     )
     $unowned = @($inventory | Where-Object { $_ -notin $ordinary -and $_ -ne $interop })

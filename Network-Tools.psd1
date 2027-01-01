@@ -58,6 +58,7 @@ Inspect TLS certificates with Get-TlsCertificate and convert certificate and pri
         'Watch-NetworkToolsEvent',
         'Invoke-NetworkToolsMcpClient',
         'Invoke-DnsQuery',
+        'Invoke-WhoisQuery',
         'Invoke-SnmpServer',
         'Invoke-SyslogServer',
         'Invoke-DnsServer',

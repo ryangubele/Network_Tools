@@ -65,6 +65,11 @@ Describe 'Web UI shared controls' -Tag 'WebUi' {
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
     }
 
+    It 'validates registrations and copies the WHOIS result, raw content, and command' -Tag 'Whois' {
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') whois 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+
     It 'applies agent prefills, holds the start button, and offers the connection prompt' {
         $output = & node (Join-Path $PSScriptRoot 'agent-fixture.cjs') 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }

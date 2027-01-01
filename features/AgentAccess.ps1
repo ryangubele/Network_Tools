@@ -8,6 +8,7 @@ $script:NetworkToolsAgentDocAliases = @{
     'Invoke-DiscoveryListener' = 'discovery'; 'Send-DiscoveryAdvertisement' = 'discovery'
     'Invoke-NtpQuery' = 'ntp'; 'Invoke-NtpServer' = 'ntp'
     'Invoke-NtpControlQuery' = 'ntp'; 'Invoke-NtpListener' = 'ntp'
+    'Invoke-WhoisQuery' = 'whois'
     'Get-NetworkToolsPeer' = 'invoke-networktraceroute'; 'Set-NetworkToolsPeer' = 'invoke-networktraceroute'; 'Remove-NetworkToolsPeer' = 'invoke-networktraceroute'
 }
 # How long a form can't start after the browser applies an agent's prefill. The web UI disables its
@@ -677,6 +678,10 @@ function ConvertTo-NetworkToolsAgentPrefill {
             }
         }
         $clean[$key] = $value
+    }
+    if ($Tool.id -eq 'whois') {
+        if ($clean.Target) { $null = ConvertTo-WhoisTarget $clean.Target }
+        $null = Resolve-WhoisRequestEndpoint $clean.Server ($clean.Protocol ?? 'Auto') $clean.Port $clean.TimeoutSeconds
     }
     if (!$clean.Count) { throw "values is empty. Call describe_tool with tool '$($Tool.id)' for its fields." }
     $clean

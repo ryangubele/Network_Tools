@@ -23,6 +23,7 @@ try {
     . "$PSScriptRoot/features/BandwidthTestEngine.ps1"
     . "$PSScriptRoot/features/BandwidthTest.ps1"
     . "$PSScriptRoot/features/Dns.ps1"
+    . "$PSScriptRoot/features/Whois.ps1"
     . "$PSScriptRoot/features/Dhcp.ps1"
     . "$PSScriptRoot/features/Ntp.ps1"
     . "$PSScriptRoot/features/Syslog.ps1"
@@ -60,6 +61,7 @@ Export-ModuleMember -Function @(
     'Invoke-BandwidthTest',
     'Start-NetworkToolsWebUI',
     'Invoke-DnsQuery',
+    'Invoke-WhoisQuery',
     'Invoke-SnmpServer',
     'Invoke-SyslogServer',
     'Invoke-SnmpBrowser',

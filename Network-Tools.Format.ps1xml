@@ -104,6 +104,26 @@
       </TableControl>
     </View>
     <View>
+      <Name>WhoisResult</Name>
+      <ViewSelectedBy><TypeName>NetworkTools.WhoisResult</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Target</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Protocol</Label><Width>9</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Result</Label><Width>10</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Registration</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry><TableColumnItems>
+            <TableColumnItem><PropertyName>Target</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Protocol</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>LookupStatus</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>($_.Registrar, $_.Organization, $_.Name, $_.Range | Where-Object { $_ } | Select-Object -Unique) -join ' / '</ScriptBlock></TableColumnItem>
+          </TableColumnItems></TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+    <View>
       <Name>NetworkToolsNtpQueryResult</Name>
       <ViewSelectedBy><TypeName>NetworkTools.NtpQueryResult</TypeName></ViewSelectedBy>
       <TableControl>

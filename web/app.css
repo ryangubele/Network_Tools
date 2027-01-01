@@ -671,6 +671,10 @@ table{border-collapse:collapse;width:100%;font-size:13px;white-space:nowrap;font
 .dns-raw summary{margin:8px 0 0;font-size:12px}
 .dns-raw-head{display:flex;align-items:center;gap:10px;margin-top:6px}
 .dns-raw pre{margin:6px 0 0;padding:8px 10px;overflow:auto;background:#121b23;border-left:2px solid #637b88;font:12px/1.5 var(--mono);tab-size:8}
+.whois-result dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 16px}
+.whois-result dt{font-weight:600}
+.whois-result dd{margin:0;display:flex;flex-wrap:wrap;gap:4px 12px;overflow-wrap:anywhere}
+.whois-raw pre{max-height:28rem}
 .syslog-actions>button{flex:1}
 .syslog-log-actions{flex:0 0 100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 .syslog-log-actions button{padding-inline:4px;overflow-wrap:anywhere}

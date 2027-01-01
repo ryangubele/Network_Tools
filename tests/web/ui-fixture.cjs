@@ -1681,11 +1681,11 @@ function testPostQuantum({find, deliver, variant}) {
         ['Supported','Not supported · handshake_failure alert','Supported, obsolete draft','X25519MLKEM768']);
 }
 
-async function exerciseUi(fixture, catalogSnapshot) {
+async function exerciseUi(fixture, catalogSnapshot, whoisEditBeforeReset = false) {
     const isRendererTest = fixture === '--renderer';
     const renderer = isRendererTest ? process.argv[3] : undefined;
     if (isRendererTest) assert.ok(Object.hasOwn(rendererTests,renderer),'Unknown renderer test: ' + renderer);
-    const initialTool = renderer || (catalogSnapshot ? 'dhcpserver' : fixture === 'startup-capabilities' ? 'tftpclient' : 'bandwidth');
+    const initialTool = renderer || (fixture === 'whois' ? 'whois' : catalogSnapshot ? 'dhcpserver' : fixture === 'startup-capabilities' ? 'tftpclient' : 'bandwidth');
     const {window} = new JSDOM(readAsset('index.html'),{
         url:'http://127.0.0.1/#' + initialTool,
         runScripts:'outside-only'
@@ -1768,6 +1768,18 @@ async function exerciseUi(fixture, catalogSnapshot) {
             }
             if (path === '/tools.json?startup=1' && fixture !== 'startup-capabilities') return {ok:true,json:async () => catalog};
             if (path === '/shutdown') return {ok:true};
+            if (fixture === 'whois' && path === '/help/catalog') return {ok:true,json:async () => JSON.parse(readAsset('help-catalog.json'))};
+            if (fixture === 'whois' && path === '/tools/validate') {
+                const validation = JSON.parse(options.body);
+                launches.push(validation);
+                if (validation.kind === 'whois-endpoint') {
+                    const {server,protocol,port} = JSON.parse(validation.value);
+                    if (server === 'https://rdap.example:8043/' && (protocol === 'Whois' || port === '43')) {
+                        return {ok:true,json:async () => ({ok:false,message:'Fixture endpoint conflict'})};
+                    }
+                }
+                return {ok:true,json:async () => ({ok:true})};
+            }
             if (path === '/tools/discovery-sender/install-xdp')
                 return {ok:true,headers:{get:() => 'application/json'},json:async () => ({message:'XDP installed.'})};
             if (path === '/tools.json?details=1') {
@@ -1855,6 +1867,88 @@ async function exerciseUi(fixture, catalogSnapshot) {
         await flush();
         const find = selector => window.document.querySelector(selector);
         assert.ok(events?.onopen,'The web app did not initialize: ' + find('#problem').textContent);
+        if (fixture === 'whois') {
+            events.onopen();
+            const form = find('#settings');
+            const protocolHelp = catalog.tools.find(tool => tool.id === 'whois').overrides.Protocol.help;
+            assert.match(protocolHelp,/RDAP for an HTTP\(S\) URL.*cleartext WHOIS for a bare hostname/);
+            const input = form.elements.Target;
+            assert.match(find('#results').textContent,/Enter a domain, IP address, network prefix, or ASN/);
+            if (whoisEditBeforeReset) {
+                input.value = 'draft.example';
+                input.dispatchEvent(new window.Event('input',{bubbles:true}));
+            }
+            const deliverReset = () => events.onmessage({data:JSON.stringify({reset:true,monitors:[],dnsTabs:[],runs:[{
+                id:'whois-restored',tool:'whois',slot:'whois',status:'Completed',omitted:0,
+                settings:{Target:'saved.example',Protocol:'Rdap',Server:'https://restored.example/rdap/',Port:8443,TimeoutSeconds:17},
+                rows:[{Target:'saved.example',TargetType:'Domain',Protocol:'Rdap',LookupStatus:'Found'}]
+            }]})});
+            deliverReset();
+            const target = whoisEditBeforeReset ? 'draft.example' : 'saved.example';
+            assert.equal(input.value,target);
+            assert.equal(form.elements.Protocol.value,'Rdap');
+            assert.equal(form.elements.Server.value,'https://restored.example/rdap/');
+            assert.equal(form.elements.Port.value,'8443');
+            assert.equal(form.elements.TimeoutSeconds.value,'17');
+            find('#tool-copy-command').click();
+            await flush();
+            assert.equal(copied,`Invoke-WhoisQuery -Target '${target}' -Protocol 'Rdap' -Server 'https://restored.example/rdap/' -Port 8443 -TimeoutSeconds 17`);
+            input.value = 'changed.example';
+            input.dispatchEvent(new window.Event('input',{bubbles:true}));
+            deliverReset();
+            assert.equal(input.value,'changed.example');
+            if (whoisEditBeforeReset) return;
+            input.value = 'example.com';
+            input.dispatchEvent(new window.Event('input',{bubbles:true}));
+            await new Promise(resolve => setTimeout(resolve,400));
+            assert.ok(launches.some(validation => validation.kind === 'whois-target' && validation.value === 'example.com'));
+            const edit = async (field,value,event = 'input') => {
+                form.elements[field].value = value;
+                form.elements[field].dispatchEvent(new window.Event(event,{bubbles:true}));
+                await new Promise(resolve => setTimeout(resolve,200));
+            };
+            await edit('Port','');
+            await edit('Server','https://rdap.example:8043/');
+            assert.equal(form.elements.Server.getAttribute('aria-invalid'),null);
+            await edit('Protocol','Whois','change');
+            assert.deepEqual(JSON.parse(launches.at(-1).value),{server:'https://rdap.example:8043/',protocol:'Whois',port:''});
+            assert.equal(form.elements.Server.getAttribute('aria-invalid'),'true');
+            await edit('Protocol','Rdap','change');
+            await edit('Port','43');
+            assert.deepEqual(JSON.parse(launches.at(-1).value),{server:'https://rdap.example:8043/',protocol:'Rdap',port:'43'});
+            assert.equal(form.elements.Server.getAttribute('aria-invalid'),'true');
+            await edit('Port','8043');
+            assert.equal(form.elements.Server.getAttribute('aria-invalid'),null);
+            const raw = '{"objectClassName":"domain","ldhName":"example.com","notice":"<img src=x>"}';
+            const deliver = () => events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[{
+                id:'whois-test',tool:'whois',slot:'whois',status:'Completed',omitted:0,settings:{Target:'example.com'},
+                rows:[{Target:'example.com',TargetType:'Domain',Protocol:'Rdap',LookupStatus:'Found',Registrar:'<img src=x>',
+                    ReferralChain:['https://rdap.example/domain/example.com'],Raw:raw}]
+            }]})});
+            deliver();
+            assert.match(find('.whois-result').textContent,/Registration found/);
+            assert.match(find('.whois-result').textContent,/Referral chain/);
+            assert.equal(find('.whois-result img'),null);
+            const fold = find('.whois-raw');
+            assert.equal(fold.open,false);
+            assert.equal(fold.querySelector('pre'),null);
+            fold.open = true;
+            fold.dispatchEvent(new window.Event('toggle'));
+            assert.equal(fold.querySelector('pre').textContent,raw);
+            assert.equal(fold.querySelector('img'),null);
+            find('.whois-raw .copy-value button').click();
+            await flush();
+            assert.equal(copied,raw);
+            find('.whois-result [aria-label="Copy result"]').click();
+            await flush();
+            assert.match(copied,/Referral chain: https:\/\/rdap\.example\/domain\/example\.com/);
+            find('#tool-copy-command').click();
+            await flush();
+            assert.match(copied,/Invoke-WhoisQuery -Target 'example\.com'/);
+            deliver();
+            assert.equal(find('.whois-raw').open,true);
+            return;
+        }
         if (catalogSnapshot) {
             const hasAdapter = name => Array.from(find('#settings').elements.InterfaceName.options).some(option => option.value === name);
             assert.equal(hasAdapter('Test adapter'),true);
@@ -3451,6 +3545,7 @@ async function exerciseUi(fixture, catalogSnapshot) {
 
 const fixture = process.argv[2];
 exerciseUi(fixture).then(async () => {
+    if (fixture === 'whois') await exerciseUi(fixture,undefined,true);
     if (fixture === 'startup-capabilities') {
         await exerciseUi(fixture,'warm');
         await exerciseUi(fixture,'expiring');

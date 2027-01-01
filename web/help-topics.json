@@ -195,6 +195,18 @@
       "On Linux, low ports may require elevated bind access. Choose a higher port if needed."
     ]
   },
+  "whois": {
+    "section": "whois-and-rdap",
+    "options": [
+      "Enter a domain name, IPv4 or IPv6 address, CIDR prefix, or ASN. Without a server, Auto tries RDAP before classic WHOIS.",
+      "With a server, Auto selects RDAP for an HTTP(S) URL or cleartext WHOIS for a bare hostname or address.",
+      "Open More options to choose a protocol, server, port, or timeout. Open Raw response to see the server's original fields."
+    ],
+    "requirements": [
+      "HTTPS RDAP, including IANA bootstrap refreshes, requires a runtime that can disable certificate issuer downloads.",
+      "If this requirement prevents RDAP, Rdap reports it as an error. With no explicit server, Auto falls back to WHOIS and includes the requirement in the result notices."
+    ]
+  },
   "ntp": {
     "section": "ntp",
     "options": [

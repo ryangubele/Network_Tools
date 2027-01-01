@@ -465,6 +465,7 @@ $module = Import-Module $Manifest -PassThru
             'web-network-watch' = { Initialize-NetworkToolsWebNetworkWatch }
             'local-sockets' = { Initialize-LocalSocketReader }
             'ntp' = { Initialize-Ntp }
+            'whois' = { Get-WhoisTransport }
             'syslog' = { Initialize-Syslog }
             'tftp' = { Initialize-Tftp }
             'snmp-mib' = { Get-SnmpMibCatalogType }
@@ -868,6 +869,7 @@ Describe 'Where files are saved' -Tag 'UserFiles' {
             # user or for another machine, check the path with Assert-NetworkToolsOutputPath first and add a refusal test. If it
             # keeps a file for the module, use Save-NetworkToolsUserFile or the bootstrap compiler's cache.
             $expected = [ordered]@{
+                'Whois.ps1' = 1
                 'BandwidthTest.ps1' = 8; 'BandwidthTestEngine.ps1' = 4; 'Certificates.ps1' = 1; 'Common.ps1' = 5; 'Discovery.ps1' = 2; 'Dns.ps1' = 2; 'NetworkScan.ps1' = 1
                 'SnmpBrowser.ps1' = 4; 'Syslog.ps1' = 1; 'Tftp.ps1' = 7; 'Traceroute.ps1' = 1; 'UserFiles.ps1' = 3; 'WebUI.ps1' = 2
                 'Xdp.ps1' = 3
@@ -22514,6 +22516,85 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         } finally {
             Send-WebToolRequest 'snmpserver/stop' @{}
             $null = Wait-WebTool snmpserver { param($r) $r.status -in 'Stopped','Failed' }
+        }
+    }
+
+    It 'streams WHOIS lookups and lets the browser or an agent stop the run' -Tag 'Whois' {
+        $browserHeaders = @{ 'X-Network-Tools' = '1'; Origin = $base }
+        $callWhoisAgent = {
+            param ($Name, $Arguments)
+            $body = @{ jsonrpc = '2.0'; id = 1; method = 'tools/call'; params = @{ name = $Name; arguments = $Arguments } } |
+                ConvertTo-Json -Depth 8 -Compress
+            (Invoke-RestMethod "$base/mcp" -Method Post -ContentType application/json -Body $body -TimeoutSec 6).result
+        }
+        foreach ($badValues in @(
+            @{ Port = 43 }; @{ Server = '127.0.0.1'; Port = 43.5 }; @{ Server = '127.0.0.1'; Port = 65536 }
+            @{ TimeoutSeconds = 2.5 }; @{ TimeoutSeconds = 31 }
+        )) {
+            $settings = @{ Target = 'example.com' } + $badValues
+            $invalid = Invoke-WebRequest "$base/tools/whois/start" -Method Post -Headers $browserHeaders -ContentType application/json -Body ($settings | ConvertTo-Json) -SkipHttpErrorCheck -TimeoutSec 6
+            $invalid.StatusCode | Should -Be 400
+            (& $callWhoisAgent prefill_form @{ tool = 'whois'; values = $settings }).isError | Should -BeTrue
+        }
+
+        $listener = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0)
+        $listener.Start()
+        $settings = @{ Target = 'example.com'; Protocol = 'Rdap'; Server = "http://127.0.0.1:$($listener.LocalEndpoint.Port)"; TimeoutSeconds = 20 }
+        $runBody = $settings | ConvertTo-Json
+        $client = $null
+        $active = $false
+        try {
+            $pendingAccept = $listener.AcceptTcpClientAsync()
+            $null = Send-WebToolRequest 'whois/start' $settings
+            $active = $true
+            if (!$pendingAccept.Wait(8000)) { throw 'The RDAP fixture did not receive a connection.' }
+            $client = $pendingAccept.Result
+            $client.ReceiveTimeout = 5000
+            $stream = $client.GetStream()
+            $requestReader = [IO.StreamReader]::new($stream, [Text.Encoding]::ASCII, $false, 1024, $true)
+            try {
+                $requestReader.ReadLine() | Should -Match '^GET /domain/example\.com HTTP/'
+                while ($requestReader.ReadLine()) { }
+                $raw = '{"objectClassName":"domain","ldhName":"example.com"}'
+                $packet = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: application/rdap+json`r`nConnection: close`r`nContent-Length: $($raw.Length)`r`n`r`n$raw")
+                $stream.Write($packet, 0, $packet.Length)
+            } finally { $requestReader.Dispose(); $client.Dispose(); $client = $null }
+            $completed = Wait-WebTool whois { param($r) $r.status -in 'Completed','Failed' }
+            $active = $false
+            if ($completed.status -eq 'Failed') { throw "The web lookup failed: $($completed.message)" }
+            $completed.rows[0].Name | Should -Be 'example.com'
+            $completed.rows[0].Raw | Should -BeExactly $raw
+
+            $null = Send-WebToolRequest 'whois/start' $settings
+            $active = $true
+            $running = Wait-WebTool whois { param($r) $r.id -ne $completed.id -and $r.status -eq 'Running' }
+            $null = Send-WebToolRequest 'whois/stop' @{}
+            $null = Wait-WebTool whois { param($r) $r.id -eq $running.id -and $r.status -eq 'Stopped' }
+            $active = $false
+
+            $prefill = & $callWhoisAgent prefill_form @{ tool = 'whois'; values = $settings }
+            $ticket = ($prefill.content[0].text | ConvertFrom-Json).ticket
+            $ticket | Should -Match '^t[a-f0-9]{32}$'
+            $null = Invoke-WebRequest "$base/agent/prefill/$ticket" -Method Post -Headers $browserHeaders -ContentType application/json -Body '{}' -TimeoutSec 6
+            Start-Sleep -Milliseconds 3200
+            $headers = $browserHeaders + @{ 'X-Network-Tools-Ticket' = $ticket }
+            $null = Invoke-RestMethod "$base/tools/whois/start" -Method Post -Headers $headers -ContentType application/json -Body $runBody -TimeoutSec 6
+            $active = $true
+            $current = (& $callWhoisAgent get_run @{ run = $ticket }).content[0].text | ConvertFrom-Json
+            $current.status | Should -Be 'Running'
+            $current.settings.Server | Should -Be $settings.Server
+            $stopping = (& $callWhoisAgent stop_run @{ run = $ticket }).content[0].text | ConvertFrom-Json
+            $stopping.message | Should -Match '^Stopping'
+            $null = Wait-WebTool whois { param($r) $r.id -eq $current.run -and $r.status -eq 'Stopped' }
+            $active = $false
+        } finally {
+            if ($client) { $client.Dispose() }
+            $listener.Stop()
+            if ($active) {
+                $null = Send-WebToolRequest 'whois/stop' @{}
+                $null = Wait-WebTool whois { param($r) $r.status -in 'Completed','Stopped','Failed' }
+            }
+            $observed.Remove('whois')
         }
     }
 

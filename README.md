@@ -36,6 +36,7 @@ Needs PowerShell 7.2 or later. See [Setup](docs/setup.md) for requirements and d
 | [Syslog server](docs/tools/invoke-syslogserver.md) | `Invoke-SyslogServer` |
 | [DNS server](docs/tools/invoke-dnsserver.md) | `Invoke-DnsServer` |
 | [NTP](docs/tools/ntp.md) | `Invoke-NtpQuery`, `Invoke-NtpServer`, `Invoke-NtpControlQuery`, and `Invoke-NtpListener` |
+| [WHOIS and RDAP](docs/tools/whois.md) | `Invoke-WhoisQuery` |
 | [DHCP client](docs/tools/invoke-dhcpclient.md) | `Invoke-DhcpClient` |
 | [TFTP](docs/tools/tftp.md) | `Start-TftpServer` and `Invoke-TftpClient` |
 | [DHCP server](docs/tools/invoke-dhcpserver.md) | `Invoke-DhcpServer` |

@@ -947,6 +947,24 @@
       }
     },
     {
+      "id": "whois",
+      "title": "WHOIS and RDAP",
+      "command": "Invoke-WhoisQuery",
+      "description": "Find the registration for a domain, IP address, network prefix, or autonomous system.",
+      "group": "Discover",
+      "action": "Look up",
+      "required": ["Target"],
+      "advanced": 1,
+      "fields": ["Target", "Protocol", "Server", "Port", "TimeoutSeconds"],
+      "overrides": {
+        "Target": {"label": "Domain, address, prefix, or ASN", "type": "text", "placeholder": "example.com or AS13335"},
+        "Protocol": {"label": "Protocol", "type": "select", "options": ["Auto", "Rdap", "Whois"], "defaultValue": "Auto", "help": "Without a server, Auto tries RDAP first and falls back to WHOIS. With a server, Auto selects RDAP for an HTTP(S) URL or cleartext WHOIS for a bare hostname or address."},
+        "Server": {"label": "Server", "type": "text", "placeholder": "Find the public server", "help": "Enter a WHOIS hostname or address, or an HTTP(S) RDAP base URL. An explicit server can be on your private network."},
+        "Port": {"label": "Port", "type": "number", "min": 1, "max": 65535, "placeholder": "Protocol default", "help": "Used with an explicit server. WHOIS defaults to TCP 43."},
+        "TimeoutSeconds": {"label": "Timeout per request (seconds)", "type": "number", "min": 1, "max": 30, "placeholder": "5"}
+      }
+    },
+    {
       "id": "ntp",
       "title": "NTP client",
       "navTitle": "NTP",

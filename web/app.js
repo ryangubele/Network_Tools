@@ -82,6 +82,7 @@ const networkInputKinds = {
     ntpcontrol:{Server:'ntp-server'},
     ntplistener:{ListenAddress:'address',MulticastGroup:'ntp-multicast-groups',InterfaceAddress:'ntp-local-address'},
     ntpserver:{ListenAddress:'address',Upstream:'ntp-servers',Broadcast:'ntp-broadcasts'},
+    whois:{Target:'whois-target',Server:'whois-server'},
     scan:{Target:'scan-target'},
     snmpserver:{ListenAddress:'address'},
     stimulus:{InterfaceIP:'ipv4'},
@@ -110,7 +111,7 @@ async function validateNetworkInput(kind,value,signal,editor) {
     if (!reply.ok) throw Object.assign(new Error(),{status:reply.status});
     return reply.json();
 }
-function bindNetworkInputValidation(input,container,id,getKind,onChange,{nativeValidity = true} = {}) {
+function bindNetworkInputValidation(input,container,id,getKind,onChange,{nativeValidity = true,readValue = () => input.value.trim()} = {}) {
     input.dataset.networkInput = '';
     const note = el('p','','field-note input-validation-error');
     note.id = id;
@@ -128,7 +129,7 @@ function bindNetworkInputValidation(input,container,id,getKind,onChange,{nativeV
     };
     return (alreadyValidated = false) => {
         const kind = getKind();
-        const value = input.value.trim();
+        const value = readValue();
         const active = Boolean(kind && value && !input.disabled && !input.closest('[hidden]'));
         const signature = JSON.stringify([active,kind,value]);
         if (signature === previous) return;
@@ -179,6 +180,7 @@ const emptyMessages = {
     bandwidth:'Start a bandwidth test to see live readings.',
     monitor:'Start monitoring to see interface traffic and errors.',
     dns:'Enter a name to compare DNS replies.',
+    whois:'Enter a domain, IP address, network prefix, or ASN to look up its registration.',
     dhcp:'Start a client to see DHCP packets and options.',
     dhcpserver:'Start a server to see assigned leases and DHCP packets.',
     scan:'Discovered hosts appear here as they reply.',
@@ -1345,6 +1347,14 @@ function hideWhenEmpty(section) {
 function buildForm(t,slot) {
     const form = el('form');
     form.id = 'settings';
+    if (t.id === 'whois') {
+        form.whoisEditedFields = new Set();
+        const markEdited = ({target}) => {
+            if (t.fields.includes(target.name)) form.whoisEditedFields.add(target.name);
+        };
+        form.addEventListener('input',markEdited);
+        form.addEventListener('change',markEdited);
+    }
     const advanced = el('details');
     advanced.append(el('summary','More options'));
     advanced.addEventListener('toggle',() => {
@@ -1488,8 +1498,15 @@ function buildForm(t,slot) {
             wrapper.append(notice);
         }
         const kind = networkInputKinds[t.id]?.[key];
-        if (kind) addressChecks.push(bindNetworkInputValidation(input,field,input.id + '-error',
-            () => kind,() => { if (form.isConnected) controls(); }));
+        if (kind) {
+            const endpoint = kind === 'whois-server';
+            const readValue = endpoint ? () => {
+                const server = input.value.trim(), protocol = form.elements.Protocol.value, port = form.elements.Port.value;
+                return server || port ? JSON.stringify({server,protocol,port}) : '';
+            } : undefined;
+            addressChecks.push(bindNetworkInputValidation(input,field,input.id + '-error',
+                () => endpoint ? 'whois-endpoint' : kind,() => { if (form.isConnected) controls(); },{readValue}));
+        }
     }
     const checkAddresses = () => { for (const check of addressChecks) check(); };
     if (advanced.children.length > 1) form.append(advanced);
@@ -3788,6 +3805,47 @@ function render() {
     fitLists();
     if (focused?.classList.contains('show-rows') && focused.isConnected) focused.focus({preventScroll:true});
 }
+function renderWhoisResult(result,box,runId) {
+    const panel = el('section',undefined,'whois-result');
+    panel.dataset.run = runId;
+    const labels = {
+        Target:'Target',TargetType:'Type',Protocol:'Protocol',Server:'Server',Name:'Registered name',Handle:'Handle',
+        Registrar:'Registrar',Organization:'Organization',Registry:'Regional registry',Country:'Country',Range:'Range',
+        Cidr:'CIDR',Status:'Registration status',Created:'Created',Updated:'Updated',Expires:'Expires',
+        NameServers:'Name servers',Dnssec:'DNSSEC',AbuseContact:'Abuse contact',ReferralChain:'Referral chain'
+    };
+    const status = {Found:'Registration found',NotFound:'Registration not found',Unparsed:'See the raw response for registration details'}[result.LookupStatus];
+    const rows = el('dl');
+    const report = [status];
+    for (const [key,label] of Object.entries(labels)) {
+        const values = [].concat(result[key] ?? []).filter(value => value !== '');
+        if (!values.length) continue;
+        const items = el('dd');
+        for (const value of values) items.append(createCopyValue(String(value),label));
+        rows.append(el('dt',label),items);
+        report.push(label + ': ' + values.join(', '));
+    }
+    panel.append(el('h3',status,'subheading'),rows);
+    for (const notice of result.Notices ?? []) {
+        panel.append(el('p',notice,'details'));
+        report.push(notice);
+    }
+    panel.append(createCopyValue(report.join('\n'),'result','Copy result'));
+    if (result.Raw) {
+        const details = el('details',undefined,'dns-raw whois-raw');
+        details.append(el('summary','Raw response'));
+        const fill = () => {
+            if (details.childElementCount > 1) return;
+            details.append(createCopyValue(result.Raw,'raw response','Copy raw response'),el('pre',result.Raw));
+        };
+        details.open = box.querySelector('.whois-result')?.dataset.run === runId &&
+            Boolean(box.querySelector('.whois-raw')?.open);
+        if (details.open) fill();
+        details.addEventListener('toggle',() => { if (details.open) fill(); });
+        panel.append(details);
+    }
+    return panel;
+}
 function renderResults() {
     if (tool.id === 'certificate-tools') return;
     const box = byId('results'), run = runs[activeSlot()];
@@ -3873,6 +3931,8 @@ function renderResults() {
     } else if (tool.id === 'traceroute' && run?.rows?.length) {
         tracerouteReadings(run, box);
         return;
+    } else if (tool.id === 'whois' && run?.rows?.length) {
+        nodes.push(renderWhoisResult(run.rows[0],box,run.id));
     } else if (['ntp','ntpserver','ntpcontrol','ntplistener'].includes(tool.id) && (run?.rows?.length || run?.listening) && typeof ntpReadings === 'function') {
         byId('updated').textContent = countLabel(run.rows.length + run.omitted,{ntp:'reply',ntpcontrol:'server'}[tool.id] || 'event');
         nodes.push(ntpReadings(tool.id,run,box));
@@ -4323,6 +4383,7 @@ async function init() {
     });
     window.addEventListener('hashchange',openTool);
     const events = new EventSource('/events?owner=' + clientOwner);
+    let receivedInitialReset = false;
     let startupDetailsStarted = false;
     const loadStartupDetails = () => {
         if (startupDetailsStarted) return;
@@ -4451,6 +4512,14 @@ async function init() {
                     fillForm(form,run.settings);
                     form.refreshDiscoverySender();
                 }
+            }
+        }
+        if (change.reset && !receivedInitialReset) {
+            receivedInitialReset = true;
+            const form = forms.get('whois');
+            if (form && runs.whois?.settings) {
+                const settings = Object.entries(runs.whois.settings).filter(([name]) => !form.whoisEditedFields.has(name));
+                fillForm(form,Object.fromEntries(settings));
             }
         }
         if (previousDiscovery !== runs.discovery) updateHostLinks(runs.discovery);

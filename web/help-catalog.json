@@ -5175,6 +5175,181 @@
       "document": "tools/invoke-dnsquery"
     },
     {
+      "name": "Invoke-WhoisQuery",
+      "group": "Discover",
+      "synopsis": "Look up registration data for a domain, IP address, CIDR prefix, or autonomous system.",
+      "aliases": [],
+      "description": "Auto tries RDAP through the IANA bootstrap registry before using classic WHOIS. Choose Rdap\nor Whois to use only that protocol. Public lookups follow bounded referrals to public servers.\n\nHTTPS RDAP, including IANA bootstrap refreshes, requires a runtime that can disable certificate\nissuer downloads. If this requirement prevents RDAP, Rdap reports it as an error. With no\nexplicit server, Auto falls back to WHOIS and includes the requirement in the result notices.",
+      "examples": [
+        "Invoke-WhoisQuery example.com",
+        "Invoke-WhoisQuery 2001:4860::/32 -Protocol Rdap",
+        "Invoke-WhoisQuery AS13335 -Protocol Whois -Server whois.arin.net -Raw"
+      ],
+      "parameters": [
+        {
+          "name": "Target",
+          "type": "String",
+          "kind": "text",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "A domain name (Unicode or punycode), IPv4 or IPv6 address, CIDR prefix, or ASN such as AS13335.",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [
+            "__AllParameterSets"
+          ],
+          "advanced": false
+        },
+        {
+          "name": "Protocol",
+          "type": "String",
+          "kind": "text",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "'Auto'",
+          "aliases": [],
+          "description": "Auto, Rdap, or Whois. With -Server, Auto uses RDAP for an HTTP(S) URL and WHOIS for a bare server.",
+          "choices": [
+            "Auto",
+            "Rdap",
+            "Whois"
+          ],
+          "validation": [
+            "[ValidateSet('Auto','Rdap','Whois')]"
+          ],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
+          "name": "Server",
+          "type": "String",
+          "kind": "text",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "A WHOIS host name or IP address, or an RDAP base URL such as https://rdap.example.net/rdap/.\nAn explicitly selected server can be on a private network.",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
+          "name": "Port",
+          "type": "Double",
+          "kind": "number",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "Override the TCP port of an explicit server with a whole number from 1 to 65535. WHOIS defaults to TCP 43.",
+          "choices": [],
+          "validation": [
+            "[ValidateRange(1,65535)]"
+          ],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
+          "name": "TimeoutSeconds",
+          "type": "Double",
+          "kind": "number",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "5",
+          "aliases": [],
+          "description": "Whole seconds from 1 to 30 for each request, including DNS, connection, and response. Defaults to 5.",
+          "choices": [],
+          "validation": [
+            "[ValidateRange(1,30)]"
+          ],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
+          "name": "Raw",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "Return the server's JSON or text as a string, escaping terminal control characters.",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
+          "name": "AsObject",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "Return the structured result. The result includes the raw response in its Raw property.",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": false
+        },
+        {
+          "name": "StopToken",
+          "type": "CancellationToken",
+          "kind": "variable",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "[Threading.CancellationToken]::None",
+          "aliases": [],
+          "description": "Optional cancellation token for the lookup.",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": false
+        }
+      ],
+      "sets": [
+        "__AllParameterSets"
+      ],
+      "defaultSet": null,
+      "document": "tools/whois"
+    },
+    {
       "name": "Invoke-SnmpServer",
       "group": "Servers",
       "synopsis": "Run an SNMP v1/v2c or v3 test agent until Ctrl+C (Beta).",
@@ -9324,6 +9499,24 @@
       "section": "traceroute"
     },
     {
+      "id": "whois",
+      "name": "WHOIS and RDAP",
+      "group": "Discover",
+      "command": "Invoke-WhoisQuery",
+      "synopsis": "Find the registration for a domain, IP address, network prefix, or autonomous system.",
+      "options": [
+        "Enter a domain name, IPv4 or IPv6 address, CIDR prefix, or ASN. Without a server, Auto tries RDAP before classic WHOIS.",
+        "With a server, Auto selects RDAP for an HTTP(S) URL or cleartext WHOIS for a bare hostname or address.",
+        "Open More options to choose a protocol, server, port, or timeout. Open Raw response to see the server's original fields."
+      ],
+      "requirements": [
+        "HTTPS RDAP, including IANA bootstrap refreshes, requires a runtime that can disable certificate issuer downloads.",
+        "If this requirement prevents RDAP, Rdap reports it as an error. With no explicit server, Auto falls back to WHOIS and includes the requirement in the result notices."
+      ],
+      "document": "web-ui",
+      "section": "whois-and-rdap"
+    },
+    {
       "id": "ntp",
       "name": "NTP client",
       "group": "Discover",
@@ -9413,6 +9606,7 @@
     "tools/send-stimulus",
     "tools/test-certificatepassword",
     "tools/test-tcpport",
-    "tools/tftp"
+    "tools/tftp",
+    "tools/whois"
   ]
 }
