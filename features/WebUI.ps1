@@ -171,8 +171,9 @@ namespace NetworkTools
 
 function Initialize-NetworkToolsWebWakeup {
     # Job and file notifications run on threads without a PowerShell runspace.
-    if ('NetworkTools.WebWakeup' -as [type]) { return }
-    Import-NetworkToolsCompiledType -Engine web-wakeup -TypeName NetworkTools.WebWakeup -TypeDefinition @'
+    # A previous module import can leave WebWakeup without WaitCommand loaded for this process.
+    if ('NetworkTools.WebWakeupV2' -as [type]) { return }
+    Import-NetworkToolsCompiledType -Engine web-wakeup -TypeName NetworkTools.WebWakeupV2 -TypeDefinition @'
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -181,7 +182,7 @@ using System.Threading.Tasks;
 
 namespace NetworkTools
 {
-    public sealed class WebWakeup
+    public sealed class WebWakeupV2
     {
         private readonly object gate = new object();
         private TaskCompletionSource<bool> changed = new TaskCompletionSource<bool>();
@@ -201,6 +202,18 @@ namespace NetworkTools
         }
 
         public Action Notify => Signal;
+
+        // Hosts without PipelineStopToken still call StopProcessing on a running
+        // cmdlet. Wake the same task as a job notification, without an idle timer.
+        [Cmdlet("Wait", "NetworkToolsWebWakeup")]
+        public sealed class WaitCommand : Cmdlet
+        {
+            [Parameter] public WebWakeupV2 Wakeup { get; set; }
+            [Parameter] public Task[] Tasks { get; set; }
+            [Parameter] public int Timeout { get; set; }
+            protected override void ProcessRecord() { Task.WaitAny(Tasks, Timeout); }
+            protected override void StopProcessing() { Wakeup?.Signal(); }
+        }
 
         // The recording is append-only. Pin the end of a complete row, then
         // release the writer between chunks and before waiting on the client.
@@ -276,6 +289,7 @@ function Start-NetworkToolsWebUI {
     [CmdletBinding()]
     param ([ValidateRange(1, 65535)][int]$Port = 13579, [string]$OutputPath = '.', [switch]$NoBrowser)
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $ErrorActionPreference = 'Stop'
     $explicitPort = $PSBoundParameters.ContainsKey('Port')
     # Port 0 asks the OS for a free port. A few tries cover another process taking it before HttpListener binds.
@@ -286,7 +300,10 @@ function Start-NetworkToolsWebUI {
     $portConflictCodes = if ($IsWindows) { 183, 32, 10048 } else { 400, 98 }
     $assets = Join-Path $script:NetworkToolsRoot 'web'
     Initialize-NetworkToolsWebWakeup
-    $wakeup = [NetworkTools.WebWakeup]::new()
+    $wakeup = [NetworkTools.WebWakeupV2]::new()
+    $legacyWait = if (!$pipelineStopToken.CanBeCanceled) {
+        [Management.Automation.CmdletInfo]::new('Wait-NetworkToolsWebWakeup', [NetworkTools.WebWakeupV2+WaitCommand])
+    }
     $manifest = Join-Path $script:NetworkToolsRoot 'Network-Tools.psd1'
     $catalog = Get-Content (Join-Path $assets 'tools.json') -Raw | ConvertFrom-Json -AsHashtable
     $dhcpServerTool = $catalog.tools.Where({ $_.id -ceq 'dhcpserver' }, 'First')[0]
@@ -525,14 +542,16 @@ function Start-NetworkToolsWebUI {
             & ("Network-Tools\" + $command) @arguments
             return
         }
-        while ($true) {
+        $stopToken = $arguments.StopToken
+        while (!$stopToken.IsCancellationRequested) {
             $result = Network-Tools\Invoke-DnsQuery @arguments -AsObject
+            if ($stopToken.IsCancellationRequested) { return }
             $earliestRefresh = $result.Time.AddSeconds(30)
             if ($result.RefreshAt -lt $earliestRefresh) { $result.RefreshAt = $earliestRefresh }
             $result
-            while ($result.RefreshAt -gt [datetime]::UtcNow) {
+            while (!$stopToken.IsCancellationRequested -and $result.RefreshAt -gt [datetime]::UtcNow) {
                 $remaining = ($result.RefreshAt - [datetime]::UtcNow).TotalMilliseconds
-                Start-Sleep -Milliseconds ([int][Math]::Clamp([Math]::Ceiling($remaining), 1, 60000))
+                [void]$stopToken.WaitHandle.WaitOne([int][Math]::Clamp([Math]::Ceiling($remaining), 1, 60000))
             }
         }
     }
@@ -766,7 +785,7 @@ function Start-NetworkToolsWebUI {
             & $sendAgentJson $response @{ selected = $selectedTrace; view = $view }
         }
         $shutdownRequested = $false
-        while ($listener.IsListening -and !$shutdownRequested) {
+        while ($listener.IsListening -and !$shutdownRequested -and !$pipelineStopToken.IsCancellationRequested) {
             # Observe before draining so a notification racing this pass cannot be lost.
             $changed = $wakeup.Observe()
             if ($networkApproval -and $networkApproval.Task.IsCompleted) {
@@ -1325,7 +1344,15 @@ function Start-NetworkToolsWebUI {
                     if ($nextFrame -lt $deadline) { $deadline = $nextFrame }
                 }
                 $timeout = [int][Math]::Max(0, [Math]::Ceiling(($deadline - [datetime]::UtcNow).TotalMilliseconds))
-                [void][Threading.Tasks.Task]::WaitAny($tasks, $timeout)
+                if ($legacyWait) {
+                    & $legacyWait -Wakeup $wakeup -Tasks $tasks -Timeout $timeout
+                } else {
+                    try { [void][Threading.Tasks.Task]::WaitAny($tasks, $timeout, $pipelineStopToken) }
+                    catch [OperationCanceledException] {
+                        if (!$pipelineStopToken.IsCancellationRequested) { throw }
+                        break
+                    }
+                }
                 # Send queued state and reap any completed writes before handling another request.
                 continue
             }
@@ -2610,7 +2637,7 @@ function Start-NetworkToolsWebUI {
                             if ($id -eq 'dhcpserver') { $argsMap.NoElevationPrompt = $true }
                         }
                         if ($id -eq 'snmp') { $argsMap.BrowserActions = [Collections.Concurrent.ConcurrentQueue[object]]::new() }
-                        if ($owner -or $id -in 'scan','traceroute','discovery','discovery-sender','tls','snmp','ntp','ntpserver','ntpcontrol','ntplistener','syslog') {
+                        if ($owner -or $id -in 'dns','monitor','scan','traceroute','discovery','discovery-sender','tls','snmp','ntp','ntpserver','ntpcontrol','ntplistener','syslog') {
                             $stopSource = [Threading.CancellationTokenSource]::new()
                             $argsMap.StopToken = $stopSource.Token
                         }
@@ -2748,7 +2775,7 @@ function Start-NetworkToolsWebUI {
         }
         foreach ($wait in $agentWaits) { try { $wait.Response.Abort() } catch {} }
         foreach ($stream in $agentStreams) { try { $stream.Response.Abort() } catch {} }
-        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'tftpserver','scan','traceroute','discovery','discovery-sender','tls','snmpserver','snmp','ntp','ntpserver','ntplistener','syslog','bandwidth','ntpcontrol','whois') }))
+        $cancelOnClose = @($runs.Values.Where({ $_.StopSource -and ($_.Owner -or $_.View.tool -in 'dns','monitor','tftpserver','scan','traceroute','discovery','discovery-sender','tls','snmpserver','snmp','ntp','ntpserver','ntplistener','syslog','bandwidth','ntpcontrol','whois') }))
         foreach ($r in $cancelOnClose) { $r.StopSource.Cancel() }
         foreach ($r in $runs.Values) {
             if ($r.DnsListener) { $r.DnsListener.Dispose() }

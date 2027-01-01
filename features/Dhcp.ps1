@@ -2251,7 +2251,8 @@ function Invoke-DhcpClient {
         [switch]$AsObject
     )
 
-    Invoke-DhcpClientSession -InterfaceName $InterfaceName -QuietSeconds $QuietSeconds -UseEthernet:$UseEthernet -UseXdp:$UseXdp -UseNpcap:$UseNpcap -AsObject:$AsObject -AllowTerminalElevation
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
+    Invoke-DhcpClientSession -StopToken $pipelineStopToken -InterfaceName $InterfaceName -QuietSeconds $QuietSeconds -UseEthernet:$UseEthernet -UseXdp:$UseXdp -UseNpcap:$UseNpcap -AsObject:$AsObject -AllowTerminalElevation
 }
 
 function ConvertTo-DhcpIPv4 {
@@ -2406,6 +2407,7 @@ function Invoke-DhcpServer {
         [Parameter(DontShow)][switch]$NoElevationPrompt
     )
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     if ($StopToken.IsCancellationRequested) { return }
     $adapters = @(Get-DhcpAdapters -IncludeDown | Where-Object { $_.Id -ceq $InterfaceName -or $_.Name -ceq $InterfaceName -or
         ($IsWindows -and ($_.Id -eq $InterfaceName -or $_.Name -eq $InterfaceName)) })
@@ -2541,7 +2543,7 @@ function Invoke-DhcpServer {
             $next $mtu $options ([ref]$port) ([ref]$link) @accessOptions
         $leaseVersion = -1L
         $snapshotAt = [datetime]::MinValue
-        while (!$StopToken.IsCancellationRequested) {
+        while (!$StopToken.IsCancellationRequested -and !$pipelineStopToken.IsCancellationRequested) {
             $server.Update()
             while ($null -ne ($event = $server.NextEvent())) {
                 if ($AsObject) { $event } else { Format-DhcpEvent $event }

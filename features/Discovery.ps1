@@ -590,6 +590,7 @@ function Invoke-DiscoveryListener {
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken
     )
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $adapter = Get-DhcpAdapter $InterfaceName
     $properties = $families = $null
     $namespace = Initialize-DhcpClient
@@ -829,7 +830,7 @@ function Invoke-DiscoveryListener {
         $nextFramePrune = 0.0
         $pendingUdp = [Collections.Generic.Queue[object]]::new()
         $arp = @{}
-        while (($ethernet -or $udp.Count) -and !$StopToken.IsCancellationRequested -and
+        while (($ethernet -or $udp.Count) -and !$StopToken.IsCancellationRequested -and !$pipelineStopToken.IsCancellationRequested -and
             (!$DurationSeconds -or $clock.Elapsed.TotalSeconds -lt $DurationSeconds)) {
             if ($portLease -and $portLease.StopRequested.IsCancellationRequested) {
                 Write-Warning "Protected Discovery UDP listeners stopped. $($portLease.StopReason)"
@@ -1211,6 +1212,7 @@ function Send-DiscoveryAdvertisement {
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken
     )
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $adapter = Get-DhcpAdapter $InterfaceName -ForDiscoverySender
     $namespace = Initialize-DhcpClient
     $wire = "$namespace.DiscoveryWire" -as [type]
@@ -1372,7 +1374,7 @@ function Send-DiscoveryAdvertisement {
             $replyStatus.Summary = 'Waiting for probe'
             [pscustomobject](@{ PSTypeName = 'NetworkTools.DiscoveryAdvertisement' } + $replyStatus)
         }
-        while (($protocols.Count -or $ubdpSender) -and !$StopToken.IsCancellationRequested -and
+        while (($protocols.Count -or $ubdpSender) -and !$StopToken.IsCancellationRequested -and !$pipelineStopToken.IsCancellationRequested -and
             (!$DurationSeconds -or $clock.Elapsed.TotalSeconds -lt $DurationSeconds)) {
             if ($portLease -and $portLease.StopRequested.IsCancellationRequested) {
                 Write-Warning "Protected Discovery UDP announcements stopped. $($portLease.StopReason)"

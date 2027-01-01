@@ -1,5 +1,7 @@
 # Invoke-DnsQuery
 
+Press Ctrl+C to cancel outstanding queries. In the web UI, **Stop** cancels the current queries and ends the watch.
+
 `Invoke-DnsQuery` compares DNS answers from each of the machine's configured DNS servers, Cloudflare, Google, and Quad9. The three public resolvers use DNS over HTTPS (DoH). The client reads DNS server addresses from active Windows adapters or Linux `/etc/resolv.conf`, which may list a local DNS stub. Windows' legacy IPv6 DNS discovery addresses are skipped. Each distinct configured address gets its own query and result, using the name you enter as an absolute DNS name.
 
 ```powershell

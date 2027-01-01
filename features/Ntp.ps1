@@ -502,6 +502,7 @@ function Invoke-NtpQuery {
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $ErrorActionPreference = 'Stop'
     if (!$PSBoundParameters.ContainsKey('Count')) {
         if ($Sntp -or (!$StreamSamples -and ($AsObject -or
@@ -588,12 +589,12 @@ function Invoke-NtpQuery {
         }
         $interval = if ($PSBoundParameters.ContainsKey('IntervalSeconds')) { $IntervalSeconds } else { 0 }
         $client = $fullClientType::new([string[]]$unique, $addresses, $errors, $options, $interval)
-        $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
+        $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $pipelineStopToken)
         $task = $null
         try {
             $task = $client.Run($Count, $cancel.Token)
             do {
-                if ($StopToken.IsCancellationRequested) { return }
+                if ($cancel.IsCancellationRequested) { return }
                 $complete = $task.IsCompleted
                 $reading = $null
                 while ($client.TryTake([ref]$reading)) {
@@ -626,7 +627,7 @@ function Invoke-NtpQuery {
             } until ($complete)
             $null = $task.GetAwaiter().GetResult()
         } catch {
-            if (!$StopToken.IsCancellationRequested) { throw $_.Exception.GetBaseException() }
+            if (!$cancel.IsCancellationRequested) { throw $_.Exception.GetBaseException() }
         } finally {
             $cancel.Cancel()
             if ($task) { try { $null = $task.Wait(5000) } catch {} }
@@ -636,22 +637,25 @@ function Invoke-NtpQuery {
     }
     $clientType = "$namespace.NtpClient" -as [type]
     for ($round = 1; $Count -eq 0 -or $round -le $Count; $round++) {
-        if ($StopToken.IsCancellationRequested) { return }
+        if ($StopToken.IsCancellationRequested -or $pipelineStopToken.IsCancellationRequested) { return }
         $started = [datetime]::UtcNow
         $options.Round = $round
         $results = @{}
         if ($targets.Count) {
-            $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
+            $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $pipelineStopToken)
+            $task = $null
             try {
                 $task = $clientType::QueryAll([string[]]$targets.Name, [Net.IPEndPoint[]]$targets.Endpoint, $options, $cancel.Token)
-                while (!$task.Wait(100)) {}
+                while (!$cancel.IsCancellationRequested -and !$task.Wait(100)) {}
+                if ($cancel.IsCancellationRequested) { return }
                 $index = 0
                 foreach ($result in $task.Result) { $results[$targets[$index++].Name] = $result }
             } catch {
-                if ($StopToken.IsCancellationRequested) { return }
+                if ($cancel.IsCancellationRequested) { return }
                 throw $_.Exception.GetBaseException()
             } finally {
                 $cancel.Cancel()
+                if ($task) { try { $null = $task.Wait(500) } catch {} }
                 $cancel.Dispose()
             }
         }
@@ -672,7 +676,7 @@ function Invoke-NtpQuery {
         }
         if ($Count -ne 0 -and $round -ge $Count) { break }
         $next = $started.AddSeconds($IntervalSeconds)
-        while ([datetime]::UtcNow -lt $next -and !$StopToken.IsCancellationRequested) {
+        while ([datetime]::UtcNow -lt $next -and !$StopToken.IsCancellationRequested -and !$pipelineStopToken.IsCancellationRequested) {
             Start-Sleep -Milliseconds ([int][Math]::Min(200, [Math]::Max(1, ($next - [datetime]::UtcNow).TotalMilliseconds)))
         }
     }
@@ -980,6 +984,7 @@ function Invoke-NtpServer {
         [Parameter(DontShow)][switch]$NoElevationPrompt
     )
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $ErrorActionPreference = 'Stop'
     $bound = @{}
     foreach ($parameter in $PSBoundParameters.Keys) {
@@ -1074,7 +1079,7 @@ function Invoke-NtpServer {
         }
         $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpServerEvent')
         $output
-        while (!$StopToken.IsCancellationRequested) {
+        while (!$StopToken.IsCancellationRequested -and !$pipelineStopToken.IsCancellationRequested) {
             if ($server.Error) { throw $server.Error }
             $activity = $server.NextEvent()
             if (!$activity) { Start-Sleep -Milliseconds 50; continue }
@@ -1167,7 +1172,16 @@ function Invoke-NtpControlQuery {
     }
     $endpoint = Resolve-NtpEndpoint $Server $Port
     $clientType = "$namespace.NtpControlClient" -as [type]
-    $result = $clientType::Query($Server, $endpoint, $TimeoutMs, $signingKey, $(if ($AssociationId) { [int[]]$AssociationId } else { $null }), [string[]]$names, $Version, $StopToken)
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
+    $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $pipelineStopToken)
+    try {
+        $result = $clientType::Query($Server, $endpoint, $TimeoutMs, $signingKey, $(if ($AssociationId) { [int[]]$AssociationId } else { $null }), [string[]]$names, $Version, $cancel.Token)
+    } catch {
+        if ($cancel.IsCancellationRequested) { return }
+        throw $_.Exception.GetBaseException()
+    } finally {
+        $cancel.Dispose()
+    }
     $output = [psobject]::AsPSObject($result)
     $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpControlResult')
     if (!$AsObject) {
@@ -1222,6 +1236,7 @@ function Invoke-NtpListener {
         [Parameter(DontShow)][switch]$NoElevationPrompt
     )
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $ErrorActionPreference = 'Stop'
     $listenIP = ConvertTo-NetworkInput $ListenAddress '-ListenAddress'
     $namespace = Initialize-Ntp
@@ -1273,7 +1288,7 @@ function Invoke-NtpListener {
         $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpListenerEvent')
         $output
         $received = 0
-        while (!$StopToken.IsCancellationRequested -and ($Count -eq 0 -or $received -lt $Count)) {
+        while (!$StopToken.IsCancellationRequested -and !$pipelineStopToken.IsCancellationRequested -and ($Count -eq 0 -or $received -lt $Count)) {
             if ($listener.Error) { throw $listener.Error }
             $packet = $listener.NextEvent()
             if (!$packet) { Start-Sleep -Milliseconds 50; continue }

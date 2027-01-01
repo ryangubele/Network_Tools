@@ -377,7 +377,12 @@ function Start-NetworkScanWorker {
     $Worker.Process = [Diagnostics.Process]::Start($start)
     $Worker.ErrorOutput = $Worker.Process.StandardError.ReadToEndAsync()
     $ready = $Worker.Process.StandardOutput.ReadLineAsync()
-    $response = if ($ready.Wait(10000)) { $ready.GetAwaiter().GetResult() }
+    try { $response = if ($ready.Wait(10000, $StopToken)) { $ready.GetAwaiter().GetResult() } }
+    catch {
+        if (!$StopToken.IsCancellationRequested -or $_.Exception.GetBaseException() -isnot [OperationCanceledException]) { throw }
+        Stop-NetworkScanWorker $Worker
+        return
+    }
     if ($response -like 'error *') { throw $response.Substring(6) }
     if ($response -cne 'ready') {
         throw 'The IPv4 probe worker failed to start.'
@@ -750,7 +755,8 @@ function Invoke-NetworkScan {
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
-    if ($StopToken.IsCancellationRequested) { return }
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
+    if ($StopToken.IsCancellationRequested -or $pipelineStopToken.IsCancellationRequested) { return }
     if ([string]::IsNullOrWhiteSpace($Target)) {
         $limits = if ($StreamLookups) { @{} }
         $ranges = @(Get-NetworkScanAttachedRange -Limits $limits)
@@ -796,7 +802,12 @@ function Invoke-NetworkScan {
         Oui = $null
     }
     $advance = { Update-NetworkScanLookups $state }
+    $linkedStop = $null
     try {
+        if ($pipelineStopToken.CanBeCanceled) {
+            $linkedStop = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $pipelineStopToken)
+            $StopToken = $linkedStop.Token
+        }
         if ($ResolveMacVendor) {
             try {
                 $cached = $script:OuiLookupCache[$state.OuiPath]
@@ -848,6 +859,7 @@ function Invoke-NetworkScan {
     } finally {
         try { Stop-NetworkScanWorker $worker }
         finally {
+            if ($linkedStop) { $linkedStop.Dispose() }
             if ($worker.AccessLease) { $worker.AccessLease.Dispose() }
             foreach ($kind in 'Arp','Oui') {
                 $reader = $state["${kind}Reader"]

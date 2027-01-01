@@ -8,6 +8,69 @@ BeforeAll {
     . $testAgentPath
     $testPortsPath = Join-Path $PSScriptRoot 'TestPorts.ps1'
     . $testPortsPath
+    function Invoke-LostPipelineStop($Command, $Parameters, $LoopCommand, [switch]$CaptureMonitorEndpoint) {
+        $shell = [powershell]::Create()
+        $ready = [Threading.ManualResetEventSlim]::new()
+        $resume = [Threading.ManualResetEventSlim]::new()
+        $probe = [hashtable]::Synchronized(@{ Ready = $ready; Resume = $resume; Calls = 0; Exited = $false })
+        try {
+            [void]$shell.AddScript({
+                [CmdletBinding()]
+                param ($Manifest, $Command, $Parameters, $Probe, $LoopCommand, $CaptureMonitorEndpoint)
+                $ErrorActionPreference = 'Stop'
+                $Probe.Cmdlet = $PSCmdlet
+                $module = Import-Module $Manifest -PassThru
+                & $module {
+                    param ($Command, $Parameters, $Probe, $LoopCommand, $CaptureMonitorEndpoint)
+                    $script:PipelineStopProbe = $Probe
+                    $ast = (Get-Item "Function:$Command").ScriptBlock.Ast.Body
+                    $anchor = $ast.Find({ param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq $LoopCommand }, $false)
+                    $loop = $anchor.Parent
+                    while ($loop -and $loop -isnot [Management.Automation.Language.WhileStatementAst]) { $loop = $loop.Parent }
+                    if (!$loop) { throw "Could not find $LoopCommand inside the loop for $Command." }
+                    # The finally must be in the loop itself. Blocking in a mocked command
+                    # lets the engine deliver the stop when it returns from that command.
+                    $gate = @'
+
+            if (++$script:PipelineStopProbe.Calls -gt 1) { throw 'The command continued after PowerShell stopped the pipeline.' }
+            try {} finally {
+                $script:PipelineStopProbe.Ready.Set()
+                if (!$script:PipelineStopProbe.Resume.Wait(10000)) { throw 'The stop probe was not released.' }
+            }
+
+'@
+                    if ($CaptureMonitorEndpoint) {
+                        $gate = "`n" + '$script:PipelineStopProbe.Endpoint = $session.Socket.Client.LocalEndPoint' + $gate
+                    }
+                    $source = $ast.Extent.Text.Insert($loop.Body.Extent.StartOffset - $ast.Extent.StartOffset + 1, $gate)
+                    Set-Item -LiteralPath "Function:script:$Command" -Value ([scriptblock]::Create($source.Substring(1, $source.Length - 2)))
+                    try { & $Command @Parameters }
+                    finally { $Probe.Exited = $true }
+                } $Command $Parameters $Probe $LoopCommand $CaptureMonitorEndpoint
+            }).AddArgument($modulePath).AddArgument($Command).AddArgument($Parameters).AddArgument($probe).AddArgument($LoopCommand).AddArgument([bool]$CaptureMonitorEndpoint)
+            $run = $shell.BeginInvoke()
+            $reached = $ready.Wait(8000)
+            if (!$reached -and $run.IsCompleted) { [void]$shell.EndInvoke($run) }
+            $reached | Should -BeTrue -Because "$Command must reach the stop probe"
+            $stop = $shell.BeginStop($null, $null)
+            [Threading.SpinWait]::SpinUntil([Func[bool]]{ $probe.Cmdlet.Stopping }, 3000) | Should -BeTrue
+            $resume.Set()
+            $stop.AsyncWaitHandle.WaitOne(4000) | Should -BeTrue -Because "$Command must stop and release its resources"
+            $shell.EndStop($stop)
+            try { [void]$shell.EndInvoke($run) }
+            catch [Management.Automation.MethodInvocationException] {
+                if (!$probe.Exited -or ($probe.Calls -eq 1 -and $_.Exception.InnerException -isnot [Management.Automation.PipelineStoppedException])) { throw }
+            }
+            $probe.Exited | Should -BeTrue
+            $probe.Calls | Should -Be 1 -Because "$Command must not enter another iteration"
+            $probe.Endpoint
+        } finally {
+            $resume.Set()
+            $shell.Dispose()
+            $resume.Dispose()
+            $ready.Dispose()
+        }
+    }
     function Test-LocalIcmpSocket {
         if (!$IsLinux) { return $true }
         foreach ($kind in 'Dgram', 'Raw') {
@@ -46,6 +109,145 @@ BeforeAll {
     $env:NETWORK_TOOLS_NO_AUTO_UPDATE = '1'
     $env:NETWORK_TOOLS_CACHE_DIR = Join-Path ([IO.Path]::GetTempPath()) "network-tools-suite-cache-$([guid]::NewGuid().ToString('N'))"
     $env:NETWORK_TOOLS_UPDATE_TTL_DAYS = $null
+}
+
+Describe 'Pipeline stop token' -Tag PipelineStop {
+    It 'starts the web UI with a previous WebWakeup type still loaded' {
+        # Add-Type persists across module reloads. Isolate the old name in its own process.
+        $job = Start-Job -ArgumentList $modulePath,(Get-TestDualProtocolPort),$TestDrive {
+            param($Manifest, $Port, $Folder)
+            $ErrorActionPreference = 'Stop'
+            Add-Type 'namespace NetworkTools { public sealed class WebWakeup {} }'
+            $module = Import-Module $Manifest -PassThru
+            & $module {
+                param($Port, $Folder)
+                function Get-NetworkToolsPipelineStopToken { [Threading.CancellationToken]::None }
+                Start-NetworkToolsWebUI -Port $Port -NoBrowser -OutputPath $Folder 6>&1 |
+                    Where-Object { $_ -like 'Network Tools is listening at *' } | Select-Object -First 1
+            } $Port $Folder
+        }
+        try {
+            $null = Wait-Job $job -Timeout 30
+            Receive-Job $job -ErrorAction Stop | Should -BeLike 'Network Tools is listening at *'
+            $job.State | Should -Be 'Completed'
+        } finally { Remove-Job $job -Force }
+    }
+
+    It 'stops <Command> while the web UI is still sending an HTTP error' -ForEach @(
+        @{ Command = 'Wait-NetworkToolsRun' }
+        @{ Command = 'Watch-NetworkToolsEvent' }
+    ) {
+        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $stop = [Threading.CancellationTokenSource]::new()
+        $peer = $job = $null
+        try {
+            $listener.Start()
+            $accept = $listener.AcceptTcpClientAsync()
+            $job = Start-ThreadJob -ArgumentList $modulePath,$listener.LocalEndpoint.Port,$stop.Token,$Command {
+                param ($manifest, $port, $token, $command)
+                $ErrorActionPreference = 'Stop'
+                & (Import-Module $manifest -PassThru) {
+                    param ($port, $token, $command)
+                    function Get-NetworkToolsPipelineStopToken { $token }
+                    $options = @{ Port = $port }
+                    if ($command -eq 'Wait-NetworkToolsRun') { $options.Run = 'a' * 32 }
+                    & $command @options
+                } $port $token $command
+            }
+            $accept.Wait(12000) | Should -BeTrue
+            $peer = $accept.Result
+            $stream = $peer.GetStream()
+            $stream.ReadTimeout = 4000
+            $reader = [IO.StreamReader]::new($stream)
+            $reader.ReadLine() | Should -Match '^GET /agent/(wait|events)'
+            while ($reader.ReadLine()) {}
+            $partial = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 403 Forbidden`r`nContent-Length: 100`r`n`r`nAccess")
+            $stream.Write($partial, 0, $partial.Length)
+            # Allow SendAsync to return the headers before cancelling the body read.
+            $stop.CancelAfter(250)
+            (Wait-Job $job -Timeout 4).State | Should -Be 'Completed'
+            @(Receive-Job $job -ErrorAction Stop).Count | Should -Be 0
+            $stream.ReadByte() | Should -Be -1
+        } finally {
+            $stop.Cancel()
+            $listener.Stop()
+            if ($peer) { $peer.Dispose() }
+            if ($job) { Remove-Job $job -Force }
+            $stop.Dispose()
+        }
+    }
+
+    It 'cancels a pending <Operation> without a reply or another connection' -ForEach @(
+        @{ Operation = 'CLI DNS query' }
+        @{ Operation = 'bridge discovery' }
+        @{ Operation = 'bridge connect' }
+        @{ Operation = 'bridge forwarding' }
+    ) {
+        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $stop = [Threading.CancellationTokenSource]::new()
+        $peer = $job = $null
+        try {
+            $listener.Start()
+            $accept = $listener.AcceptTcpClientAsync()
+            $job = Start-ThreadJob -ArgumentList $modulePath,$listener.LocalEndpoint.Port,$stop.Token,$Operation {
+                param ($manifest, $port, $token, $operation)
+                $ErrorActionPreference = 'Stop'
+                $module = Import-Module $manifest -PassThru
+                & $module {
+                    param ($port, $token, $operation)
+                    if ($operation -eq 'CLI DNS query') {
+                        # Simulate cancellation independently of the engine's ordinary stop
+                        # interrupt, including on hosts without PSCmdlet.PipelineStopToken.
+                        function Get-NetworkToolsPipelineStopToken { $token }
+                        Invoke-DnsQuery silent.example.test A -Server "127.0.0.1:$port" -Tcp -TimeoutMs 15000 -AsObject
+                        return
+                    }
+                    $initial = if ($operation -eq 'bridge forwarding') { $port } else { 0 }
+                    $state = New-NetworkToolsMcpBridgeState $initial @($port, $port) -StopToken $token
+                    try {
+                        $name = if ($operation -eq 'bridge connect') { 'connect' } else { 'describe_tool' }
+                        $line = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"' + $name + '"}}'
+                        Invoke-NetworkToolsMcpBridgeLine $line $state
+                    } finally { $state.Http.Dispose() }
+                } $port $token $operation
+            }
+            $accept.Wait(12000) | Should -BeTrue
+            $peer = $accept.Result
+            $stream = $peer.GetStream()
+            $stream.ReadTimeout = 3000
+            $stream.ReadByte() | Should -BeGreaterThan -1
+            $stop.Cancel()
+            # The discovery timeout is two seconds. Require the connection to close
+            # before that deadline, even if the bridge would then suppress its reply.
+            $stream.ReadTimeout = 1500
+            $buffer = [byte[]]::new(4096)
+            while ($stream.Read($buffer, 0, $buffer.Length)) {}
+            (Wait-Job $job -Timeout 4).State | Should -Be 'Completed'
+            @(Receive-Job $job -ErrorAction Stop).Count | Should -Be 0
+            $listener.Pending() | Should -BeFalse
+        } finally {
+            $stop.Cancel()
+            $listener.Stop()
+            if ($peer) { $peer.Dispose() }
+            if ($job) { Remove-Job $job -Force }
+            $stop.Dispose()
+        }
+    }
+
+    It 'returns the command token when available and None otherwise' {
+        InModuleScope Network-Tools {
+            function Get-TestPipelineStopToken {
+                [CmdletBinding()]
+                param ()
+                $token = Get-NetworkToolsPipelineStopToken $PSCmdlet
+                if ($PSVersionTable.PSVersion -ge [version]'7.6') {
+                    $token.CanBeCanceled | Should -BeTrue
+                    $token.Equals($PSCmdlet.PipelineStopToken) | Should -BeTrue
+                } else { $token.Equals([Threading.CancellationToken]::None) | Should -BeTrue }
+            }
+            Get-TestPipelineStopToken
+        }
+    }
 }
 
 AfterAll {
@@ -3825,7 +4027,7 @@ public sealed class TraceHeldAccept {
                 { $hub.SaveCsv('', $id, $csv, $true) } | Should -Throw '*no longer available*'
                 $hub.Publish($next, @{ Sequence = 1; Round = 1; Hop = 1; Ms = 6; Address = '127.0.0.1'; Reached = $true })
                 Initialize-NetworkToolsWebWakeup
-                $wake = [NetworkTools.WebWakeup]::new()
+                $wake = [NetworkTools.WebWakeupV2]::new()
                 $hub.Watch($wake.Notify)
                 $hub.SaveCsv('', $next.Id, $csv, $true).Wait(10000) | Should -BeTrue
                 $hub.View('').locals[0].recording.active | Should -BeTrue
@@ -7521,6 +7723,14 @@ Describe 'Invoke-SnmpServer' -Tag SnmpServer {
         $table = New-TestServerTable $rows
     }
 
+    It 'releases the SNMP server port after PowerShell loses the stop interrupt' -Tag PipelineStop -Skip:($PSVersionTable.PSVersion -lt [version]'7.6') {
+        $port = Get-AvailableTestPort -Protocol Udp
+        Invoke-LostPipelineStop Invoke-SnmpServer @{
+            Port = $port; ListenAddress = '127.0.0.1'; Object = $rows; NoElevationPrompt = $true
+        } ConvertFrom-SnmpMessage
+        [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback, $port)).Dispose()
+    }
+
     It 'walks numeric successors, respects non-repeaters and ends each bulk column independently' {
         $reply = Get-TestServerReply $table @('1.3','1.3.2','1.3.11') 0xA5 1 2147483647
         $reply.RequestId | Should -Be -37
@@ -7744,6 +7954,50 @@ Describe 'Invoke-SnmpServer' -Tag SnmpServer {
 }
 
 Describe 'Invoke-BandwidthMonitor' {
+    It 'stops a legacy monitor job between polls with an uncancelled external token' -Tag PipelineStop {
+        $agent = Start-SnmpTestAgent -ModulePath $modulePath -Mib (New-SnmpTestMib)
+        $stop = [Threading.CancellationTokenSource]::new()
+        $job = $null
+        try {
+            $job = Start-ThreadJob -ArgumentList $modulePath,$agent.Port,$stop.Token {
+                param($Manifest, $Port, $Token)
+                $module = Import-Module $Manifest -PassThru -ErrorAction Stop
+                & $module {
+                    param($Port, $Token)
+                    function Get-NetworkToolsPipelineStopToken { [Threading.CancellationToken]::None }
+                    Invoke-BandwidthMonitor 127.0.0.1 -Port $Port -AsObject -IntervalSeconds 10 -StopToken $Token
+                } $Port $Token
+            }
+            $deadline = [datetime]::UtcNow.AddSeconds(15)
+            while (!$job.Output.Count -and $job.State -in 'NotStarted','Running' -and [datetime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 50
+            }
+            $job.Output.Count | Should -Be 1
+            Start-Sleep -Milliseconds 200
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            Stop-Job $job
+            $timer.Elapsed.TotalSeconds | Should -BeLessThan 3
+            $job.State | Should -Be 'Stopped'
+            $stop.IsCancellationRequested | Should -BeFalse
+        } finally {
+            $stop.Cancel()
+            if ($job) { Remove-Job $job -Force }
+            $stop.Dispose()
+            Stop-SnmpTestAgent $agent
+        }
+    }
+
+    It 'releases the monitor socket after PowerShell loses the stop interrupt' -Tag PipelineStop -Skip:($PSVersionTable.PSVersion -lt [version]'7.6') {
+        $agent = Start-SnmpTestAgent -ModulePath $modulePath -Mib (New-SnmpTestMib)
+        try {
+            $endpoint = Invoke-LostPipelineStop Invoke-BandwidthMonitor @{
+                ComputerName = '127.0.0.1'; Port = $agent.Port; AsObject = $true; IntervalSeconds = 0.1
+            } Get-BandwidthMonitorDeviceSpeed -CaptureMonitorEndpoint
+            $endpoint | Should -Not -BeNullOrEmpty
+            [Net.Sockets.UdpClient]::new($endpoint).Dispose()
+        } finally { Stop-SnmpTestAgent $agent }
+    }
+
     It 'is exported with the Invoke-BwMon alias' {
         (Get-Command Invoke-BwMon).ResolvedCommand.Name | Should -Be 'Invoke-BandwidthMonitor'
     }
@@ -12731,6 +12985,21 @@ Describe 'Bandwidth test plots and CSV' {
         }
     }
 
+    It 'finishes the save attempt and stops prompting when PowerShell has requested a stop' -Tag PipelineStop {
+        InModuleScope Network-Tools {
+            $cancel = [Threading.CancellationTokenSource]::new()
+            try {
+                Mock Save-BandwidthTestOutputs { $cancel.Cancel(); throw 'Fixture write failure' }
+                Mock Get-SnmpFitText { throw 'The final save prompted after the stop.' }
+                $state = @{ Clock = [Diagnostics.Stopwatch]::StartNew() }
+                $notice = Complete-BandwidthTestOutputSave $state $true $cancel.Token
+                $notice | Should -Match 'Fixture write failure'
+                Should -Invoke Save-BandwidthTestOutputs -Times 1 -Exactly
+                Should -Invoke Get-SnmpFitText -Times 0 -Exactly
+            } finally { $cancel.Dispose() }
+        }
+    }
+
     It 'recovers CSV rows in order while another output and the live summary continue' {
         InModuleScope Network-Tools -Parameters @{ fixture = $fixture } {
             . $fixture
@@ -13820,6 +14089,18 @@ Describe 'Invoke-BandwidthTest on loopback' {
         $result.Seconds | Should -BeLessOrEqual 4.5
         $result.OutAvgBps | Should -BeGreaterThan 2e6
         @($a.Warnings | Where-Object { $_ -like '*Failed to stabilize*' }).Count | Should -Be 1
+    }
+
+    It 'releases the bandwidth test port after PowerShell loses the stop interrupt' -Tag PipelineStop -Skip:($PSVersionTable.PSVersion -lt [version]'7.6') {
+        $port = Get-FreeTestPort
+        $peerPort = Get-FreeTestPort
+        Invoke-LostPipelineStop Invoke-BandwidthTest @{
+            Peer = "127.0.0.1:$peerPort"; Port = $port; LocalAddress = '127.0.0.1'; Direction = 'Receive'
+            NoPlot = $true; NoDisplay = $true; NoElevationPrompt = $true
+        } Update-BandwidthTestAccepts
+        [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback, $port)).Dispose()
+        $tcp = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, $port)
+        try { $tcp.Start() } finally { $tcp.Stop() }
     }
 
     It 'flushes the final partial bucket on orderly headless stop and emits no summary' {
@@ -17224,6 +17505,14 @@ Describe 'DNS server' -Tag 'Dns','DnsServer' {
         }
     }
 
+    It 'releases the DNS server sockets after PowerShell loses the stop interrupt' -Tag PipelineStop -Skip:($PSVersionTable.PSVersion -lt [version]'7.6') {
+        $port = Get-AvailableTestPort -Protocol Both
+        Invoke-LostPipelineStop Invoke-DnsServer @{ Port = $port; Mode = 'Authoritative' } Start-Sleep
+        [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]::Loopback, $port)).Dispose()
+        $tcp = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, $port)
+        try { $tcp.Start() } finally { $tcp.Stop() }
+    }
+
     It 'tries a fresh DNS port when UDP takes the first port after selection' {
         $config = & $dnsModule { New-DnsServerSettings Authoritative -ZoneText @('host.lab.test. A 192.0.2.10') }
         $holder = [Net.Sockets.UdpClient]::new()
@@ -19540,6 +19829,90 @@ public static class NtpDhcpTestRequest$PID {
             # Closing the socket first ends a Receive that is still waiting, so the job can stop.
             $responder.Dispose()
             Remove-Job $job -Force
+        }
+    }
+
+    It 'stops a control query when its explicit or pipeline token is already canceled' -Tag 'NtpCodeOnly' {
+        InModuleScope Network-Tools {
+            $stop = [Threading.CancellationTokenSource]::new()
+            try {
+                $stop.Cancel()
+                @(Invoke-NtpControlQuery 127.0.0.1 -StopToken $stop.Token -AsObject).Count | Should -Be 0
+                Mock Get-NetworkToolsPipelineStopToken { $stop.Token }
+                @(Invoke-NtpControlQuery 127.0.0.1 -AsObject).Count | Should -Be 0
+            } finally { $stop.Dispose() }
+        }
+    }
+
+    It 'bounds mode-6 fragments and warnings without network traffic' -Tag 'NtpCodeOnly' {
+        InModuleScope Network-Tools {
+            $clientType = "$(Initialize-Ntp).NtpControlClient" -as [type]
+            $flags = [Reflection.BindingFlags]'NonPublic, Static'
+            $add = $clientType.GetMethod('TryAddFragment', $flags)
+            $warn = $clientType.GetMethod('Warn', $flags)
+            $fragments = [Collections.Generic.SortedDictionary[int, byte[]]]::new()
+            $bytes = 0
+            for ($i = 0; $i -lt 128; $i++) {
+                $arguments = [object[]]::new(4)
+                $arguments[0] = $fragments; $arguments[1] = $bytes; $arguments[2] = $i; $arguments[3] = [byte[]]::new(1)
+                $add.Invoke($null, $arguments) | Should -BeTrue
+                $bytes = [int]$arguments[1]
+            }
+            $arguments[2] = 128
+            $add.Invoke($null, $arguments) | Should -BeFalse
+            $fragments.Count | Should -Be 128
+
+            $fragments.Clear(); $bytes = 0
+            for ($i = 0; $i -lt 64; $i++) {
+                $arguments[1] = $bytes; $arguments[2] = $i; $arguments[3] = [byte[]]::new(1024)
+                $add.Invoke($null, $arguments) | Should -BeTrue
+                $bytes = [int]$arguments[1]
+            }
+            $arguments[1] = $bytes; $arguments[2] = 64; $arguments[3] = [byte[]]::new(1)
+            $add.Invoke($null, $arguments) | Should -BeFalse
+            $bytes | Should -Be 65536
+
+            $warnings = [Collections.Generic.List[string]]::new()
+            $warningArguments = [object[]]::new(2)
+            $warningArguments[0] = $warnings
+            for ($i = 0; $i -lt 100; $i++) {
+                $warningArguments[1] = "bad packet $i"
+                [void]$warn.Invoke($null, $warningArguments)
+            }
+            $warnings.Count | Should -Be 64
+        }
+    }
+
+    It 'rejects a canceled or invalid cached NTS negotiated server before opening a socket' -Tag 'NtpCodeOnly' {
+        InModuleScope Network-Tools {
+            $namespace = Initialize-Ntp
+            $optionsType = "$namespace.NtpQueryOptions" -as [type]
+            $sessionType = "$namespace.NtsKeResult" -as [type]
+            $clientType = "$namespace.NtpClient" -as [type]
+            $options = $optionsType::new()
+            $options.Nts = $true
+            $session = $sessionType::new()
+            $session.Succeeded = $true
+            $session.NtpServer = 'bad..name'
+            $cookieField = $sessionType.GetField('Cookies', [Reflection.BindingFlags]'NonPublic, Instance')
+            $cookieField.GetValue($session).Add([byte[]]::new(104))
+            $options.NtsSessions['127.0.0.1'] = $session
+            $endpoint = [Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 123)
+            $result = $clientType::Query('127.0.0.1', $endpoint, $options, [Threading.CancellationToken]::None)
+            $result.Status | Should -Be 'NTS-KE failed'
+            $result.Error | Should -Match 'negotiated NTP server name is invalid'
+
+            $stop = [Threading.CancellationTokenSource]::new()
+            try {
+                $session.NtpServer = '127.0.0.1'
+                $stop.Cancel()
+                try {
+                    [void]$clientType::Query('127.0.0.1', $endpoint, $options, $stop.Token)
+                    throw 'The canceled query unexpectedly continued.'
+                } catch {
+                    $_.Exception.GetBaseException() | Should -BeOfType [OperationCanceledException]
+                }
+            } finally { $stop.Dispose() }
         }
     }
 
@@ -22314,7 +22687,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         function Get-WebTestPort {
             Get-TestDualProtocolPort -UsedPorts $webFixturePorts
         }
-        function Start-WebTestServer($ModulePath, $Folder, $TestHub, [int]$FirstPort) {
+        function Start-WebTestServer($ModulePath, $Folder, $TestHub, [int]$FirstPort, $StopTokens, $PipelineStop) {
             # A free TCP/UDP probe does not reserve the port for HttpListener.
             $conflictCodes = if ($IsWindows) { 183, 32, 10048 } else { 400, 98 }
             $attemptedPorts = [Collections.Generic.List[int]]::new()
@@ -22328,16 +22701,27 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
                     $listening = $false
                     $ready = $false
                     try {
-                        $job = Start-ThreadJob -ArgumentList $ModulePath,$listenPort,$Folder,$TestHub {
-                            param($ModulePath,$Port,$Folder,$TestHub)
+                        $job = Start-ThreadJob -ArgumentList $ModulePath,$listenPort,$Folder,$TestHub,$StopTokens,$PipelineStop {
+                            param($ModulePath,$Port,$Folder,$TestHub,$StopTokens,$PipelineStop)
                             $module = Import-Module $ModulePath -PassThru -ErrorAction Stop
                             & $module {
-                                param($Port,$Folder,$TestHub)
+                                param($Port,$Folder,$TestHub,$StopTokens,$PipelineStop)
+                                if ($PipelineStop) {
+                                    function Get-NetworkToolsPipelineStopToken { $PipelineStop.Token }
+                                }
                                 if ($TestHub) {
                                     function New-NetworkTraceHub { $TestHub }
                                 }
+                                if ($null -ne $StopTokens) {
+                                    $script:WebTestStopTokens = $StopTokens
+                                    $script:WebTestOriginalStop = ${function:Stop-NetworkToolsWebRun}
+                                    function script:Stop-NetworkToolsWebRun ($Run, $Agent) {
+                                        try { & $script:WebTestOriginalStop $Run $Agent }
+                                        finally { $script:WebTestStopTokens[$Run.View.slot] = [bool]$Run.StopSource.IsCancellationRequested }
+                                    }
+                                }
                                 Start-NetworkToolsWebUI -Port $Port -NoBrowser -OutputPath $Folder
-                            } $Port $Folder $TestHub
+                            } $Port $Folder $TestHub $StopTokens $PipelineStop
                         } -ErrorAction Stop
                         $deadline = [datetime]::UtcNow.AddSeconds(15)
                         do {
@@ -22476,7 +22860,8 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             param($Folder)
             ("$(Initialize-NetworkTraceHub).TraceHub" -as [type])::new($Folder,$true)
         } (Join-Path $TestDrive 'web-peers')
-        $fixture = Start-WebTestServer -ModulePath $manifest -Folder $TestDrive -TestHub $webHub
+        $webStopTokens = [hashtable]::Synchronized(@{})
+        $fixture = Start-WebTestServer -ModulePath $manifest -Folder $TestDrive -TestHub $webHub -StopTokens $webStopTokens
         $server = $fixture.Job
         $base = $fixture.Base
         $port = $fixture.Port
@@ -22530,7 +22915,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
     It 'signals web traceroute changes without a recurring wakeup deadline' {
         $hub = & (Get-Module Network-Tools) { Initialize-NetworkToolsWebWakeup; New-NetworkTraceHub -Temporary }
         try {
-            $signal = [NetworkTools.WebWakeup]::new()
+            $signal = [NetworkTools.WebWakeupV2]::new()
             $hub.Watch($signal.Notify)
             $hub.NextDeadline() | Should -Be ([datetime]::MaxValue)
             $changed = $signal.Observe()
@@ -23056,6 +23441,34 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $listenerError | Should -BeOfType ([Net.HttpListenerException])
         } finally {
             Remove-Job $duplicate -Force
+        }
+    }
+
+    It 'wakes the idle web server on <Signal>' -Tag PipelineStop -ForEach @(
+        @{ Signal = 'pipeline cancellation' }
+        @{ Signal = 'Stop-Job' }
+    ) {
+        $stop = [Threading.CancellationTokenSource]::new()
+        $idle = $null
+        try {
+            $override = if ($Signal -eq 'pipeline cancellation') { $stop }
+            $idle = Start-WebTestServer -ModulePath $manifest -Folder $TestDrive -PipelineStop $override
+            # Wait for startup capability checks to finish, then leave the server idle.
+            $null = Invoke-RestMethod "$($idle.Base)/tools.json" -TimeoutSec 10
+            Start-Sleep -Milliseconds 250
+            if ($override) {
+                $stop.Cancel()
+                (Wait-Job $idle.Job -Timeout 3).State | Should -Be 'Completed'
+            } else {
+                $timer = [Diagnostics.Stopwatch]::StartNew()
+                Stop-Job $idle.Job
+                $timer.Elapsed.TotalSeconds | Should -BeLessThan 3
+                $idle.Job.State | Should -Be 'Stopped'
+            }
+        } finally {
+            $stop.Cancel()
+            if ($idle) { Remove-Job $idle.Job -Force }
+            $stop.Dispose()
         }
     }
 
@@ -23626,6 +24039,8 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             $blocked.content[0].text | Should -Match 'Block agents switch'
             $blocked.content[0].text | Should -Match 'stop_run and stop_all still work'
             (Invoke-WebRequest "$base/agent/wait?run=$($running.id)" -SkipHttpErrorCheck -TimeoutSec 5).StatusCode | Should -Be 403
+            { Wait-NetworkToolsRun -Port $port -Run $running.id } | Should -Throw '*Block agents switch*'
+            { Watch-NetworkToolsEvent -Port $port } | Should -Throw '*Block agents switch*'
             $stopped = (& $callTool stop_run @{ tool = 'tftpserver' }).content[0].text | ConvertFrom-Json
             $stopped.message | Should -Match 'Stopping'
             Wait-WebTool tftpserver { param($r) $r.status -eq 'Stopped' } | Out-Null
@@ -23796,6 +24211,31 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
         $r.StatusCode | Should -Be 400
     }
 
+    It 'stops the web SNMP browser during an unanswered <Read>' -Tag PipelineStop,SnmpBrowser -ForEach @(
+        @{ Read = 'initial GETNEXT'; Oid = '1.0'; Pdu = 0xA1 }
+        @{ Read = 'exact sibling GET'; Oid = '1.4'; Pdu = 0xA0 }
+    ) {
+        $dropped = [Collections.Concurrent.BlockingCollection[Net.IPEndPoint]]::new()
+        $agent = $slot = $endpoint = $null
+        try {
+            $agent = Start-SnmpTestAgent -ModulePath $manifest -Mib (New-SnmpTestMib) -DropFirstOid $Oid -DropPduType $Pdu -Dropped $dropped
+            $slot = (Send-WebToolRequest 'snmp/add' @{}).slot
+            Send-WebToolRequest "snmp/$slot/start" @{ ComputerName='127.0.0.1'; Port=$agent.Port; TimeoutMs=10000; Retries=1 }
+            $dropped.TryTake([ref]$endpoint, 12000) | Should -BeTrue
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            Send-WebToolRequest "snmp/$slot/stop" @{}
+            $run = Wait-WebTool $slot { param($r) $r.status -in 'Stopped','Failed','Completed' } 5
+            $run.status | Should -Be 'Stopped'
+            $timer.Elapsed.TotalSeconds | Should -BeLessThan 5
+            $run.browser.Message | Should -BeNullOrEmpty
+            $dropped.Count | Should -Be 0
+            [Net.Sockets.UdpClient]::new($endpoint).Dispose()
+        } finally {
+            try { if ($slot) { Send-WebToolRequest "snmp/$slot/close" @{} } }
+            finally { Stop-SnmpTestAgent $agent; $dropped.Dispose() }
+        }
+    }
+
     It 'streams lazy SNMP expansion, rejects stale actions and excludes credentials' -Tag 'SnmpBrowser' {
         $agent = Start-SnmpTestAgent -ModulePath $modulePath -Mib (New-SnmpTestMib -InterfaceCount 2)
         try {
@@ -23907,7 +24347,7 @@ function Get-LocalSocket {
 '@
         $fixtureModule = Join-Path $fixtureRoot 'Network-Tools.psm1'
         # Record when a live worker reaches the event loop's long idle wait.
-        $wait = '[void][Threading.Tasks.Task]::WaitAny($tasks, $timeout)'
+        $wait = 'if ($legacyWait) {'
         $observeWait = @'
 if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
                     [IO.File]::WriteAllText((Join-Path $script:NetworkToolsRoot 'waiting-for-result'), '')
@@ -24726,7 +25166,7 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
         InModuleScope Network-Tools {
             Initialize-NetworkToolsWebWakeup
             Initialize-NetworkToolsWebNetworkWatch
-            $wakeup = [NetworkTools.WebWakeup]::new()
+            $wakeup = [NetworkTools.WebWakeupV2]::new()
             $watcher = [NetworkTools.WebNetworkWatch]::new($wakeup.Notify)
             try { $watcher.Revision | Should -BeGreaterOrEqual 0 }
             finally { $watcher.Dispose() }
@@ -24990,7 +25430,7 @@ function Get-OuiLookupData {
         }
     }
 
-    It 'stops a DNS watch while its requests are waiting for a reply' {
+    It 'stops a DNS watch while its requests are waiting for a reply' -Tag PipelineStop {
         . (Join-Path $PSScriptRoot 'DnsTestServer.ps1')
         $fixture = [NetworkTools.Tests.DnsServer]::new('127.0.0.1', 0, 0, 0, 0, $false)
         $slot = (Send-WebToolRequest 'dns/add' @{}).slot
@@ -25001,11 +25441,58 @@ function Get-OuiLookupData {
             $fixture.Requests.Length | Should -Be 1
             $timer = [Diagnostics.Stopwatch]::StartNew()
             Send-WebToolRequest "dns/$slot/stop" @{}
+            $webStopTokens[$slot] | Should -BeTrue
             (Wait-WebTool $slot {param($r) $r.status -eq 'Stopped'}).status | Should -Be 'Stopped'
             $timer.Elapsed.TotalSeconds | Should -BeLessThan 5
         } finally {
             Send-WebToolRequest "dns/$slot/close" @{}
             $fixture.Dispose()
+        }
+    }
+
+    It 'stops the web bandwidth monitor during an unanswered <Stage>' -Tag PipelineStop -ForEach @(
+        @{ Stage = 'inventory request'; Oid = '1.3.6.1.2.1.1.1.0' }
+        @{ Stage = 'host resources walk'; Oid = '1.3.6.1.2.1.25.3.3.1.2' }
+        @{ Stage = 'counter sample'; Oid = '1.3.6.1.2.1.1.3.0' }
+    ) {
+        $dropped = [Collections.Concurrent.BlockingCollection[Net.IPEndPoint]]::new()
+        $agent = $slot = $endpoint = $null
+        try {
+            $agent = Start-SnmpTestAgent -ModulePath $manifest -Mib (New-SnmpTestMib) -DropFirstOid $Oid -Dropped $dropped
+            $slot = (Send-WebToolRequest 'monitor/add' @{}).slot
+            Send-WebToolRequest "monitor/$slot/start" @{
+                ComputerName='127.0.0.1'; Port=$agent.Port; Interface=@('Gi1/0/1'); TimeoutMs=10000; Retries=1
+            }
+            $dropped.TryTake([ref]$endpoint, 12000) | Should -BeTrue
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            Send-WebToolRequest "monitor/$slot/stop" @{}
+            $run = Wait-WebTool $slot { param($r) $r.status -in 'Stopped','Failed','Completed' } 5
+            $run.status | Should -Be 'Stopped'
+            $timer.Elapsed.TotalSeconds | Should -BeLessThan 5
+            $run.monitor | Should -BeNullOrEmpty
+            $dropped.Count | Should -Be 0
+            [Net.Sockets.UdpClient]::new($endpoint).Dispose()
+        } finally {
+            try { if ($slot) { Send-WebToolRequest "monitor/$slot/close" @{} } }
+            finally { Stop-SnmpTestAgent $agent; $dropped.Dispose() }
+        }
+    }
+
+    It 'cancels the web bandwidth monitor between polls' -Tag PipelineStop {
+        $agent = Start-SnmpTestAgent -ModulePath $manifest -Mib (New-SnmpTestMib)
+        $slot = $null
+        try {
+            $slot = (Send-WebToolRequest 'monitor/add' @{}).slot
+            Send-WebToolRequest "monitor/$slot/start" @{ ComputerName='127.0.0.1'; Port=$agent.Port; IntervalSeconds=60 }
+            $null = Wait-WebTool $slot { param($r) $r.monitor }
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            Send-WebToolRequest "monitor/$slot/stop" @{}
+            $webStopTokens[$slot] | Should -BeTrue
+            (Wait-WebTool $slot { param($r) $r.status -eq 'Stopped' }).status | Should -Be 'Stopped'
+            $timer.Elapsed.TotalSeconds | Should -BeLessThan 5
+        } finally {
+            try { if ($slot) { Send-WebToolRequest "monitor/$slot/close" @{} } }
+            finally { Stop-SnmpTestAgent $agent }
         }
     }
 

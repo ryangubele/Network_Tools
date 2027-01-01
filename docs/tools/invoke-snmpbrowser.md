@@ -27,7 +27,7 @@ The browser skips unopened subtrees, follows single-child paths to the first for
 | Type menu | T to cycle, Esc to clear | Filter by SNMP data type |
 | Copy icons beside the object | O for numeric | Copy the full symbolic path with the first icon or the numeric OID with the second. Hover to preview each path. |
 | Copy beside the value | V | Copy the displayed value |
-| Stop | Q | Close the session |
+| Stop | Q or Ctrl+C | Close the session. Stop and Ctrl+C also interrupt a pending read. |
 
 The terminal uses the same full-screen layout as the bandwidth tools. Press **?** for key hints. Use `-NoColor` for plain text. Exiting restores the previous terminal screen.
 

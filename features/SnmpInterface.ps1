@@ -114,6 +114,7 @@ function Get-SnmpHostResources {
             }
         }
     }
+    catch [OperationCanceledException] { throw }
     catch {
         if ($null -ne $Budget -and ($Budget.Exhausted -or $Session.Clock.ElapsedMilliseconds -ge $Budget.Deadline.AtMs)) {
             throw
@@ -168,6 +169,7 @@ function Get-SnmpInterfaceInventory {
     }
 
     $interfaces = foreach ($index in $allIndexes) {
+        $Session.StopToken.ThrowIfCancellationRequested()
         if ($Session.Clock.ElapsedMilliseconds -ge $budget.Deadline.AtMs) {
             throw $budget.Deadline.Message
         }
@@ -232,6 +234,7 @@ function Get-SnmpInterfaceSample {
         }
     }
     foreach ($interface in $Interfaces) {
+        $Session.StopToken.ThrowIfCancellationRequested()
         $i = $interface.Index
         if ($interface.HighCapacity) {
             $oids.Add("$($script:IfMib.HCInOctets).$i")
@@ -252,6 +255,7 @@ function Get-SnmpInterfaceSample {
 
     $counters = @{}
     foreach ($interface in $Interfaces) {
+        $Session.StopToken.ThrowIfCancellationRequested()
         $i = $interface.Index
         if ($interface.HighCapacity) {
             $inValue = Get-SnmpTypedValue $values["$($script:IfMib.HCInOctets).$i"] -Type Counter64

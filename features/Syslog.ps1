@@ -62,6 +62,7 @@ function Invoke-SyslogServer {
         [Parameter(DontShow)][switch]$NoElevationPrompt
     )
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $ErrorActionPreference = 'Stop'
     $ip = ConvertTo-NetworkInput $ListenAddress '-ListenAddress'
     $namespace = Initialize-Syslog
@@ -117,7 +118,7 @@ function Invoke-SyslogServer {
         $used = 0
         $nextWarning = $warned = 0L
         $peer = $null
-        while (!$StopToken.IsCancellationRequested -and (!$Count -or $received -lt $Count)) {
+        while (!$StopToken.IsCancellationRequested -and !$pipelineStopToken.IsCancellationRequested -and (!$Count -or $received -lt $Count)) {
             $now = $clock.ElapsedMilliseconds
             if ($now -ge $nextUpdate) {
                 $current = $window.Count($now)

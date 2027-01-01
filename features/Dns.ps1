@@ -2749,24 +2749,69 @@ function Get-DnsTxtProviderState {
 }
 
 function Invoke-DnsTxtProviderFetch {
-    param ([string]$Uri, [int]$TimeoutSec = 3)
+    param ([string]$Uri, [int]$TimeoutSec = 3,
+        [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
+        [Parameter(DontShow)][Net.Http.HttpClient]$HttpClient)
 
-    $response = Invoke-WebRequest -Uri $Uri -Method Get -TimeoutSec $TimeoutSec -MaximumRedirection 2 -ErrorAction Stop
-    [string]$response.Content
+    $http = $HttpClient
+    if (!$http) {
+        $handler = [Net.Http.HttpClientHandler]::new()
+        $handler.AllowAutoRedirect = $false
+        $handler.AutomaticDecompression = [Net.DecompressionMethods]'GZip, Deflate'
+        $http = [Net.Http.HttpClient]::new($handler)
+    }
+    $limit = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
+    $limit.CancelAfter([timespan]::FromSeconds($TimeoutSec))
+    $response = $null
+    try {
+        $token = $limit.Token
+        $pending = $http.GetAsync($Uri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $token)
+        # Let hosts without PipelineStopToken interrupt an in-flight download too.
+        while (!$pending.IsCompleted -and !$token.IsCancellationRequested) { Start-Sleep -Milliseconds 20 }
+        if (!$pending.IsCompleted) { $token.ThrowIfCancellationRequested() }
+        $response = $pending.GetAwaiter().GetResult()
+        [void]$response.EnsureSuccessStatusCode()
+        $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+        $output = [IO.MemoryStream]::new()
+        try {
+            $buffer = [byte[]]::new(16KB)
+            while ($true) {
+                $pending = $stream.ReadAsync($buffer, 0, $buffer.Length, $token)
+                while (!$pending.IsCompleted -and !$token.IsCancellationRequested) { Start-Sleep -Milliseconds 20 }
+                if (!$pending.IsCompleted) { $token.ThrowIfCancellationRequested() }
+                $count = $pending.GetAwaiter().GetResult()
+                if (!$count) { break }
+                if ($output.Length + $count -gt 262144) { throw 'The downloaded provider list exceeds 256 KiB.' }
+                $output.Write($buffer, 0, $count)
+            }
+            $token.ThrowIfCancellationRequested()
+            [Text.Encoding]::UTF8.GetString($output.ToArray())
+        } finally {
+            $output.Dispose()
+            $stream.Dispose()
+        }
+    } finally {
+        if ($response) { $response.Dispose() }
+        if (!$HttpClient) { $http.Dispose() }
+        $limit.Dispose()
+    }
 }
 
 # Downloads the provider list for the supported schema, validates it, and replaces the cache. Throws on any failure.
 function Invoke-DnsTxtProviderUpdate {
-    param ([int]$TimeoutSec = 3)
+    param ([int]$TimeoutSec = 3, [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None)
 
+    $StopToken.ThrowIfCancellationRequested()
     $cachePath = Get-DnsTxtProviderCachePath
     $script:DnsTxtProviderAttemptedAt = [datetime]::UtcNow
     # The attempt marker keeps an unreachable network from costing a timeout in every new session.
     Save-NetworkToolsUserFile "$cachePath.attempt" ([datetime]::UtcNow.ToString('o'))
 
-    $json = Invoke-DnsTxtProviderFetch -Uri $script:DnsTxtProviderUri -TimeoutSec $TimeoutSec
+    $json = Invoke-DnsTxtProviderFetch -Uri $script:DnsTxtProviderUri -TimeoutSec $TimeoutSec -StopToken $StopToken
+    $StopToken.ThrowIfCancellationRequested()
     $list = ConvertFrom-DnsTxtProviderJson $json
     if (!$list) { throw "The downloaded provider list is not valid for schema version $($script:DnsTxtProviderSchemaVersion)." }
+    $StopToken.ThrowIfCancellationRequested()
     Save-NetworkToolsUserFile $cachePath $json
     [pscustomobject]@{
         Path = $cachePath; SchemaVersion = $list.SchemaVersion; LatestSchemaVersion = $list.LatestSchemaVersion
@@ -2775,8 +2820,9 @@ function Invoke-DnsTxtProviderUpdate {
 }
 
 function Get-DnsTxtProviderIndex {
-    param ([switch]$NoUpdate)
+    param ([switch]$NoUpdate, [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None)
 
+    if ($StopToken.IsCancellationRequested) { return }
     $state = Get-DnsTxtProviderState
     if (!$NoUpdate -and !(Test-DnsTxtProviderAutoUpdateDisabled)) {
         $now = [datetime]::UtcNow
@@ -2784,7 +2830,11 @@ function Get-DnsTxtProviderIndex {
         if ($stale -and $now - $script:DnsTxtProviderAttemptedAt -gt [timespan]::FromHours(1)) {
             $attempt = Get-Item -LiteralPath "$(Get-DnsTxtProviderCachePath).attempt" -ErrorAction Ignore
             if (!$attempt -or $now - $attempt.LastWriteTimeUtc -gt [timespan]::FromHours(1)) {
-                try { $null = Invoke-DnsTxtProviderUpdate } catch { Write-Verbose "TXT provider list update skipped: $($_.Exception.Message)" }
+                try { $null = Invoke-DnsTxtProviderUpdate -StopToken $StopToken }
+                catch {
+                    if (!$StopToken.IsCancellationRequested) { Write-Verbose "TXT provider list update skipped: $($_.Exception.Message)" }
+                }
+                if ($StopToken.IsCancellationRequested) { return }
                 $state = Get-DnsTxtProviderState
             }
         }
@@ -3003,6 +3053,7 @@ function Invoke-DnsQuery {
     query A, AAAA, MX, NS and TXT at Name, plus DMARC. Default comparisons send Name to public resolvers.
     Use LocalOnly for internal names. SPF queries follow literal include and redirect targets through the same source.
     Trace follows delegations from the public root servers.
+    Press Ctrl+C to cancel pending queries without waiting for the resolver timeout.
     .PARAMETER Type
     An RR type, a numeric type such as TYPE257, or the SPF, DKIM, DMARC and SRV shortcuts.
     .PARAMETER Server
@@ -3040,7 +3091,8 @@ function Invoke-DnsQuery {
         [Alias('Iterative')][switch]$Trace,
         [ValidateRange(100, 60000)][int]$TimeoutMs = 4000,
         [switch]$NoUpdate,
-        [switch]$AsObject
+        [switch]$AsObject,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
     if (($Server -and $LocalOnly) -or ($Trace -and ($Server -or $LocalOnly))) {
@@ -3051,66 +3103,76 @@ function Invoke-DnsQuery {
     $questions = @(Get-DnsQuestions $client $Name.Trim() $Type.Trim() $Selector $Service $Protocol -Reverse:$Reverse)
     $sources = if ($Trace) { @{ Name = 'Root trace'; Endpoint = $null; Uri = $null } }
     else { @(Get-DnsSources -Server $Server -LocalOnly:$LocalOnly) }
-    $cancel = [Threading.CancellationTokenSource]::new()
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
+    $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $pipelineStopToken)
     try {
         $pending = @(foreach ($question in $questions) {
             $tasks = foreach ($source in $sources) {
+                if ($cancel.IsCancellationRequested) { return }
                 $client::Inspect($source.Name, $source.Endpoint, $source.Uri, $question.Name, $question.Code,
                     $Tcp, $Dnssec, $Trace, ($question.Policy -eq 'SPF'), $TimeoutMs, $cancel.Token)
             }
             @{ Question = $question; Tasks = @($tasks) }
         })
         $batch = [Threading.Tasks.Task]::WhenAll([Threading.Tasks.Task[]]@($pending.Tasks))
-        while (!$batch.IsCompleted) { Start-Sleep -Milliseconds 20 }
+        while (!$batch.IsCompleted -and !$cancel.IsCancellationRequested) { Start-Sleep -Milliseconds 20 }
+        if ($cancel.IsCancellationRequested) { return }
+
+        $refreshAt = $null
+        $providerIndex = $null
+        $results = @(foreach ($entry in $pending) {
+            $question = $entry.Question
+            $explanation = $null
+            $responses = @(foreach ($task in $entry.Tasks) {
+                if ($cancel.IsCancellationRequested) { return }
+                $reply = $task.GetAwaiter().GetResult()
+                foreach ($reading in @($reply) + $reply.SpfReferences) {
+                    if ($null -eq $reading.ExpiresAt) { continue }
+                    $expiry = if ($reading.Ttl -eq 0) { $reading.ExpiresAt.AddSeconds(1) } else { $reading.ExpiresAt }
+                    if ($null -eq $refreshAt -or $expiry -lt $refreshAt) { $refreshAt = $expiry }
+                }
+                foreach ($record in $reply.Answer) {
+                    if ($cancel.IsCancellationRequested) { return }
+                    if ($record.Type -eq 'TXT' -and $record.Class -eq 'IN') {
+                        if (!$providerIndex) {
+                            $providerIndex = Get-DnsTxtProviderIndex -NoUpdate:$NoUpdate -StopToken $cancel.Token
+                            if ($cancel.IsCancellationRequested) { return }
+                        }
+                        Set-DnsTxtClassification $record $question.Name $providerIndex
+                    }
+                }
+                if ($question.Policy -and !$reply.Error -and $reply.Status -in 'NOERROR','NXDOMAIN','NODATA') {
+                    $texts = @($reply.Answer.Where({ $_.Type -eq 'TXT' }) | ForEach-Object Text)
+                    $reply.Checks = @(Get-DnsPolicyChecks $client $question.Policy $texts -Required:($question.Request -ne 'TXT' -or $question.Policy -ne 'SPF'))
+                    if ($question.Request -eq 'SPF') {
+                        $reply.Answer = @($reply.Answer.Where({ $_.Type -ne 'TXT' -or $_.Text -match '^v=spf1(?: |$)' }))
+                        if ($reply.Status -eq 'NOERROR' -and !$reply.Answer.Where({ $_.Type -eq 'TXT' }).Count) { $reply.Status = 'NO SPF' }
+                    }
+                }
+                $reply
+            })
+            if ($question.Request -eq 'SPF' -or ($question.Policy -eq 'SPF' -and $responses.Where({ $_.Checks.Count }).Count)) {
+                $explanation = 'SPF lists permitted senders for the envelope domain. A final -all requests fail and ~all requests softfail. Reference lookups show the published policies. Evaluating a message also requires the sender IP.'
+            } elseif ($question.Policy -eq 'DKIM') {
+                $explanation = 'DKIM publishes a public key under a selector. A mail receiver uses the key to verify a signature on a message.'
+            } elseif ($question.Policy -eq 'DMARC') {
+                $explanation = 'DMARC checks alignment with the From domain through SPF or DKIM. The p= tag tells receivers to monitor, quarantine, or reject failures. This query checks the exact name. Receivers may discover policy at a parent domain.'
+            } elseif ($question.Type -eq 'SRV') {
+                $explanation = 'SRV lists service priority, weight, port, and target. Lower priorities are tried first. Weight applies within a priority. A dot target means the service is unavailable.'
+            }
+            [pscustomobject]@{
+                Name = $question.Name; Type = $question.Type; Request = $question.Request; Explanation = $explanation
+                Comparison = $client::Compare($responses); Missing = @($responses.Where({ $_.Error })).Count; Responses = $responses
+            }
+        })
+        $finished = [datetime]::UtcNow
+        $result = [pscustomobject]@{ Name = $Name; Time = $finished; RefreshAt = ($refreshAt ?? $finished.AddSeconds(30)); Dnssec = [bool]$Dnssec; Queries = $results }
+        if ($cancel.IsCancellationRequested) { return }
+        if ($AsObject) { $result } else { Format-DnsQueryReport $result }
     } finally {
         $cancel.Cancel()
         $cancel.Dispose()
     }
-    $refreshAt = $null
-    $providerIndex = $null
-    $results = @(foreach ($entry in $pending) {
-        $question = $entry.Question
-        $explanation = $null
-        $responses = @(foreach ($task in $entry.Tasks) {
-            $reply = $task.GetAwaiter().GetResult()
-            foreach ($reading in @($reply) + $reply.SpfReferences) {
-                if ($null -eq $reading.ExpiresAt) { continue }
-                $expiry = if ($reading.Ttl -eq 0) { $reading.ExpiresAt.AddSeconds(1) } else { $reading.ExpiresAt }
-                if ($null -eq $refreshAt -or $expiry -lt $refreshAt) { $refreshAt = $expiry }
-            }
-            foreach ($record in $reply.Answer) {
-                if ($record.Type -eq 'TXT' -and $record.Class -eq 'IN') {
-                    if (!$providerIndex) { $providerIndex = Get-DnsTxtProviderIndex -NoUpdate:$NoUpdate }
-                    Set-DnsTxtClassification $record $question.Name $providerIndex
-                }
-            }
-            if ($question.Policy -and !$reply.Error -and $reply.Status -in 'NOERROR','NXDOMAIN','NODATA') {
-                $texts = @($reply.Answer.Where({ $_.Type -eq 'TXT' }) | ForEach-Object Text)
-                $reply.Checks = @(Get-DnsPolicyChecks $client $question.Policy $texts -Required:($question.Request -ne 'TXT' -or $question.Policy -ne 'SPF'))
-                if ($question.Request -eq 'SPF') {
-                    $reply.Answer = @($reply.Answer.Where({ $_.Type -ne 'TXT' -or $_.Text -match '^v=spf1(?: |$)' }))
-                    if ($reply.Status -eq 'NOERROR' -and !$reply.Answer.Where({ $_.Type -eq 'TXT' }).Count) { $reply.Status = 'NO SPF' }
-                }
-            }
-            $reply
-        })
-        if ($question.Request -eq 'SPF' -or ($question.Policy -eq 'SPF' -and $responses.Where({ $_.Checks.Count }).Count)) {
-            $explanation = 'SPF lists permitted senders for the envelope domain. A final -all requests fail and ~all requests softfail. Reference lookups show the published policies. Evaluating a message also requires the sender IP.'
-        } elseif ($question.Policy -eq 'DKIM') {
-            $explanation = 'DKIM publishes a public key under a selector. A mail receiver uses the key to verify a signature on a message.'
-        } elseif ($question.Policy -eq 'DMARC') {
-            $explanation = 'DMARC checks alignment with the From domain through SPF or DKIM. The p= tag tells receivers to monitor, quarantine, or reject failures. This query checks the exact name. Receivers may discover policy at a parent domain.'
-        } elseif ($question.Type -eq 'SRV') {
-            $explanation = 'SRV lists service priority, weight, port, and target. Lower priorities are tried first. Weight applies within a priority. A dot target means the service is unavailable.'
-        }
-        [pscustomobject]@{
-            Name = $question.Name; Type = $question.Type; Request = $question.Request; Explanation = $explanation
-            Comparison = $client::Compare($responses); Missing = @($responses.Where({ $_.Error })).Count; Responses = $responses
-        }
-    })
-    $finished = [datetime]::UtcNow
-    $result = [pscustomobject]@{ Name = $Name; Time = $finished; RefreshAt = ($refreshAt ?? $finished.AddSeconds(30)); Dnssec = [bool]$Dnssec; Queries = $results }
-    if ($AsObject) { $result } else { Format-DnsQueryReport $result }
 }
 
 #endregion DNS client
@@ -3203,6 +3265,7 @@ function Invoke-DnsServer {
         [ValidateRange(0, 100000)][object]$ClientQueriesPerSecond = 100
     )
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $ErrorActionPreference = 'Stop'
     $listenIp = ConvertTo-NetworkInput $ListenAddress '-ListenAddress'
     $zoneText = @(foreach ($path in $ZoneFile) {
@@ -3218,8 +3281,8 @@ function Invoke-DnsServer {
         $limit = [double]$ClientQueriesPerSecond
         $limitText = if ($limit) { "$limit queries/s per client" } else { 'no limit per client' }
         Write-Host "DNS is listening on $($server.Endpoint) over UDP and TCP ($Mode, $limitText). Press Ctrl+C to stop."
-        while (!$server.Error) { Start-Sleep -Milliseconds 250 }
-        throw $server.Error
+        while (!$server.Error -and !$pipelineStopToken.IsCancellationRequested) { Start-Sleep -Milliseconds 250 }
+        if ($server.Error) { throw $server.Error }
     } finally {
         $server.Dispose()
     }

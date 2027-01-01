@@ -446,7 +446,13 @@ function Read-NetworkTraceKey {
     while ([Console]::KeyAvailable) {
         $inputKey = [Console]::ReadKey($true)
         $scroll = Invoke-NetworkToolsScrollKey $State $inputKey
-        if ($scroll -eq $false) { return 'Quit' }
+        if ($scroll -eq $false) {
+            # The console delivers Ctrl+C as a key, so the pipeline token stays active.
+            if ($inputKey.Key -eq [ConsoleKey]::C -and ($inputKey.Modifiers -band [ConsoleModifiers]::Control)) {
+                $State.Interrupted = $true
+            }
+            return 'Quit'
+        }
         if ($scroll) { $State.Dirty = $State.PromptHidden = $true }
         elseif ($inputKey.Key -in 'V','Y','Tab','D','N','S','A','Enter') { $key = if ($key) { 'Repeat' } else { $inputKey.Key } }
     }
@@ -585,7 +591,7 @@ function Test-NetworkTraceSnap {
 }
 
 function New-NetworkTraceGraph {
-    param ($Path,$RawCounts)
+    param ($Path,$RawCounts,[Management.Automation.PSCmdlet]$Cmdlet)
     $file = Resolve-NetworkTraceOutput $Path @('.svg','.png')
     $browser = $null
     if ([IO.Path]::GetExtension($file) -eq '.png') {
@@ -597,12 +603,14 @@ function New-NetworkTraceGraph {
     }
     # Test write access now. The eventual write also refuses to replace any intervening file.
     [IO.FileStream]::new($file,'CreateNew','Write','None',4096,[IO.FileOptions]::DeleteOnClose).Dispose()
-    @{ File=$file; Browser=$browser; RawCounts=[bool]$RawCounts; Renderer=("$(Initialize-NetworkTraceHub).TraceGraph" -as [type]) }
+    @{ File=$file; Browser=$browser; RawCounts=[bool]$RawCounts; Renderer=("$(Initialize-NetworkTraceHub).TraceGraph" -as [type]); Cmdlet=$Cmdlet }
 }
 
 function Write-NetworkTraceGraph {
-    param ($Graph,$Rows)
-    if (!$Rows.Count) { return }
+    param ($Graph,$Rows,
+        [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
+        [Threading.CancellationToken]$PipelineStopToken = [Threading.CancellationToken]::None)
+    if (!$Rows.Count -or $Graph.Cmdlet.Stopping -or $StopToken.IsCancellationRequested -or $PipelineStopToken.IsCancellationRequested) { return }
     $file = $Graph.File
     $reason = $null
     try {
@@ -619,6 +627,7 @@ function Write-NetworkTraceGraph {
                 }
             }
         }
+        if ($Graph.Cmdlet.Stopping -or $StopToken.IsCancellationRequested -or $PipelineStopToken.IsCancellationRequested) { return }
         $Graph.Renderer::Save($file,$bytes)
         if ($reason) { Write-Warning "PNG rendering failed. $reason Saved SVG to $file" }
     } catch {
@@ -822,7 +831,7 @@ function Resolve-NetworkTraceListenAddress {
 }
 
 function Start-NetworkTraceListener {
-    param ($LocalAddress,$Port,$PeerFingerprint,$DisplayName,$AutoAccept,$Live,$StopToken,$AsObject)
+    param ($LocalAddress,$Port,$PeerFingerprint,$DisplayName,$AutoAccept,$Live,$StopToken,$AsObject,$PipelineStopToken)
     $address = Resolve-NetworkTraceListenAddress $LocalAddress
     $pins = @(foreach ($pin in $PeerFingerprint) {
         ConvertTo-NetworkTraceFingerprint $pin
@@ -842,7 +851,7 @@ function Start-NetworkTraceListener {
         if ($Live) { Open-NetworkTraceTerminal $terminal }
         $selected = $lastStatus = $notice = $null
         $refresh = $false
-        while (!$StopToken.IsCancellationRequested) {
+        while (!$StopToken.IsCancellationRequested -and !$PipelineStopToken.IsCancellationRequested) {
             $key = if ($Live -and !$refresh) { Read-NetworkTraceKey $terminal }
             $refresh = $false
             if ($key -eq 'Quit') { break }
@@ -1131,7 +1140,7 @@ function Set-NetworkTracePeerFailure {
 }
 
 function Invoke-NetworkTraceComparison {
-    param ([string[]]$Peer, [string[]]$PeerFingerprint, $LocalAddress, $Target, $Probe, $Count, $MaxHops, $TimeoutMs, $UdpCapture, $AsObject, $Live, $StopToken, [switch]$OmitSourceKey, $Resolver, [string]$DisplayName, $Graph, $CsvPath, [switch]$Append, [switch]$IncludePeerLink, $ElevationGrant)
+    param ([string[]]$Peer, [string[]]$PeerFingerprint, $LocalAddress, $Target, $Probe, $Count, $MaxHops, $TimeoutMs, $UdpCapture, $AsObject, $Live, $StopToken, [switch]$OmitSourceKey, $Resolver, [string]$DisplayName, $Graph, $CsvPath, [switch]$Append, [switch]$IncludePeerLink, $ElevationGrant, [Threading.CancellationToken]$PipelineStopToken = [Threading.CancellationToken]::None)
     if ($Count -gt 30 -or $TimeoutMs -gt 3000) { throw 'Peer comparisons support up to 30 rounds and a timeout up to 3000 ms.' }
     if ($PeerFingerprint -and $PeerFingerprint.Count -ne $Peer.Count) {
         throw 'Supply one -PeerFingerprint per peer in the same order as -Peer, or omit -PeerFingerprint.'
@@ -1201,7 +1210,7 @@ function Invoke-NetworkTraceComparison {
             $contact.Id = $hub.Pair($contact.Address, $contact.Endpoint.Port, $LocalAddress, $contact.Endpoint.Host)
         }
         if ($Live) { Open-NetworkTraceTerminal $terminal }
-        while (!$StopToken.IsCancellationRequested) {
+        while (!$StopToken.IsCancellationRequested -and !$PipelineStopToken.IsCancellationRequested) {
             $key = if ($Live) { Read-NetworkTraceKey $terminal }
             if ($key -eq 'Quit') { break }
             if (!$feed) {
@@ -1362,9 +1371,9 @@ function Invoke-NetworkTraceComparison {
                 }
                 if ($CsvPath) { Sync-NetworkTraceRecording $hub $terminal -Final }
                 if ($Resolver -and !$Live) { $Resolver.Complete() }
-                if ($Graph) {
+                if ($Graph -and !$terminal.Interrupted) {
                     $rows = @(Get-NetworkTraceComparisonRows $sides $Target $MaxHops $false -OmitSourceKey -ForGraph)
-                    Write-NetworkTraceGraph $Graph $rows
+                    Write-NetworkTraceGraph $Graph $rows $StopToken $PipelineStopToken
                 }
                 if ($Live -and $contacts.Count -gt 1) {
                     foreach ($contact in $contacts) { if ($contact.Failure) { Write-Warning $contact.Failure } }
@@ -1440,7 +1449,8 @@ function Invoke-NetworkTraceroute {
     .PARAMETER IncludePeerLink
     Include separately marked ICMP link results in both directions for each peer.
     .PARAMETER GraphPath
-    Write a new SVG or PNG graph when the trace ends. PNG requires Edge, Chrome or Chromium.
+    Write a new SVG or PNG graph when the trace finishes or you press Q or Esc.
+    Cancellation with Ctrl+C skips the graph export. PNG requires Edge, Chrome or Chromium.
     If PNG rendering fails, the command tries to save an SVG beside it and warns.
     .PARAMETER RawCounts
     Show counts in the graph instead of percentages. Requires GraphPath.
@@ -1501,11 +1511,12 @@ function Invoke-NetworkTraceroute {
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $ErrorActionPreference = 'Stop'
     $live = !$AsObject -and !$Stream -and (Test-NetworkTraceLiveTerminal)
     if ($PSCmdlet.ParameterSetName -eq 'Listen') {
         if (!$Listen) { throw 'Specify -Listen to start a listener.' }
-        try { Start-NetworkTraceListener $LocalAddress $Port $PeerFingerprint $DisplayName $AutoAccept $live $StopToken $AsObject }
+        try { Start-NetworkTraceListener $LocalAddress $Port $PeerFingerprint $DisplayName $AutoAccept $live $StopToken $AsObject $pipelineStopToken }
         catch [Management.Automation.MethodInvocationException] { throw (Get-NetworkTraceCause $_.Exception) }
         return
     }
@@ -1521,7 +1532,7 @@ function Invoke-NetworkTraceroute {
     }
     if ($CsvPath) { $CsvPath = Resolve-NetworkTraceOutput $CsvPath @('.csv') -Append:$Append }
     if ($RawCounts -and !$GraphPath) { throw 'RawCounts requires -GraphPath.' }
-    $graph = if ($GraphPath) { New-NetworkTraceGraph $GraphPath $RawCounts }
+    $graph = if ($GraphPath) { New-NetworkTraceGraph $GraphPath $RawCounts $PSCmdlet }
     $Destination = $Destination.Trim()
     $target = ConvertTo-NetworkInput $Destination -Field 'Destination' -AllowHostname -NormalizeHostname
     if ($target -is [string]) {
@@ -1540,7 +1551,7 @@ function Invoke-NetworkTraceroute {
     if (!$IsWindows -and $PSBoundParameters.ContainsKey('UdpCapture')) { throw 'UdpCapture selects a Windows capture provider. On Linux, use -Probe UDP.' }
     if ($PSCmdlet.ParameterSetName -eq 'Peer') {
         $resolver = if ($ResolveDns) { New-NetworkTraceDns }
-        try { Invoke-NetworkTraceComparison $Peer $PeerFingerprint $LocalAddress $targetText $Probe $Count $MaxHops $TimeoutMs $UdpCapture $AsObject $live $StopToken -OmitSourceKey:$OmitSourceKey -Resolver $resolver -DisplayName $DisplayName -Graph $graph -CsvPath $CsvPath -Append:$Append -IncludePeerLink:$IncludePeerLink -ElevationGrant $ElevationGrant }
+        try { Invoke-NetworkTraceComparison $Peer $PeerFingerprint $LocalAddress $targetText $Probe $Count $MaxHops $TimeoutMs $UdpCapture $AsObject $live $StopToken -OmitSourceKey:$OmitSourceKey -Resolver $resolver -DisplayName $DisplayName -Graph $graph -CsvPath $CsvPath -Append:$Append -IncludePeerLink:$IncludePeerLink -ElevationGrant $ElevationGrant -PipelineStopToken $pipelineStopToken }
         catch [Management.Automation.MethodInvocationException] { throw (Get-NetworkTraceCause $_.Exception) }
         finally { if ($resolver) { $resolver.Cancel() } }
         return
@@ -1571,7 +1582,7 @@ function Invoke-NetworkTraceroute {
     $destinationHop = @{}
     $counter = 0L
     $quit = $false
-    $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
+    $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $pipelineStopToken)
     $transport = @{
         Target = $target; TimeoutMs = $TimeoutMs; Token = $cancel.Token
         LinuxProbe = $linuxProbe; WindowsProbe = $windowsProbe; Udp = $null; UdpCapture = $UdpCapture; ElevationGrant = $ElevationGrant
@@ -1594,6 +1605,7 @@ function Invoke-NetworkTraceroute {
     # At most one in-flight probe per protocol. Publish in completion order on this runspace.
     $launch = {
         param([string]$Kind, [int]$Hop, [long]$Round)
+        if ($cancel.IsCancellationRequested) { return }
         $item = @{ Protocol = $Kind; Hop = $Hop; Round = $Round; Started = [DateTimeOffset]::UtcNow }
         try { $item.Task = New-NetworkTraceTask $item $transport }
         catch { $item.Task = [Threading.Tasks.Task]::FromException($_.Exception) }
@@ -1630,12 +1642,13 @@ function Invoke-NetworkTraceroute {
         }
         while ($pending.Count) {
             if ($recordingHub) { Sync-NetworkTraceRecording $recordingHub $terminal }
-            if ($StopToken.IsCancellationRequested) { $quit = $true; break }
+            if ($cancel.IsCancellationRequested) { $quit = $true; break }
             if ($live) {
                 if ((Read-NetworkTraceKey $terminal) -eq 'Quit') { $quit = $true; break }
                 Update-NetworkTraceTerminal $terminal $getFrame
             }
             $index = [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$pending.Task, 30)
+            if ($cancel.IsCancellationRequested) { $quit = $true; break }
             if ($index -lt 0) { continue }
             $item = $pending[$index]
             $pending.RemoveAt($index)
@@ -1675,7 +1688,7 @@ function Invoke-NetworkTraceroute {
                     continue
                 } else { throw }
             }
-            if (!$reply -or $StopToken.IsCancellationRequested) { $quit = $true; break }
+            if (!$reply -or $cancel.IsCancellationRequested) { $quit = $true; break }
             $counter++
             $address = $reply.Address
             $status = $reply.Status.ToString()
@@ -1719,7 +1732,7 @@ function Invoke-NetworkTraceroute {
                 else { $row }
             }
             $terminal.Dirty = $true
-            if ($StopToken.IsCancellationRequested) { $quit = $true; break }
+            if ($cancel.IsCancellationRequested) { $quit = $true; break }
             # A single lost destination reply is not evidence of another hop.
             # Consume the learned limit on a miss so the next round can discover
             # a longer path even when the new intermediate router stays silent.
@@ -1768,9 +1781,9 @@ function Invoke-NetworkTraceroute {
                 if (!$live -and !$quit -and $traceState -eq 'Completed') { $resolver.Complete() }
                 $resolver.Cancel()
             }
-            if ($graph) {
+            if ($graph -and !$terminal.Interrupted) {
                 $rows = @(foreach ($hop in $hops.Values) { Get-NetworkTraceHopResult $hop $targetText $MaxHops })
-                Write-NetworkTraceGraph $graph $rows
+                Write-NetworkTraceGraph $graph $rows $StopToken $pipelineStopToken
             }
         }
     }

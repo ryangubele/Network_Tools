@@ -114,6 +114,9 @@ function Get-PesterPaths {
         $inventory -cmatch '^tests/web/.+\.Tests\.ps1$'
         'tests/Whois.Tests.ps1'
         'tests/StartupSpeed.Tests.ps1'
+        'tests/DnsQuery.Tests.ps1'
+        'tests/CommandDownloadBounds.Tests.ps1'
+        'tests/CommandStopEdges.Tests.ps1'
         'tests/LinuxElevation.Tests.ps1'
         'tests/WindowsElevation.Tests.ps1'
     )

@@ -369,6 +369,7 @@ function Invoke-SnmpServerSet {
 function New-SnmpServerTable {
     param ([object[]]$Rows, [Threading.CancellationToken]$StopToken, [switch]$AllowEmpty, [switch]$AllowFaults)
 
+    $StopToken.ThrowIfCancellationRequested()
     if (!$Rows.Count -and !$AllowEmpty) { throw 'Custom mode requires at least one OID record.' }
     $entries = @{}
     foreach ($row in $Rows) {
@@ -580,6 +581,7 @@ function Invoke-SnmpServer {
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $ErrorActionPreference = 'Stop'
     $listenIP = ConvertTo-NetworkInput $ListenAddress '-ListenAddress'
     $custom = $PSCmdlet.ParameterSetName -ne 'Host' -or ($Mode -eq 'Custom' -and $AllowWrite)
@@ -594,6 +596,8 @@ function Invoke-SnmpServer {
     if ([Text.Encoding]::UTF8.GetByteCount($Context) -gt 32) { throw 'Context exceeds 32 UTF-8 bytes.' }
     $udp = $session = $null
     $portLease = $portStop = $null
+    $commandStop = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $pipelineStopToken)
+    $StopToken = $commandStop.Token
     try {
         if ($Path) { $OidJson = Get-Content -LiteralPath $Path -Raw -Encoding utf8 }
         if ($PSCmdlet.ParameterSetName -in 'Json','File') { $Object = @(Read-SnmpServerObjects $OidJson) }
@@ -718,6 +722,7 @@ function Invoke-SnmpServer {
         if ($udp) { $udp.Dispose() }
         if ($portStop) { $portStop.Dispose() }
         if ($portLease) { $portLease.Dispose() }
+        $commandStop.Dispose()
         Close-SnmpSession $session
     }
 }

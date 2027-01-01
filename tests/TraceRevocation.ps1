@@ -138,8 +138,8 @@ Describe 'Invoke-NetworkTraceroute peer permission withdrawal' {
                 $autoCapture.Token.IsCancellationRequested | Should -BeFalse
                 $manualCapture.Token.IsCancellationRequested | Should -BeFalse
 
-                $firstWake = [NetworkTools.WebWakeup]::new()
-                $secondWake = [NetworkTools.WebWakeup]::new()
+                $firstWake = [NetworkTools.WebWakeupV2]::new()
+                $secondWake = [NetworkTools.WebWakeupV2]::new()
                 $server.Watch($firstWake.Notify)
                 $other.Watch($secondWake.Notify)
                 $firstChange = $firstWake.Observe()

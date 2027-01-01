@@ -1055,8 +1055,11 @@ function Complete-NetworkToolsAgentWait {
 
 function Invoke-NetworkToolsAgentHttp {
     <# Sends a request to the web UI's agent endpoints. Throws a readable message when the web UI refuses or isn't reachable. #>
-    param ([Net.Http.HttpClient]$Http, [string]$Uri, [string]$Body, [int]$TimeoutMs = 10000, [switch]$Stream)
-    $cancel = [Threading.CancellationTokenSource]::new()
+    param ([Net.Http.HttpClient]$Http, [string]$Uri, [string]$Body, [int]$TimeoutMs = 10000, [switch]$Stream,
+        [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None)
+    if ($StopToken.IsCancellationRequested) { return }
+    $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
+    $request = $pending = $null
     if (!$Stream) { $cancel.CancelAfter($TimeoutMs) }
     try {
         $method = if ($PSBoundParameters.ContainsKey('Body')) { [Net.Http.HttpMethod]::Post } else { [Net.Http.HttpMethod]::Get }
@@ -1065,26 +1068,80 @@ function Invoke-NetworkToolsAgentHttp {
             $request.Content = [Net.Http.StringContent]::new($Body, [Text.UTF8Encoding]::new($false), 'application/json')
         }
         $completion = if ($Stream) { [Net.Http.HttpCompletionOption]::ResponseHeadersRead } else { [Net.Http.HttpCompletionOption]::ResponseContentRead }
-        try { $response = $Http.SendAsync($request, $completion, $cancel.Token).GetAwaiter().GetResult() }
+        try {
+            $pending = $Http.SendAsync($request, $completion, $cancel.Token)
+            # Give hosts without PipelineStopToken a chance to interrupt the wait.
+            if (!$StopToken.CanBeCanceled) {
+                while (!$pending.Wait(100)) {}
+            }
+            $response = $pending.GetAwaiter().GetResult()
+        }
         catch {
+            if ($StopToken.IsCancellationRequested) { return }
             $port = ([uri]$Uri).Port
             throw [Net.Http.HttpRequestException]::new("Network Tools isn't reachable at http://127.0.0.1:$port/. Ask the user whether the web UI is running and which port its address shows.")
         }
+        if ($StopToken.IsCancellationRequested) { $response.Dispose(); return }
         if (!$response.IsSuccessStatusCode) {
-            $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-            $response.Dispose()
+            $text = $null
+            $bodyStream = $null
+            try {
+                # With ResponseHeadersRead, SendAsync stops observing cancellation
+                # before the server finishes sending its error message.
+                if ($Stream) {
+                    $cancel.CancelAfter($TimeoutMs)
+                    $streamRead = $response.Content.ReadAsStreamAsync()
+                    $streamRead.Wait($cancel.Token)
+                    $bodyStream = $streamRead.GetAwaiter().GetResult()
+                    $buffer = [byte[]]::new(4096)
+                    $errorBuffer = [IO.MemoryStream]::new()
+                    try {
+                        while ($errorBuffer.Length -le 65536) {
+                            $remaining = [Math]::Min($buffer.Length, 65537 - [int]$errorBuffer.Length)
+                            $count = $bodyStream.ReadAsync($buffer, 0, $remaining, $cancel.Token).GetAwaiter().GetResult()
+                            if (!$count) { break }
+                            $errorBuffer.Write($buffer, 0, $count)
+                        }
+                        if ($errorBuffer.Length -gt 65536) { throw "Network Tools refused the request (HTTP $([int]$response.StatusCode)); its error response exceeded 64 KiB." }
+                        $text = [Text.Encoding]::UTF8.GetString($errorBuffer.ToArray())
+                    } finally { $errorBuffer.Dispose() }
+                } else {
+                    $bodyRead = $response.Content.ReadAsStringAsync()
+                    if ($StopToken.CanBeCanceled) { $bodyRead.Wait($StopToken) }
+                    else { while (!$bodyRead.Wait(100)) {} }
+                    $text = $bodyRead.GetAwaiter().GetResult()
+                }
+            } catch {
+                if (!$StopToken.IsCancellationRequested) {
+                    if ($Stream -and $cancel.IsCancellationRequested -and $_.Exception.GetBaseException() -is [OperationCanceledException]) {
+                        throw "Network Tools refused the request (HTTP $([int]$response.StatusCode)); its error response timed out."
+                    }
+                    throw
+                }
+            } finally {
+                if ($bodyStream) { $bodyStream.Dispose() }
+                $response.Dispose()
+            }
+            if ($StopToken.IsCancellationRequested) { return }
             if (!$text) { $text = "Network Tools refused the request (HTTP $([int]$response.StatusCode))." }
             throw $text
         }
         $response
-    } finally { $cancel.Dispose() }
+    } finally {
+        if ($pending -and !$pending.IsCompleted) { $cancel.Cancel() }
+        if ($request) { $request.Dispose() }
+        $cancel.Dispose()
+    }
 }
 
 function Read-NetworkToolsAgentLine {
-    param ([IO.StreamReader]$Reader)
+    param ([IO.StreamReader]$Reader, [Threading.CancellationToken]$StopToken)
     $line = $Reader.ReadLineAsync()
     # Short waits keep Ctrl+C responsive while the line is pending.
-    while (!$line.Wait(500)) {}
+    while (!$line.IsCompleted) {
+        if ($StopToken.IsCancellationRequested) { return }
+        [void]$line.Wait(500)
+    }
     $line.GetAwaiter().GetResult()
 }
 
@@ -1096,6 +1153,7 @@ function Wait-NetworkToolsRun {
     Agents run this command in the background after prefill_form so that their environment wakes them when the run
     finishes. The command connects to the web UI on 127.0.0.1, waits for the run, writes one line of JSON and exits.
     It fails with a message if the web UI stops or the user blocks agent access.
+    Press Ctrl+C to stop waiting without stopping the run.
     .PARAMETER Port
     The web UI port.
     .PARAMETER Run
@@ -1111,20 +1169,24 @@ function Wait-NetworkToolsRun {
         [Parameter(Mandatory)][ValidatePattern('^t?[a-f0-9]{32}$')][string]$Run,
         [ValidateRange(1, 86400)][int]$TimeoutSeconds
     )
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $ErrorActionPreference = 'Stop'
     $base = "http://127.0.0.1:$Port"
     $http = [Net.Http.HttpClient]::new()
     $http.Timeout = [Threading.Timeout]::InfiniteTimeSpan
-    $reader = $null
+    $response = $reader = $null
     try {
         $query = if ($TimeoutSeconds) { "&timeout=$TimeoutSeconds" } else { '' }
-        $response = Invoke-NetworkToolsAgentHttp $http "$base/agent/wait?run=$Run$query" -Stream
+        $response = Invoke-NetworkToolsAgentHttp $http "$base/agent/wait?run=$Run$query" -Stream -StopToken $pipelineStopToken
+        if ($pipelineStopToken.IsCancellationRequested) { return }
         $reader = [IO.StreamReader]::new($response.Content.ReadAsStreamAsync().GetAwaiter().GetResult(), [Text.Encoding]::UTF8)
-        do { $line = Read-NetworkToolsAgentLine $reader } while ($line -ceq '')
+        do { $line = Read-NetworkToolsAgentLine $reader $pipelineStopToken } while ($line -ceq '' -and !$pipelineStopToken.IsCancellationRequested)
+        if ($pipelineStopToken.IsCancellationRequested) { return }
         if (!$line) { throw 'Network Tools stopped before the run finished. Ask the user whether the web UI is still running.' }
         if (($line | ConvertFrom-Json).type -ceq 'agent-blocked') { throw (Get-NetworkToolsAgentBlockedMessage) }
         $line
     } finally {
+        if ($response) { $response.Dispose() }
         if ($reader) { $reader.Dispose() }
         $http.Dispose()
     }
@@ -1137,6 +1199,7 @@ function Watch-NetworkToolsEvent {
     .DESCRIPTION
     Agents run this command in the background when their environment wakes them on each new line of output. Events
     include runs starting and finishing, prefills the browser applied, and the user blocking or allowing agent access.
+    Press Ctrl+C to stop watching without stopping the web UI.
     .PARAMETER Port
     The web UI port.
     .PARAMETER Since
@@ -1149,20 +1212,24 @@ function Watch-NetworkToolsEvent {
         [Parameter(Mandatory)][ValidateRange(1, 65535)][int]$Port,
         [ValidateRange('NonNegative')][long]$Since
     )
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $ErrorActionPreference = 'Stop'
     $http = [Net.Http.HttpClient]::new()
     $http.Timeout = [Threading.Timeout]::InfiniteTimeSpan
-    $reader = $null
+    $response = $reader = $null
     try {
         $query = if ($PSBoundParameters.ContainsKey('Since')) { "?since=$Since" } else { '' }
-        $response = Invoke-NetworkToolsAgentHttp $http "http://127.0.0.1:$Port/agent/events$query" -Stream
+        $response = Invoke-NetworkToolsAgentHttp $http "http://127.0.0.1:$Port/agent/events$query" -Stream -StopToken $pipelineStopToken
+        if ($pipelineStopToken.IsCancellationRequested) { return }
         $reader = [IO.StreamReader]::new($response.Content.ReadAsStreamAsync().GetAwaiter().GetResult(), [Text.Encoding]::UTF8)
-        while ($true) {
-            $line = Read-NetworkToolsAgentLine $reader
+        while (!$pipelineStopToken.IsCancellationRequested) {
+            $line = Read-NetworkToolsAgentLine $reader $pipelineStopToken
+            if ($pipelineStopToken.IsCancellationRequested) { return }
             if ($null -eq $line) { throw 'Network Tools stopped. Ask the user whether the web UI is still running.' }
             if ($line) { $line }
         }
     } finally {
+        if ($response) { $response.Dispose() }
         if ($reader) { $reader.Dispose() }
         $http.Dispose()
     }
@@ -1255,20 +1322,24 @@ function Invoke-NetworkToolsMcpClient {
     }
 }
 function New-NetworkToolsMcpBridgeState {
-    param ([int]$Port, [int[]]$SearchPort = $script:NetworkToolsWebPorts)
+    param ([int]$Port, [int[]]$SearchPort = $script:NetworkToolsWebPorts,
+        [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None)
     $http = [Net.Http.HttpClient]::new()
     $http.Timeout = [timespan]::FromSeconds(30)
-    @{ Port = $Port; SearchPorts = $SearchPort; Http = $http; LastPing = [datetime]::UtcNow }
+    @{ Port = $Port; SearchPorts = $SearchPort; Http = $http; LastPing = [datetime]::UtcNow; StopToken = $StopToken }
 }
 
 function Find-NetworkToolsWebServer {
     <# Returns the first port where the Network Tools web UI answers, or 0. #>
-    param ([Net.Http.HttpClient]$Http, [int[]]$Ports)
+    param ([Net.Http.HttpClient]$Http, [int[]]$Ports,
+        [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None)
     foreach ($candidate in $Ports) {
+        if ($StopToken.IsCancellationRequested) { return }
         try {
-            $response = Invoke-NetworkToolsAgentHttp $Http "http://127.0.0.1:$candidate/agent/info" -TimeoutMs 2000
-            $info = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
-            $response.Dispose()
+            $response = Invoke-NetworkToolsAgentHttp $Http "http://127.0.0.1:$candidate/agent/info" -TimeoutMs 2000 -StopToken $StopToken
+            if (!$response) { return }
+            try { $info = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json }
+            finally { $response.Dispose() }
             if ($info.name -ceq 'network-tools') { return $candidate }
         } catch {}
     }
@@ -1278,13 +1349,18 @@ function Find-NetworkToolsWebServer {
 function Send-NetworkToolsMcpBridgeRequest {
     <# Forwards a JSON-RPC message to the web UI. Returns the reply text, or throws when the web UI isn't reachable. #>
     param ($State, [string]$Json)
-    $response = Invoke-NetworkToolsAgentHttp $State.Http "http://127.0.0.1:$($State.Port)/mcp" -Body $Json -TimeoutMs 30000
-    try { $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() } finally { $response.Dispose() }
+    $response = Invoke-NetworkToolsAgentHttp $State.Http "http://127.0.0.1:$($State.Port)/mcp" -Body $Json -TimeoutMs 30000 -StopToken $State.StopToken
+    if (!$response) { return }
+    try {
+        $reply = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        if (!$State.StopToken.IsCancellationRequested) { $reply }
+    } finally { $response.Dispose() }
 }
 
 function Invoke-NetworkToolsMcpBridgeLine {
     <# Handles one line from the MCP client and returns the reply line, or $null when there is nothing to send. #>
     param ([string]$Line, $State)
+    if ($State.StopToken.IsCancellationRequested) { return }
     try { $message = ConvertFrom-Json -InputObject $Line -AsHashtable -Depth 64 -ErrorAction Stop }
     catch { return ConvertTo-Json (New-NetworkToolsAgentReply $null -ErrorCode -32700 -ErrorMessage 'The message is not valid JSON.') -Depth 5 -Compress }
     if (!(Test-NetworkToolsAgentMessage $message)) {
@@ -1303,7 +1379,8 @@ function Invoke-NetworkToolsMcpBridgeLine {
     if ($name -ceq 'connect') {
         $arguments = if ($params['arguments'] -is [Collections.IDictionary]) { $params['arguments'] } else { @{} }
         $ports = if ($arguments['port']) { @([int]$arguments['port']) } else { $State.SearchPorts }
-        $found = Find-NetworkToolsWebServer $State.Http $ports
+        $found = Find-NetworkToolsWebServer $State.Http $ports -StopToken $State.StopToken
+        if ($State.StopToken.IsCancellationRequested) { return }
         $result = if ($found) {
             $State.Port = $found
             New-NetworkToolsAgentToolResult "Connected to Network Tools at http://127.0.0.1:$found/."
@@ -1315,19 +1392,23 @@ function Invoke-NetworkToolsMcpBridgeLine {
     }
     $failure = $null
     $tried = @($State.SearchPorts)
-    if (!$State.Port) { $State.Port = Find-NetworkToolsWebServer $State.Http $State.SearchPorts }
+    if (!$State.Port) { $State.Port = Find-NetworkToolsWebServer $State.Http $State.SearchPorts -StopToken $State.StopToken }
+    if ($State.StopToken.IsCancellationRequested) { return }
     if ($State.Port) {
         $tried = @($State.Port) + $tried | Select-Object -Unique
         try { return Send-NetworkToolsMcpBridgeRequest $State $Line }
         catch [Net.Http.HttpRequestException] {
             # The web UI may have restarted on another default port.
-            $retry = Find-NetworkToolsWebServer $State.Http $State.SearchPorts
+            if ($State.StopToken.IsCancellationRequested) { return }
+            $retry = Find-NetworkToolsWebServer $State.Http $State.SearchPorts -StopToken $State.StopToken
+            if ($State.StopToken.IsCancellationRequested) { return }
             if ($retry) {
                 $State.Port = $retry
                 try { return Send-NetworkToolsMcpBridgeRequest $State $Line } catch { $failure = $_.Exception.Message }
             }
         } catch { $failure = $_.Exception.Message }
     }
+    if ($State.StopToken.IsCancellationRequested) { return }
     if (!$failure) {
         $failure = "Network Tools isn't answering on port $($tried -join ' or '). Ask the user to start it with " +
             'Start-NetworkToolsWebUI, or to tell you the port in the web UI address, then call connect with that port.'
@@ -1343,6 +1424,7 @@ function Start-NetworkToolsMcpBridge {
     Add this command to an agent environment as a stdio MCP server named network-tools. The bridge starts even when the
     web UI isn't running. It looks for the web UI on ports 13579 and 17080, and its connect tool points it at another port.
     The bridge reads one JSON-RPC message per line from standard input and writes replies to standard output.
+    Stopping the bridge cancels pending web UI requests without retrying or sending another reply.
     .PARAMETER Port
     Connect to the web UI on this port instead of looking for it.
     .EXAMPLE
@@ -1350,6 +1432,7 @@ function Start-NetworkToolsMcpBridge {
     #>
     [CmdletBinding()]
     param ([ValidateRange(1, 65535)][int]$Port, [Parameter(DontShow)][ValidateRange(1, 65535)][int[]]$SearchPort = $script:NetworkToolsWebPorts)
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
     $utf8 = [Text.UTF8Encoding]::new($false)
@@ -1357,10 +1440,10 @@ function Start-NetworkToolsMcpBridge {
     $writer = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), $utf8)
     $writer.AutoFlush = $true
     $writer.NewLine = "`n"
-    $state = New-NetworkToolsMcpBridgeState $Port $SearchPort
+    $state = New-NetworkToolsMcpBridgeState $Port $SearchPort -StopToken $pipelineStopToken
     try {
         $read = $reader.ReadLineAsync()
-        while ($true) {
+        while (!$pipelineStopToken.IsCancellationRequested) {
             if (!$read.Wait(1000)) {
                 # A ping every 30 seconds keeps the web UI's agent light on while the bridge runs.
                 if ($state.Port -and ([datetime]::UtcNow - $state.LastPing).TotalSeconds -ge 30) {
@@ -1374,7 +1457,7 @@ function Start-NetworkToolsMcpBridge {
             $read = $reader.ReadLineAsync()
             if (!$line.Trim()) { continue }
             $reply = Invoke-NetworkToolsMcpBridgeLine $line $state
-            if ($null -ne $reply) { $writer.WriteLine($reply) }
+            if (!$pipelineStopToken.IsCancellationRequested -and $null -ne $reply) { $writer.WriteLine($reply) }
         }
     } finally {
         $state.Http.Dispose()

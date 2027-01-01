@@ -20,6 +20,13 @@ function Initialize-NetworkToolsCommon {
     $script:NetworkInputType = "$namespace.StrictNetworkInput" -as [type]
 }
 
+function Get-NetworkToolsPipelineStopToken {
+    param ([Management.Automation.PSCmdlet]$Cmdlet)
+
+    if ($Cmdlet.PSObject.Properties['PipelineStopToken']) { return $Cmdlet.PipelineStopToken }
+    [Threading.CancellationToken]::None
+}
+
 function Get-NetworkToolsUserFiles {
     Initialize-NetworkToolsCommon
     $script:UserFilesType

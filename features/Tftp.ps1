@@ -817,6 +817,7 @@ function Start-TftpServer {
         [Parameter(DontShow)][string[]]$OwnFolder
     )
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $localIp = ConvertTo-NetworkInput $LocalAddress '-LocalAddress'
     $pathOnDisk = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     if ($AllowWrite) {
@@ -864,7 +865,7 @@ function Start-TftpServer {
             Status = if ($AllowWrite) { 'Listening (read/write)' } else { 'Listening (read-only)' }
             Port = $server.Endpoint.Port
         }
-        while (!$StopToken.IsCancellationRequested) {
+        while (!$StopToken.IsCancellationRequested -and !$pipelineStopToken.IsCancellationRequested) {
             $activity = $server.NextEvent()
             if ($activity) { $activity } else { Start-Sleep -Milliseconds 50 }
         }

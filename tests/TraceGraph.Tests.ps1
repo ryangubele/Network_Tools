@@ -29,6 +29,32 @@ Describe 'PowerShell graph export' {
         { Invoke-NetworkTraceroute localhost -GraphPath $file -AsObject } | Should -Throw '*already exists*'
     }
 
+    It 'skips graph export when the <StopKind> token is cancelled after a probe' -ForEach @(
+        @{ StopKind = 'caller' }
+        @{ StopKind = 'pipeline' }
+    ) {
+        $parameters = @{ File = (Join-Path $TestDrive "$StopKind-stopped.svg"); StopKind = $StopKind }
+        InModuleScope Network-Tools -Parameters $parameters {
+            param ($File, $StopKind)
+            $stop = [Threading.CancellationTokenSource]::new()
+            try {
+                $callerToken = $pipelineToken = [Threading.CancellationToken]::None
+                if ($StopKind -eq 'caller') { $callerToken = $stop.Token }
+                else { $pipelineToken = $stop.Token }
+                function Initialize-NetworkTraceProbe {}
+                function Get-NetworkToolsPipelineStopToken { $pipelineToken }
+                function New-NetworkTraceTask($Item, $Transport) {
+                    [Threading.Tasks.Task]::FromResult(@{ Status = 'Success'; Address = $Transport.Target; RoundtripTime = 1 })
+                }
+                $row = Invoke-NetworkTraceroute 127.0.0.1 -Probe ICMP -Count 1 -GraphPath $File -Stream -StopToken $callerToken |
+                    ForEach-Object { $stop.Cancel(); $_ }
+                $row.DestinationReached | Should -BeTrue
+                $stop.IsCancellationRequested | Should -BeTrue
+                [IO.File]::Exists($File) | Should -BeFalse
+            } finally { $stop.Dispose() }
+        }
+    }
+
     It 'returns hop objects without overwriting a file created while tracing' {
         InModuleScope Network-Tools -Parameters @{ File=(Join-Path $TestDrive 'raced.svg') } {
             param ($File)
@@ -122,6 +148,92 @@ exit 1
         { Invoke-NetworkTraceroute localhost -GraphPath "$TestDrive/no.pdf" -AsObject } | Should -Throw '*.svg*'
         { Invoke-NetworkTraceroute localhost -GraphPath "$TestDrive/missing/graph.svg" -AsObject } | Should -Throw '*folder*'
         { Invoke-NetworkTraceroute localhost -RawCounts -AsObject } | Should -Throw '*GraphPath*'
+    }
+}
+
+Describe 'Interactive traceroute graph export' -Tag 'StopBeforeSave' {
+    BeforeAll {
+        Import-Module (Join-Path $PSScriptRoot '../Network-Tools.psd1') -Force
+        Add-Type -Path (Join-Path $PSScriptRoot '../src/TraceGraph.cs')
+    }
+
+    It '<Mode> graph export after <KeyName>' -ForEach @(
+        foreach ($mode in 'solo', 'comparison', 'queued comparison prompt') {
+            @{ Mode = $mode; KeyName = 'Ctrl+C'; ConsoleKey = [ConsoleKey]::C; Character = 3; Control = $true; Saves = $false }
+            @{ Mode = $mode; KeyName = 'Q'; ConsoleKey = [ConsoleKey]::Q; Character = 113; Control = $false; Saves = $true }
+            @{ Mode = $mode; KeyName = 'Esc'; ConsoleKey = [ConsoleKey]::Escape; Character = 27; Control = $false; Saves = $true }
+        }
+    ) {
+        $keyInfo = [ConsoleKeyInfo]::new([char]$Character, $ConsoleKey, $false, $false, $Control)
+        $parameters = @{
+            File = Join-Path $TestDrive "$Mode-$KeyName.svg"
+            Mode = $Mode; KeyInfo = $keyInfo; Saves = $Saves
+        }
+        InModuleScope Network-Tools -Parameters $parameters {
+            param ($File, $Mode, $KeyInfo, $Saves)
+            $keys = [Collections.Generic.Queue[ConsoleKeyInfo]]::new()
+            $fixture = @{ Paints = 0; Sleeps = 0 }
+            # Replace only console reads in the real key reader so this also exercises older production.
+            $source = (Get-Command Read-NetworkTraceKey).ScriptBlock.ToString()
+            if (!$source.Contains('[Console]::KeyAvailable') -or !$source.Contains('[Console]::ReadKey($true)')) {
+                throw 'Could not substitute the traceroute input fixture.'
+            }
+            $simulatedRead = [scriptblock]::Create($source.Replace('[Console]::KeyAvailable', '$keys.Count').Replace('[Console]::ReadKey($true)', '$keys.Dequeue()'))
+            function Read-NetworkTraceKey { & $simulatedRead @args }
+            function Test-NetworkTraceLiveTerminal { $true }
+            function Open-NetworkTraceTerminal {}
+            function Close-NetworkTraceTerminal {}
+            function Initialize-NetworkTraceHub { 'NetworkTools.Traces' }
+            function Initialize-NetworkTraceProbe {}
+            function Initialize-NetworkTraceLinuxIcmp {}
+            function Get-NetworkToolsTerminalGrant {}
+            function Start-Sleep {
+                $fixture.Sleeps++
+                if ($fixture.Sleeps -gt 1) { throw 'The comparison did not handle the simulated quit key.' }
+            }
+            function Update-NetworkTraceTerminal {
+                $fixture.Paints++
+                if ($fixture.Paints -gt 2) { throw 'The trace did not handle the simulated quit key.' }
+                if ($Mode -ne 'solo') { $keys.Enqueue($KeyInfo) }
+            }
+            function New-NetworkTraceTask($Item, $Transport) {
+                if (!$Item.Hop) {
+                    # Deliver the key after the first sample has been recorded.
+                    $keys.Enqueue($KeyInfo)
+                    return [Threading.Tasks.Task]::CompletedTask
+                }
+                [Threading.Tasks.Task]::FromResult(@{ Status = 'Success'; Address = $Transport.Target; RoundtripTime = 1 })
+            }
+            function New-NetworkTraceHub {
+                $hub = [pscustomobject]@{ CommandSession = $false; InteractiveCommand = $false }
+                $hub | Add-Member ScriptMethod Pair { 'fixture-peer' }
+                $hub | Add-Member ScriptMethod View { @{ peers = @() } }
+                $hub | Add-Member ScriptMethod CloseCommand {}
+                $hub | Add-Member ScriptMethod Dispose {}
+                $hub
+            }
+            function Update-NetworkTraceJobs {}
+            function Update-NetworkTracePairing($Hub, $View, $Contacts, $Pairing) {
+                # Supply a graphable row so the prompt exit also tests the exporter with data.
+                $side = $Contacts[0].Side
+                $side.Name = 'Fixture peer'
+                Add-NetworkTraceComparisonSamples $side @{
+                    Sequence = 1; Hop = 1; Protocol = 'ICMP'; Address = '127.0.0.1'; Ms = 1; Reached = $true; Status = 'Success'
+                }
+                if ($Mode -eq 'queued comparison prompt') { $Pairing.Prompt = 'fixture-prompt' }
+                $false
+            }
+
+            $trace = @{ Destination = '127.0.0.1'; Probe = 'ICMP'; GraphPath = $File }
+            if ($Mode -ne 'solo') { $trace.Peer = '127.0.0.2' }
+            $rows = @(Invoke-NetworkTraceroute @trace)
+            $rows.Count | Should -Be 1
+            $rows[0].DestinationReached | Should -BeTrue
+            $keys.Count | Should -Be 0
+            $fixture.Sleeps | Should -Be ([int]($Mode -eq 'comparison'))
+            [IO.File]::Exists($File) | Should -Be $Saves
+            if ($Saves) { ([xml][IO.File]::ReadAllText($File)).DocumentElement.LocalName | Should -Be 'svg' }
+        }
     }
 }
 

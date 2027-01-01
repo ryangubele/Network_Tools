@@ -1113,6 +1113,7 @@ function Invoke-BandwidthMonitor {
     - arrows/PgUp/PgDn/Home/End scroll
 
     The live display requires an interactive terminal. Use -AsObject to stream structured monitor snapshots.
+    Press Ctrl+C or select Stop in the web UI to cancel discovery or a pending poll without waiting for SNMP retries.
 
     .PARAMETER ComputerName
     Hostname or IP address of the SNMP agent.
@@ -1241,26 +1242,36 @@ function Invoke-BandwidthMonitor {
         [ValidateRange(100, 60000)]
         [int]$TimeoutMs = 2000,
         [ValidateRange(0, 10)]
-        [int]$Retries = 1
+        [int]$Retries = 1,
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
+    $pipelineStopToken ??= [Threading.CancellationToken]::None
     if (!$AsObject -and -not (Test-BandwidthMonitorTerminal)) {
         throw 'Invoke-BandwidthMonitor needs an interactive terminal. Use Get-SnmpInterface -SampleSeconds for scripted output.'
     }
 
     $sessionParameters = Get-SnmpSessionParameter -BoundParameters $PSBoundParameters
     $sessionParameters['Retries'] = $Retries
-    $session = New-SnmpSession @sessionParameters
+    $session = $null
     $escape = [char]27
     $screenActive = $false
-    if (!$AsObject) {
-        $savedTreatControlC = [Console]::TreatControlCAsInput
-        $savedEncoding = [Console]::OutputEncoding
-    }
+    $controlCChanged = $false
+    $encodingChanged = $false
 
+    $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $pipelineStopToken)
     try {
+        if ($cancel.IsCancellationRequested) { return }
+        $session = New-SnmpSession @sessionParameters -StopToken $cancel.Token
+        # Let the host stop the pipeline during discovery and every poll.
+        if (!$AsObject -and [Console]::TreatControlCAsInput) {
+            [Console]::TreatControlCAsInput = $false
+            $controlCChanged = $true
+        }
         if (!$AsObject) { Write-Host "Discovering interfaces on $ComputerName ($($session.VersionLabel))..." }
         $inventory = Get-SnmpInterfaceInventory -Session $session -IncludeHostResources
+        $cancel.Token.ThrowIfCancellationRequested()
         $interfaces = @($inventory.Interfaces | Where-Object { Test-SnmpInterfaceMatch -Interface $_ -Pattern $Interface })
         if ($interfaces.Count -eq 0) {
             throw "No interfaces with readable octet counters on $ComputerName matched."
@@ -1303,9 +1314,11 @@ function Invoke-BandwidthMonitor {
             $watch = [System.Diagnostics.Stopwatch]::StartNew()
             try {
                 $sample = Get-SnmpInterfaceSample -Session $session -Interfaces $interfaces -HostResources $hostResources
+                $cancel.Token.ThrowIfCancellationRequested()
                 Update-BandwidthMonitorState -State $state -Sample $sample
                 $state.LastError = $null
             }
+            catch [OperationCanceledException] { throw }
             catch {
                 $state.LastError = "$(Get-Date -Format 'HH:mm:ss') $($_.Exception.Message)"
             }
@@ -1313,7 +1326,7 @@ function Invoke-BandwidthMonitor {
         }
 
         if ($AsObject) {
-            while ($true) {
+            while (!$cancel.IsCancellationRequested) {
                 & $poll
                 $snapshotRows = @($state.Rows | Select-Object Index, Name, Alias, OperStatus, InBps, OutBps, TotalInErrors, TotalOutErrors, TotalInDiscards, TotalOutDiscards)
                 if ($IncludeBarFractions) {
@@ -1339,6 +1352,7 @@ function Invoke-BandwidthMonitor {
                         }
                     }
                 }
+                if ($cancel.IsCancellationRequested) { return }
                 [pscustomobject]@{
                     Device = $state.SysName
                     Address = $state.Target
@@ -1351,21 +1365,35 @@ function Invoke-BandwidthMonitor {
                     Events = @($state.Events | Select-Object -Last 8 -Property Text)
                     Rows = $snapshotRows
                 }
-                Start-Sleep -Milliseconds ([int][Math]::Max(50, $IntervalSeconds * 1000 - $state.PollMs))
+                $wait = [int][Math]::Max(50, $IntervalSeconds * 1000 - $state.PollMs)
+                if ($pipelineStopToken.CanBeCanceled) {
+                    [void]$cancel.Token.WaitHandle.WaitOne($wait)
+                } elseif (!$StopToken.CanBeCanceled) {
+                    Start-Sleep -Milliseconds $wait
+                } else {
+                    # Older hosts cannot signal the external token when Stop-Job stops this pipeline.
+                    $pause = [Diagnostics.Stopwatch]::StartNew()
+                    while (($remaining = $wait - [int]$pause.ElapsedMilliseconds) -gt 0) {
+                        if ($PSCmdlet.Stopping -or $cancel.Token.WaitHandle.WaitOne([Math]::Min(100, $remaining))) { return }
+                    }
+                }
             }
+            return
         }
         & $poll
         $nextPoll = $session.Clock.Elapsed.TotalSeconds + $state.IntervalSeconds
 
+        $savedEncoding = [Console]::OutputEncoding
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-        [Console]::TreatControlCAsInput = $true
-        [Console]::Write("$escape[?1049h$escape[?25l$escape[2J")
+        $encodingChanged = $true
+        # Restore the screen if the write stops after only part of the sequence.
         $screenActive = $true
+        [Console]::Write("$escape[?1049h$escape[?25l$escape[2J")
 
         $lastSize = ''
         $dirty = $true
         $running = $true
-        while ($running) {
+        while ($running -and !$cancel.IsCancellationRequested) {
             while ([Console]::KeyAvailable) {
                 $running = Invoke-BandwidthMonitorKey -State $state -Key ([Console]::ReadKey($true))
                 $dirty = $true
@@ -1401,14 +1429,29 @@ function Invoke-BandwidthMonitor {
             Start-Sleep -Milliseconds $wait
         }
     }
+    catch [OperationCanceledException] {
+        # The web UI marks a clean exit with a cancelled token as Stopped.
+        if (!$cancel.IsCancellationRequested) { throw }
+    }
     finally {
-        if ($screenActive) {
-            [Console]::Write("$escape[0m$escape[?25h$escape[?1049l")
+        try {
+            $cancel.Dispose()
+            Close-SnmpSession -Session $session
         }
-        if (!$AsObject) {
-            [Console]::TreatControlCAsInput = $savedTreatControlC
-            [Console]::OutputEncoding = $savedEncoding
+        finally {
+            try {
+                if ($screenActive) {
+                    [Console]::Write("$escape[0m$escape[?25h$escape[?1049l")
+                }
+            }
+            finally {
+                try {
+                    if ($encodingChanged) { [Console]::OutputEncoding = $savedEncoding }
+                }
+                finally {
+                    if ($controlCChanged) { [Console]::TreatControlCAsInput = $true }
+                }
+            }
         }
-        Close-SnmpSession -Session $session
     }
 }

@@ -4748,7 +4748,7 @@ function Save-BandwidthTestOutputs {
 }
 
 function Complete-BandwidthTestOutputSave {
-    param ($State, [bool]$CanPrompt)
+    param ($State, [bool]$CanPrompt, [Threading.CancellationToken]$PipelineStopToken)
 
     $first = $true
     while ($true) {
@@ -4757,7 +4757,7 @@ function Complete-BandwidthTestOutputSave {
             break
         } catch {
             $State.FinalError = $_.Exception.Message
-            if (-not $CanPrompt -or $State.DiscardConfirmed) {
+            if (-not $CanPrompt -or $State.DiscardConfirmed -or $PipelineStopToken.IsCancellationRequested) {
                 "Measurement finished with unsaved output. $($State.FinalError)"
                 break
             }
@@ -4775,7 +4775,7 @@ function Complete-BandwidthTestOutputSave {
                 if (-not (Invoke-BandwidthTestKey $State ([Console]::ReadKey($true)))) { break }
             }
             if (-not $State.DiscardConfirmed) { Start-Sleep -Milliseconds 100 }
-        } while (-not $State.DiscardConfirmed -and $State.Clock.Elapsed.TotalSeconds -lt $until)
+        } while (-not $PipelineStopToken.IsCancellationRequested -and -not $State.DiscardConfirmed -and $State.Clock.Elapsed.TotalSeconds -lt $until)
     }
     if ($State.Omitted) { "$($State.Omitted) output records were omitted during this run." }
 }
@@ -5695,6 +5695,7 @@ function Invoke-BandwidthTest {
         [System.Threading.CancellationToken]$StopToken = [System.Threading.CancellationToken]::None
     )
 
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $MemoryRecording = $null -ne $MemoryCsv
     $useLinkCapture = $false
     $restrictedNpcap = $false
@@ -6104,7 +6105,7 @@ function Invoke-BandwidthTest {
         $nextRender = 0.0
         $lastSize = ''
         $running = $true
-        while ($running -and !$StopToken.IsCancellationRequested) {
+        while ($running -and !$StopToken.IsCancellationRequested -and !$pipelineStopToken.IsCancellationRequested) {
             if ($observationLease -and ($observationLease.StopRequested.IsCancellationRequested -or !$state.PacketObserver -or $state.PacketObserver.RelayError)) {
                 $reason = if ($observationLease.StopRequested.IsCancellationRequested) { $observationLease.StopReason } else { $state.PacketObserver.RelayError }
                 Write-Warning "Packet observation stopped. Using socket counters. $reason"
@@ -6195,12 +6196,12 @@ function Invoke-BandwidthTest {
             }
             Start-Sleep -Milliseconds 10
         }
-        if ($StopToken.IsCancellationRequested) {
+        if ($StopToken.IsCancellationRequested -and !$pipelineStopToken.IsCancellationRequested) {
             $state.FinalSample = $true
             Invoke-BandwidthTestTick -State $state
         }
         Assert-NetworkToolsLeaseAvailable $portLease
-        $completed = $true
+        $completed = !$pipelineStopToken.IsCancellationRequested
     } catch {
         $failed = $_.Exception -isnot [Management.Automation.PipelineStoppedException]
         Assert-NetworkToolsLeaseAvailable $portLease
@@ -6218,7 +6219,7 @@ function Invoke-BandwidthTest {
             $state.BandwidthInteropSession = $null
         }
         Close-BandwidthTestConnections $state
-        $outputFailures += @(Complete-BandwidthTestOutputSave $state ($screenActive -and $completed))
+        $outputFailures += @(Complete-BandwidthTestOutputSave $state ($screenActive -and $completed) $pipelineStopToken)
         $state.OutputSaveFinished = $true
     }
     } finally {
@@ -6226,7 +6227,9 @@ function Invoke-BandwidthTest {
             try {
                 if (-not $state.ConnectionsClosed) { Close-BandwidthTestConnections $state }
             } finally {
-                if (-not $state.OutputSaveFinished) { $outputFailures += @(Complete-BandwidthTestOutputSave $state $false) }
+                if (-not $state.OutputSaveFinished) {
+                    $outputFailures += @(Complete-BandwidthTestOutputSave $state $false $pipelineStopToken)
+                }
             }
         } finally {
             try {

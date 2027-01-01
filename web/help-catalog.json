@@ -2038,7 +2038,7 @@
           "switch": false,
           "default": "",
           "aliases": [],
-          "description": "Write a new SVG or PNG graph when the trace ends. PNG requires Edge, Chrome or Chromium.\nIf PNG rendering fails, the command tries to save an SVG beside it and warns.",
+          "description": "Write a new SVG or PNG graph when the trace finishes or you press Q or Esc.\nCancellation with Ctrl+C skips the graph export. PNG requires Edge, Chrome or Chromium.\nIf PNG rendering fails, the command tries to save an SVG beside it and warns.",
           "choices": [],
           "validation": [
             "[ValidateNotNullOrEmpty()]"
@@ -2904,7 +2904,7 @@
       "group": "Discover",
       "synopsis": "Browse a device's readable SNMP tree from iso (1) in an interactive terminal (Beta).",
       "aliases": [],
-      "description": "Uses the same v1, v2c and v3 credentials as Get-SnmpInterface. Use arrows\nto navigate, Enter to expand or collapse, R to refresh, A to toggle periodic\nrefresh, M for the next page, C to toggle compact paths, / to search loaded\nrows and T to cycle data types. Tab switches between the tree and pinned\nreadings. +/- adjusts the interval. O and V copy the OID and value. Q exits.\n\nPlace text MIBs in %LOCALAPPDATA%\\Network-Tools\\mibs on Windows or\n$XDG_DATA_HOME/Network-Tools/mibs (default ~/.local/share/Network-Tools/mibs)\non Linux. MIBDIRS and common system MIB directories are also read. Run\nUpdate-SnmpMib to refresh registry files, then reopen the browser.",
+      "description": "Uses the same v1, v2c and v3 credentials as Get-SnmpInterface. Use arrows\nto navigate, Enter to expand or collapse, R to refresh, A to toggle periodic\nrefresh, M for the next page, C to toggle compact paths, / to search loaded\nrows and T to cycle data types. Tab switches between the tree and pinned\nreadings. +/- adjusts the interval. O and V copy the OID and value. Q exits.\nPress Ctrl+C or select Stop in the web UI to cancel a pending SNMP read.\n\nPlace text MIBs in %LOCALAPPDATA%\\Network-Tools\\mibs on Windows or\n$XDG_DATA_HOME/Network-Tools/mibs (default ~/.local/share/Network-Tools/mibs)\non Linux. MIBDIRS and common system MIB directories are also read. Run\nUpdate-SnmpMib to refresh registry files, then reopen the browser.",
       "examples": [
         "Invoke-SnmpBrowser -ComputerName router.example.net -Version 2c"
       ],
@@ -3321,6 +3321,24 @@
           ],
           "required": [],
           "advanced": true
+        },
+        {
+          "name": "HttpClient",
+          "type": "HttpClient",
+          "kind": "variable",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
         }
       ],
       "sets": [
@@ -3336,7 +3354,7 @@
       "aliases": [
         "Invoke-BwMon"
       ],
-      "description": "Discovers the interfaces whose in/out octet counters are readable over SNMP, polls them, and\ndraws a full-screen view sized to fit a 48/52-port switch on one screen.\n\nGrid view (default): one meter per interface, packed into as many columns as needed. Inbound\n(green) grows from the left edge toward the centre and outbound (red) from the right edge\ntoward the centre, scaled to the interface speed. The port name is centred in the meter with\ncompact rates (5Kb, 8.3Mb, 1Gb) beside it. A meter's brackets turn yellow when the port has\nerrors/discards and red while they are increasing. A port's name turns magenta for a minute\nafter its link state changes.\n\nErrors view: the same grid showing in and out errors/discards per port.\n\nList view: one wide row per interface with alias, speed, full rates and error columns.\n\nHeader line 1: device name, address, model/OS, uptime, SNMP version and poll latency, with the\ncurrent view settings on the right. Uptime is red under an hour (likely reboot) and yellow\nunder a day. The poll field turns red (\"poll failing\", or \"STALE\" with the age of the last good\nsample) when the data on screen can no longer be trusted.\n\nHeader line 2: CPU (average, plus a per-core sparkline) and memory from HOST-RESOURCES-MIB\nwhen the device provides them, total throughput across physical ports, ports up, total\nerrors/discards (in/out), then live alerts: ports whose errors are increasing with the count\nadded in the current burst, link up/down changes from the last five minutes, and agent\nrestarts. On narrow terminals the least important items are dropped first; alerts are kept\nthe longest.\n\nRates are measured between the polls at which each counter actually changed and averaged\nover -AverageSeconds, so fast polling against agents that refresh counters about once a\nsecond (RouterOS) or less often (many switches) stays steady instead of flickering.\n\nKeys:\n- q/Esc quit\n- v cycle view (grid/errors/list)\n- s cycle sort (index/name/in/out/total/errors)\n- l toggle log scale\n- a cycle averaging window\n- +/- poll faster/slower\n- d show every interface (not just up or physical ones)\n- e toggle error totals vs since-start\n- n toggle keeping the start/end of long names\n- r reset since-start counts and peaks\n- arrows/PgUp/PgDn/Home/End scroll\n\nThe live display requires an interactive terminal. Use -AsObject to stream structured monitor snapshots.",
+      "description": "Discovers the interfaces whose in/out octet counters are readable over SNMP, polls them, and\ndraws a full-screen view sized to fit a 48/52-port switch on one screen.\n\nGrid view (default): one meter per interface, packed into as many columns as needed. Inbound\n(green) grows from the left edge toward the centre and outbound (red) from the right edge\ntoward the centre, scaled to the interface speed. The port name is centred in the meter with\ncompact rates (5Kb, 8.3Mb, 1Gb) beside it. A meter's brackets turn yellow when the port has\nerrors/discards and red while they are increasing. A port's name turns magenta for a minute\nafter its link state changes.\n\nErrors view: the same grid showing in and out errors/discards per port.\n\nList view: one wide row per interface with alias, speed, full rates and error columns.\n\nHeader line 1: device name, address, model/OS, uptime, SNMP version and poll latency, with the\ncurrent view settings on the right. Uptime is red under an hour (likely reboot) and yellow\nunder a day. The poll field turns red (\"poll failing\", or \"STALE\" with the age of the last good\nsample) when the data on screen can no longer be trusted.\n\nHeader line 2: CPU (average, plus a per-core sparkline) and memory from HOST-RESOURCES-MIB\nwhen the device provides them, total throughput across physical ports, ports up, total\nerrors/discards (in/out), then live alerts: ports whose errors are increasing with the count\nadded in the current burst, link up/down changes from the last five minutes, and agent\nrestarts. On narrow terminals the least important items are dropped first; alerts are kept\nthe longest.\n\nRates are measured between the polls at which each counter actually changed and averaged\nover -AverageSeconds, so fast polling against agents that refresh counters about once a\nsecond (RouterOS) or less often (many switches) stays steady instead of flickering.\n\nKeys:\n- q/Esc quit\n- v cycle view (grid/errors/list)\n- s cycle sort (index/name/in/out/total/errors)\n- l toggle log scale\n- a cycle averaging window\n- +/- poll faster/slower\n- d show every interface (not just up or physical ones)\n- e toggle error totals vs since-start\n- n toggle keeping the start/end of long names\n- r reset since-start counts and peaks\n- arrows/PgUp/PgDn/Home/End scroll\n\nThe live display requires an interactive terminal. Use -AsObject to stream structured monitor snapshots.\nPress Ctrl+C or select Stop in the web UI to cancel discovery or a pending poll without waiting for SNMP retries.",
       "examples": [
         "Invoke-BwMon 10.0.0.1 -V2c -Community public\nMonitors every readable interface on 10.0.0.1 using SNMPv2c.",
         "Invoke-BandwidthMonitor core1 -V3 -UserName monitor -AuthProtocol SHA256 -AuthPassword $a -PrivProtocol AES -PrivPassword $p -Interface 'Te1/1/*'\nMonitors the TenGig uplinks on core1 over SNMPv3 authPriv."
@@ -3889,6 +3907,24 @@
           ],
           "required": [],
           "advanced": false
+        },
+        {
+          "name": "StopToken",
+          "type": "CancellationToken",
+          "kind": "variable",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "[Threading.CancellationToken]::None",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
         }
       ],
       "sets": [
@@ -4742,7 +4778,7 @@
       "group": "Toolkit and automation",
       "synopsis": "Connects an MCP client to the Network Tools web UI over standard input and output.",
       "aliases": [],
-      "description": "Add this command to an agent environment as a stdio MCP server named network-tools. The bridge starts even when the\nweb UI isn't running. It looks for the web UI on ports 13579 and 17080, and its connect tool points it at another port.\nThe bridge reads one JSON-RPC message per line from standard input and writes replies to standard output.",
+      "description": "Add this command to an agent environment as a stdio MCP server named network-tools. The bridge starts even when the\nweb UI isn't running. It looks for the web UI on ports 13579 and 17080, and its connect tool points it at another port.\nThe bridge reads one JSON-RPC message per line from standard input and writes replies to standard output.\nStopping the bridge cancels pending web UI requests without retrying or sending another reply.",
       "examples": [
         "pwsh -NoProfile -Command \"Import-Module Network-Tools; Start-NetworkToolsMcpBridge\""
       ],
@@ -4799,7 +4835,7 @@
       "group": "Toolkit and automation",
       "synopsis": "Waits for a Network Tools web UI run to finish and writes its final event as one line of JSON.",
       "aliases": [],
-      "description": "Agents run this command in the background after prefill_form so that their environment wakes them when the run\nfinishes. The command connects to the web UI on 127.0.0.1, waits for the run, writes one line of JSON and exits.\nIt fails with a message if the web UI stops or the user blocks agent access.",
+      "description": "Agents run this command in the background after prefill_form so that their environment wakes them when the run\nfinishes. The command connects to the web UI on 127.0.0.1, waits for the run, writes one line of JSON and exits.\nIt fails with a message if the web UI stops or the user blocks agent access.\nPress Ctrl+C to stop waiting without stopping the run.",
       "examples": [
         "Wait-NetworkToolsRun -Port 13579 -Run t3f0c2d8e9a7b4c1d2e3f4a5b6c7d8e9f"
       ],
@@ -4880,7 +4916,7 @@
       "group": "Toolkit and automation",
       "synopsis": "Writes each Network Tools web UI event as one line of JSON until the web UI stops.",
       "aliases": [],
-      "description": "Agents run this command in the background when their environment wakes them on each new line of output. Events\ninclude runs starting and finishing, prefills the browser applied, and the user blocking or allowing agent access.",
+      "description": "Agents run this command in the background when their environment wakes them on each new line of output. Events\ninclude runs starting and finishing, prefills the browser applied, and the user blocking or allowing agent access.\nPress Ctrl+C to stop watching without stopping the web UI.",
       "examples": [
         "Watch-NetworkToolsEvent -Port 13579"
       ],
@@ -5014,7 +5050,7 @@
       "group": "Discover",
       "synopsis": "Query DNS records and compare resolver answers.",
       "aliases": [],
-      "description": "Compare each configured local DNS server with Cloudflare, Google, and Quad9 over HTTPS. With no Type,\nquery A, AAAA, MX, NS and TXT at Name, plus DMARC. Default comparisons send Name to public resolvers.\nUse LocalOnly for internal names. SPF queries follow literal include and redirect targets through the same source.\nTrace follows delegations from the public root servers.",
+      "description": "Compare each configured local DNS server with Cloudflare, Google, and Quad9 over HTTPS. With no Type,\nquery A, AAAA, MX, NS and TXT at Name, plus DMARC. Default comparisons send Name to public resolvers.\nUse LocalOnly for internal names. SPF queries follow literal include and redirect targets through the same source.\nTrace follows delegations from the public root servers.\nPress Ctrl+C to cancel pending queries without waiting for the resolver timeout.",
       "examples": [
         "Invoke-DnsQuery example.org MX",
         "Invoke-DnsQuery example.org DKIM -Selector selector1 -LocalOnly",
@@ -5283,6 +5319,24 @@
           ],
           "required": [],
           "advanced": false
+        },
+        {
+          "name": "StopToken",
+          "type": "CancellationToken",
+          "kind": "variable",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "[Threading.CancellationToken]::None",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
         }
       ],
       "sets": [

@@ -237,9 +237,38 @@ namespace NetworkTools.Ntp
 
     public static class NtpControlClient
     {
+        private const int MaxReplyBytes = 65536;
+        private const int MaxFragments = 128;
+        private const int MaxWarnings = 64;
         private static int sequence = new Random().Next(1, 65535);
 
+        private static void Warn(List<string> warnings, string message)
+        {
+            if (warnings.Count < MaxWarnings) warnings.Add(message);
+        }
+
+        internal static bool TryAddFragment(SortedDictionary<int, byte[]> fragments, ref int bytes, int offset, byte[] data)
+        {
+            if (offset + data.Length > MaxReplyBytes || fragments.Count >= MaxFragments || bytes + data.Length > MaxReplyBytes) return false;
+            fragments[offset] = data;
+            bytes += data.Length;
+            return true;
+        }
+
         public static NtpControlResult Query(string name, IPEndPoint endpoint, int timeoutMs, NtpKey key, int[] associations, string[] variables, int version, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                var result = QueryCore(name, endpoint, timeoutMs, key, associations, variables, version, token);
+                token.ThrowIfCancellationRequested();
+                return result;
+            }
+            catch (ObjectDisposedException) when (token.IsCancellationRequested) { throw new OperationCanceledException(token); }
+            catch (SocketException) when (token.IsCancellationRequested) { throw new OperationCanceledException(token); }
+        }
+
+        private static NtpControlResult QueryCore(string name, IPEndPoint endpoint, int timeoutMs, NtpKey key, int[] associations, string[] variables, int version, CancellationToken token)
         {
             var result = new NtpControlResult { Server = name, Address = endpoint.Address.ToString(), Port = endpoint.Port, Authentication = key == null ? "None" : "Key " + key.Id + " (" + key.Type + ")" };
             var warnings = new List<string>();
@@ -248,6 +277,7 @@ namespace NetworkTools.Ntp
             using (var socket = new Socket(endpoint.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
             using (token.Register(() => socket.Dispose()))
             {
+                token.ThrowIfCancellationRequested();
                 if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
                 {
                     try { socket.IOControl(-1744830452, new byte[] { 0, 0, 0, 0 }, null); } catch (SocketException) { }
@@ -257,7 +287,7 @@ namespace NetworkTools.Ntp
                 {
                     int status;
                     string problem;
-                    var peerList = Exchange(socket, endpoint, NtpControl.ReadStatus, 0, new byte[0], key, version, timeoutMs, exchanges, warnings, out status, out problem);
+                    var peerList = Exchange(socket, endpoint, NtpControl.ReadStatus, 0, new byte[0], key, version, timeoutMs, token, exchanges, warnings, out status, out problem);
                     if (problem != null)
                     {
                         result.Status = problem.StartsWith("No reply", StringComparison.Ordinal) ? "No reply" : "Error";
@@ -275,16 +305,16 @@ namespace NetworkTools.Ntp
                         ids.Add(id);
                         words[id] = NtpControlMessage.ReadU16(peerList, i + 2);
                     }
-                    if (ids.Count > 32) { warnings.Add("The server lists " + ids.Count + " associations. The first 32 are read."); ids = ids.Take(32).ToList(); }
-                    var system = Exchange(socket, endpoint, NtpControl.ReadVariables, 0, names, key, version, timeoutMs, exchanges, warnings, out status, out problem);
-                    if (problem != null) warnings.Add("System variables: " + problem);
+                    if (ids.Count > 32) { Warn(warnings, "The server lists " + ids.Count + " associations. The first 32 are read."); ids = ids.Take(32).ToList(); }
+                    var system = Exchange(socket, endpoint, NtpControl.ReadVariables, 0, names, key, version, timeoutMs, token, exchanges, warnings, out status, out problem);
+                    if (problem != null) Warn(warnings, "System variables: " + problem);
                     else result.System = NtpControl.ParseVariables(Encoding.ASCII.GetString(system));
                     associations = ids.ToArray();
-                    result.Peers = associations.Select(id => ReadPeer(socket, endpoint, id, words.ContainsKey(id) ? words[id] : (int?)null, names, key, version, timeoutMs, exchanges, warnings)).ToArray();
+                    result.Peers = associations.Select(id => ReadPeer(socket, endpoint, id, words.ContainsKey(id) ? words[id] : (int?)null, names, key, version, timeoutMs, token, exchanges, warnings)).ToArray();
                 }
                 else
                 {
-                    result.Peers = associations.Select(id => ReadPeer(socket, endpoint, id, null, names, key, version, timeoutMs, exchanges, warnings)).ToArray();
+                    result.Peers = associations.Select(id => ReadPeer(socket, endpoint, id, null, names, key, version, timeoutMs, token, exchanges, warnings)).ToArray();
                 }
             }
             result.Warnings = warnings.ToArray();
@@ -293,11 +323,11 @@ namespace NetworkTools.Ntp
             return result;
         }
 
-        private static NtpControlPeer ReadPeer(Socket socket, IPEndPoint endpoint, int id, int? word, byte[] names, NtpKey key, int version, int timeoutMs, List<string> exchanges, List<string> warnings)
+        private static NtpControlPeer ReadPeer(Socket socket, IPEndPoint endpoint, int id, int? word, byte[] names, NtpKey key, int version, int timeoutMs, CancellationToken token, List<string> exchanges, List<string> warnings)
         {
             int status;
             string problem;
-            var data = Exchange(socket, endpoint, NtpControl.ReadVariables, id, names, key, version, timeoutMs, exchanges, warnings, out status, out problem);
+            var data = Exchange(socket, endpoint, NtpControl.ReadVariables, id, names, key, version, timeoutMs, token, exchanges, warnings, out status, out problem);
             var peer = new NtpControlPeer { AssociationId = id };
             string selection;
             peer.Status = NtpControl.PeerStatus(word ?? status, out selection);
@@ -307,9 +337,10 @@ namespace NetworkTools.Ntp
             return peer;
         }
 
-        private static byte[] Exchange(Socket socket, IPEndPoint endpoint, int opcode, int association, byte[] data, NtpKey key, int version, int timeoutMs,
+        private static byte[] Exchange(Socket socket, IPEndPoint endpoint, int opcode, int association, byte[] data, NtpKey key, int version, int timeoutMs, CancellationToken token,
             List<string> exchanges, List<string> warnings, out int status, out string problem)
         {
+            token.ThrowIfCancellationRequested();
             status = 0;
             problem = null;
             int seq = Interlocked.Increment(ref sequence) & 0xFFFF;
@@ -319,14 +350,17 @@ namespace NetworkTools.Ntp
             socket.SendTo(wire, endpoint);
             string label = NtpControl.Opcode(opcode) + (association != 0 ? " association " + association : "");
             var fragments = new SortedDictionary<int, byte[]>();
+            int fragmentBytes = 0;
             int? total = null;
             var buffer = new byte[2048];
             var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
             int packets = 0;
             while (DateTime.UtcNow < deadline)
             {
+                token.ThrowIfCancellationRequested();
                 var remaining = deadline - DateTime.UtcNow;
                 if (!socket.Poll((int)Math.Max(1000, Math.Min(remaining.TotalMilliseconds * 1000, 100000)), SelectMode.SelectRead)) continue;
+                token.ThrowIfCancellationRequested();
                 EndPoint from = new IPEndPoint(endpoint.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
                 int length;
                 try { length = socket.ReceiveFrom(buffer, ref from); }
@@ -340,7 +374,7 @@ namespace NetworkTools.Ntp
                 if (!source.Address.Equals(endpoint.Address) || source.Port != endpoint.Port) continue;
                 string parseProblem;
                 var reply = NtpControlMessage.Parse(buffer, length, out parseProblem);
-                if (reply == null) { warnings.Add(parseProblem); continue; }
+                if (reply == null) { Warn(warnings, parseProblem); continue; }
                 // A system read (association 0) may be answered with the system peer's association ID.
                 if (!reply.Response || reply.Sequence != seq || reply.Opcode != opcode || (association != 0 && reply.AssociationId != association)) continue;
                 // Servers often send reads unsigned, but a signed fragment that doesn't verify is discarded.
@@ -352,12 +386,12 @@ namespace NetworkTools.Ntp
                     if (macStart != dataEnd && macStart != dataEnd + 4 || NtpPacket.ReadUInt32(buffer, macStart) != key.Id ||
                         !CryptographicOperations.FixedTimeEquals(key.Digest(buffer, macStart), Bytes.Slice(buffer, macStart + 4, key.DigestLength)))
                     {
-                        warnings.Add(label + ": discarded a reply whose MAC doesn't verify with key " + key.Id + ".");
+                        Warn(warnings, label + ": discarded a reply whose MAC doesn't verify with key " + key.Id + ".");
                         continue;
                     }
                 }
                 packets++;
-                if (reply.Version != version) warnings.Add(label + ": the reply uses version " + reply.Version + " instead of " + version + ".");
+                if (reply.Version != version) Warn(warnings, label + ": the reply uses version " + reply.Version + " instead of " + version + ".");
                 if (reply.Error)
                 {
                     int code = reply.Status >> 8;
@@ -367,7 +401,12 @@ namespace NetworkTools.Ntp
                 }
                 status = reply.Status;
                 if (fragments.ContainsKey(reply.Offset)) continue;
-                fragments[reply.Offset] = reply.Data;
+                if (!TryAddFragment(fragments, ref fragmentBytes, reply.Offset, reply.Data))
+                {
+                    problem = "The reply to " + label + " exceeds the control reply limit (" + MaxReplyBytes + " bytes or " + MaxFragments + " fragments).";
+                    exchanges.Add(label + ": " + problem);
+                    return null;
+                }
                 if (!reply.More) total = reply.Offset + reply.Data.Length;
                 if (total.HasValue)
                 {
@@ -385,6 +424,7 @@ namespace NetworkTools.Ntp
                     }
                 }
             }
+            token.ThrowIfCancellationRequested();
             problem = fragments.Count > 0 ? "The reply to " + label + " was incomplete: " + fragments.Count + " fragments arrived." : "No reply to " + label + " within " + timeoutMs + " ms. Many servers refuse control queries.";
             exchanges.Add(label + ": " + problem);
             return null;

@@ -1183,6 +1183,9 @@ namespace NetworkTools.Ntp
 
     public static class NtpClient
     {
+        // DNS APIs can outlive a caller's deadline on some platforms. Bound outstanding lookups.
+        private static readonly SemaphoreSlim negotiatedDnsSlots = new SemaphoreSlim(32);
+
         public static Task<NtpQueryResult[]> QueryAll(string[] names, IPEndPoint[] endpoints, NtpQueryOptions options, CancellationToken token)
         {
             return Task.WhenAll(endpoints.Select((endpoint, index) => Task.Run(() => Query(names[index], endpoint, options, token))));
@@ -1194,6 +1197,19 @@ namespace NetworkTools.Ntp
         }
 
         public static NtpQueryResult Query(string name, IPEndPoint endpoint, NtpQueryOptions options, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                var result = QueryCore(name, endpoint, options, token);
+                token.ThrowIfCancellationRequested();
+                return result;
+            }
+            catch (ObjectDisposedException) when (token.IsCancellationRequested) { throw new OperationCanceledException(token); }
+            catch (SocketException) when (token.IsCancellationRequested) { throw new OperationCanceledException(token); }
+        }
+
+        private static NtpQueryResult QueryCore(string name, IPEndPoint endpoint, NtpQueryOptions options, CancellationToken token)
         {
             var fault = options.Fault;
             var result = new NtpQueryResult { Server = name, Address = endpoint.Address.ToString(), Port = endpoint.Port, Faults = new string[0], Warnings = new string[0], Authentication = "None",
@@ -1228,12 +1244,49 @@ namespace NetworkTools.Ntp
                 }
                 if (ke.NtpServer != null)
                 {
+                    token.ThrowIfCancellationRequested();
                     IPAddress negotiated;
                     if (IPAddress.TryParse(ke.NtpServer, out negotiated)) endpoint = new IPEndPoint(negotiated, endpoint.Port);
                     else
                     {
-                        try { endpoint = new IPEndPoint(Dns.GetHostAddresses(ke.NtpServer).First(a => a.AddressFamily == endpoint.AddressFamily), endpoint.Port); }
-                        catch (Exception error) when (error is SocketException || error is InvalidOperationException)
+                        if (ke.NtpServer.Length > 253 || Uri.CheckHostName(ke.NtpServer) != UriHostNameType.Dns)
+                        {
+                            result.Status = "NTS-KE failed";
+                            result.Error = "The negotiated NTP server name is invalid.";
+                            return result;
+                        }
+                        try
+                        {
+                            if (!negotiatedDnsSlots.Wait(0))
+                            {
+                                result.Status = "NTS-KE failed";
+                                result.Error = "Too many negotiated NTP server lookups are in progress.";
+                                return result;
+                            }
+                            Task<IPAddress[]> lookup;
+                            try { lookup = Dns.GetHostAddressesAsync(ke.NtpServer); }
+                            catch { negotiatedDnsSlots.Release(); throw; }
+                            lookup.ContinueWith(completed =>
+                            {
+                                var ignored = completed.Exception;
+                                negotiatedDnsSlots.Release();
+                            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+                            {
+                                var wait = Task.Delay(Math.Max(1, options.TimeoutMs), deadline.Token);
+                                var completed = Task.WhenAny(lookup, wait).GetAwaiter().GetResult();
+                                deadline.Cancel();
+                                token.ThrowIfCancellationRequested();
+                                if (completed != lookup)
+                                {
+                                    result.Status = "NTS-KE failed";
+                                    result.Error = "Resolving the negotiated NTP server didn't finish within " + options.TimeoutMs + " ms.";
+                                    return result;
+                                }
+                            }
+                            endpoint = new IPEndPoint(lookup.GetAwaiter().GetResult().First(a => a.AddressFamily == endpoint.AddressFamily), endpoint.Port);
+                        }
+                        catch (Exception error) when (error is SocketException || error is InvalidOperationException || error is ArgumentException)
                         {
                             result.Status = "NTS-KE failed";
                             result.Error = "Could not resolve the negotiated NTP server " + ke.NtpServer + ".";
@@ -1247,9 +1300,11 @@ namespace NetworkTools.Ntp
                 result.Port = endpoint.Port;
             }
             else if (options.Key != null) result.Authentication = "Key " + options.Key.Id + " (" + options.Key.Type + ")";
+            token.ThrowIfCancellationRequested();
             using (var socket = new Socket(endpoint.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
             using (token.Register(() => socket.Dispose()))
             {
+                token.ThrowIfCancellationRequested();
                 if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
                 {
                     try { socket.IOControl(-1744830452, new byte[] { 0, 0, 0, 0 }, null); } catch (SocketException) { }

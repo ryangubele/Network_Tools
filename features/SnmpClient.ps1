@@ -1323,7 +1323,8 @@ function New-SnmpSession {
         [int]$Port = 161,
         [int]$TimeoutMs = 2000,
         [int]$Retries = 2,
-        [switch]$NoSocket
+        [switch]$NoSocket,
+        [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
     $bound = $PSBoundParameters
@@ -1391,6 +1392,7 @@ function New-SnmpSession {
         ContextBytes   = [System.Text.Encoding]::UTF8.GetBytes($Context)
         TimeoutMs      = $TimeoutMs
         Retries        = $Retries
+        StopToken      = $StopToken
         Window         = 8
         MaxVarbinds    = 24
         MaxRepetitions = 25
@@ -1466,10 +1468,17 @@ function New-SnmpSession {
         }
 
         if ($NoSocket) { return $session }
+        $StopToken.ThrowIfCancellationRequested()
         $ComputerName = $ComputerName.Trim()
         $address = ConvertTo-NetworkInput $ComputerName '-ComputerName' -AllowHostname
         if (!$address) {
-            $candidates = @([System.Net.Dns]::GetHostAddresses($ComputerName))
+            $lookup = [Net.Dns]::GetHostAddressesAsync($ComputerName)
+            # Older runtimes cannot cancel the OS lookup. Stop waiting for it instead.
+            while (!$lookup.IsCompleted) {
+                $StopToken.ThrowIfCancellationRequested()
+                [void]([IAsyncResult]$lookup).AsyncWaitHandle.WaitOne(100)
+            }
+            $candidates = @($lookup.GetAwaiter().GetResult())
             $address = $candidates | Where-Object AddressFamily -eq ([System.Net.Sockets.AddressFamily]::InterNetwork) | Select-Object -First 1
             if ($null -eq $address) { $address = $candidates[0] }
             if ($null -eq $address) {
@@ -1538,6 +1547,7 @@ function Send-SnmpDatagram {
     # send again; if the port keeps refusing, drop the datagram and let the request time out with
     # the usual message rather than surfacing a raw socket error.
     for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        $Session.StopToken.ThrowIfCancellationRequested()
         try {
             [void]$Session.Socket.Send($Bytes, $Bytes.Length)
             return
@@ -1565,10 +1575,15 @@ function Receive-SnmpDatagram {
     }
 
     while ($true) {
+        $Session.StopToken.ThrowIfCancellationRequested()
         $remaining = [Math]::Max(0, $deadline - $Session.Clock.ElapsedMilliseconds)
-        if (-not $Session.Socket.Client.Poll([int]($remaining * 1000), [System.Net.Sockets.SelectMode]::SelectRead)) {
-            return $null
-        }
+        # Poll has no cancellation overload. Keep the original attempt deadline across
+        # short waits so cancellation never counts as a timeout or triggers a retry.
+        $wait = [Math]::Min(100L, $remaining)
+        $ready = $Session.Socket.Client.Poll([int]($wait * 1000), [System.Net.Sockets.SelectMode]::SelectRead)
+        $Session.StopToken.ThrowIfCancellationRequested()
+        if (!$ready -and $wait -lt $remaining) { continue }
+        if (!$ready) { return $null }
         try {
             $remote = [System.Net.IPEndPoint]::new($anyAddress, 0)
             $bytes = $Session.Socket.Receive([ref]$remote)
@@ -1876,6 +1891,7 @@ function Find-SnmpV3Engine {
 
     $sent = [System.Collections.Generic.HashSet[int]]::new()
     for ($attempt = 0; $attempt -le $Session.Retries; $attempt++) {
+        $Session.StopToken.ThrowIfCancellationRequested()
         if ($null -ne $Deadline -and $Session.Clock.ElapsedMilliseconds -ge $Deadline.AtMs) {
             throw $Deadline.Message
         }
@@ -2003,6 +2019,7 @@ function Invoke-SnmpExchangeCore {
 
     $send = {
         param ([hashtable]$Entry)
+        $Session.StopToken.ThrowIfCancellationRequested()
         if ($null -ne $Deadline -and $Session.Clock.ElapsedMilliseconds -ge $Deadline.AtMs) {
             throw $Deadline.Message
         }
@@ -2080,6 +2097,7 @@ function Invoke-SnmpExchangeCore {
             }
         }
 
+        $Session.StopToken.ThrowIfCancellationRequested()
         $now = $Session.Clock.ElapsedMilliseconds
         foreach ($entry in @($active)) {
             if ($now -lt $entry.DeadlineMs) {

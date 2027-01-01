@@ -134,7 +134,7 @@ Invoke-NetworkTraceroute example.org -Count 10 -GraphPath ./route.svg
 Invoke-NetworkTraceroute 192.0.2.10 -Peer branch -Probe Both -GraphPath ./comparison.png -RawCounts
 ```
 
-Choose a new filename in an existing folder. The graph is written when the trace ends or you press **Q**. SVG works without a browser. PNG uses an installed Edge, Chrome or Chromium with a temporary profile. Large graphs are scaled to fit the image. Labels show percentages by default. Add `-RawCounts` to show counts. The command still returns hop objects.
+Choose a new filename in an existing folder. The graph is written when the trace finishes or you press **Q** or **Esc**. **Ctrl+C** skips graph export. SVG works without a browser. PNG uses an installed Edge, Chrome or Chromium with a temporary profile. Large graphs are scaled to fit the image. Labels show percentages by default. Add `-RawCounts` to show counts. The command still returns hop objects.
 
 On Windows an elevated session only uses browsers installed in Program Files. On Linux choose SVG when running as root or using a Snap browser. If PNG rendering fails, the command tries to save the SVG in the same folder under an unused name. Once probing starts, a graph or CSV write failure produces a warning. The trace continues if CSV recording stops, and you still get the hop results.
 

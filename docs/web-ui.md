@@ -263,6 +263,8 @@ Agent access is an early alpha. Its tools, commands and connection prompt may ch
 
 Select **Connect an agent (Alpha)** at the bottom of the tool menu and paste the prompt into your agent. The prompt asks the agent to add a stdio MCP server named `network-tools` that runs `Start-NetworkToolsMcpBridge`, or to keep the entry it already has. Agents that only support HTTP MCP servers can use `http://127.0.0.1:<port>/mcp` instead.
 
+Stopping the stdio bridge cancels any pending request to the web UI. The bridge skips further connection attempts and sends no reply for that request.
+
 If the agent can't add an MCP server at all, the prompt points it to `Invoke-NetworkToolsMcpClient`, which calls the same tools from PowerShell. Run it without a tool name to list the tools and their arguments.
 
 The bridge starts even when the web UI isn't running. It looks for the web UI on ports 13579 and 17080. When the web UI uses another port, the prompt asks the agent to call the bridge's `connect` tool with that port.
@@ -292,6 +294,8 @@ Turn on **Block agents** to refuse every agent request except stopping runs. Age
 ### Waiting for results
 
 Agents can wait in the background for a run to finish with `Wait-NetworkToolsRun`, which writes the run's final event as one line of JSON and exits. `Watch-NetworkToolsEvent` writes a line for every event until the web UI stops. The MCP server gives the agent the exact commands.
+
+Press Ctrl+C in the waiting or watching terminal to disconnect. The web UI and its runs keep going.
 
 ```powershell
 Wait-NetworkToolsRun -Port 13579 -Run <ticket or run ID>

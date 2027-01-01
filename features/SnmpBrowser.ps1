@@ -97,13 +97,19 @@ function Get-SnmpBrowserLabels {
 }
 
 function Save-SnmpMib {
-    param ([string]$Text, [switch]$Registry)
+    param (
+        [string]$Text,
+        [switch]$Registry,
+        [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
+    )
     if ([Text.Encoding]::UTF8.GetByteCount($Text) -gt 2MB -or $Text.Contains([char]0)) { throw 'Choose a text MIB up to 2 MiB.' }
     $type = Get-SnmpMibCatalogType
     $name = $type::new().Add($Text)
     $directory = Get-SnmpMibDirectory
     if ($Registry) { $directory = Join-Path $directory 'registry' }
-    Save-NetworkToolsUserFile (Join-Path $directory "module-$name.mib") $Text
+    $path = Join-Path $directory "module-$name.mib"
+    $StopToken.ThrowIfCancellationRequested()
+    Save-NetworkToolsUserFile $path $Text
     $name
 }
 
@@ -137,6 +143,7 @@ function Save-SnmpVendorMibs {
         $type = Get-SnmpMibCatalogType
         $seeds = Get-SnmpBrowserLabels -Files @() -SkipVendors
         $count = $type::BuildArchive($inputPath, $outputPath, $seeds, $StopToken)
+        $StopToken.ThrowIfCancellationRequested()
         $files::Publish($outputPath, $archive)
         "LibreNMS ($count vendor files)"
     } finally {
@@ -145,6 +152,42 @@ function Save-SnmpVendorMibs {
         [IO.File]::Delete($inputPath)
         [IO.File]::Delete($outputPath)
     }
+}
+
+function Read-SnmpMibResponse {
+    param ([Net.Http.HttpClient]$Client, [string]$Url, [Threading.CancellationToken]$Token, [ref]$Downloaded)
+    # HttpClient.Timeout stops at the headers with ResponseHeadersRead, so bound the body too.
+    $limit = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($Token)
+    $limit.CancelAfter([timespan]::FromSeconds(15))
+    try {
+        $response = $Client.GetAsync($Url, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $limit.Token).GetAwaiter().GetResult()
+        try {
+            $response.EnsureSuccessStatusCode() | Out-Null
+            $streamRead = $response.Content.ReadAsStreamAsync()
+            $streamRead.Wait($limit.Token)
+            $input = $streamRead.GetAwaiter().GetResult()
+            try {
+                $output = [IO.MemoryStream]::new()
+                try {
+                    $buffer = [byte[]]::new(8192)
+                    while ($true) {
+                        # Read one byte past either limit only to distinguish EOF from overflow.
+                        $remaining = [Math]::Min(2MB - $output.Length, 64MB - $Downloaded.Value)
+                        $length = [int][Math]::Min($buffer.Length, $remaining + 1)
+                        $count = $input.ReadAsync($buffer, 0, $length, $limit.Token).GetAwaiter().GetResult()
+                        if (!$count) { break }
+                        $Downloaded.Value += $count
+                        if ($output.Length + $count -gt 2MB) { throw [IO.InvalidDataException]::new('A MIB download exceeded 2 MiB.') }
+                        if ($Downloaded.Value -gt 64MB) {
+                            throw [IO.InvalidDataException]::new('The MIB update download budget was exceeded. Previous copies were retained.')
+                        }
+                        $output.Write($buffer, 0, $count)
+                    }
+                    $output.ToArray()
+                } finally { $output.Dispose() }
+            } finally { $input.Dispose() }
+        } finally { $response.Dispose() }
+    } finally { $limit.Dispose() }
 }
 
 function Update-SnmpMib {
@@ -166,20 +209,28 @@ function Update-SnmpMib {
     [CmdletBinding()]
     param (
         [switch]$IncludeVendorMibs,
-        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
+        [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
+        [Parameter(DontShow)][Net.Http.HttpClient]$HttpClient
     )
     Assert-NetworkToolsUserFolder (Get-SnmpMibDirectory)
     if (!$IncludeVendorMibs) {
         Write-Information 'Vendor download skipped. Run Update-SnmpMib -IncludeVendorMibs to download LibreNMS and index 4,700+ vendor files (about 400 MiB uncompressed). Vendor license terms vary.' -InformationAction Continue
     }
-    $client = [Net.Http.HttpClient]::new()
-    $client.MaxResponseContentBufferSize = 2MB
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
+    $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $pipelineStopToken)
+    $client = $HttpClient
+    if (!$client) { $client = [Net.Http.HttpClient]::new() }
     $client.Timeout = [timespan]::FromSeconds(15)
     try {
+        $token = $cancel.Token
+        $token.ThrowIfCancellationRequested()
         $iana = 'https://www.iana.org/assignments'
-        $index = $client.GetStringAsync("$iana/mib-modules/mib-modules.xml").GetAwaiter().GetResult()
+        [long]$downloaded = 0
+        $indexBytes = Read-SnmpMibResponse $client "$iana/mib-modules/mib-modules.xml" $token ([ref]$downloaded)
+        $index = [Text.Encoding]::UTF8.GetString($indexBytes)
         $files = [regex]::Matches($index, '<file type="mib">([a-z0-9-]+)</file>')
         if (!$files.Count) { throw 'No modules found in the IANA registry.' }
+        if ($files.Count -gt 500) { throw 'The IANA registry lists too many MIB modules.' }
         $urls = @(
             foreach ($file in $files) { "$iana/$($file.Groups[1].Value)/$($file.Groups[1].Value)" }
             foreach ($name in 'SNMPv2-SMI','SNMPv2-MIB','IF-MIB','IP-MIB','TCP-MIB','UDP-MIB','HOST-RESOURCES-MIB','BRIDGE-MIB') {
@@ -188,13 +239,31 @@ function Update-SnmpMib {
         )
         $failures = @()
         foreach ($url in $urls) {
-            $StopToken.ThrowIfCancellationRequested()
-            try { Save-SnmpMib -Registry -Text ($client.GetStringAsync($url).GetAwaiter().GetResult()) }
-            catch { $failures += $url.Split('/')[-1] }
+            $token.ThrowIfCancellationRequested()
+            if ($downloaded -ge 64MB) { throw 'The MIB update download budget was exceeded. Previous copies were retained.' }
+            try {
+                $body = Read-SnmpMibResponse $client $url $token ([ref]$downloaded)
+                $text = [Text.Encoding]::UTF8.GetString($body)
+            }
+            catch [IO.InvalidDataException] { throw }
+            catch {
+                if ($token.IsCancellationRequested) { $token.ThrowIfCancellationRequested() }
+                $failures += $url.Split('/')[-1]
+                continue
+            }
+            $token.ThrowIfCancellationRequested()
+            try { Save-SnmpMib -Registry -Text $text -StopToken $token }
+            catch {
+                if ($token.IsCancellationRequested) { $token.ThrowIfCancellationRequested() }
+                $failures += $url.Split('/')[-1]
+            }
         }
-        if ($IncludeVendorMibs) { Save-SnmpVendorMibs $StopToken }
+        if ($IncludeVendorMibs) { Save-SnmpVendorMibs $token }
         if ($failures.Count) { throw "Could not update these MIBs: $($failures -join ', '). Previous copies were retained." }
-    } finally { $client.Dispose() }
+    } finally {
+        if (!$HttpClient) { $client.Dispose() }
+        $cancel.Dispose()
+    }
 }
 
 
@@ -271,7 +340,7 @@ function Invoke-SnmpBrowserAction {
         'clear-watches' { $State.Watch.Clear() }
         'compact' { $State.Compact = !$State.Compact }
         'import' {
-            $name = Save-SnmpMib $Action.text
+            $name = Save-SnmpMib $Action.text -StopToken ($State.StopToken ?? [Threading.CancellationToken]::None)
             $State.Labels = Get-SnmpBrowserLabels
             $State.Message = "Loaded $name."
         }
@@ -322,6 +391,7 @@ function Add-SnmpBrowserChild {
 function Update-SnmpBrowser {
     param ($State)
     try { Step-SnmpBrowserRead $State }
+    catch [OperationCanceledException] { throw }
     catch {
         if (!$State.Active) { throw }
         $oid = $State.Active.Oid
@@ -795,6 +865,7 @@ function Invoke-SnmpBrowser {
     refresh, M for the next page, C to toggle compact paths, / to search loaded
     rows and T to cycle data types. Tab switches between the tree and pinned
     readings. +/- adjusts the interval. O and V copy the OID and value. Q exits.
+    Press Ctrl+C or select Stop in the web UI to cancel a pending SNMP read.
 
     Place text MIBs in %LOCALAPPDATA%\Network-Tools\mibs on Windows or
     $XDG_DATA_HOME/Network-Tools/mibs (default ~/.local/share/Network-Tools/mibs)
@@ -825,16 +896,20 @@ function Invoke-SnmpBrowser {
         [Parameter(DontShow)][Collections.Concurrent.ConcurrentQueue[object]]$BrowserActions,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
+    $pipelineStopToken = Get-NetworkToolsPipelineStopToken $PSCmdlet
     $ErrorActionPreference = 'Stop'
     $web = $null -ne $BrowserActions
     if (!$web -and ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected)) { throw 'Use an interactive terminal for Invoke-SnmpBrowser.' }
     $parameters = Get-SnmpSessionParameter $PSBoundParameters
-    $session = New-SnmpSession @parameters
+    $session = $state = $null
     $escape = [char]27
     $screenActive = $false
+    $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $pipelineStopToken)
     try {
+        if ($cancel.IsCancellationRequested) { return }
+        $session = New-SnmpSession @parameters -StopToken $cancel.Token
         $state = New-SnmpBrowserState $session (Get-SnmpBrowserLabels) $IntervalSeconds
-        $state.StopToken = $StopToken
+        $state.StopToken = $cancel.Token
         Request-SnmpBrowserRead $state $state.Root -Follow
         $screen = @{ Index = 0; Top = 0; Filter = ''; Type = ''; Editing = $false; Quit = $false }
         if (!$web) {
@@ -842,11 +917,12 @@ function Invoke-SnmpBrowser {
             $savedTreatControlC = [Console]::TreatControlCAsInput
             $screenActive = $true
             [Console]::OutputEncoding = [Text.Encoding]::UTF8
-            [Console]::TreatControlCAsInput = $true
+            # Let the host stop the pipeline even while a read is in progress.
+            [Console]::TreatControlCAsInput = $false
             [Console]::Write("$escape[?1049h$escape[?25l$escape[2J")
         }
         $nextFrame = 0
-        while (!$StopToken.IsCancellationRequested -and !$screen.Quit) {
+        while (!$cancel.IsCancellationRequested -and !$screen.Quit) {
             try {
                 $action = $null
                 if ($state.Updater.Result.IsCompleted) {
@@ -871,9 +947,11 @@ function Invoke-SnmpBrowser {
                     Update-SnmpBrowser $state
                 }
             } catch {
+                if ($cancel.IsCancellationRequested) { break }
                 $state.Message = $_.Exception.Message
                 $state.Dirty = $true
             }
+            if ($cancel.IsCancellationRequested) { break }
             $idle = !$state.Active -and !$state.Queue.Count
             if (!$web -and ($screen.Width -ne [Console]::WindowWidth -or $screen.Height -ne [Console]::WindowHeight)) {
                 $screen.Width = [Console]::WindowWidth
@@ -893,14 +971,18 @@ function Invoke-SnmpBrowser {
             }
             if ($idle -and ($web -or ![Console]::KeyAvailable)) { Start-Sleep -Milliseconds 50 }
         }
+    } catch [OperationCanceledException] {
+        if (!$cancel.IsCancellationRequested) { throw }
     } finally {
+        $cancel.Cancel()
         if ($screenActive) {
             [Console]::Write("$escape[0m$escape[?25h$escape[?1049l")
             [Console]::TreatControlCAsInput = $savedTreatControlC
             [Console]::OutputEncoding = $savedEncoding
         }
         Close-SnmpSession $session
-        if ($state.Updater) { $state.Updater.Worker.Dispose() }
+        try { if ($state.Updater) { $state.Updater.Worker.Dispose() } }
+        finally { $cancel.Dispose() }
     }
 }
 

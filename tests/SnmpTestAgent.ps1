@@ -92,7 +92,11 @@ function Start-SnmpTestAgent {
         [int]$ResponseDelayMs = 0,
         [ValidateRange(0, 5000)]
         [int]$ReportDelayMs = 0,
-        [int]$Port = 0
+        [int]$Port = 0,
+        # Leave matching v1/v2c requests unanswered and tell the test which client is waiting.
+        [string]$DropFirstOid,
+        [Collections.Concurrent.BlockingCollection[Net.IPEndPoint]]$Dropped,
+        [int]$DropPduType
     )
 
     $engine = [hashtable]::Synchronized(@{
@@ -108,6 +112,9 @@ function Start-SnmpTestAgent {
         MaxBulkBytes        = $MaxBulkBytes
         ResponseDelayMs     = $ResponseDelayMs
         ReportDelayMs       = $ReportDelayMs
+        DropFirstOid        = $DropFirstOid
+        Dropped             = $Dropped
+        DropPduType         = $DropPduType
         Engine              = $engine
     }
 
@@ -299,6 +306,11 @@ function Start-SnmpTestAgent {
                         $message = ConvertFrom-SnmpMessage -Data $data
                         if ($message.Version -in 0, 1) {
                             if ($message.Community -ne $Options.Community) {
+                                continue
+                            }
+                            if ($Options.DropFirstOid -and $message.Pdu.Varbinds[0].Oid -eq $Options.DropFirstOid -and
+                                (!$Options.DropPduType -or $message.Pdu.PduType -eq $Options.DropPduType)) {
+                                $Options.Dropped.Add($remote)
                                 continue
                             }
                             $responsePdu = & $answer $message.Pdu $message.Version

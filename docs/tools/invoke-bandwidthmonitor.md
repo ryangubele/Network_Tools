@@ -6,6 +6,8 @@ A live, htop-style SNMP bandwidth and error-counter monitor for every interface 
 
 ## Live view
 
+Press Ctrl+C in the terminal or select **Stop** in the web UI to cancel interface discovery or an outstanding counter request and skip the remaining retries. The web UI shows **Stopped** and keeps the last complete sample.
+
 Enter the agent's DNS hostname or IP address. Use four decimal octets without leading zeros for IPv4.
 
 Watch every interface on a switch live (SNMPv2c):
