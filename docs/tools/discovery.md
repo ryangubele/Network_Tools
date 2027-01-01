@@ -10,7 +10,7 @@ The tools use an active adapter with a six-byte MAC address. Automatic selection
 
 UDP discovery uses .NET sockets on Windows and Linux. An existing service may reserve a UDP port. Linux configurations that restrict low-numbered ports may also require permission to bind ports 320 (PTP) and 427 (SLP).
 
-Ethernet discovery uses a Linux packet socket with `CAP_NET_RAW` or the built-in Windows Packet Monitor streaming API with administrator access. On a Linux desktop, choose [**Start as administrator**](../web-ui.md#linux-permissions-for-dhcp-and-discovery) to approve capture for one run. On Windows, select **Open as administrator** to open a separate elevated listener without interrupting the current web UI. Unavailable capture modes are disabled in the protocol picker. When you select them explicitly in the CLI, the listener warns and opens the other requested transports.
+Ethernet discovery uses a Linux packet socket with `CAP_NET_RAW` or the built-in Windows Packet Monitor streaming API with administrator access. Choose [**Start with network access**](../web-ui.md#network-access-on-windows-and-linux) when a provider needs approval. The listener stays in the same web UI. When only some of the requested transports are available, the listener can use those transports and reports which ones failed.
 
 Packet Monitor receives Ethernet discovery and correlates UDP datagrams delivered to the listener with the source MACs in captured frames. On Windows, **Use Npcap** (or `-UseNpcap`) lets the listener use an installed Npcap driver for both paths if Packet Monitor is unavailable or cannot open. The checkbox starts off and is disabled when the driver is unavailable. Npcap may require a license. You are responsible for complying with the terms for your use. [Npcap licensing requirements](https://npcap.com/oem/)
 
@@ -107,7 +107,7 @@ MNDP and Ubiquiti Discovery use .NET sockets and require an IPv4 address on the 
 
 ### Enable Ethernet announcements on Windows
 
-The web sender enables LLDP and CDP when Microsoft XDP can open the selected wired adapter. If XDP cannot use that adapter and your Npcap installation can, select **Use Npcap** to send LLDP and CDP. The **?** beside the option links to Npcap’s licensing terms so you can check whether your use requires a paid license. MNDP and Ubiquiti Discovery can also use Wi-Fi. In PowerShell, `-UseEthernet` tries XDP first and can use an existing Npcap installation as a fallback.
+The web sender enables LLDP and CDP when Microsoft XDP can open the selected wired adapter. On Wi-Fi, select **Use Npcap** to send LLDP and CDP if your Npcap installation supports the adapter. The same option is available on a wired adapter that Npcap can open when XDP is unavailable there. The **?** beside the option links to Npcap’s licensing terms so you can check whether your use requires a paid license. MNDP and Ubiquiti Discovery can also use Wi-Fi. In PowerShell, `-UseEthernet` tries XDP first and can use an existing Npcap installation as a fallback.
 
 On eligible x64 Windows hosts without XDP, select the inline **Install XDP** action and approve the Windows elevation prompt. Network Tools checks the bundled runtime and signed driver catalog. Windows loads the driver as part of installation or startup. Select **Check availability** to see if the driver is ready. [Bundled runtime and license](../../data/xdp/README.md)
 
@@ -118,6 +118,6 @@ Install-NetworkToolsXdp -EnableForCurrentUser
 Send-DiscoveryAdvertisement -InterfaceName Ethernet -UseEthernet -Protocol LLDP,CDP
 ```
 
-The one-click and CLI installers use the official x64 runtime. To use an existing compatible Arm64 XDP installation, run native Arm64 PowerShell. If Windows denies a standard session access to XDP, select **Open as administrator** to open a separate Discovery sender session. Adapter binding and switch policy determine whether announcements reach a neighbor. [Microsoft XDP installation and platform details](https://github.com/microsoft/xdp-for-windows/blob/main/docs/usage.md)
+The one-click and CLI installers use the official x64 runtime. To use an existing compatible Arm64 XDP installation, run native Arm64 PowerShell. If Windows denies the session access to XDP, select **Start with network access**. Adapter binding and switch policy determine whether announcements reach a neighbor. [Microsoft XDP installation and platform details](https://github.com/microsoft/xdp-for-windows/blob/main/docs/usage.md)
 
 To remove the bundled XDP installation, stop tools using it and run `netcfg.exe /u ms_xdp` from administrator PowerShell. Follow any Windows restart prompt. [Microsoft netcfg reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netcfg)

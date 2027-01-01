@@ -13,7 +13,7 @@ function Write-NetworkTraceWarning {
 }
 
 function Update-NetworkTraceJobs {
-    param ($Hub, $Jobs, $Manifest, $Capacity, $UdpCapture, $Wakeup, $Reported = (New-NetworkTraceWarnings))
+    param ($Hub, $Jobs, $Manifest, $Capacity, $UdpCapture, $Wakeup, $Reported = (New-NetworkTraceWarnings), $ElevationGrant)
     foreach ($entry in $Jobs.ToArray()) {
         if ($entry.Job.State -notin 'Completed','Stopped','Failed') { continue }
         try {
@@ -33,15 +33,16 @@ function Update-NetworkTraceJobs {
         catch { Write-NetworkTraceWarning $Reported $_.Exception; break }
         if (!$capture) { break }
         try {
-            $job = Start-ThreadJob -ErrorAction Stop -ThrottleLimit $Capacity -ArgumentList $Manifest, $Hub, $capture, $UdpCapture -ScriptBlock {
-                param ($Manifest, $Hub, $Capture, $UdpCapture)
+            $grant = $ElevationGrant
+            $job = Start-ThreadJob -ErrorAction Stop -ThrottleLimit $Capacity -ArgumentList $Manifest, $Hub, $capture, $UdpCapture, $grant -ScriptBlock {
+                param ($Manifest, $Hub, $Capture, $UdpCapture, $ElevationGrant)
                 $ErrorActionPreference = 'Stop'
                 Import-Module $Manifest -Force
                 $limits = @{}
                 if ($IsWindows) { $limits.UdpCapture = $UdpCapture ?? $Capture.UdpCapture }
                 if ($Capture.Rounds) { $limits['Count'] = $Capture.Rounds }
                 Invoke-NetworkTraceroute $Capture.Target -MaxHops $Capture.Hops @limits -Probe $Capture.Probe `
-                    -TimeoutMs $Capture.Timeout -StopToken $Capture.Token -TraceHub $Hub -Capture $Capture -Stream
+                    -TimeoutMs $Capture.Timeout -StopToken $Capture.Token -TraceHub $Hub -Capture $Capture -ElevationGrant $ElevationGrant -Stream
             }
             $Jobs.Add(@{ Job = $job; Capture = $capture })
         } catch {
@@ -239,28 +240,96 @@ function Initialize-NetworkTraceProbe {
 }
 
 function New-WindowsTraceUdp {
-    param ([Net.IPAddress]$Address, [string]$Method = 'PacketMonitor')
+    param ([Net.IPAddress]$Address, [string]$Method = 'PacketMonitor', $ElevationGrant, $Capture, $Transport)
     $type = Initialize-NetworkTraceProbe WindowsTraceUdp
     $openMonitor = $null
-    if ($Method -ne 'Npcap' -and ![Net.IPAddress]::IsLoopback($Address) -and (Test-DhcpPacketPrivileges)) {
+    $openHelper = $null
+    $admin = Test-DhcpPacketPrivileges
+    if ($Method -ne 'Npcap' -and ![Net.IPAddress]::IsLoopback($Address) -and $admin) {
         $link = "$(Initialize-DhcpClient).PktmonDiscoveryLink" -as [type]
         if ($link::IsAvailable) {
             $openMonitor = [Func[Net.NetworkInformation.NetworkInterface,Tuple[IDisposable,Func[ValueTuple[[byte[]],long]],Threading.WaitHandle]]]$link::OpenTrace
         }
     }
-    $type::new($Address, ($Method -eq 'Npcap'), $openMonitor)
+    if (!$admin -and $ElevationGrant -and $ElevationGrant.GetStatus().State -eq 'Active' -and
+        (Test-WindowsTraceNeedsElevation $Address $Method)) {
+        $openHelper = if ($Capture) {
+            # Route changes replace the UDP socket. The shared capture owns the lease until it finishes.
+            if (!$Transport.TraceLease) {
+                $Transport.TraceLease = $ElevationGrant.BeginRun(!$Capture.OperatorUsesAccess)
+                $Capture.WatchElevationOwner([Action[bool]]$Transport.TraceLease.SetOperatorUse)
+            }
+            $Transport.TraceLease.TraceFactory($Method -eq 'Npcap')
+        } else { $ElevationGrant.TraceFactory($Method -eq 'Npcap') }
+    }
+    $type::new($Address, ($Method -eq 'Npcap'), $openMonitor, $openHelper)
+}
+
+function Test-WindowsTraceNeedsElevation {
+    param ([Net.IPAddress]$Address, [string]$Method)
+    if ([Net.IPAddress]::IsLoopback($Address) -or (Test-DhcpPacketPrivileges)) { return $false }
+    if ([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces().Where({
+        $_.GetIPProperties().UnicastAddresses.Where({ $_.Address.Equals($Address) }, 'First').Count
+    }, 'First').Count) { return $false }
+    if ($Method -eq 'Npcap') { return [bool](Get-NpcapAccess $false).requiresElevation }
+    $type = "$(Initialize-DhcpClient).PktmonDiscoveryLink" -as [type]
+    $type::IsAvailable
+}
+
+function Initialize-NetworkTraceLinuxIcmp {
+    param ($Transport, [switch]$AllowPrompt)
+    if ($Transport.LinuxIcmpChecked) { return }
+    if (!(Test-NetworkToolsLinuxIcmp $Transport.Target.AddressFamily)) {
+        try {
+            if (!$Transport.ElevationGrant -and !$Transport.Stream) {
+                $Transport.ElevationGrant = Get-NetworkToolsTerminalGrant -Required:($AllowPrompt -and $Transport.Probe -ne 'Auto')
+            }
+            if (!$Transport.ElevationGrant -or $Transport.ElevationGrant.GetStatus().State -ne 'Active') {
+                throw 'Linux denied ICMP sockets. Run Start-NetworkToolsElevation or choose UDP.'
+            }
+        } catch {
+            $cause = Get-NetworkTraceCause $_.Exception
+            throw [UnauthorizedAccessException]::new($cause.Message, $cause)
+        }
+        $Transport.LinuxIcmpViaHelper = $true
+    }
+    $Transport.LinuxIcmpChecked = $true
+}
+
+function Close-NetworkTraceLease {
+    param ($Transport)
+
+    $lease = $Transport.TraceLease
+    if (!$lease) { return }
+    try {
+        if ($Transport.Capture) { $Transport.Capture.WatchElevationOwner($null) }
+    } finally {
+        $Transport.TraceLease = $null
+        $lease.Dispose()
+    }
 }
 
 function New-NetworkTraceTask {
     param ($Item, $Transport)
     if (!$Item.Hop) { return [Threading.Tasks.Task]::Delay(1000, $Transport.Token) }
     if ($IsLinux) {
+        if ($Item.Protocol -eq 'ICMP') {
+            Initialize-NetworkTraceLinuxIcmp $Transport -AllowPrompt:(!$Transport.Live)
+        }
+        if ($Item.Protocol -eq 'ICMP' -and $Transport.LinuxIcmpViaHelper) {
+            if (!$Transport.TraceLease) {
+                $peerOnly = $Transport.Capture -and !$Transport.Capture.OperatorUsesAccess
+                $Transport.TraceLease = $Transport.ElevationGrant.BeginRun([bool]$peerOnly)
+                if ($Transport.Capture) { $Transport.Capture.WatchElevationOwner([Action[bool]]$Transport.TraceLease.SetOperatorUse) }
+            }
+            return $Transport.TraceLease.ProbeLinuxAsync($Transport.Target, $Item.Hop, $Transport.TimeoutMs, $Transport.Token)
+        }
         return $Transport.LinuxProbe::ProbeAsync($Transport.Target, ($Item.Protocol -eq 'UDP'), $Item.Hop, $Transport.TimeoutMs, $Transport.Token)
     }
     if ($Item.Protocol -eq 'UDP') {
         if (!$Transport.Udp) {
             $Item.OpeningUdp = $true
-            $Transport.Udp = New-WindowsTraceUdp $Transport.Target $Transport.UdpCapture
+            $Transport.Udp = New-WindowsTraceUdp $Transport.Target $Transport.UdpCapture $Transport.ElevationGrant $Transport.Capture $Transport
             $Item.OpeningUdp = $false
             Write-Verbose "UDP replies via $($Transport.Udp.CaptureMethod)."
         }
@@ -309,6 +378,23 @@ function Get-NetworkTraceSocketFailure {
             { $_ -in 1232,11003 } { 'HostUnreachable' }
             11010 { 'TimedOut' }
             default { [Net.Sockets.SocketError]$cause.NativeErrorCode }
+        }
+    }
+    elseif ($IsLinux -and $cause -is [ComponentModel.Win32Exception]) {
+        $code = switch ($cause.NativeErrorCode) {
+            4 { 'Interrupted' }
+            11 { 'WouldBlock' }
+            99 { 'AddressNotAvailable' }
+            100 { 'NetworkDown' }
+            101 { 'NetworkUnreachable' }
+            102 { 'NetworkReset' }
+            103 { 'ConnectionAborted' }
+            104 { 'ConnectionReset' }
+            105 { 'NoBufferSpaceAvailable' }
+            110 { 'TimedOut' }
+            111 { 'ConnectionRefused' }
+            112 { 'HostDown' }
+            113 { 'HostUnreachable' }
         }
     }
     else { return }
@@ -703,6 +789,11 @@ function Test-NetworkTraceNonInteractive {
     $false
 }
 
+function Test-NetworkTraceLiveTerminal {
+    $Host.Name -eq 'ConsoleHost' -and $Host.UI.SupportsVirtualTerminal -and
+        ![Console]::IsInputRedirected -and ![Console]::IsOutputRedirected -and !(Test-NetworkTraceNonInteractive)
+}
+
 function ConvertTo-NetworkTraceFingerprint {
     param ([string]$Value)
     $value = $Value -replace '[:\s-]',''
@@ -755,7 +846,7 @@ function Start-NetworkTraceListener {
             $key = if ($Live -and !$refresh) { Read-NetworkTraceKey $terminal }
             $refresh = $false
             if ($key -eq 'Quit') { break }
-            Update-NetworkTraceJobs $hub $jobs $manifest 8 -Reported $traceWarnings
+            Update-NetworkTraceJobs $hub $jobs $manifest 8 -Reported $traceWarnings -ElevationGrant (Get-NetworkToolsTerminalGrant)
             if ($null -eq $items -or $view.revision -ne $hub.Revision) {
                 $terminal.Dirty = $true
                 try {
@@ -1040,7 +1131,7 @@ function Set-NetworkTracePeerFailure {
 }
 
 function Invoke-NetworkTraceComparison {
-    param ([string[]]$Peer, [string[]]$PeerFingerprint, $LocalAddress, $Target, $Probe, $Count, $MaxHops, $TimeoutMs, $UdpCapture, $AsObject, $Live, $StopToken, [switch]$OmitSourceKey, $Resolver, [string]$DisplayName, $Graph, $CsvPath, [switch]$Append, [switch]$IncludePeerLink)
+    param ([string[]]$Peer, [string[]]$PeerFingerprint, $LocalAddress, $Target, $Probe, $Count, $MaxHops, $TimeoutMs, $UdpCapture, $AsObject, $Live, $StopToken, [switch]$OmitSourceKey, $Resolver, [string]$DisplayName, $Graph, $CsvPath, [switch]$Append, [switch]$IncludePeerLink, $ElevationGrant)
     if ($Count -gt 30 -or $TimeoutMs -gt 3000) { throw 'Peer comparisons support up to 30 rounds and a timeout up to 3000 ms.' }
     if ($PeerFingerprint -and $PeerFingerprint.Count -ne $Peer.Count) {
         throw 'Supply one -PeerFingerprint per peer in the same order as -Peer, or omit -PeerFingerprint.'
@@ -1062,6 +1153,7 @@ function Invoke-NetworkTraceComparison {
         @{ Endpoint = $endpoint; Address = $address; Pin = $pin; Live = $Live
            Side = @{ IsLocal = $false; Hops = @{}; Last = 0L; Gap = $false } }
     })
+    if (!$ElevationGrant) { $ElevationGrant = Get-NetworkToolsTerminalGrant }
     $manifest = Join-Path $script:NetworkToolsRoot 'Network-Tools.psd1'
     $hub = New-NetworkTraceHub
     $jobs = [Collections.Generic.List[object]]::new()
@@ -1138,7 +1230,7 @@ function Invoke-NetworkTraceComparison {
                     if ($addresses.Count -eq 1) { $local.Address = $addresses[0] }
                 }
             }
-            Update-NetworkTraceJobs $hub $jobs $manifest 8 $UdpCapture -Reported $traceWarnings
+            Update-NetworkTraceJobs $hub $jobs $manifest 8 $UdpCapture -Reported $traceWarnings -ElevationGrant $ElevationGrant
             if ($CsvPath) { Sync-NetworkTraceRecording $hub $terminal }
             if ($feed) {
                 $view = $hub.ReadFeed($feed)
@@ -1330,7 +1422,7 @@ function Invoke-NetworkTraceroute {
     One timeout at a known destination ends the round. A second consecutive miss resumes discovery.
     Both runs ICMP and UDP independently with Count rounds per protocol. UDP uses destination port 33434.
     .PARAMETER UdpCapture
-    Windows UDP reply capture defaults to PacketMonitor as administrator. Select Npcap
+    Windows UDP reply capture defaults to PacketMonitor and needs administrator access. Select Npcap
     only if your license permits this use. Loopback needs neither.
     .PARAMETER MaxHops
     Highest TTL or IPv6 hop limit to probe.
@@ -1404,14 +1496,13 @@ function Invoke-NetworkTraceroute {
         [switch]$AsObject,
         [Parameter(DontShow, ParameterSetName='Solo')]$TraceHub,
         [Parameter(DontShow, ParameterSetName='Solo')]$Capture,
+        [Parameter(DontShow, ParameterSetName='Solo')]$ElevationGrant,
         [Parameter(DontShow, ParameterSetName='Solo')][switch]$Stream,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
     $ErrorActionPreference = 'Stop'
-    $live = !$AsObject -and !$Stream -and $Host.Name -eq 'ConsoleHost' -and $Host.UI.SupportsVirtualTerminal -and
-        ![Console]::IsInputRedirected -and ![Console]::IsOutputRedirected
-    if ($live -and (Test-NetworkTraceNonInteractive)) { $live = $false }
+    $live = !$AsObject -and !$Stream -and (Test-NetworkTraceLiveTerminal)
     if ($PSCmdlet.ParameterSetName -eq 'Listen') {
         if (!$Listen) { throw 'Specify -Listen to start a listener.' }
         try { Start-NetworkTraceListener $LocalAddress $Port $PeerFingerprint $DisplayName $AutoAccept $live $StopToken $AsObject }
@@ -1447,13 +1538,28 @@ function Invoke-NetworkTraceroute {
     if (!$Count -and !$live -and !$Stream) { $Count = 3 }
     $Probe = @('Auto','ICMP','UDP','Both').Where({ $_ -eq $Probe }, 'First')[0]
     if (!$IsWindows -and $PSBoundParameters.ContainsKey('UdpCapture')) { throw 'UdpCapture selects a Windows capture provider. On Linux, use -Probe UDP.' }
-    $resolver = if ($ResolveDns) { New-NetworkTraceDns }
     if ($PSCmdlet.ParameterSetName -eq 'Peer') {
-        try { Invoke-NetworkTraceComparison $Peer $PeerFingerprint $LocalAddress $targetText $Probe $Count $MaxHops $TimeoutMs $UdpCapture $AsObject $live $StopToken -OmitSourceKey:$OmitSourceKey -Resolver $resolver -DisplayName $DisplayName -Graph $graph -CsvPath $CsvPath -Append:$Append -IncludePeerLink:$IncludePeerLink }
+        $resolver = if ($ResolveDns) { New-NetworkTraceDns }
+        try { Invoke-NetworkTraceComparison $Peer $PeerFingerprint $LocalAddress $targetText $Probe $Count $MaxHops $TimeoutMs $UdpCapture $AsObject $live $StopToken -OmitSourceKey:$OmitSourceKey -Resolver $resolver -DisplayName $DisplayName -Graph $graph -CsvPath $CsvPath -Append:$Append -IncludePeerLink:$IncludePeerLink -ElevationGrant $ElevationGrant }
         catch [Management.Automation.MethodInvocationException] { throw (Get-NetworkTraceCause $_.Exception) }
         finally { if ($resolver) { $resolver.Cancel() } }
         return
     }
+    if ($IsWindows -and !$Stream -and $Probe -ne 'ICMP') {
+        if ($Probe -in 'UDP','Both' -and (Test-WindowsTraceNeedsElevation $target $UdpCapture)) {
+            if ((Get-NetworkToolsElevation).State -ne 'Active') {
+                if (!(Test-NetworkToolsDirectElevationCommand)) {
+                    throw 'UDP traceroute needs network access. Run Start-NetworkToolsElevation in this terminal first.'
+                }
+                try { Start-NetworkToolsElevation } catch { $PSCmdlet.ThrowTerminatingError($_) }
+                Write-Information 'Network Tools elevation is running. Run Stop-NetworkToolsElevation to release it.' -InformationAction Continue
+            }
+        }
+        if ('NetworkTools.Elevation.ElevationGrant' -as [type]) {
+            $ElevationGrant = [NetworkTools.Elevation.ElevationGrant]::Terminal
+        }
+    }
+    $resolver = if ($ResolveDns) { New-NetworkTraceDns }
     $protocols = if ($Probe -eq 'Both') { 'UDP','ICMP' } elseif ($Probe -eq 'UDP') { 'UDP' } else { 'ICMP' }
     $udpAvailable = $IsWindows -or $IsLinux
     if ($Probe -in 'UDP','Both' -and !$udpAvailable) { throw 'UDP requires Windows or Linux.' }
@@ -1468,7 +1574,10 @@ function Invoke-NetworkTraceroute {
     $cancel = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken)
     $transport = @{
         Target = $target; TimeoutMs = $TimeoutMs; Token = $cancel.Token
-        LinuxProbe = $linuxProbe; WindowsProbe = $windowsProbe; Udp = $null; UdpCapture = $UdpCapture
+        LinuxProbe = $linuxProbe; WindowsProbe = $windowsProbe; Udp = $null; UdpCapture = $UdpCapture; ElevationGrant = $ElevationGrant
+        Probe = $Probe; Stream = [bool]$Stream; Live = $live
+        LinuxIcmpChecked = $false; LinuxIcmpViaHelper = $false
+        Capture = $Capture; TraceLease = $null
         Ping = [Net.NetworkInformation.Ping]::new()
         Options = [Net.NetworkInformation.PingOptions]::new(); Payload = [byte[]]::new(32)
     }
@@ -1501,7 +1610,19 @@ function Invoke-NetworkTraceroute {
             $null = $recordingHub.StartLocal($targetText,$Count,$MaxHops,$TimeoutMs,$Probe,$UdpCapture)
             $Capture = $recordingHub.Next()
         }
-        if ($live) { Open-NetworkTraceTerminal $terminal }
+        if ($live) {
+            if ($IsLinux -and $Probe -in 'ICMP','Both') {
+                # In a foreground terminal, sudo must be able to read input and receive Ctrl+C.
+                try { Initialize-NetworkTraceLinuxIcmp $transport -AllowPrompt }
+                catch [UnauthorizedAccessException] {
+                    if ($Probe -eq 'ICMP') { throw }
+                    Write-Verbose "Continuing with UDP. $(Get-NetworkTraceError $_.Exception)"
+                    $protocols = 'UDP'
+                    $icmpAvailable = $false
+                }
+            }
+            Open-NetworkTraceTerminal $terminal
+        }
         # Hop zero starts a round. A delay belongs only to its own protocol, so a
         # silent route never holds up the next round of the other protocol.
         foreach ($kind in $protocols) {
@@ -1539,15 +1660,17 @@ function Invoke-NetworkTraceroute {
                     }
                     $failureStatus = if ($routeLost) { 'BadRoute' } elseif ($transientFailure -eq 'TimedOut') { 'TimedOut' } else { 'Unknown' }
                     $reply = @{ Status = $failureStatus; Address = $null; RoundtripTime = 0 }
-                } elseif ($Probe -eq 'Auto' -and $IsLinux -and $protocol -eq 'ICMP' -and
-                    ($_.Exception -is [UnauthorizedAccessException] -or $_.Exception.InnerException -is [UnauthorizedAccessException])) {
+                } elseif ($Probe -in 'Auto','Both' -and $IsLinux -and $protocol -eq 'ICMP' -and
+                    ($transport.LinuxIcmpViaHelper -or (Get-NetworkTraceCause $_.Exception) -is [UnauthorizedAccessException])) {
                     Write-Verbose "Continuing with UDP. $(Get-NetworkTraceError $_.Exception)"
                     $icmpAvailable = $false
-                    & $launch UDP 1 $round
+                    Close-NetworkTraceLease $transport
+                    if ($Probe -eq 'Auto') { & $launch UDP 1 $round }
                     continue
                 } elseif ($Probe -eq 'Auto' -and $item.OpeningUdp) {
                     Write-Verbose "Continuing with ICMP. $(Get-NetworkTraceError $_.Exception)"
                     $udpAvailable = $false
+                    Close-NetworkTraceLease $transport
                     & $launch ICMP 1 $round
                     continue
                 } else { throw }
@@ -1632,7 +1755,8 @@ function Invoke-NetworkTraceroute {
             }
             $cancel.Dispose()
             if ($Capture) { $TraceHub.Finish($Capture, $traceState, $traceError) }
-            if ($transport.Udp) { $transport.Udp.Dispose() }
+            try { if ($transport.Udp) { $transport.Udp.Dispose() } }
+            finally { Close-NetworkTraceLease $transport }
             $transport.Ping.Dispose()
         } finally {
             Close-NetworkTraceTerminal $terminal

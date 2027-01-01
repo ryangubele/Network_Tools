@@ -26,6 +26,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$env:NETWORK_TOOLS_TEST_NO_ELEVATION = '1'
 $root = Split-Path -Parent $PSScriptRoot
 $entryPoint = $PSCommandPath
 $platform = if ($IsWindows) { 'Windows' } elseif ($IsLinux) { 'Linux' } else { 'Other' }
@@ -113,14 +114,22 @@ function Get-PesterPaths {
         $inventory -cmatch '^tests/web/.+\.Tests\.ps1$'
         'tests/Whois.Tests.ps1'
         'tests/StartupSpeed.Tests.ps1'
+        'tests/LinuxElevation.Tests.ps1'
+        'tests/WindowsElevation.Tests.ps1'
     )
     $unowned = @($inventory | Where-Object { $_ -notin $ordinary -and $_ -ne $interop })
     if ($unowned) { throw "Test files with no CI owner: $($unowned -join ', ')" }
-    foreach ($required in 'tests/Network-Tools.Tests.ps1', 'tests/StartupSpeed.Tests.ps1', $interop) {
+    foreach ($required in $ordinary + $interop) {
         if ($required -cnotin $inventory) { throw "Required test file missing: $required" }
     }
     foreach ($file in $inventory) {
-        if (!(Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) { throw "Test file missing: $file" }
+        $path = Join-Path $root $file
+        if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Test file missing: $file" }
+        $scriptAst = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+        $first = $scriptAst.EndBlock.Statements | Select-Object -First 1
+        if ($first.Extent.Text -cnotmatch '^\$env:NETWORK_TOOLS_TEST_NO_ELEVATION\s*=\s*''1''$') {
+            throw "Set the no-prompt guard as the first statement in $file."
+        }
     }
     $ordinary | ForEach-Object { Join-Path $root $_ }
 }

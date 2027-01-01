@@ -3,6 +3,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -152,6 +153,7 @@ namespace NetworkTools.BandwidthTest
         internal long Iperf2DurationUs { get; set; }
         public int Classic { get; set; }
         public int ReturnPort { get; set; }
+        public Func<IPEndPoint, bool, int, int, Socket> BindProtected { get; set; }
         public int MulticastTtl { get; set; } = 1;
         public long RemoteBandwidth { get; set; }
         public long Bandwidth { get; set; }
@@ -807,7 +809,7 @@ namespace NetworkTools.BandwidthTest
         private readonly CancellationTokenSource _cancel = new CancellationTokenSource();
         private readonly ConcurrentQueue<BandwidthInteropRun> _runs = new ConcurrentQueue<BandwidthInteropRun>();
         private readonly ConcurrentQueue<BandwidthInteropRun> _results = new ConcurrentQueue<BandwidthInteropRun>();
-        private readonly TcpListener _listener;
+        private readonly Socket _listener;
         private readonly Task _worker;
         private string _error;
 
@@ -825,36 +827,50 @@ namespace NetworkTools.BandwidthTest
                 bool dual = address.Equals(IPAddress.IPv6Any) && settings.Family != 6 && settings.BindAddress == null;
                 if (settings.Protocol == "iperf2" && settings.Udp)
                 {
-                    _iperf2UdpListener = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+                    bool multicast = IsMulticastAddress(address);
+                    IPAddress bind = !multicast ? address : address.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any;
+                    int options = (dual ? 4 : 0) | (multicast ? 1 : 0);
+                    var endpoint = new IPEndPoint(bind, settings.Port);
+                    var preBound = settings.BindProtected?.Invoke(endpoint, false, options, 0);
+                    _iperf2UdpListener = preBound ?? new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
                     try
                     {
-                        if (dual) _iperf2UdpListener.DualMode = true;
                         Wire.DisableUdpConnectionReset(_iperf2UdpListener);
                         ConfigureDataSocket(_iperf2UdpListener, settings);
-                        if (IsMulticastAddress(address))
+                        if (preBound == null)
                         {
-                            IPAddress any = address.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any;
-                            _iperf2UdpListener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-                            _iperf2UdpListener.Bind(new IPEndPoint(any, settings.Port));
+                            if (dual) _iperf2UdpListener.DualMode = true;
+                            if (multicast) _iperf2UdpListener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                            _iperf2UdpListener.Bind(endpoint);
+                        }
+                        if (multicast)
+                        {
                             if (address.AddressFamily == AddressFamily.InterNetworkV6)
                                 _iperf2UdpListener.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.AddMembership, new IPv6MulticastOption(address, address.ScopeId));
                             else
                                 _iperf2UdpListener.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership, new MulticastOption(address));
                         }
-                        else _iperf2UdpListener.Bind(new IPEndPoint(address, settings.Port));
                     }
                     catch { _iperf2UdpListener.Dispose(); _cancel.Dispose(); throw; }
                 }
                 else
                 {
-                    _listener = new TcpListener(address, settings.Port);
-                    if (dual) _listener.Server.DualMode = true;
-                    try { _listener.Start(128); }
-                    catch { _listener.Stop(); _cancel.Dispose(); throw; }
+                    try { _listener = OpenTcpListener(address, settings.Port, dual, 128); }
+                    catch { _cancel.Dispose(); throw; }
                 }
             }
             _worker = Task.Factory.StartNew(Run, CancellationToken.None,
                 TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+
+        private Socket OpenTcpListener(IPAddress address, int port, bool dual, int backlog)
+        {
+            var preBound = _settings.BindProtected?.Invoke(new IPEndPoint(address, port), true, dual ? 4 : 0, backlog);
+            if (preBound != null) return preBound;
+            var listener = new TcpListener(address, port);
+            if (dual) listener.Server.DualMode = true;
+            try { listener.Start(backlog); return listener.Server; }
+            catch { listener.Stop(); throw; }
         }
 
         public BandwidthInteropRun TakeRun()
@@ -955,14 +971,14 @@ namespace NetworkTools.BandwidthTest
                 {
                     while (!_cancel.IsCancellationRequested)
                     {
-                        if (_runs.Count >= 16 || _results.Count >= 16 || !_listener.Pending())
+                        if (_runs.Count >= 16 || _results.Count >= 16 || !_listener.Poll(0, SelectMode.SelectRead))
                         {
                             _cancel.Token.WaitHandle.WaitOne(20);
                             continue;
                         }
                         try
                         {
-                            using (Socket socket = _listener.AcceptSocket())
+                            using (Socket socket = _listener.Accept())
                             using (_cancel.Token.Register(socket.Dispose))
                             {
                                 if (_settings.Protocol == "iperf2") RunIperf2TcpServer(socket);
@@ -1141,11 +1157,13 @@ namespace NetworkTools.BandwidthTest
         {
             var local = (IPEndPoint)control.LocalEndPoint;
             IPAddress bind = NormalizeAddress(local.Address);
-            using (var socket = new Socket(bind.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
+            var endpointToBind = new IPEndPoint(bind, local.Port);
+            var preBound = _settings.BindProtected?.Invoke(endpointToBind, false, 0, 0);
+            using (var socket = preBound ?? new Socket(bind.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
             using (_cancel.Token.Register(socket.Dispose))
             {
                 ConfigureDataSocket(socket, settings);
-                socket.Bind(new IPEndPoint(bind, local.Port));
+                if (preBound == null) socket.Bind(endpointToBind);
                 SendState(control, CreateStreams);
                 var peers = new List<IPEndPoint>();
                 var accepted = new HashSet<IPEndPoint>();
@@ -1243,9 +1261,9 @@ namespace NetworkTools.BandwidthTest
                 while (sockets.Count < request.StreamCount)
                 {
                     _cancel.Token.ThrowIfCancellationRequested();
-                    if (!_listener.Server.Poll(RemainingMs(deadline) * 1000, SelectMode.SelectRead))
+                    if (!_listener.Poll(RemainingMs(deadline) * 1000, SelectMode.SelectRead))
                         throw new TimeoutException("Timed out waiting for iperf3 data streams.");
-                    Socket socket = _listener.AcceptSocket();
+                    Socket socket = _listener.Accept();
                     try
                     {
                         using (_cancel.Token.Register(socket.Dispose))
@@ -1331,7 +1349,7 @@ namespace NetworkTools.BandwidthTest
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             _cancel.Cancel();
-            _listener?.Stop();
+            _listener?.Dispose();
             _iperf2UdpListener?.Dispose();
             _worker.GetAwaiter().GetResult();
             _cancel.Dispose();
@@ -1627,7 +1645,7 @@ namespace NetworkTools.BandwidthTest
             }
             var connections = new List<Socket>();
             var returnSockets = new List<Socket>();
-            TcpListener callback = null;
+            Socket callback = null;
             try
             {
                 Socket first = ConnectControl();
@@ -1637,8 +1655,7 @@ namespace NetworkTools.BandwidthTest
                 {
                     var local = (IPEndPoint)first.LocalEndPoint;
                     int port = _settings.ReturnPort > 0 ? _settings.ReturnPort : _settings.Port;
-                    callback = new TcpListener(local.Address, port);
-                    callback.Start(_settings.Parallel);
+                    callback = OpenTcpListener(local.Address, port, false, _settings.Parallel);
                 }
                 byte[] header = new byte[Iperf2Wire.HeaderSize];
                 Iperf2Wire.WriteHeader(header, _settings);
@@ -1656,9 +1673,9 @@ namespace NetworkTools.BandwidthTest
                     while (returnSockets.Count < _settings.Parallel)
                     {
                         _cancel.Token.ThrowIfCancellationRequested();
-                        if (!callback.Server.Poll(RemainingMs(deadline) * 1000, SelectMode.SelectRead))
+                        if (!callback.Poll(RemainingMs(deadline) * 1000, SelectMode.SelectRead))
                             throw new TimeoutException("Timed out waiting for the iperf2 return connection.");
-                        Socket returned = callback.AcceptSocket();
+                        Socket returned = callback.Accept();
                         try
                         {
                             using (_cancel.Token.Register(returned.Dispose))
@@ -1680,7 +1697,7 @@ namespace NetworkTools.BandwidthTest
             }
             finally
             {
-                callback?.Stop();
+                callback?.Dispose();
                 foreach (Socket socket in connections) socket.Dispose();
                 foreach (Socket socket in returnSockets) socket.Dispose();
             }
@@ -1716,9 +1733,9 @@ namespace NetworkTools.BandwidthTest
                 while (connections.Count < request.Parallel)
                 {
                     _cancel.Token.ThrowIfCancellationRequested();
-                    if (!_listener.Server.Poll(RemainingMs(deadline) * 1000, SelectMode.SelectRead))
+                    if (!_listener.Poll(RemainingMs(deadline) * 1000, SelectMode.SelectRead))
                         throw new TimeoutException("Timed out waiting for iperf2 parallel streams.");
-                    Socket socket = _listener.AcceptSocket();
+                    Socket socket = _listener.Accept();
                     try
                     {
                         using (_cancel.Token.Register(socket.Dispose))
@@ -2169,7 +2186,7 @@ namespace NetworkTools.BandwidthTest
             var local = (IPEndPoint)control.LocalEndPoint;
             IPAddress bind = NormalizeAddress(local.Address);
             IPAddress remote = NormalizeAddress(peer.Address);
-            using (Socket udp = OpenBtestServerUdp(bind, request.Parallel))
+            using (Socket udp = OpenBtestServerUdp(bind, request.Parallel, _settings.BindProtected))
             using (_cancel.Token.Register(udp.Dispose))
             {
                 int port = ((IPEndPoint)udp.LocalEndPoint).Port;
@@ -2236,9 +2253,9 @@ namespace NetworkTools.BandwidthTest
                 while (connections.Count < request.Parallel)
                 {
                     _cancel.Token.ThrowIfCancellationRequested();
-                    if (!_listener.Server.Poll(RemainingMs(deadline) * 1000, SelectMode.SelectRead))
+                    if (!_listener.Poll(RemainingMs(deadline) * 1000, SelectMode.SelectRead))
                         throw new TimeoutException("Timed out waiting for MikroTik btest TCP streams.");
-                    Socket socket = _listener.AcceptSocket();
+                    Socket socket = _listener.Accept();
                     try
                     {
                         using (_cancel.Token.Register(socket.Dispose))
@@ -2259,11 +2276,11 @@ namespace NetworkTools.BandwidthTest
             finally { for (int i = 1; i < connections.Count; i++) connections[i].Dispose(); }
         }
 
-        private static Socket OpenBtestServerUdp(IPAddress address, int connections)
+        private static Socket OpenBtestServerUdp(IPAddress address, int connections, Func<IPEndPoint, bool, int, int, Socket> bindProtected)
         {
             // The client derives its own ports from the server port.
             int lastPort = 65536 - BtestPortOffset - connections;
-            return OpenBtestServerUdp(address, lastPort, BtestServerPorts(lastPort));
+            return OpenBtestServerUdp(address, lastPort, BtestServerPorts(lastPort), bindProtected);
         }
 
         private static IEnumerable<int> BtestServerPorts(int lastPort)
@@ -2273,12 +2290,13 @@ namespace NetworkTools.BandwidthTest
             for (int i = 0; i < 64; i++) yield return RandomNumberGenerator.GetInt32(49152, lastPort + 1);
         }
 
-        private static Socket OpenBtestServerUdp(IPAddress address, int lastPort, IEnumerable<int> ports)
+        private static Socket OpenBtestServerUdp(IPAddress address, int lastPort, IEnumerable<int> ports,
+            Func<IPEndPoint, bool, int, int, Socket> bindProtected = null)
         {
             foreach (int port in ports)
             {
                 Socket socket;
-                try { socket = OpenBtestUdp(address, port); }
+                try { socket = OpenBtestUdp(address, port, bindProtected); }
                 catch (SocketException e) when (e.SocketErrorCode == SocketError.AddressAlreadyInUse ||
                     e.SocketErrorCode == SocketError.AccessDenied) { continue; }
                 if (((IPEndPoint)socket.LocalEndPoint).Port <= lastPort) return socket;
@@ -2287,12 +2305,14 @@ namespace NetworkTools.BandwidthTest
             throw new IOException("Cannot allocate a valid MikroTik btest UDP port.");
         }
 
-        private static Socket OpenBtestUdp(IPAddress address, int port)
+        private static Socket OpenBtestUdp(IPAddress address, int port, Func<IPEndPoint, bool, int, int, Socket> bindProtected = null)
         {
-            var socket = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            var endpoint = new IPEndPoint(address, port);
+            var preBound = bindProtected?.Invoke(endpoint, false, 0, 0);
+            var socket = preBound ?? new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
             try
             {
-                socket.Bind(new IPEndPoint(address, port));
+                if (preBound == null) socket.Bind(endpoint);
                 Wire.DisableUdpConnectionReset(socket);
                 socket.SendTimeout = 500;
                 socket.ReceiveBufferSize = 1024 * 1024;
@@ -2847,25 +2867,6 @@ namespace NetworkTools.BandwidthTest
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct PacketFilter
-        {
-            public ushort Code;
-            public byte True, False;
-            public uint Value;
-            public PacketFilter(ushort code, byte yes, byte no, uint value)
-            {
-                Code = code; True = yes; False = no; Value = value;
-            }
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct PacketProgram
-        {
-            public ushort Length;
-            public IntPtr Instructions;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
         private struct PollDescriptor
         {
             public int Fd;
@@ -2879,8 +2880,6 @@ namespace NetworkTools.BandwidthTest
             [DllImport("libc", SetLastError = true)]
             public static extern int setsockopt(int fd, int level, int option, ref int value, uint length);
             [DllImport("libc", SetLastError = true)]
-            public static extern int setsockopt(int fd, int level, int option, ref PacketProgram value, uint length);
-            [DllImport("libc", SetLastError = true)]
             public static extern int getsockopt(int fd, int level, int option, [Out] uint[] stats, ref uint length);
             [DllImport("libc", SetLastError = true)]
             public static extern int poll(ref PollDescriptor descriptor, UIntPtr count, int timeout);
@@ -2893,10 +2892,14 @@ namespace NetworkTools.BandwidthTest
         private sealed class WindowsCapture
         {
             public Socket Socket;
+            public IDisposable Relay;
+            public Func<long> RelayDrops;
+            public Action<int> AddPort;
             public Thread Thread;
         }
 
         private readonly object _gate = new object();
+        private readonly object _windowsGate = new object();
         private readonly Dictionary<string, Owner> _owners = new Dictionary<string, Owner>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<Flow, List<Binding>> _flows = new Dictionary<Flow, List<Binding>>();
         private readonly Dictionary<(Address, Address, int), int> _udpPaths = new Dictionary<(Address, Address, int), int>();
@@ -2912,6 +2915,11 @@ namespace NetworkTools.BandwidthTest
         private int _disposeStarted;
         private int _fd = -1;
         private Thread _linuxThread;
+        private IDisposable _linuxRelay;
+        private Func<long> InitialRelayDrops;
+        private Action<int> _linuxRelayAddPort;
+        private string _relayError;
+        public string RelayError => Volatile.Read(ref _relayError);
         private long _drops;
 
         public static PacketObservation TryOpen(int testPort)
@@ -2930,9 +2938,18 @@ namespace NetworkTools.BandwidthTest
         }
 
         public static PacketObservation TryOpen(int testPort, int[] remoteTestPorts, bool useNpcap)
+            => TryOpen(testPort, remoteTestPorts, useNpcap, false, null);
+
+        private Func<IPAddress, int[], bool, Tuple<IDisposable, Func<(byte[], long, byte)>, WaitHandle, Func<long>, Action<int>>> _relay;
+        private bool _restrictedNpcap;
+
+        public static PacketObservation TryOpen(int testPort, int[] remoteTestPorts, bool useNpcap, bool restrictedNpcap,
+            Func<IPAddress, int[], bool, Tuple<IDisposable, Func<(byte[], long, byte)>, WaitHandle, Func<long>, Action<int>>> relay)
         {
             if (testPort < 1 || testPort > 65535) { return null; }
             var observer = new PacketObservation(useNpcap);
+            observer._relay = relay;
+            observer._restrictedNpcap = restrictedNpcap;
             observer._ports.Add(testPort);
             if (remoteTestPorts != null)
             {
@@ -2948,7 +2965,26 @@ namespace NetworkTools.BandwidthTest
                 {
 
                     observer._fd = Linux.socket(17, 3 | 0x80000, (ushort)IPAddress.HostToNetworkOrder((short)3));
-                    if (observer._fd < 0) { return null; }
+                    if (observer._fd < 0)
+                    {
+                        if (relay == null) return null;
+                        try
+                        {
+                            var source = relay(null, new List<int>(observer._ports).ToArray(), false);
+                            observer._linuxRelay = source.Item1;
+                            observer.InitialRelayDrops = source.Item4;
+                            observer._linuxRelayAddPort = source.Item5;
+                            observer._linuxThread = new Thread(() => observer.RunLinuxRelay(source.Item2, source.Item3))
+                                { IsBackground = true, Name = "bwtest-elevated-observation" };
+                            observer._linuxThread.Start();
+                            return observer;
+                        }
+                        catch (Exception error) when (error is IOException || error is Win32Exception || error is InvalidOperationException)
+                        {
+                            observer.Dispose();
+                            return null;
+                        }
+                    }
                     int receiveBuffer = 8 * 1024 * 1024;
 
                     if (Linux.setsockopt(observer._fd, 1, 33, ref receiveBuffer, 4) != 0)
@@ -2960,130 +2996,14 @@ namespace NetworkTools.BandwidthTest
                 else if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) { return null; }
                 return observer;
             }
-            catch (Exception ex) when (ex is SocketException || ex is DllNotFoundException || ex is EntryPointNotFoundException)
+            catch (Exception ex) when (ex is Win32Exception || ex is DllNotFoundException || ex is EntryPointNotFoundException)
             {
                 observer.Dispose();
                 return null;
             }
         }
 
-        private bool InstallLinuxFilter()
-        {
-            var filter = new List<PacketFilter>();
-            var labels = new Dictionary<string, int>();
-            var jumps = new List<KeyValuePair<int, string>>();
-
-            void Emit(ushort instruction, uint value)
-            {
-                filter.Add(new PacketFilter(instruction, 0, 0, value));
-            }
-
-            void Jump(string destination)
-            {
-                jumps.Add(new KeyValuePair<int, string>(filter.Count, destination));
-                Emit(0x05, 0);
-            }
-
-            void Equal(uint value, string destination)
-            {
-                filter.Add(new PacketFilter(0x15, 0, 1, value));
-                Jump(destination);
-            }
-
-            void Mark(string label) { labels.Add(label, filter.Count); }
-
-            Emit(0x20, unchecked((uint)(-4096 + 28)));
-            Equal(1, "Ethernet");
-            Equal(772, "Ethernet");
-            Emit(0x01, 0);
-            Jump("Version");
-            Mark("Ethernet");
-            Emit(0x28, 12);
-            Equal(0x0800, "L3");
-            Equal(0x86dd, "L3");
-            Equal(0x8100, "Vlan");
-            Equal(0x88a8, "Vlan");
-            Jump("Reject");
-            Mark("Vlan");
-            Emit(0x28, 16);
-            Equal(0x0800, "L3Vlan");
-            Equal(0x86dd, "L3Vlan");
-            Equal(0x8100, "DoubleVlan");
-            Equal(0x88a8, "DoubleVlan");
-            Jump("Reject");
-            Mark("DoubleVlan");
-            Emit(0x28, 20);
-            Equal(0x0800, "L3DoubleVlan");
-            Equal(0x86dd, "L3DoubleVlan");
-            Jump("Reject");
-            Mark("L3");
-            Emit(0x01, 14);
-            Jump("Version");
-            Mark("L3Vlan");
-            Emit(0x01, 18);
-            Jump("Version");
-            Mark("L3DoubleVlan");
-            Emit(0x01, 22);
-
-            Mark("Version");
-            Emit(0x50, 0);
-            Emit(0x54, 0xf0);
-            Equal(0x40, "IPv4");
-            Equal(0x60, "IPv6");
-            Jump("Reject");
-            Mark("IPv4");
-            Emit(0x50, 9);
-            Equal(6, "IPv4Ports");
-            Equal(17, "IPv4Udp");
-            Jump("Reject");
-            Mark("IPv4Udp");
-            Emit(0x48, 6);
-            Emit(0x54, 0x3fff);
-            Equal(0, "IPv4Ports");
-            Jump("Accept");
-            Mark("IPv4Ports");
-            Emit(0x50, 0);
-            Emit(0x54, 15);
-            Emit(0x64, 2);
-            Emit(0x0c, 0);
-            Emit(0x07, 0);
-            Jump("Ports");
-            Mark("IPv6");
-            Emit(0x50, 6);
-            Equal(6, "IPv6Ports");
-            Equal(17, "IPv6Ports");
-
-            Equal(0, "Accept");
-            Equal(43, "Accept");
-            Equal(44, "Accept");
-            Equal(51, "Accept");
-            Equal(60, "Accept");
-            Jump("Reject");
-            Mark("IPv6Ports");
-            Emit(0x00, 40);
-            Emit(0x0c, 0);
-            Emit(0x07, 0);
-            Mark("Ports");
-            Emit(0x48, 0);
-            foreach (int port in _ports) { Equal((uint)port, "Accept"); }
-            Emit(0x48, 2);
-            foreach (int port in _ports) { Equal((uint)port, "Accept"); }
-            Mark("Reject");
-            Emit(0x06, 0);
-            Mark("Accept");
-            Emit(0x06, uint.MaxValue);
-            foreach (var jump in jumps)
-            {
-                filter[jump.Key] = new PacketFilter(0x05, 0, 0, (uint)(labels[jump.Value] - jump.Key - 1));
-            }
-            var pin = GCHandle.Alloc(filter.ToArray(), GCHandleType.Pinned);
-            try
-            {
-                var program = new PacketProgram { Length = (ushort)filter.Count, Instructions = pin.AddrOfPinnedObject() };
-                return Linux.setsockopt(_fd, 1, 26, ref program, (uint)Marshal.SizeOf<PacketProgram>()) == 0;
-            }
-            finally { pin.Free(); }
-        }
+        private bool InstallLinuxFilter() => LinuxBandwidthFilter.Install(_fd, _ports);
 
         private Owner GetOwner(string owner)
         {
@@ -3125,11 +3045,34 @@ namespace NetworkTools.BandwidthTest
             return index;
         }
 
-        private bool OpenWindows(IPAddress address, int index)
+        private bool OpenWindows(IPAddress address, int index, int[] ports, int newPort)
         {
-            if (_useNpcap && OpenNpcap(address, index)) { return true; }
+            lock (_windowsGate)
+            {
+                if (_stopped) return false;
+                if (newPort > 0)
+                {
+                    foreach (var capture in _windows.Values)
+                    {
+                        try { capture.AddPort?.Invoke(newPort); }
+                        catch (Exception error) when (error is IOException || error is Win32Exception)
+                        {
+                            _failed = true;
+                            _relayError = error.Message;
+                        }
+                        catch (ObjectDisposedException) { _failed = true; }
+                    }
+                }
+                return OpenWindowsCapture(address, index, ports);
+            }
+        }
+
+        private bool OpenWindowsCapture(IPAddress address, int index, int[] ports)
+        {
             if (_windows.ContainsKey(address)) { return true; }
-            if (_windows.Count >= 32 || address.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(address)) { return false; }
+            if (_windows.Count >= 32 || IPAddress.IsLoopback(address)) { return false; }
+            if (_useNpcap && (_restrictedNpcap ? OpenWindowsRelay(address, index, ports, true) : OpenNpcap(address, index))) { return true; }
+            if (address.AddressFamily != AddressFamily.InterNetwork) { return false; }
             Socket socket = null;
             try
             {
@@ -3139,7 +3082,7 @@ namespace NetworkTools.BandwidthTest
                 socket.Bind(new IPEndPoint(address, 0));
                 socket.IOControl(IOControlCode.ReceiveAll, BitConverter.GetBytes(1), null);
                 var capture = new WindowsCapture { Socket = socket };
-                capture.Thread = new Thread(() => RunWindows(socket, address)) { IsBackground = true, Name = "bwtest-packet-observation" };
+                capture.Thread = new Thread(() => RunWindows(socket, address, index)) { IsBackground = true, Name = "bwtest-packet-observation" };
                 capture.Thread.Start();
                 _windows.Add(address, capture);
                 return true;
@@ -3147,8 +3090,55 @@ namespace NetworkTools.BandwidthTest
             catch (SocketException)
             {
                 socket?.Dispose();
+                return OpenWindowsRelay(address, index, ports, false);
+            }
+        }
+
+        private bool OpenWindowsRelay(IPAddress address, int index, int[] ports, bool npcap)
+        {
+            if (_relay == null) return false;
+            try
+            {
+                var relay = _relay(address, ports, npcap);
+                var capture = new WindowsCapture { Relay = relay.Item1, RelayDrops = relay.Item4, AddPort = relay.Item5 };
+                capture.Thread = new Thread(() => RunWindowsRelay(relay.Item2, relay.Item3, index))
+                    { IsBackground = true, Name = "bwtest-elevated-observation" };
+                _windows.Add(address, capture);
+                try { capture.Thread.Start(); }
+                catch { _windows.Remove(address); capture.Relay.Dispose(); throw; }
+                return true;
+            }
+            catch (Exception error) when (error is IOException || error is Win32Exception || error is InvalidOperationException)
+            {
+                _relayError = error.Message;
                 return false;
             }
+        }
+
+        private void RunWindowsRelay(Func<(byte[], long, byte)> read, WaitHandle ready, int index)
+        {
+            var ipv4 = new byte[256];
+            try
+            {
+                while (!_stopped)
+                {
+                    var (header, length, layer) = read();
+                    if (header == null) { ready.WaitOne(25); continue; }
+                    if (length < 0 || length > Int32.MaxValue) throw new InvalidDataException("Invalid observed packet length.");
+                    if (layer == 1) Observe(header, header.Length, (int)length, index, 1, null, false);
+                    else
+                    {
+                        int size = header.Length - 14;
+                        Buffer.BlockCopy(header, 14, ipv4, 0, size);
+                        Observe(ipv4, size, (int)length, index, 0, null, false);
+                    }
+                }
+            }
+            catch (Exception error) when (error is IOException || error is Win32Exception)
+            {
+                if (!_stopped) { _failed = true; _relayError = error.Message; }
+            }
+            catch (ObjectDisposedException) { if (!_stopped) _failed = true; }
         }
 
         public IDisposable RegisterTcp(string owner, Socket socket, bool tcpSink = false)
@@ -3200,7 +3190,7 @@ namespace NetworkTools.BandwidthTest
             lock (_gate)
             {
 
-                if (_stopped || _fd < 0 || !_ports.Contains(port) || _owners.ContainsKey(ownerName)) { return null; }
+                if (_stopped || (_fd < 0 && _linuxRelay == null) || !_ports.Contains(port) || _owners.ContainsKey(ownerName)) { return null; }
                 int index = interfaceIndex == 0 && localAddress != null ? GetInterface(localAddress) : interfaceIndex;
                 if (index == 0) { return null; }
                 bool ipv6 = group.AddressFamily == AddressFamily.InterNetworkV6;
@@ -3224,21 +3214,43 @@ namespace NetworkTools.BandwidthTest
             ulong localToken, ulong remoteToken, ulong localKey, ulong remoteKey, bool tcpSink = false)
         {
             if (String.IsNullOrEmpty(ownerName)) { return null; }
+            bool windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+            var localAddress = local == null ? null : Normalize(local.Address);
+            var remoteAddress = remote == null ? null : Normalize(remote.Address);
+            int index = 0, newPort = 0;
+            int[] ports = null;
+            if (localAddress != null && remoteAddress != null && localAddress.AddressFamily == remoteAddress.AddressFamily)
+            {
+                lock (_gate)
+                {
+                    index = GetInterface(localAddress);
+                    if (windows && _relay != null && index != 0)
+                    {
+                        if (!_ports.Contains(local.Port) && !_ports.Contains(remote.Port) &&
+                            _ports.Count < 256 && _ports.Add(remote.Port)) newPort = remote.Port;
+                        ports = new List<int>(_ports).ToArray();
+                    }
+                    else if (_linuxRelay != null && index != 0 && !_ports.Contains(local.Port) && !_ports.Contains(remote.Port) &&
+                        _ports.Count < 256 && _ports.Add(remote.Port)) newPort = remote.Port;
+                }
+            }
+            if (_linuxRelay != null && newPort > 0)
+            {
+                try { _linuxRelayAddPort(newPort); }
+                catch (Exception error) when (error is IOException || error is Win32Exception)
+                {
+                    _failed = true;
+                    _relayError = error.Message;
+                }
+                catch (ObjectDisposedException) { _failed = true; }
+            }
+            bool ready = index != 0 && (!windows || OpenWindows(localAddress, index, ports, newPort));
             lock (_gate)
             {
                 if (_stopped) { return null; }
                 var owner = GetOwner(ownerName);
-                if (local == null || remote == null) { owner.Failed = true; return null; }
-                var localAddress = Normalize(local.Address);
-                var remoteAddress = Normalize(remote.Address);
+                if (!ready) { owner.Failed = true; return null; }
                 bool ipv6 = localAddress.AddressFamily == AddressFamily.InterNetworkV6;
-                int index = GetInterface(localAddress);
-                if (localAddress.AddressFamily != remoteAddress.AddressFamily || index == 0 ||
-                    (_fd < 0 && !OpenWindows(localAddress, index)))
-                {
-                    owner.Failed = true;
-                    return null;
-                }
 
                 if (_fd >= 0 && !_ports.Contains(local.Port) && !_ports.Contains(remote.Port))
                 {
@@ -3306,7 +3318,20 @@ namespace NetworkTools.BandwidthTest
                 }
                 if (!_owners.TryGetValue(ownerName, out var owner)) { return new Totals { Drops = _fd >= 0 ? _drops : -1 }; }
                 var counts = owner.Counts;
-                long drops = _fd >= 0 ? _drops : counts.Layer == "Link" ? NpcapDrops() : -1;
+                long relayDrops = 0;
+                bool relayed = false;
+                long drops;
+                lock (_windowsGate)
+                {
+                    foreach (var capture in _windows.Values)
+                    {
+                        if (capture.RelayDrops == null) continue;
+                        relayed = true;
+                        relayDrops += capture.RelayDrops();
+                    }
+                    drops = _fd >= 0 ? _drops : InitialRelayDrops != null ? InitialRelayDrops() :
+                        counts.Layer == "Link" ? NpcapDrops() + relayDrops : relayed && relayDrops > 0 ? relayDrops : -1;
+                }
                 return new Totals
                 {
                     Layer = counts.Layer, InBytes = counts.InBytes, OutBytes = counts.OutBytes,
@@ -3316,6 +3341,31 @@ namespace NetworkTools.BandwidthTest
                         (!owner.ExpectIn || counts.InPackets > 0) && (!owner.ExpectOut || counts.OutPackets > 0)
                 };
             }
+        }
+
+        private void RunLinuxRelay(Func<(byte[], long, byte)> read, WaitHandle ready)
+        {
+            var buffer = new byte[256];
+            try
+            {
+                while (!_stopped)
+                {
+                    var (frame, length, _) = read();
+                    if (frame == null) { ready.WaitOne(25); continue; }
+                    int copied = frame.Length - 8;
+                    if (copied < 14 || copied > buffer.Length || length < copied || length > Int32.MaxValue ||
+                        frame[6] > 1 || frame[7] != 0) throw new InvalidDataException("Invalid Linux bandwidth capture frame.");
+                    int index = BinaryPrimitives.ReadInt32LittleEndian(frame);
+                    ushort hardware = BinaryPrimitives.ReadUInt16LittleEndian(frame.AsSpan(4));
+                    Buffer.BlockCopy(frame, 8, buffer, 0, copied);
+                    Observe(buffer, copied, (int)length, index, hardware, null, frame[6] == 1);
+                }
+            }
+            catch (Exception error) when (error is IOException || error is Win32Exception)
+            {
+                if (!_stopped) { _failed = true; _relayError = error.Message; }
+            }
+            catch (ObjectDisposedException) { if (!_stopped) _failed = true; }
         }
 
         private void RunLinux()
@@ -3346,11 +3396,9 @@ namespace NetworkTools.BandwidthTest
             }
         }
 
-        private void RunWindows(Socket socket, IPAddress local)
+        private void RunWindows(Socket socket, IPAddress local, int index)
         {
             var buffer = new byte[65536];
-            int index;
-            lock (_gate) { index = GetInterface(local); }
             var bytes = local.GetAddressBytes();
             var bound = new Address(bytes, 0, false);
             while (!_stopped)
@@ -3555,12 +3603,14 @@ namespace NetworkTools.BandwidthTest
         {
             if (Interlocked.Exchange(ref _disposeStarted, 1) != 0) { return; }
             _stopped = true;
-            lock (_gate)
+            lock (_windowsGate)
             {
-                foreach (var capture in _windows.Values) { capture.Socket.Dispose(); }
+                foreach (var capture in _windows.Values) { capture.Socket?.Dispose(); }
             }
             _linuxThread?.Join();
+            _linuxRelay?.Dispose();
             foreach (var capture in _windows.Values) { capture.Thread.Join(); }
+            foreach (var capture in _windows.Values) { capture.Relay?.Dispose(); }
             CloseNpcap();
             if (_fd >= 0) { Linux.close(_fd); _fd = -1; }
         }

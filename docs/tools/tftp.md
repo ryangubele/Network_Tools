@@ -16,7 +16,7 @@ The client chooses the mode for each transfer. The server accepts `octet` for bi
 
 The server binds `127.0.0.1` by default. Specify one local interface address for other devices to reach it. To serve multiple interfaces, start a server on each address. UDP port `69` is the default request port and can require elevated privileges on Linux. Use `-Port 0` to have the OS choose a port. The listening record shows the actual port. TFTP uses a separate UDP port for each transfer.
 
-If the UDP port is already in use, stop the other listener or choose a different port. If Linux denies a bind on a protected port, start PowerShell with `sudo` or choose an unprivileged port. For example, use `-Port 6969` and configure the TFTP client to connect to that port.
+If the UDP port is already in use, stop the other listener or choose a different port. For a protected port on Linux, choose **Start with network access** in the web UI or use `Start-NetworkToolsElevation` in the terminal. For a regular start, use a port such as `-Port 6969` and configure the TFTP client to connect to that port.
 
 ## Transfer one file
 

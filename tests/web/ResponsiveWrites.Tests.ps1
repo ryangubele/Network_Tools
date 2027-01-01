@@ -1,3 +1,5 @@
+$env:NETWORK_TOOLS_TEST_NO_ELEVATION = '1'
+
 Describe 'Web controls during slow writes' -Tag WebUI {
     BeforeAll {
         . (Join-Path $PSScriptRoot '../TestPorts.ps1')

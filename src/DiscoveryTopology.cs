@@ -2,21 +2,9 @@ namespace __NAMESPACE__ {
     public static partial class DiscoveryWire {
         private static bool VlanType(int type) { return type == 0x8100 || type == 0x88a8 || type == 0x9100; }
 
-        internal static readonly int[] CaptureEtherTypes = {
-            0x0806, 0x0712, 0x0713, 0x8809, 0x8863, 0x8892, 0x88cc, 0x88d9, 0x88f7, 0x893a
-        };
+        internal static readonly int[] CaptureEtherTypes = PktmonDiscoveryLink.CaptureEtherTypes;
 
-        internal static bool IsDiscoveryEtherType(int type) { return Array.IndexOf(CaptureEtherTypes, type) >= 0; }
-
-        public static string EthernetCaptureFilter(bool ospf) {
-            string types = string.Join(" or ", CaptureEtherTypes.Concat(new[] { 0x8100, 0x88a8, 0x9100 })
-                .Select(type => "ether[12:2] = 0x" + type.ToString("X4")));
-            string ip = "ip proto 88 or ip proto 103 or ip proto 112 or (ip and udp port 67)";
-            string ip6 = "ip6 proto 0 or ip6 proto 43 or ip6 proto 51 or ip6 proto 58 or ip6 proto 60 or " +
-                "ip6 proto 88 or ip6 proto 103 or ip6 proto 112 or (ip6 and udp port 547)";
-            string llc = "(ether[12:2] <= 1500 and (ether[14] = 0x42 or ether[14] = 0xaa or ether[14] = 0xfe))";
-            return types + " or " + llc + " or " + ip + " or " + ip6 + (ospf ? " or ip proto 89 or ip6 proto 89" : "");
-        }
+        public static string EthernetCaptureFilter(bool ospf) => PktmonDiscoveryLink.EthernetCaptureFilter(ospf);
 
         private static DiscoveryMessage ReadIpFrame(byte[] bytes, int start, bool v6) {
             int header = v6 ? 40 : 20;

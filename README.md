@@ -29,6 +29,7 @@ Needs PowerShell 7.2 or later. See [Setup](docs/setup.md) for requirements and d
 | [Local sockets](docs/tools/get-localsocket.md) | `Get-LocalSocket` |
 | [Network scan](docs/tools/invoke-networkscan.md) | `Invoke-NetworkScan` |
 | [Traceroute](docs/tools/invoke-networktraceroute.md) | `Invoke-NetworkTraceroute` |
+| [Network access](docs/setup.md#network-access) | `Start-NetworkToolsElevation`, `Stop-NetworkToolsElevation`, `Get-NetworkToolsElevation` |
 | [Saved peers](docs/tools/invoke-networktraceroute.md#managing-saved-peers) | `Get-NetworkToolsPeer`, `Set-NetworkToolsPeer`, `Remove-NetworkToolsPeer` |
 | [Discovery](docs/tools/discovery.md) | `Invoke-DiscoveryListener`, `Send-DiscoveryAdvertisement` |
 | [DNS client](docs/tools/invoke-dnsquery.md) | `Invoke-DnsQuery` |

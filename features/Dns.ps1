@@ -1728,6 +1728,10 @@ namespace NetworkTools.DnsClient
         private const int QueryTimeoutMs = 4000;
         private const int MaxUdpPayload = 1232;
         private readonly TcpListener tcp;
+        private readonly Socket protectedTcp;
+        private readonly Func<IPEndPoint, bool, int, int, Socket> bindProtected;
+        private readonly IDisposable access;
+        private readonly CancellationTokenRegistration released;
         private readonly Dictionary<IPAddress, (UdpClient Socket, Task Loop)> udp =
             new Dictionary<IPAddress, (UdpClient Socket, Task Loop)>();
         private readonly CancellationTokenSource quit = new CancellationTokenSource();
@@ -1771,15 +1775,25 @@ namespace NetworkTools.DnsClient
         }
 
         public DnsServer(IPAddress address, int port, DnsServerSettings configuration)
+            : this(address, port, configuration, null, null, CancellationToken.None, null) { }
+
+        public DnsServer(IPAddress address, int port, DnsServerSettings configuration,
+            Func<IPEndPoint, bool, int, int, Socket> bindProtected, IDisposable access, CancellationToken release, Func<string> stopReason)
         {
             stop = quit.Token;
-            tcp = new TcpListener(address, port);
+            this.access = access;
+            this.bindProtected = bindProtected;
             try
             {
-                if (address.AddressFamily == AddressFamily.InterNetworkV6) tcp.Server.DualMode = false;
-                tcp.ExclusiveAddressUse = true;
-                tcp.Start(64);
-                Endpoint = (IPEndPoint)tcp.LocalEndpoint;
+                protectedTcp = bindProtected?.Invoke(new IPEndPoint(address, port), true, 0, 64);
+                if (protectedTcp == null)
+                {
+                    tcp = new TcpListener(address, port);
+                    if (address.AddressFamily == AddressFamily.InterNetworkV6) tcp.Server.DualMode = false;
+                    tcp.ExclusiveAddressUse = true;
+                    tcp.Start(64);
+                }
+                Endpoint = (IPEndPoint)(protectedTcp?.LocalEndPoint ?? tcp.LocalEndpoint);
                 Apply(configuration);
                 if (IsWildcard(address))
                 {
@@ -1789,6 +1803,7 @@ namespace NetworkTools.DnsClient
                 }
                 else RefreshUdp(new[] { address }, true);
                 tcpLoop = WatchLoop(AcceptTcp());
+                released = release.Register(() => failure.TrySetResult(stopReason?.Invoke() ?? "Network access was released."));
             }
             catch { Dispose(); throw; }
         }
@@ -1813,8 +1828,15 @@ namespace NetworkTools.DnsClient
 
         private void OnAddressChanged(object sender, EventArgs args)
         {
-            try { RefreshUdp(InterfaceAddresses(Endpoint.AddressFamily), false); }
-            catch (System.Net.NetworkInformation.NetworkInformationException) { }
+            IPAddress[] addresses;
+            try { addresses = InterfaceAddresses(Endpoint.AddressFamily).ToArray(); }
+            catch (System.Net.NetworkInformation.NetworkInformationException) { return; }
+            try { RefreshUdp(addresses, false); }
+            catch (Exception error)
+            {
+                if (Volatile.Read(ref disposed) == 0)
+                    failure.TrySetResult("Could not refresh DNS listener addresses. " + error.GetBaseException().Message);
+            }
         }
 
         private void RefreshUdp(IEnumerable<IPAddress> addresses, bool starting)
@@ -1835,13 +1857,24 @@ namespace NetworkTools.DnsClient
                     try
                     {
                         socket = new UdpClient(address.AddressFamily);
-                        if (address.AddressFamily == AddressFamily.InterNetworkV6) socket.Client.DualMode = false;
-                        socket.ExclusiveAddressUse = true;
-                        socket.Client.Bind(new IPEndPoint(address, Endpoint.Port));
+                        var endpoint = new IPEndPoint(address, Endpoint.Port);
+                        var bound = bindProtected?.Invoke(endpoint, false, 0, 0);
+                        if (bound != null)
+                        {
+                            socket.Client.Dispose();
+                            socket.Client = bound;
+                        }
+                        else
+                        {
+                            if (address.AddressFamily == AddressFamily.InterNetworkV6) socket.Client.DualMode = false;
+                            socket.ExclusiveAddressUse = true;
+                            socket.Client.Bind(endpoint);
+                        }
                         udp.Add(address, (socket, null));
                         udp[address] = (socket, WatchLoop(ReceiveUdp(socket), address, socket));
                     }
-                    catch (SocketException error) when (!starting || observingInterfaces && error.SocketErrorCode == SocketError.AddressNotAvailable)
+                    catch (SocketException error) when ((!starting && bindProtected == null) ||
+                        (observingInterfaces && error.SocketErrorCode == SocketError.AddressNotAvailable))
                     {
                         socket?.Dispose();
                     }
@@ -1884,7 +1917,10 @@ namespace NetworkTools.DnsClient
             if (Interlocked.Exchange(ref disposed, 1) != 0) return;
             if (observingInterfaces) System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnAddressChanged;
             quit.Cancel();
-            tcp.Stop();
+            tcp?.Stop();
+            protectedTcp?.Dispose();
+            released.Dispose();
+            access?.Dispose();
             lock (udp)
             {
                 foreach (var binding in udp.Values) binding.Socket.Dispose();
@@ -1921,7 +1957,17 @@ namespace NetworkTools.DnsClient
             while (!stop.IsCancellationRequested)
             {
                 TcpClient peer;
-                try { peer = await tcp.AcceptTcpClientAsync().ConfigureAwait(false); }
+                try
+                {
+                    if (protectedTcp == null) peer = await tcp.AcceptTcpClientAsync().ConfigureAwait(false);
+                    else
+                    {
+                        var accepted = await protectedTcp.AcceptAsync().ConfigureAwait(false);
+                        peer = new TcpClient(accepted.AddressFamily);
+                        peer.Client.Dispose();
+                        peer.Client = accepted;
+                    }
+                }
                 catch (Exception error) when (stop.IsCancellationRequested && (Client.IsQueryError(error) || error is InvalidOperationException)) { return; }
                 catch (SocketException error) when (ShouldRetryTcpAccept(error.SocketErrorCode))
                 {
@@ -3099,11 +3145,19 @@ function New-DnsServerSettings {
 }
 
 function Start-DnsServerListener {
-    param ([Net.IPAddress]$ListenAddress, [int]$Port, $Settings)
+    param ([Net.IPAddress]$ListenAddress, [int]$Port, $Settings, $ElevationGrant, [switch]$NoElevationPrompt)
 
     $serverType = "$($Settings.GetType().Namespace).DnsServer" -as [type]
-    try { $serverType::new($ListenAddress, $Port, $Settings) }
+    $lease = $null
+    try {
+        $lease = New-NetworkToolsProtectedPortLease $Port $ElevationGrant -NoElevationPrompt:$NoElevationPrompt
+        if ($lease) {
+            $factory = $lease.LinuxDnsSocketFactory([Net.IPEndPoint]::new($ListenAddress, $Port))
+            $serverType::new($ListenAddress, $Port, $Settings, $factory, $lease, $lease.StopRequested, [Func[string]]$lease.GetStopReason)
+        } else { $serverType::new($ListenAddress, $Port, $Settings) }
+    }
     catch {
+        if ($lease) { $lease.Dispose() }
         if ($_.Exception.InnerException -is [ArgumentException]) { throw $_.Exception.InnerException.Message }
         $errorDetails = $_.Exception.GetBaseException()
         if ($errorDetails -isnot [Net.Sockets.SocketException]) { throw }

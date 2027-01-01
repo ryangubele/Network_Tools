@@ -45,6 +45,7 @@ function Send-Stimulus {
     $payload = [System.Text.Encoding]::ASCII.GetBytes("STIMULUS")
 
     $client = $null
+    $portLease = $null
     $sent = 0
     try {
         $sourceAddress = ConvertTo-NetworkInput $InterfaceIP '-InterfaceIP' -IPv4Only
@@ -69,13 +70,16 @@ function Send-Stimulus {
         }
 
         $localEndPoint = [System.Net.IPEndPoint]::new($sourceAddress, $LocalPort)
-        $client = [System.Net.Sockets.UdpClient]::new($localEndPoint)
+        $portLease = New-NetworkToolsProtectedPortLease $LocalPort
+        $client = if ($portLease) { New-NetworkToolsBoundUdpClient $localEndPoint $portLease -Broadcast }
+            else { [System.Net.Sockets.UdpClient]::new($localEndPoint) }
         $targetEndPoint = [System.Net.IPEndPoint]::new($target, $port)
 
-        1..$Count | ForEach-Object {
+        for ($frame = 1; $frame -le $Count; $frame++) {
+            if ($portLease -and $portLease.StopRequested.IsCancellationRequested) { throw $portLease.StopReason }
             [void]$client.Send($payload, $payload.Length, $targetEndPoint)
             $sent++
-            Write-Verbose "Frame $_ sent from $InterfaceIP"
+            Write-Verbose "Frame $frame sent from $InterfaceIP"
             if ($DelayMs -gt 0) {
                 Start-Sleep -Milliseconds $DelayMs
             }
@@ -100,6 +104,7 @@ function Send-Stimulus {
         if ($null -ne $client) {
             $client.Close()
         }
+        if ($portLease) { $portLease.Dispose() }
     }
 }
 

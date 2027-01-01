@@ -1,3 +1,5 @@
+$env:NETWORK_TOOLS_TEST_NO_ELEVATION = '1'
+
 Describe 'Certificate tools' -Tag 'CertificateTools', 'WebUI' -Skip:($PSVersionTable.PSVersion -lt [version]'7.1') {
     BeforeAll {
         function ConvertTo-TestPem([string]$Label, [byte[]]$Bytes) {

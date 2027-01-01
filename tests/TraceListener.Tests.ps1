@@ -1,3 +1,5 @@
+$env:NETWORK_TOOLS_TEST_NO_ELEVATION = '1'
+
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '../Network-Tools.psd1') -Force
 }

@@ -276,16 +276,17 @@ function Test-BtestWebCredential {
     $testUser = 'nt-web-ui'
     $testPassword = 'boat-only-test-account'
     $reference = Start-LegacyReference $BtestServer @('--listen', '127.0.0.1', '-P', "$port", '-a', $testUser, '-p', $testPassword, '--ecsrp5')
-    $job = Start-ThreadJob -ArgumentList $modulePath, $webPort, $directory -ScriptBlock {
-        param($Module, $Port, $Folder)
-
-        $ErrorActionPreference = 'Stop'
-        Import-Module $Module -Force
-        Start-NetworkToolsWebUI -Port $Port -OutputPath $Folder -NoBrowser
-    }
-    $client = [Net.Http.HttpClient]::new()
+    $job = $client = $null
     $reader = $null
     try {
+        $job = Start-ThreadJob -ArgumentList $modulePath, $webPort, $directory -ScriptBlock {
+            param($Module, $Port, $Folder)
+
+            $ErrorActionPreference = 'Stop'
+            Import-Module $Module -Force
+            Start-NetworkToolsWebUI -Port $Port -OutputPath $Folder -NoBrowser
+        }
+        $client = [Net.Http.HttpClient]::new()
         Wait-LegacyListener $port $false { $reference.Process.HasExited }
         Wait-LegacyListener $webPort $false { $job.State -in 'Completed', 'Stopped', 'Failed' }
         $url = "http://127.0.0.1:$webPort"
@@ -319,10 +320,13 @@ function Test-BtestWebCredential {
         throw 'The web UI btest did not complete.'
     } finally {
         if ($reader) { $reader.Dispose() }
-        $client.Dispose()
-        Remove-Job $job -Force
-        if (-not $reference.Process.HasExited) { $reference.Process.Kill(); $reference.Process.WaitForExit() }
-        $reference.Process.Dispose()
+        if ($client) { $client.Dispose() }
+        try {
+            if ($job) { Remove-Job $job -Force }
+        } finally {
+            if (-not $reference.Process.HasExited) { $reference.Process.Kill(); $reference.Process.WaitForExit() }
+            $reference.Process.Dispose()
+        }
         if ([IO.Directory]::Exists($directory)) {
             foreach ($folder in Get-ChildItem -LiteralPath $directory -Directory -Filter 'bwtest-*') {
                 foreach ($file in 'plot.svg', 'samples.csv') {

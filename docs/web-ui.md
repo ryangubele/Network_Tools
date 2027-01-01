@@ -167,7 +167,7 @@ Use literal values in one UTF-8 file of up to 64 KiB. Includes, variable expansi
 
 Open **TFTP server** under **Servers** and enter a file or folder on the computer running PowerShell or select it with **Browse**. Start the server to see its listening address and recent transfer activity. Use **Stop** to close the UDP listener and cancel active transfers. To serve more than one interface, start a separate server on each address from PowerShell.
 
-On a Linux desktop with polkit, a protected UDP port offers **Start as administrator**. Approve the prompt to bind the port. The server then handles files with your original user permissions. You can also select an unprivileged port or choose port 0. On a headless Linux host, use one of those ports or start PowerShell with `sudo` and open the web UI again.
+On a Linux desktop with polkit, **Start with network access** approves protected UDP ports. TFTP uses your regular account to read and write files. You can also select an unprivileged port or choose port 0.
 
 Open **TFTP client** under **Discover** and enter the server address, UDP port, and remote file path. For **Download**, enter an existing folder or choose one with **Browse** to keep the remote filename. To save under a different name, enter the full destination path including the new filename. If that file already exists, check **Overwrite** to replace it. For **Upload**, use **Browse** to pick the local file on the PowerShell host, then select **Upload**.
 
@@ -181,7 +181,7 @@ See [TFTP](tools/tftp.md) for CLI examples and share settings.
 
 Choose **Servers → Syslog server**. Leave the address at `127.0.0.1` for local testing or choose the interface that receives logs from your devices. Match the UDP port on both ends. The default is 514.
 
-On Linux desktops with polkit, **Start as administrator** appears when your account needs permission for the selected port. The worker binds the port and returns to your account before receiving messages. The web UI keeps the log and writes files with your regular permissions. Without desktop approval, choose a port at or above the indicated threshold or use port 0 for an automatically assigned port.
+On Linux desktops with polkit, **Start with network access** appears when the selected port is protected. The web UI receives and saves messages under your regular account. You can use a port at or above the indicated threshold or choose port 0 for an automatically assigned port.
 
 The table shows up to 200 recent messages, fewer for large messages. Select a column heading to sort, then select it again to reverse the order. Messages start newest first. **Filter messages** matches all the words you type across the displayed columns, ignoring case. For example, `router warning` can match a hostname and a severity. Sorting and filtering apply to the live preview only.
 
@@ -201,7 +201,7 @@ The buffer grows on demand up to 1% of total system memory reported to .NET, wit
 
 ### SNMP server (Beta)
 
-Open **Servers → SNMP server (Beta)** to serve host counters or a custom list of OIDs. Choose a local interface address from the dropdown or type an address. The default is `127.0.0.1` on UDP port `161`. If Linux requires permission, use **Start as administrator** when available or enter a higher port. Choose community access or a v3 user.
+Open **Servers → SNMP server (Beta)** to serve host counters or a custom list of OIDs. Choose a local interface address from the dropdown or type an address. The default is `127.0.0.1` on UDP port `161`. On Linux, choose **Start with network access** to use a protected port, or enter a higher port. Choose community access or a v3 user.
 
 Select **Host** or **Custom** above the activity log. Stop the server to switch tabs. In **Custom**, edit individual rows or import JSON. Enable **Serve invalid values (test faults)** to start with encodable values that fail type validation. Enable SET in Custom mode to let clients update and create OIDs in memory. The activity table shows previous and requested values and whether each request succeeded. See [SNMP server (Beta)](tools/invoke-snmpserver.md) for the file format and how to return invalid values.
 
@@ -215,7 +215,7 @@ For NTS checks, **Download missing issuer certificates** lets the operating syst
 
 Open **Discover → NTP client** to monitor servers until you press **Stop**. The result shows the combined offset and why each server was selected or rejected. Expand a server to see individual samples. Enter a number in **Reports** to finish after that many reports, or select **SNTP** for a single exchange per server. An empty server list uses the servers from DHCP. [NTP servers from DHCP](tools/ntp.md#servers-from-dhcp)
 
-**NTP control query** reads a device's NTP state, and **NTP broadcast listener** receives broadcast NTP. Open **Servers → NTP server** to serve time. Use **+** to create a server tab with its own address, port, time source, and faults. Faults apply only to the clients listed in **Clients that get faults**. If Linux requires permission for the port, use **Start as administrator** when available, or enter a higher port for local tests. [NTP examples and fault settings](tools/ntp.md)
+**NTP control query** reads a device's NTP state, and **NTP broadcast listener** receives broadcast NTP. Open **Servers → NTP server** to serve time. Use **+** to create a server tab with its own address, port, time source, and faults. Faults apply only to the clients listed in **Clients that get faults**. On Linux, choose **Start with network access** to use a protected port, or enter a higher port for local tests. [NTP examples and fault settings](tools/ntp.md)
 
 ### Local sockets
 
@@ -227,13 +227,19 @@ Use **Filter sockets** to find an address, port, or process in the snapshot. Sor
 
 Select the local adapter and start a session to inspect DHCP offers and lease options. Open a packet in the activity log for its fields and options. The session does not apply the offer to the host's network settings. [DHCP client requirements](tools/invoke-dhcpclient.md#requirements)
 
-### Linux permissions for DHCP and Discovery
+On Windows, **Start with network access** approves access for DHCP, traceroute, Discovery and bandwidth packet observation. The approval dialog may name PowerShell. Explicit XDP setup and restart actions also reuse that approval. Use **Release access** to stop runs that use the grant. Closing the web UI server or going two hours without local use ends it automatically.
 
-On a Linux desktop with polkit and `setpriv` (util-linux), choose **Start as administrator** to approve one DHCP client, DHCP server, Discovery listener, or Discovery sender run. The web UI stays in your session. A separate worker runs as your account with `CAP_NET_RAW`. The DHCP server also gets `CAP_NET_BIND_SERVICE` when Linux protects UDP port 67. Stop the run to end that worker.
+### Network access on Windows and Linux
 
-In Discovery, **Automatic** lets you start normally with available UDP protocols or approve Ethernet capture and OSPF for the listener, or LLDP and CDP for the sender. Selecting a protocol that needs raw sockets disables the regular start until you clear that selection.
+Choose **Start with network access** from the tool that needs it. One approval covers the tools in this web UI that need privileged packet access or protected ports. Windows may name PowerShell in its prompt. On Linux, polkit asks for approval and starts helpers for packet access and protected ports under your account. The browser stays on the same page. Declining leaves ordinary modes and other running tools available.
 
-On a headless host, start PowerShell with the required capabilities or as root. You can still use UDP Discovery protocols that your account can open.
+In Linux Discovery, **Start** uses the selected protocols that work with your current permissions. It stays available for mixed selections when at least one protocol can run with ordinary access. Choose **Start with network access** to include protocols that need packet access or protected UDP ports. If every selected protocol needs approval, use **Start with network access** to run the selection.
+
+On Windows, if you select **Use Npcap** in Discovery sender and the installed driver requires administrator access, a selection that includes LLDP or CDP needs approval, even if it also includes MNDP or Ubiquiti Discovery. A selection of only UDP protocols can start with ordinary access.
+
+**Release access** closes captures and protected listeners that use the grant. Bandwidth tests can continue with socket counters. Discovery can continue with ordinary UDP and packet capture that opened without the grant. The grant ends when the web server closes or after two hours without local use. Traces running only for peers do not extend this deadline.
+
+If a Linux helper stops, wait for runs using the grant to finish or stop them before choosing **Restore packet access** or **Restore protected port access**. If another run starts using the grant during approval, try again when it finishes. A Linux web UI needs a desktop polkit agent to request approval. Terminal sudo approval is available to the terminal that requested it.
 
 ### DHCP server
 
@@ -243,9 +249,9 @@ DHCP client and server tabs share a limit of 16 sessions across the web UI. Clos
 
 ### Discovery
 
-Open **Discovery listener** under **Discover** to watch an adapter. The inventory retains sightings across runs until you select **Reset inventory**. See the [discovery guide](tools/discovery.md) for protocol support and capture requirements.
+Open **Discovery listener** under **Discover** to watch an adapter. Choose **Start with network access** when Ethernet capture or OSPF needs approval. A regular start uses the protocols it can open. The inventory retains sightings across runs until you select **Reset inventory**. See the [discovery guide](tools/discovery.md) for protocol support and capture requirements.
 
-Open **Discovery sender** under **Servers** to advertise the host on one adapter. **Automatic** uses the available protocols, or you can choose them in the checkboxes. **Send early** sends scheduled announcements immediately. Ubiquiti Discovery waits for a probe. On Windows, LLDP and CDP use XDP when it can open the selected adapter. The form offers XDP setup or access help when needed and lets you choose an existing, usable Npcap installation. [Sender setup and CLI examples](tools/discovery.md#advertise-this-host)
+Open **Discovery sender** under **Servers** to advertise the host on one adapter. **Automatic** uses the available protocols, or you can choose them in the checkboxes. **Send early** sends scheduled announcements immediately. Ubiquiti Discovery waits for a probe. Use **Start with network access** when LLDP or CDP needs approval. On Windows, the sender can use XDP or an existing, usable Npcap installation. [Sender setup and CLI examples](tools/discovery.md#advertise-this-host)
 
 ## Agent access (Alpha)
 
@@ -273,7 +279,9 @@ Comparison hop tables show the last latency, standard deviation and latest rejec
 
 When you open a serving trace as a comparison, agents can keep using the serving run ID and any pending waits follow the comparison. The run detail, trace summary, wait results and finished event include a failure message when a workspace trace fails.
 
-Stopping a comparison ends its trace requests and leaves the peers connected. Separate elevated workers expose hop results through `get_run`.
+Stopping a comparison ends its trace requests and leaves the peers connected. A peer can use existing packet access and cannot ask for new approval.
+
+For Windows UDP traceroute, **Start with network access** requests packet capture access in the existing web UI. Choose **Release access** to stop traces using that access. The [network access timeout](#network-access-on-windows-and-linux) also applies to shared traces.
 
 ### Agent light and Block agents
 

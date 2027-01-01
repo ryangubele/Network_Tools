@@ -1,3 +1,5 @@
+$env:NETWORK_TOOLS_TEST_NO_ELEVATION = '1'
+
 Describe 'Web UI shared controls' -Tag 'WebUi' {
     It 'requires a header description for every web tool' {
         $catalogPath = Join-Path $PSScriptRoot '../../web/tools.json'
@@ -17,6 +19,97 @@ Describe 'Web UI shared controls' -Tag 'WebUi' {
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
     }
 
+    It '<Behavior>' -ForEach @(
+        @{ Fixture = 'linux-ntp-fault-approval'; Behavior = 'offers Linux approval for a protected NTP fault reply source port' }
+        @{ Fixture = 'linux-nts-port-approval'; Behavior = 'refreshes Linux approval when the NTS settings change' }
+        @{ Fixture = 'linux-discovery-port-approval'; Behavior = 'offers Linux approval for protected Discovery UDP without Ethernet selected' }
+        @{ Fixture = 'linux-discovery-family-approval'; Behavior = 'uses the selected Discovery adapter families for Linux port approval' }
+        @{ Fixture = 'linux-sender-port-approval'; Behavior = 'offers Linux approval for protected Discovery Sender UDP ports' }
+        @{ Fixture = 'linux-sender-release-status'; Behavior = 'refreshes Discovery Sender scheduling and Send early when a transport stops' }
+        @{ Fixture = 'linux-approval-errors'; Behavior = 'keeps Linux approval errors visible after the controls refresh' }
+        @{ Fixture = 'windows-sender-approval'; Behavior = 'offers approval for administrator-only Discovery Sender Npcap without XDP' }
+        @{ Fixture = 'windows-sender-adapter-approval'; Behavior = 'offers approval for Discovery Sender Npcap when XDP cannot open the adapter' }
+        @{ Fixture = 'windows-sender-wifi-approval'; Behavior = 'requires explicit Discovery Sender Npcap on Wi-Fi even with an active grant' }
+    ) {
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') $Fixture 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+
+    It 'validates NTP fault source ports with the server parser' {
+        Import-Module (Join-Path $PSScriptRoot '../../Network-Tools.psd1')
+        InModuleScope Network-Tools {
+            $explicit = Test-NetworkToolsWebInput 'ntp-server-fault' "drop 1%`nSOURCEPORT`t812 # reply port"
+            $explicit.ok | Should -BeTrue
+            $explicit.sourcePort | Should -Be 812
+            $ephemeral = Test-NetworkToolsWebInput 'ntp-server-fault' 'sourceport other'
+            $ephemeral.ok | Should -BeTrue
+            $ephemeral.sourcePort | Should -Be 0
+            $comment = Test-NetworkToolsWebInput 'ntp-server-fault' "drop 1%`n# sourceport 812"
+            $comment.ok | Should -BeTrue
+            $comment.sourcePort | Should -BeNullOrEmpty
+            $invalid = Test-NetworkToolsWebInput 'ntp-server-fault' "sourceport 812`nsourceport 1024"
+            $invalid.ok | Should -BeFalse
+            $invalid.message | Should -Match 'appears more than once'
+        }
+    }
+
+    It 'pushes the same initial access state as the status endpoint with Linux packet access only' -Skip:(!$IsLinux) {
+        . (Join-Path $PSScriptRoot '../TestPorts.ps1')
+        $manifest = Join-Path $PSScriptRoot '../../Network-Tools.psd1'
+        $port = Get-AvailableTestPort
+        $base = "http://127.0.0.1:$port"
+        $ready = [Threading.ManualResetEventSlim]::new()
+        $server = Start-ThreadJob -ArgumentList $manifest,$port,$TestDrive,$ready {
+            param ($manifest,$port,$folder,$ready)
+            $ErrorActionPreference = 'Stop'
+            Import-Module $manifest
+            & (Get-Module Network-Tools) {
+                param ($port,$folder,$ready)
+                function Test-DhcpPacketPrivileges { $true }
+                function Get-UdpServerBindAccess { @{ available = $false; firstUnprivilegedPort = 1024 } }
+                function Get-LinuxElevationLauncher {}
+                function Write-Host($message) {
+                    if ($message -like 'Network Tools is listening at *') { $ready.Set() }
+                }
+                Start-NetworkToolsWebUI -NoBrowser -Port $port -OutputPath $folder
+            } $port $folder $ready
+        }
+        $http = [Net.Http.HttpClient]::new()
+        $http.Timeout = [timespan]::FromSeconds(10)
+        $reader = $null
+        $headers = @{ 'X-Network-Tools' = '1'; Origin = $base }
+        try {
+            if (!$ready.Wait(20000)) {
+                Receive-Job $server -ErrorAction Stop
+                throw 'The web fixture did not start.'
+            }
+            $reader = [IO.StreamReader]::new($http.GetStreamAsync("$base/events").GetAwaiter().GetResult())
+            $line = $reader.ReadLineAsync()
+            $line.Wait(10000) | Should -BeTrue
+            $line.Result | Should -Match '^data: '
+            $initial = $line.Result.Substring(6) | ConvertFrom-Json
+            $status = Invoke-RestMethod "$base/network/access/status" -Method Post -ContentType application/json `
+                -Headers $headers -Body '{}' -TimeoutSec 10
+            $status.State | Should -BeExactly 'Inactive'
+            $initial.networkAccess | Should -BeExactly $status.State
+            $catalog = Invoke-RestMethod "$base/tools.json?startup=1" -TimeoutSec 10
+            $catalog.discoveryAccess.raw | Should -BeTrue
+            $catalog.udpBind.available | Should -BeFalse
+            $catalog.discoveryAccess.udpPorts.NBNS | Should -Be 137
+            $catalog.discoveryAccess.udpPorts.SLP | Should -Be 427
+            $catalog.discoveryAccess.udpPorts.PTP | Should -Be 320
+        } finally {
+            if ($reader) { $reader.Dispose() }
+            $http.Dispose()
+            if ($ready.IsSet) {
+                try { $null = Invoke-WebRequest "$base/shutdown" -Method Post -Headers $headers -TimeoutSec 5 }
+                catch {}
+            }
+            Remove-Job $server -Force
+            $ready.Dispose()
+        }
+    }
+
     It 'uses shared tool descriptions and help bubbles while keeping live tool warnings visible' {
         $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
@@ -24,6 +117,32 @@ Describe 'Web UI shared controls' -Tag 'WebUi' {
 
     It 'renders the startup form and keeps typed input while loading capabilities' {
         $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') startup-capabilities 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+
+    It 'updates Windows DHCP Start immediately when the Npcap selection changes' {
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') windows-dhcp-npcap-start 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+
+    It 'preserves the Windows <Tool> Npcap selection through a capability refresh with an active grant' -ForEach @(
+        @{ Tool = 'DHCP'; Fixture = 'windows-dhcp-npcap-refresh' }
+        @{ Tool = 'bandwidth'; Fixture = 'windows-bandwidth-npcap-refresh' }
+    ) {
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') $Fixture 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+
+    It 'preserves the Windows bandwidth Npcap opt-in through a capability refresh before approval' {
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') windows-bandwidth-npcap-opt-in-refresh 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
+    }
+
+    It 'retains the native Windows bandwidth Npcap selection through a capability refresh in <Mode> mode' -ForEach @(
+        @{ Mode = 'iperf3' }
+        @{ Mode = 'btest' }
+    ) {
+        $output = & node (Join-Path $PSScriptRoot 'ui-fixture.cjs') windows-bandwidth-npcap-interop-refresh $Mode 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($output -join [Environment]::NewLine) }
     }
 

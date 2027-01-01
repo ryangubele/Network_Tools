@@ -143,9 +143,9 @@ function bindNetworkInputValidation(input,container,id,getKind,onChange,{nativeV
             input.dataset.networkValidation = 'pending';
             timer = setTimeout(async () => {
                 const controller = request = new AbortController();
-                let message;
+                let message, result;
                 try {
-                    const result = await validateNetworkInput(kind,value,controller.signal);
+                    result = await validateNetworkInput(kind,value,controller.signal);
                     message = result.ok ? '' : result.message;
                 } catch {
                     message = 'Could not validate this field. Edit the value to retry.';
@@ -154,7 +154,7 @@ function bindNetworkInputValidation(input,container,id,getKind,onChange,{nativeV
                 if (message) input.dataset.networkValidation = 'invalid';
                 else delete input.dataset.networkValidation;
                 show(message);
-                onChange();
+                onChange(result);
             },150);
         }
         onChange();
@@ -243,6 +243,7 @@ const closingTabs = new Set();
 // After an agent changes a form, its start button waits this long so the user sees the change first.
 const agentHoldMs = 3000, agentReviewMs = 9000;
 let elevating = false;
+let networkAccessState = 'Inactive';
 let dhcpSlotsAvailable;
 let xdpInstalling = false;
 const randomId = () => crypto.randomUUID().replaceAll('-','');
@@ -283,17 +284,23 @@ const activeTftpTransfer = () => tftpClient.transfers.find(transfer => transfer.
 const activeTftp = transfer => transfer && ['Uploading','Downloading','Stopping'].includes(transfer.status);
 const running = run => run && ['Running','Stopping'].includes(run.status);
 const dhcpAccess = id => id === 'dhcp' ? catalog.dhcpAccess : catalog.dhcpServerAccess;
-const dhcpLocked = id => ownsDhcpTabs(id) && !dhcpAccess(id)?.available && (catalog.dhcpAccess.windows || !dhcpAccess(id)?.canElevate);
+const dhcpLocked = id => ownsDhcpTabs(id) && !dhcpAccess(id)?.available &&
+    networkAccessState !== 'Active' && !(id === 'dhcp' && catalog.dhcpAccess.windows && catalog.discoveryAccess?.npcap?.available) &&
+    (catalog.dhcpAccess.windows || !dhcpAccess(id)?.canElevate);
 const dhcpCapacityReached = (id,slot) => ownsDhcpTabs(id) && !runs[slot] && dhcpSlotsAvailable === 0;
-const usesUdpBind = id => ['tftpserver','snmpserver','ntpserver','ntplistener','syslog'].includes(id);
-function linuxElevation(id,form) {
+const usesUdpBind = id => ['tftpserver','snmpserver','ntpserver','ntplistener','syslog','dnsserver'].includes(id);
+function toolElevation(id,form) {
+    if (networkAccessState === 'Active') return;
+    const bind = catalog.udpBind;
+    const protectedPort = value => bind && !bind.available && value > 0 && value < bind.firstUnprivilegedPort;
     if (usesUdpBind(id)) {
         const port = Number(form.elements.Port.value || form.elements.Port.placeholder);
-        const bind = catalog.udpBind;
-        if (!bind || bind.available || !(port > 0 && port < bind.firstUnprivilegedPort)) return;
+        const ntsPort = form.elements.Nts?.checked ? Number(form.elements.NtsPort?.value || form.elements.NtsPort?.placeholder) : 0;
+        const faultPort = protectedPort(form.ntpFaultSourcePort);
+        if (!faultPort && !protectedPort(port) && !protectedPort(ntsPort)) return;
+        const label = faultPort ? 'The NTP fault reply source port' : 'This port';
         return {required:true,canElevate:bind.canElevate,
-            message:'This UDP port requires permission on Linux. Use port 0 or ' + bind.firstUnprivilegedPort + ' or higher for a regular start.' +
-                (bind.canElevate ? '' : ' For this port, open PowerShell with sudo and restart the web UI.')};
+            message:label + ' requires network access on Linux. For a regular start, use ' + bind.firstUnprivilegedPort + ' or higher.'};
     }
     if (ownsDhcpTabs(id)) {
         if (catalog.dhcpAccess.windows || !dhcpAccess(id)?.canElevate) return;
@@ -301,21 +308,61 @@ function linuxElevation(id,form) {
             'Approve packet access and use of UDP port 67 for this DHCP server.'};
     }
     const access = catalog.discoveryAccess;
-    if (id === 'traceroute' && access?.canElevate && !access.windows && form.elements.Probe.value !== 'UDP' &&
+    if (id === 'scan' && catalog.linuxIcmp === false) return {required:true,canElevate:access.canElevate,
+        message:'Linux requires network access to send ICMP probes.'};
+    if (id === 'bandwidth' && !catalog.dhcpAccess?.windows && (access?.canElevate ||
+        (!catalog.udpBind?.available && catalog.udpBind?.canElevate))) {
+        return {required:false,canElevate:true,message:'Access enables packet observation and protected local ports.'};
+    }
+    const traceIcmp = id === 'traceroute' && form.elements.Destination?.value.includes(':') ? catalog.linuxIcmpV6 : catalog.linuxIcmp;
+    if (id === 'traceroute' && traceIcmp === false && access?.canElevate && !access.windows && form.elements.Probe.value !== 'UDP' &&
         !form.querySelector('#trace-recipients input:checked')) {
         return {required:false,canElevate:true,
             message:'If Linux denies ICMP, approve packet access for this local trace. UDP needs no approval.'};
     }
-    if (!form.discoveryProtocols || access.windows || !access.canElevate) return;
+    if (!form.discoveryProtocols) return;
     const sender = id === 'discovery-sender';
     if (sender && !form.discoverySenderReady) return;
     const selection = form.discoveryProtocols.read();
-    const raw = sender ? ['LLDP','CDP'] : [...access.captureProtocols,'OSPF'];
-    const required = selection ? selection.some(protocol => raw.includes(protocol)) : Boolean(form.senderRequiresEthernet);
-    if (selection && !required && (sender || !selection.includes('PTP'))) return;
-    const feature = sender ? 'LLDP and CDP' : selection && !required ? 'PTP over Ethernet' : 'Ethernet capture and OSPF';
-    return {required,canElevate:true,
-        message:'Approval enables ' + feature + '.' + (required ? '' : ' A regular start uses UDP only.')};
+    const senderEthernet = ['LLDP','CDP'];
+    if (access.windows) {
+        if (sender && form.senderNpcapNeedsApproval && (!selection || selection.some(protocol => senderEthernet.includes(protocol)))) {
+            return {required:true,canElevate:catalog.dhcpAccess.canElevate,
+                message:'Npcap requires administrator network access to send LLDP and CDP.'};
+        }
+        return;
+    }
+    const raw = sender ? senderEthernet : [...(access.captureProtocols ?? []),'OSPF'];
+    const allPorts = access.udpPorts ?? {};
+    const adapter = form.elements.InterfaceName.value || access.automaticAdapter;
+    const listenerPorts = access.listenerUdpPortsByAdapter;
+    const adapterKnown = adapter && listenerPorts && Object.hasOwn(listenerPorts,adapter);
+    if (!sender && !adapterKnown && (selection ?? Object.keys(allPorts)).some(protocol => allPorts[protocol]?.some(protectedPort))) {
+        const message = catalog.capabilitiesPending ? 'Checking protected UDP ports for local adapters.' :
+            'Choose an available adapter to check its protected UDP ports.';
+        return {required:true,canElevate:false,message};
+    }
+    const udp = !sender && adapterKnown ? listenerPorts[adapter] : allPorts;
+    const automaticUdp = sender ? (form.senderRequiresEthernet ? [] : ['MNDP','UBNT']) : Object.keys(udp);
+    const packetApproval = access.canElevate &&
+        (!selection || selection.some(protocol => raw.includes(protocol) || protocol === 'PTP'));
+    const protectedUdp = (selection ?? automaticUdp).some(protocol => udp[protocol]?.some(protectedPort));
+    if (!packetApproval && !protectedUdp) return;
+    const needsApproval = protocol =>
+        (!access.raw && raw.includes(protocol)) ||
+        (udp[protocol]?.every(protectedPort) && !(protocol === 'PTP' && access.raw));
+    const available = sender ? selection :
+        selection?.filter(protocol => raw.includes(protocol) || Object.hasOwn(udp,protocol) || (protocol === 'PTP' && access.raw));
+    const required = available ? available.length > 0 && available.every(needsApproval) :
+        sender && [...raw,...automaticUdp].every(needsApproval);
+    const features = [];
+    if (packetApproval) features.push(sender ? 'LLDP and CDP' : 'Ethernet capture and OSPF');
+    if (protectedUdp) features.push('protected UDP ports');
+    const canElevate = packetApproval || bind?.canElevate;
+    const message = canElevate
+        ? 'Approval enables ' + features.join(' and ') + '.' + (required ? '' : ' A regular start uses the available protocols.')
+        : 'Protected UDP ports require network access. Start PowerShell with permission to bind them.';
+    return {required,canElevate,message};
 }
 function buildNav() {
     const nav = byId('nav');
@@ -600,6 +647,8 @@ function appendXdpInstallAction(note, access) {
 function configureDhcpTransport(form, slot) {
     const {InterfaceName,UseEthernet,UseNpcap} = form.elements;
     const access = catalog.dhcpAccess;
+    const npcapOption = UseNpcap.closest('.npcap-option');
+    const npcapReason = npcapOption.querySelector('.npcap-reason');
     const label = UseEthernet.closest('label');
     const notice = el('p',undefined,'field-note field-hint');
     notice.id = `${slot}-UseEthernet-access`;
@@ -608,17 +657,25 @@ function configureDhcpTransport(form, slot) {
     option.after(notice);
     const refresh = event => {
         const xdp = access.xdp;
+        const npcap = catalog.discoveryAccess?.npcap;
         const adapter = InterfaceName.value || access.automaticAdapter;
-        UseEthernet.disabled = !adapter || !xdp?.available;
+        const granted = networkAccessState === 'Active';
+        const ethernetAvailable = xdp?.available || (granted && xdp?.needsNetworkAccess);
+        UseEthernet.disabled = !adapter || !ethernetAvailable;
+        UseNpcap.disabled = npcapOption.hidden || !(npcap?.available || (granted && npcap?.requiresElevation));
         if (UseEthernet.disabled && !catalog.capabilitiesPending) UseEthernet.checked = false;
+        if (UseNpcap.disabled) UseNpcap.checked = false;
+        UseNpcap.closest('label').classList.toggle('unavailable',UseNpcap.disabled);
+        setText(npcapReason,UseNpcap.disabled ? npcap?.reason : '');
         option.hidden = !access.windows;
         label.classList.toggle('unavailable',UseEthernet.disabled);
         const reason = !adapter ? 'Select a local adapter to use Ethernet framing.' : '';
-        notice.textContent = [reason,xdp?.available ? '' : xdp?.reason].filter(Boolean).join(' ');
+        notice.textContent = [reason,ethernetAvailable ? '' : xdp?.reason].filter(Boolean).join(' ');
         appendXdpInstallAction(notice,xdp);
         notice.hidden = !access.windows || !notice.hasChildNodes();
         if (event?.target === UseEthernet && UseEthernet.checked) UseNpcap.checked = false;
         if (event?.target === UseNpcap && UseNpcap.checked) UseEthernet.checked = false;
+        if (event && form.isConnected) controls();
     };
     form.refreshDhcpTransport = refresh;
     form.addEventListener('change',refresh);
@@ -725,41 +782,43 @@ function configureDiscoveryAccess(form, picker) {
     option.after(note);
     let elevation, status;
     if (access.windows && access.canElevate) {
-        elevation = el('a','Open as administrator');
+        elevation = el('a','Start with network access');
         elevation.href = '#discovery';
         elevation.dataset.discoveryElevate = '';
         status = el('span',undefined,'field-note');
         status.setAttribute('role','status');
         elevation.onclick = event => {
             event.preventDefault();
-            if (online && !elevating) elevateWebTool('discovery',status);
+            if (online && !elevating) requestToolNetworkAccess('discovery',status);
         };
     }
     const refresh = () => {
         const adapter = InterfaceName.value || access.automaticAdapter;
-        const npcapReason = access.npcap.reason || (!adapter ? 'Select a local adapter to use Npcap.' : '');
+        const hasGrant = networkAccessState === 'Active';
+        const npcapReason = (!hasGrant || !access.npcap.requiresElevation ? access.npcap.reason : '') ||
+            (!adapter ? 'Select a local adapter to use Npcap.' : '');
         UseNpcap.disabled = Boolean(npcapReason);
         if (UseNpcap.disabled && !catalog.capabilitiesPending) UseNpcap.checked = false;
         setNpcapVisible(option,access.windows);
         option.querySelector('.npcap-reason').textContent = npcapReason;
         label.classList.toggle('unavailable',UseNpcap.disabled);
         const builtInCapture = access.pktmon;
-        const pktmonNeedsAdmin = access.windows && builtInCapture && !access.raw && !UseNpcap.checked;
+        const pktmonNeedsAdmin = access.windows && builtInCapture && !access.raw && !hasGrant && !UseNpcap.checked;
         let ethernetReason = '';
-        if (access.windows && !UseNpcap.checked && !(builtInCapture && access.raw)) {
-            ethernetReason = builtInCapture ? 'Open as administrator for Packet Monitor capture.' : 'Use Npcap for Ethernet capture.';
-        } else if (!access.windows && !access.raw && !access.canElevate) {
-            ethernetReason = 'For Ethernet discovery, start PowerShell with CAP_NET_RAW.';
+        if (access.windows && !UseNpcap.checked && !(builtInCapture && (access.raw || hasGrant))) {
+            ethernetReason = builtInCapture ? 'Allow administrator access for Packet Monitor capture.' : 'Use Npcap for Ethernet capture.';
+        } else if (!access.windows && !access.raw && !hasGrant && !access.canElevate) {
+            ethernetReason = 'Ethernet discovery needs packet access. Run PowerShell as root and restart the web UI to use it.';
         }
-        const ospfReason = !access.raw && !UseNpcap.checked && (access.windows || !access.canElevate)
-            ? 'OSPF requires ' + (access.windows ? 'administrator access or Npcap.' : 'CAP_NET_RAW.') : '';
+        const ospfReason = !access.raw && !hasGrant && !UseNpcap.checked && (access.windows || !access.canElevate)
+            ? (access.windows ? 'OSPF requires administrator access or Npcap.' : 'OSPF needs packet access.') : '';
         const reasons = Object.fromEntries((access.captureProtocols ?? ['LLDP','CDP']).map(protocol => [protocol,ethernetReason]));
         picker.setAvailability({...reasons,OSPF:ospfReason});
         note.replaceChildren();
         if (elevation && pktmonNeedsAdmin) note.append(elevation,' for Packet Monitor capture. ');
         else if (ethernetReason) note.append(ethernetReason,' ');
         if (ospfReason) note.append(ospfReason,' ');
-        if (elevation && !pktmonNeedsAdmin && ospfReason) note.append(elevation,'. ');
+        if (elevation && !pktmonNeedsAdmin && (ospfReason || (!hasGrant && access.npcap.requiresElevation))) note.append(elevation,'. ');
         if (elevation && (pktmonNeedsAdmin || ospfReason)) note.append(status);
         note.hidden = !note.hasChildNodes();
         if (form.isConnected) controls();
@@ -792,7 +851,7 @@ function configureDiscoverySender(form,picker) {
     const grant = el('button','enable XDP for your account','inline-link');
     grant.type = 'button';
     const check = el('a','Check availability');
-    const elevate = el('a','open as administrator');
+    const elevate = el('a','start with network access');
     const restart = el('a','Restart the driver');
     check.href = elevate.href = restart.href = '#discovery-sender';
     const actionStatus = el('span',undefined,'field-note');
@@ -816,7 +875,10 @@ function configureDiscoverySender(form,picker) {
     };
     const updateProtocols = () => {
         const {ethernetReason,udpReason} = access;
-        const reason = (UseNpcap.checked && !npcapOption.hidden) || access.canElevate ? '' : ethernetReason;
+        const hasGrant = networkAccessState === 'Active';
+        const useNpcap = UseNpcap.checked && !npcapOption.hidden;
+        form.senderNpcapNeedsApproval = useNpcap && access.npcapRequiresElevation;
+        const reason = useNpcap || access.canElevate || (hasGrant && access.xdpEligible && access.xdp?.canElevate) ? '' : ethernetReason;
         form.senderRequiresEthernet = Boolean(udpReason);
         picker.setAvailability({LLDP:reason,CDP:reason,MNDP:udpReason,UBNT:udpReason});
         form.discoverySenderReady = !reason || !udpReason;
@@ -837,33 +899,37 @@ function configureDiscoverySender(form,picker) {
             const result = await response.json();
             if (requestId !== revision) return;
             access = result;
-            const {adapters,automaticAdapter,adapterReason,ethernetReason,udpReason,xdp,npcapAvailable,pendingRestart} = access;
+            const {adapters,automaticAdapter,adapterReason,ethernetReason,udpReason,xdp,npcapAvailable,npcapRequiresElevation,pendingRestart} = access;
             setAdapterOptions(InterfaceName,adapters,automaticAdapter ? 'Automatic' : 'Select an adapter',selectedAdapter);
             adapterNote.textContent = adapterReason;
             adapterNote.hidden = !adapterReason;
             const xdpReady = Boolean(xdp?.usable && !ethernetReason);
-            setNpcapVisible(npcapOption,npcapAvailable && !xdpReady);
+            setNpcapVisible(npcapOption,(npcapAvailable || npcapRequiresElevation) && !xdpReady);
+            npcapOption.querySelector('.npcap-reason').textContent =
+                npcapRequiresElevation && networkAccessState !== 'Active' ? access.npcapReason : '';
             if (npcapOption.hidden) UseNpcap.checked = false;
             updateProtocols();
             if (form.discoverySenderSelection) {
                 picker.select(form.discoverySenderSelection);
                 delete form.discoverySenderSelection;
             }
-            const mayInstall = xdp?.supported && xdp.canInstall && !xdp.installed && !xdp.usable && !pendingRestart;
-            const mayRestart = !xdp?.usable && xdp?.canRestartDriver && !pendingRestart && !restartAttempted;
+            const canElevateXdp = access.xdpEligible && xdp?.canElevate;
+            const mayInstall = access.xdpEligible && xdp?.supported && xdp.canInstall && !xdp.installed && !xdp.usable && !pendingRestart;
+            const mayRestart = access.xdpEligible && !xdp?.usable && xdp?.canRestartDriver && !pendingRestart && !restartAttempted;
             const reasons = adapterReason ? [] : [udpReason];
-            if (!mayInstall && !mayRestart && !xdp?.canElevate) {
-                if (xdp && !xdp.usable) reasons.push(xdp.reason);
+            if (!mayInstall && !mayRestart && !canElevateXdp) {
+                if (npcapRequiresElevation) reasons.push('LLDP and CDP can use Npcap.');
+                else if (access.xdpEligible && xdp && !xdp.usable) reasons.push(xdp.reason);
                 else if (!adapterReason && !access.canElevate) reasons.push(ethernetReason);
             }
             note.textContent = reasons.filter(Boolean).join(' ');
-            if ((mayInstall || mayRestart || xdp?.canElevate) && note.textContent) note.append(' ');
+            if ((mayInstall || mayRestart || canElevateXdp) && note.textContent) note.append(' ');
             if (mayInstall) {
                 note.append(install,' for wired LLDP and CDP.');
             } else if (mayRestart) {
                 note.append('Your XDP access is saved. ',restart,' to apply it.');
-                if (xdp.canElevate) note.append(' You can also ',elevate,'.');
-            } else if (xdp?.canElevate && !pendingRestart) {
+                if (canElevateXdp) note.append(' You can also ',elevate,'.');
+            } else if (canElevateXdp && !pendingRestart && networkAccessState !== 'Active') {
                 note.append('To use XDP, ');
                 if (xdp.canEnableForCurrentUser && !xdp.canRestartDriver) note.append(grant,' or ');
                 note.append(elevate);
@@ -909,6 +975,7 @@ function configureDiscoverySender(form,picker) {
             await refresh();
         }
     };
+    form.refreshDiscoveryAccess = refresh;
     const openXdpSetup = configureOnly => {
         const dialog = byId('xdp-setup');
         const currentUser = byId('xdp-current-user');
@@ -934,7 +1001,7 @@ function configureDiscoverySender(form,picker) {
     };
     elevate.onclick = event => {
         event.preventDefault();
-        if (elevate.getAttribute('aria-disabled') === 'false') return elevateWebTool('discovery-sender',actionStatus);
+        if (elevate.getAttribute('aria-disabled') === 'false') return requestToolNetworkAccess('discovery-sender',actionStatus);
     };
     restart.onclick = async event => {
         event.preventDefault();
@@ -1452,14 +1519,6 @@ function buildForm(t,slot) {
             setNpcapVisible(option,catalog.dhcpAccess?.windows);
             if (option.hidden) input.disabled = true;
             section.append(option);
-            if (t.id === 'dhcp' || t.id === 'bandwidth') {
-                capabilityUpdates.push(() => {
-                    input.disabled = option.hidden || Boolean(f.disabled);
-                    if (input.disabled) input.checked = false;
-                    field.classList.toggle('unavailable',input.disabled);
-                    option.querySelector('.npcap-reason').textContent = f.disabledReason || '';
-                });
-            }
         } else section.append(wrapper);
         if (t.id === 'syslog' && key === 'MessagesPerSecond') {
             const allowance = el('span',undefined,'field-note');
@@ -1496,6 +1555,12 @@ function buildForm(t,slot) {
             notice.id = `${slot || t.id}-${key}-access`;
             describe(input,notice.id);
             wrapper.append(notice);
+        }
+        if (t.id === 'ntpserver' && key === 'Fault') {
+            addressChecks.push(bindNetworkInputValidation(input,field,input.id + '-error',() => 'ntp-server-fault',result => {
+                form.ntpFaultSourcePort = result?.sourcePort;
+                if (form.isConnected) controls();
+            }));
         }
         const kind = networkInputKinds[t.id]?.[key];
         if (kind) {
@@ -1631,6 +1696,17 @@ function buildForm(t,slot) {
         const defaultArgumentsHelp = argumentsHelp.textContent;
         const npcap = form.elements.namedItem('UseNpcap');
         const npcapOption = npcap.closest('.npcap-option');
+        const npcapField = fieldDef(t,'UseNpcap');
+        const npcapReason = npcapOption.querySelector('.npcap-reason');
+        const refreshNpcap = () => {
+            const requiresAccess = catalog.discoveryAccess?.npcap?.requiresElevation;
+            const granted = requiresAccess && networkAccessState === 'Active';
+            const selectable = !npcapField.disabled || requiresAccess;
+            npcap.disabled = npcapOption.hidden || !selectable;
+            if (!selectable) npcap.checked = false;
+            npcap.closest('label').classList.toggle('unavailable',npcap.disabled);
+            setText(npcapReason,granted ? '' : npcapField.disabledReason);
+        };
         const updateMode = () => {
             const interop = protocol.value;
             for (const key of [...nativeFields, 'InteropArgs', 'InteropUsername', 'InteropPassword']) {
@@ -1641,15 +1717,22 @@ function buildForm(t,slot) {
                 input.closest('.field').hidden = input.disabled;
             }
             setNpcapVisible(npcapOption,!interop && catalog.dhcpAccess?.windows);
-            npcap.disabled = npcapOption.hidden || Boolean(fieldDef(t,'UseNpcap').disabled);
+            refreshNpcap();
             argumentsField.placeholder = interop === 'btest'
                 ? '-c 192.0.2.20 -r -d 10' : '-c 192.0.2.20 -R -t 10';
             setText(argumentsHelp,interop === 'btest'
                 ? 'Use -s to listen or -c HOST to connect. Use -t to transmit, -r to receive, or both flags.'
                 : defaultArgumentsHelp);
         };
-        protocol.addEventListener('change',updateMode);
-        capabilityUpdates.push(updateMode);
+        protocol.addEventListener('change',() => {
+            updateMode();
+            if (form.isConnected) controls();
+        });
+        capabilityUpdates.push(refreshNpcap);
+        form.refreshBandwidthAccess = released => {
+            if (released && npcapField.disabled) npcap.checked = false;
+            refreshNpcap();
+        };
         updateMode();
     }
     if (t.id === 'dns') {
@@ -1740,18 +1823,40 @@ function buildForm(t,slot) {
     stop.name = 'stop';
     stop.onclick = () => send(t,slot,'stop',{});
     buttons.append(start,stop);
-    if (usesUdpBind(t.id) || ownsDhcpTabs(t.id) || form.discoveryProtocols || t.id === 'traceroute') {
-        const elevate = el('button',t.id === 'traceroute' ? 'Start with packet access' : 'Start as administrator','primary');
-        elevate.type = 'submit';
+    if (['bandwidth','dhcp'].includes(t.id) && catalog.dhcpAccess?.windows) {
+        const grant = el('button','Start with network access','primary');
+        grant.type = 'button';
+        grant.dataset.windowsElevation = '';
+        grant.hidden = true;
+        const status = el('p',undefined,'field-note');
+        status.setAttribute('role','status');
+        grant.onclick = () => requestToolNetworkAccess(t.id,status);
+        buttons.append(grant);
+        form.append(status);
+    }
+    if (usesUdpBind(t.id) || ownsDhcpTabs(t.id) || form.discoveryProtocols || ['traceroute','scan','bandwidth'].includes(t.id)) {
+        const elevate = el('button','Start with network access','primary');
+        elevate.type = 'button';
         elevate.name = 'LinuxElevate';
         elevate.hidden = true;
         const access = el('p',undefined,'field-note');
         access.dataset.elevationNotice = '';
         access.hidden = true;
+        const guidance = el('span');
+        guidance.dataset.elevationGuidance = '';
+        const status = el('span');
+        status.dataset.elevationStatus = '';
+        status.setAttribute('role','status');
+        access.append(guidance,' ',status);
         buttons.append(elevate);
         form.append(access);
-        if (usesUdpBind(t.id)) form.elements.Port.addEventListener('input',() => { if (form.isConnected) controls(); });
-        if (t.id === 'ntpserver' && typeof setupNtpServerForm === 'function') setupNtpServerForm(form);
+        const refreshAccess = () => { if (form.isConnected) controls(); };
+        if (usesUdpBind(t.id)) form.elements.Port.addEventListener('input',refreshAccess);
+        if (t.id === 'ntpserver') {
+            form.elements.Nts.addEventListener('change',refreshAccess);
+            form.elements.NtsPort.addEventListener('input',refreshAccess);
+            if (typeof setupNtpServerForm === 'function') setupNtpServerForm(form);
+        }
     }
     if (t.id === 'ntp' && typeof setupNtpClientForm === 'function') {
         setupNtpClientForm(form);
@@ -1883,20 +1988,26 @@ function buildForm(t,slot) {
         form.refreshDhcpTransport?.();
         form.refreshDiscoveryAccess?.();
     };
-    form.onsubmit = async e => {
-        e.preventDefault();
+    const submitTool = async submitter => {
         checkAddresses();
         form.validateSnmpRecords?.();
         if (networkInputBlocked(form) || form.snmpRecordsBlocked?.() || form.ntpServerMissing?.() || dhcpLocked(t.id) || dhcpCapacityReached(t.id,slot)) return;
-        const elevate = e.submitter?.name === 'LinuxElevate';
-        const access = linuxElevation(t.id,form);
-        if (elevate ? !access?.canElevate || e.submitter.disabled : access?.required) return;
+        const elevate = submitter?.name === 'LinuxElevate';
+        const access = toolElevation(t.id,form);
+        if (elevate ? !access?.canElevate || submitter.disabled : access?.required) return;
         if (t.id === 'tls' && form.elements.TlsSource.value !== 'Server') {
             await submitTlsFile(t,slot,form);
             return;
         }
         const {args,emptyPicker} = readToolForm(t,form);
-        if (t.id === 'traceroute' && !elevate) {
+        if (elevate) {
+            if (!form.reportValidity()) return;
+            await requestToolNetworkAccess(t.id,form.querySelector('[data-elevation-status]'));
+            return;
+        }
+        if (t.id === 'traceroute') {
+            if (!form.reportValidity() || start.disabled) return;
+            if (submitter?.name === 'TraceElevation' && !await form.startTraceAccess()) return;
             await traceWorkspace.start(args);
             return;
         }
@@ -1929,11 +2040,22 @@ function buildForm(t,slot) {
             }
             return;
         }
-        const submitted = await send(t,slot,elevate ? 'elevate' : 'start',args);
+        const submitted = await send(t,slot,'start',args);
         if (submitted && t.id === 'ntp' && form.elements.FetchIssuers.checked) {
             form.elements.FetchIssuers.checked = false;
             form.elements.FetchIssuers.dispatchEvent(new Event('change',{bubbles:true}));
         }
+    };
+    form.onsubmit = event => {
+        event.preventDefault();
+        return submitTool(event.submitter);
+    };
+    if (t.id === 'traceroute') form.submitWithTraceAccess = () => submitTool(form.elements.TraceElevation);
+    if (form.elements.LinuxElevate) form.elements.LinuxElevate.onclick = () => submitTool(form.elements.LinuxElevate);
+    form.submitWithNetworkAccess = async () => {
+        if (t.id === 'discovery-sender') await form.discoverySenderSettled();
+        if (!form.reportValidity() || start.disabled) return;
+        await submitTool(start);
     };
     return form;
 }
@@ -2015,7 +2137,7 @@ async function send(t,slot,action,args) {
         const request = toolRequest(t.id,args);
         // Tell the server which agent prefill the user is starting, so the agent can follow this run.
         const form = forms.get(slot || t.id);
-        const ticket = ['start','apply','elevate'].includes(action) ? form?.dataset.agentTicket : null;
+        const ticket = ['start','apply'].includes(action) ? form?.dataset.agentTicket : null;
         if (ticket) request.headers['X-Network-Tools-Ticket'] = ticket;
         const response = await fetch('/tools/' + path + '/' + action,request);
         if (!response.ok) throw Error(await response.text() || 'Request failed (' + response.status + ')');
@@ -2096,6 +2218,32 @@ function toolRequest(id,args) {
     if (ownsDhcpTabs(id)) headers['X-Network-Tools-Owner'] = clientOwner;
     return {method:'POST',headers,body:JSON.stringify(args)};
 }
+async function requestNetworkAccess(action,toolId = 'traceroute') {
+    const request = toolRequest('traceroute',{});
+    if (action === 'start') request.headers['X-Network-Tools-Grant-Tool'] = toolId;
+    const response = await fetch('/network/access/' + action,request);
+    if (!response.ok) throw Error(await response.text() || 'Network access approval is unavailable.');
+    const status = await response.json();
+    setNetworkAccess(status.State,status.MissingWorkers);
+    return networkAccessState;
+}
+function setNetworkAccess(state,missing = []) {
+    const changed = state !== networkAccessState;
+    const released = changed && networkAccessState === 'Active';
+    networkAccessState = state;
+    byId('release-network-access').hidden = !['Active','Releasing','Pending'].includes(state);
+    const restore = byId('restore-network-access');
+    if (restore) {
+        restore.hidden = state !== 'Active' || !missing?.length;
+        restore.textContent = missing?.includes('packet') ? 'Restore packet access' : 'Restore protected port access';
+    }
+    forms.get('traceroute')?.setTraceAccess?.(state);
+    if (changed) for (const form of forms.values()) {
+        form.refreshDhcpTransport?.();
+        form.refreshDiscoveryAccess?.();
+        form.refreshBandwidthAccess?.(released);
+    }
+}
 function renderScanLimits(form) {
     const limits = form.elements.Target.value.trim() ? null : runs.scan?.scanLimits;
     const warnings = [];
@@ -2156,18 +2304,18 @@ function controls() {
         start.disabled ||= networkInputBlocked(form);
         const elevate = form.elements.LinuxElevate;
         if (elevate) {
-            const access = !running(run) && linuxElevation(tool.id,form);
+            const access = !running(run) && toolElevation(tool.id,form);
             const notice = form.querySelector('[data-elevation-notice]');
-            notice.hidden = !access;
-            notice.textContent = access?.message || '';
+            const status = notice.querySelector('[data-elevation-status]');
+            notice.hidden = !access && !status.textContent;
+            setText(notice.querySelector('[data-elevation-guidance]'),status.textContent ? '' : access?.message);
             elevate.hidden = !access?.canElevate;
-            elevate.disabled = start.disabled || elevate.hidden;
+            elevate.disabled = start.disabled || elevate.hidden || elevating;
             start.disabled ||= Boolean(access?.required);
             start.hidden = usesUdpBind(tool.id) && !elevate.hidden;
             if (access?.required && !run?.message) state = 'Locked';
             if (run?.status === 'Running') {
                 if (usesUdpBind(tool.id) && (run.listening || (tool.id !== 'syslog' && run.rows.length))) state = 'Listening';
-                else if (run.elevatedBind) state = 'Waiting for approval';
             }
         }
         state = locked ? 'Locked' : state || 'Idle';
@@ -2190,18 +2338,29 @@ function controls() {
     if (capacity) capacity.hidden = !dhcpCapacityReached(tool.id,activeSlot());
     const discoveryElevate = form.querySelector('[data-discovery-elevate]');
     if (discoveryElevate) discoveryElevate.setAttribute('aria-disabled',String(!online || elevating));
-    const traceElevate = byId('trace-elevate');
-    if (traceElevate) traceElevate.setAttribute('aria-disabled',String(!online || elevating));
+    const windowsElevate = form.querySelector('[data-windows-elevation]');
+    if (windowsElevate) {
+        windowsElevate.hidden = !catalog.dhcpAccess.canElevate || networkAccessState === 'Active' ||
+            Boolean(locked || form.elements.Interop?.value || form.elements.Multicast?.value || running(run));
+        windowsElevate.disabled = !online || pending || elevating;
+        if (tool.id === 'dhcp' && !windowsElevate.hidden && !form.elements.UseNpcap.checked) start.disabled = true;
+    }
     renderTabs();
 }
-async function elevateWebTool(id,status) {
+async function requestToolNetworkAccess(id,status) {
+    if (elevating) return;
+    const form = forms.get(activeSlot());
     elevating = true;
+    status.textContent = 'Waiting for network access approval…';
     controls();
-    status.textContent = 'Waiting for Windows approval…';
     try {
-        const response = await fetch('/tools/' + id + '/elevate',toolRequest(id,{}));
-        if (!response.ok) throw Error(response.statusText || 'Could not open the web UI as administrator.');
-        status.textContent = 'Windows started a separate web UI.';
+        await requestNetworkAccess('start',id);
+        status.textContent = '';
+        if (tool?.id === id && form?.isConnected) {
+            elevating = false;
+            controls();
+            await form.submitWithNetworkAccess();
+        }
     } catch (error) {
         status.textContent = error.message;
     } finally {
@@ -4009,7 +4168,7 @@ function refreshDhcpAccess(id) {
     const note = byId('dhcp-access-hint');
     note.dataset.dhcpTool = id;
     note.textContent = server ? catalog.dhcpServerAccess?.reason || 'Restart Network Tools to load DHCP server support.' :
-        access.canElevate ? 'Approve the Windows prompt to open DHCP in a separate web UI.' :
+        access.canElevate ? 'Approve the Windows prompt to use DHCP in this session.' :
             access.windows ? 'Start Network Tools from an administrator PowerShell session.' : 'Start Network Tools with CAP_NET_RAW or from a root PowerShell session.';
     if (!server && access.windows) {
         if (access.xdp?.reason) note.append(' ',access.xdp.reason);
@@ -4301,13 +4460,13 @@ async function copyCurrentToolCommand(button,form,status,part = 'all') {
 async function loadToolCapabilities() {
     const response = await fetch('/tools.json?details=1',{cache:'no-store'});
     if (!response.ok) throw Error('Could not check local network capabilities.');
-    const {adapters,serverAdapters,automaticAdapter,xdp,npcap,listenAddresses} = await response.json();
+    const {adapters,serverAdapters,automaticAdapter,xdp,npcap,listenAddresses,listenerUdpPortsByAdapter} = await response.json();
     catalog.fields.InterfaceName.options = adapters;
     catalog.tools.find(t => t.id === 'dhcpserver').overrides.InterfaceName.options = serverAdapters;
     catalog.fields.ListenAddress.suggestions = listenAddresses;
     traceWorkspace?.refreshAddresses();
     Object.assign(catalog.dhcpAccess,{automaticAdapter,xdp});
-    Object.assign(catalog.discoveryAccess,{automaticAdapter,npcap});
+    Object.assign(catalog.discoveryAccess,{automaticAdapter,npcap,listenerUdpPortsByAdapter});
     for (const field of [catalog.fields.UseNpcap,catalog.tools.find(t => t.id === 'bandwidth').overrides.UseNpcap]) {
         Object.assign(field,{disabled:!npcap.available,disabledReason:npcap.reason});
     }
@@ -4361,7 +4520,22 @@ async function init() {
         if (!activeHelp?.element.contains(event.target)) activeHelp?.position();
     },true);
     window.addEventListener('resize',() => activeHelp?.position());
-    byId('dhcp-elevate').onclick = () => elevateWebTool('dhcp',byId('dhcp-elevation-status'));
+    byId('dhcp-elevate').onclick = async () => {
+        if (!online || elevating) return;
+        await requestToolNetworkAccess('dhcp',byId('dhcp-elevation-status'));
+    };
+    byId('release-network-access').onclick = async () => {
+        try { await requestNetworkAccess('stop'); }
+        catch (error) { byId('problem').textContent = error.message; }
+        finally { controls(); }
+    };
+    if (byId('restore-network-access')) byId('restore-network-access').onclick = async () => {
+        const restore = byId('restore-network-access');
+        restore.disabled = true;
+        try { await requestNetworkAccess('start'); }
+        catch (error) { byId('problem').textContent = error.message; }
+        finally { restore.disabled = false; }
+    };
     byId('discovery-send-early').onclick = () => send(tool,'discovery-sender','send-early',{});
     initHelp();
     buildNav();
@@ -4481,6 +4655,7 @@ async function init() {
     };
     events.onmessage = e => {
         const change = JSON.parse(e.data);
+        if (change.networkAccess) setNetworkAccess(change.networkAccess,change.missingElevationWorkers);
         if (change.trace || change.reset) {
             traceActivity = change.trace?.activity;
             if (change.reset) traceWorkspace?.reset();

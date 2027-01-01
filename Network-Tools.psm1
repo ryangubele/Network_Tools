@@ -9,6 +9,7 @@ try {
     . "$PSScriptRoot/features/UserFiles.ps1"
     . "$PSScriptRoot/features/Terminal.ps1"
     . "$PSScriptRoot/features/Elevation.ps1"
+    . "$PSScriptRoot/features/NetworkElevation.ps1"
     . "$PSScriptRoot/features/NeighborCache.ps1"
     . "$PSScriptRoot/features/Connectivity.ps1"
     . "$PSScriptRoot/features/Subnet.ps1"
@@ -53,6 +54,9 @@ Export-ModuleMember -Function @(
     'Resolve-MacVendor',
     'Invoke-NetworkScan',
     'Invoke-NetworkTraceroute',
+    'Start-NetworkToolsElevation',
+    'Stop-NetworkToolsElevation',
+    'Get-NetworkToolsElevation',
     'Get-NetworkToolsPeer',
     'Set-NetworkToolsPeer',
     'Remove-NetworkToolsPeer',

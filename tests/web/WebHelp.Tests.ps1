@@ -1,3 +1,5 @@
+$env:NETWORK_TOOLS_TEST_NO_ELEVATION = '1'
+
 Describe 'Web toolkit help' -Tag 'WebUi', 'WebHelp' {
     BeforeAll {
         $modulePath = Join-Path $PSScriptRoot '../../Network-Tools.psd1'

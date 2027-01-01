@@ -1,40 +1,73 @@
 'use strict';
 
 function configureTraceAccess(form, updates) {
-    const access = catalog.discoveryAccess;
     const {Probe, UdpCapture} = form.elements;
     const field = UdpCapture.closest('.field');
     UdpCapture.querySelector('[value="PacketMonitor"]').textContent = 'Packet Monitor';
     const note = el('p',undefined,'field-note field-hint');
     field.append(note);
-    let link, status;
-    if (access?.windows && !access.raw && access.canElevate) {
-        link = el('a','Open as administrator');
-        link.id = 'trace-elevate';
-        link.href = '#traceroute';
-        link.title = 'Open a separate web UI with administrator access';
-        status = el('span',undefined,'field-note');
-        status.setAttribute('role','status');
-        link.onclick = event => {
-            event.preventDefault();
-            if (online && !elevating) return elevateWebTool('traceroute',status);
-        };
+    const start = el('button','Start with network access');
+    start.type = 'button';
+    start.name = 'TraceElevation';
+    start.id = 'trace-elevate';
+    start.title = 'Windows may show PowerShell in the administrator prompt.';
+    const status = el('span',undefined,'field-note');
+    status.setAttribute('role','status');
+    let state = 'Inactive', busy = false, error = '';
+
+    async function requestAccess(action) {
+        state = await requestNetworkAccess(action);
     }
-    const refresh = () => {
-        setNpcapVisible(field,access?.windows && Probe.value !== 'ICMP');
-        if (field.hidden) return;
+
+    async function changeAccess(action) {
+        if (!online || busy) return false;
+        error = '';
+        busy = true;
+        refresh();
+        try {
+            await requestAccess(action);
+            return action === 'start' && ['Active','Direct'].includes(state);
+        } catch (failure) {
+            error = failure.message;
+            return false;
+        } finally {
+            busy = false;
+            refresh();
+        }
+    }
+
+    function refresh() {
+        const access = catalog.discoveryAccess;
+        const visible = access?.windows && Probe.value !== 'ICMP';
+        setNpcapVisible(field,visible);
+        UdpCapture.disabled = !visible;
         const npcap = UdpCapture.value === 'Npcap';
-        const needsAdmin = npcap ? access.npcap?.requiresElevation : access.pktmon && !access.raw;
+        const needsAccess = npcap ? access?.npcap?.requiresElevation : access?.pktmon && !access.raw;
         note.replaceChildren();
-        if (link && needsAdmin) note.append(link,' ',status);
-        else if (npcap) note.textContent = access.npcap?.reason || '';
-        else if (!access.pktmon) note.textContent = 'Packet Monitor unavailable on this version of Windows.';
-        else if (needsAdmin) note.textContent = 'Packet Monitor requires administrator access.';
+        if (visible && needsAccess && access.canElevate && state !== 'Active') {
+            start.disabled = !online || busy;
+            note.append(start, ' ');
+        } else if (visible && npcap && state !== 'Active') note.append(access.npcap?.reason || '');
+        else if (visible && !npcap && !access.pktmon) note.append('Packet Monitor unavailable on this version of Windows.');
+        status.textContent = busy ? 'Waiting for Windows' : error;
+        if (status.textContent) note.append(status);
         note.hidden = !note.textContent;
+    }
+
+    const readStatus = async () => {
+        if (!catalog.discoveryAccess?.windows || !online || busy) return;
+        try { await requestAccess('status'); refresh(); } catch { }
     };
+    form.startTraceAccess = () => changeAccess('start');
+    start.onclick = () => form.submitWithTraceAccess?.();
+    form.setTraceAccess = value => { state = value; refresh(); };
     form.addEventListener('change',() => { refresh(); if (form.isConnected) controls(); });
     updates.push(refresh);
     refresh();
+    if (catalog.discoveryAccess?.windows) {
+        window.addEventListener('focus',readStatus);
+        void readStatus();
+    }
 }
 
 function traceDownloads(container, file, title, columns, rows) {

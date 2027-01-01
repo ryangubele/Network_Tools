@@ -34,6 +34,8 @@ The form's `ResolveDns` switch defaults to true. Turn it off to avoid reverse DN
 
 Use `describe_tool` with `tool: "traceroute"` to see connected peers. Set `Peers` to their IDs or `[]` for Local alone. The user pairs peers, chooses trust settings, reviews the form and starts the trace.
 
+The operator approves network access from the tool's web UI. Agent actions can use access the operator has already granted. When a run needs approval, ask the operator to choose **Start with network access**. The approval applies to the web UI session and can be released there.
+
 Use a workspace run ID from `get_status` or its prefill ticket. `stop_run` stops that comparison, including its peer requests. `stop_all` also stops other active traces. Connections stay open.
 If the user opens an incoming serving trace as a comparison, the original run ID still works and waits follow the comparison. The finished event reports the comparison's run ID.
 
@@ -41,7 +43,7 @@ If the user opens an incoming serving trace as a comparison, the original run ID
 - `get_trace_probes` reads timestamped rows for one `source`, defaulting to `local`. Pass `nextAfter` as `after` while `hasMore` is true. A gap means some samples are unavailable. Saving CSV or filling the memory buffer can release old samples without changing totals.
 - `get_trace_graph` returns a PNG image by default or SVG text with `format: "svg"`. Keep a browser open on the web UI. It renders the live snapshot without changing the selected tab or replay position.
 
-For a separate elevated worker, read its hop rows with `get_run`. When a workspace trace fails, `get_run`, `get_trace_summary`, wait results and the finished event include a `message` explaining the failure.
+When traceroute needs network access, the operator can choose **Start with network access** in the existing page and approve the prompt. An agent ticket does not grant access. Read hop rows with `get_run`. When a workspace trace fails, `get_run`, `get_trace_summary`, wait results and the finished event include a `message` explaining the failure.
 
 ## Following runs
 

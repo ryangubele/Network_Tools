@@ -27,6 +27,8 @@
 </div>
 <div class="header-status">
 <span id="connection" role="status">Connecting…</span>
+<button id="release-network-access" type="button" hidden>Release access</button>
+<button id="restore-network-access" type="button" hidden>Restore network access</button>
 <div class="agent-status">
 <span id="agent-light" role="status">No agent</span>
 <label class="agent-block"><input id="agent-block" type="checkbox"><span>Block agents</span></label>
@@ -138,7 +140,7 @@
 <div class="access-card">
 <h2 id="dhcp-access-title"></h2>
 <p id="dhcp-access-hint"></p>
-<button id="dhcp-elevate" class="primary" type="button" hidden>Open as administrator</button>
+<button id="dhcp-elevate" class="primary" type="button" hidden>Start with network access</button>
 <p id="dhcp-elevation-status" role="status"></p>
 </div>
 </section>

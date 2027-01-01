@@ -158,9 +158,15 @@ $script:XdpSocketAccessCompiler = {
 }
 
 function Initialize-NetworkToolsXdpSocketAccess {
+    param ([switch]$InMemory)
+
     if ('NetworkToolsXdpSocketAccess' -as [type]) { return }
     $compiler = & $script:XdpSocketAccessCompiler
-    Import-NetworkToolsCompiledType -Engine xdp-access -TypeName NetworkToolsXdpSocketAccess -TypeDefinition $script:XdpSocketAccessSource @compiler
+    if ($InMemory) {
+        Add-Type -TypeDefinition $script:XdpSocketAccessSource @compiler -ErrorAction Stop
+    } else {
+        Import-NetworkToolsCompiledType -Engine xdp-access -TypeName NetworkToolsXdpSocketAccess -TypeDefinition $script:XdpSocketAccessSource @compiler
+    }
 }
 
 function Test-NetworkToolsXdpCurrentUserEntry {
@@ -171,115 +177,88 @@ function Test-NetworkToolsXdpCurrentUserEntry {
 }
 
 function New-NetworkToolsXdpProcessStartInfo {
-    param ([string]$Executable, [string[]]$Arguments)
+    param ([ValidateSet('Install','EnableForCaller','Restart')][string]$Action, [Security.Principal.SecurityIdentifier]$UserSid)
 
-    $start = [Diagnostics.ProcessStartInfo]::new($Executable)
+    if (!$UserSid) {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try { $UserSid = $identity.User } finally { $identity.Dispose() }
+    }
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
     $start.WorkingDirectory = [Environment]::SystemDirectory
-    $start.UseShellExecute = $true
-    $start.WindowStyle = 'Hidden'
-    if (!(Test-DhcpPacketPrivileges)) { $start.Verb = 'runas' }
-    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $entry = Join-Path $script:NetworkToolsRoot 'features/Start-WindowsXdpMaintenance.ps1'
+    foreach ($argument in '-NoProfile','-NonInteractive','-File',$entry,'-Action',$Action,'-CallerSid',$UserSid.Value) {
+        $start.ArgumentList.Add($argument)
+    }
     $start
 }
 
-function New-NetworkToolsXdpInstallStartInfo {
-    param ([string]$InfPath, [Security.Principal.SecurityIdentifier]$UserSid)
-
-    $netcfg = Join-Path ([Environment]::SystemDirectory) 'netcfg.exe'
-    if ($UserSid) {
-        # Carry the requesting SID through UAC even when another account supplies administrator credentials.
-        $install = if ($InfPath) {
-            $installScript = @'
-& '__NETCFG__' /v /l '__INF__' /c s /i ms_xdp
-$code = $LASTEXITCODE
-if ($code -notin 0,0x0004a020) { exit $code }
-'@
-            $installScript.Replace('__NETCFG__', $netcfg.Replace("'", "''")).Replace('__INF__', $InfPath.Replace("'", "''"))
-        }
-        $command = @'
-$ErrorActionPreference = 'Stop'
-$code = 0
-__INSTALL_SCRIPT__
-try {
-    $configSource = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CONFIG_SOURCE__'))
-    $compiler = & {__CONFIG_COMPILER__}
-    Add-Type -TypeDefinition $configSource @compiler
-    $changed = [NetworkToolsXdpSocketAccess]::Grant('__USER_SID__')
-} catch {
-    if ($code -eq 0x0004a020) { exit 0x20000004 }
-    exit 0x20000003
-}
-if ($code -eq 0x0004a020) { exit 0x20000002 }
-if ($changed) { exit 0x20000001 }
-exit 0x20000005
-'@
-        $encodedSource = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script:XdpSocketAccessSource))
-        $command = $command.Replace('__CONFIG_SOURCE__', $encodedSource).Replace('__USER_SID__', $UserSid.Value).
-            Replace('__CONFIG_COMPILER__', [string]$script:XdpSocketAccessCompiler).
-            Replace('__INSTALL_SCRIPT__', [string]$install)
-        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-        New-NetworkToolsXdpProcessStartInfo (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile','-EncodedCommand',$encoded)
-    } else {
-        New-NetworkToolsXdpProcessStartInfo $netcfg @('/v', '/l', $InfPath, '/c', 's', '/i', 'ms_xdp')
-    }
-}
-
 function Start-NetworkToolsXdpInstall {
-    param ([string]$InfPath, [Security.Principal.SecurityIdentifier]$UserSid)
+    param ([Security.Principal.SecurityIdentifier]$UserSid)
 
-    [Diagnostics.Process]::Start((New-NetworkToolsXdpInstallStartInfo $InfPath $UserSid))
-}
-
-function New-NetworkToolsXdpRestartStartInfo {
-    $command = @'
-$ErrorActionPreference = 'Stop'
-$service = [ServiceProcess.ServiceController]::new('xdp')
-$wait = [timespan]::FromSeconds(15)
-$sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
-try {
-    if ($service.Status -notin 'Stopped','StopPending') {
-        & $sc stop xdp | Out-Null
-        if ($LASTEXITCODE -notin 0,1062) { exit 10 }
-    }
-    try { $service.WaitForStatus('Stopped', $wait) } catch { exit 10 }
-    & $sc start xdp | Out-Null
-    if ($LASTEXITCODE -notin 0,1056) { exit 11 }
-    try { $service.WaitForStatus('Running', $wait) } catch { exit 11 }
-    exit 0
-} finally { $service.Dispose() }
-'@
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-    New-NetworkToolsXdpProcessStartInfo (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile','-EncodedCommand',$encoded)
+    if ($env:NETWORK_TOOLS_TEST_NO_ELEVATION -eq '1') { throw 'Real XDP setup is disabled for this test run.' }
+    if (!(Test-DhcpPacketPrivileges)) { throw 'XDP setup requires the Windows network access helper.' }
+    $action = if ($UserSid) { 'EnableForCaller' } else { 'Install' }
+    [Diagnostics.Process]::Start((New-NetworkToolsXdpProcessStartInfo $action $UserSid))
 }
 
 function Start-NetworkToolsXdpRestart {
-    [Diagnostics.Process]::Start((New-NetworkToolsXdpRestartStartInfo))
+    if ($env:NETWORK_TOOLS_TEST_NO_ELEVATION -eq '1') { throw 'Real XDP setup is disabled for this test run.' }
+    if (!(Test-DhcpPacketPrivileges)) { throw 'XDP setup requires the Windows network access helper.' }
+    [Diagnostics.Process]::Start((New-NetworkToolsXdpProcessStartInfo Restart))
+}
+
+function Invoke-NetworkToolsXdpMaintenance {
+    param ([byte]$Action, $ElevationGrant, [switch]$FromWeb)
+
+    if ($FromWeb) {
+        if (!$ElevationGrant) { throw 'Windows network access is unavailable in this web UI.' }
+        [void](Start-WindowsNetworkToolsGrant $ElevationGrant).GetAwaiter().GetResult()
+    } else {
+        $ElevationGrant = Get-NetworkToolsTerminalGrant -Required
+    }
+    $lease = $ElevationGrant.BeginMaintenance()
+    try {
+        $code = $lease.RunXdpMaintenance($Action)
+        if ($lease.MaintenanceDetails) { Write-Warning $lease.MaintenanceDetails }
+        $code
+    }
+    finally { $lease.Dispose() }
 }
 
 function Restart-NetworkToolsXdpDriver {
+    param ($ElevationGrant, [switch]$FromWeb)
+
     $mutex = [Threading.Mutex]::new($false, 'NetworkTools.XdpInstall')
     $locked = $false
     try {
         try { $locked = $mutex.WaitOne(0) }
         catch [Threading.AbandonedMutexException] { $locked = $true }
         if (!$locked) { throw 'An XDP setup operation is already in progress.' }
-        $process = Start-NetworkToolsXdpRestart
-        try {
-            $process.WaitForExit()
-            switch ($process.ExitCode) {
-                0 {
-                    $access = Get-NetworkToolsXdpStatus
-                    if ($access.usable) { return @{ state = 'Ready'; message = 'The XDP driver restarted. XDP is available in this session.' } }
-                    return @{ state = 'Unavailable'; message = "The XDP driver restarted. This session still cannot open XDP. $($access.reason)" }
-                }
-                10 { throw 'Windows could not stop the XDP driver. Close tools using XDP, then try again.' }
-                11 { throw 'The XDP driver stopped but did not start. Try restarting it again or restart Windows.' }
-                default { throw "Windows could not restart the XDP driver (exit code $($process.ExitCode))." }
+        $code = if (!(Test-DhcpPacketPrivileges)) {
+            Invoke-NetworkToolsXdpMaintenance 3 $ElevationGrant -FromWeb:$FromWeb
+        } else {
+            $process = Start-NetworkToolsXdpRestart
+            try {
+                $process.WaitForExit()
+                $process.ExitCode
+            } finally { $process.Dispose() }
+        }
+        switch ($code) {
+            0 {
+                $access = Get-NetworkToolsXdpStatus
+                if ($access.usable) { return @{ state = 'Ready'; message = 'The XDP driver restarted. XDP is available in this session.' } }
+                return @{ state = 'Unavailable'; message = "The XDP driver restarted. This session still cannot open XDP. $($access.reason)" }
             }
-        } finally { $process.Dispose() }
+            10 { throw 'Windows could not stop the XDP driver. Close tools using XDP, then try again.' }
+            11 { throw 'The XDP driver stopped but did not start. Try restarting it again or restart Windows.' }
+            default { throw "Windows could not restart the XDP driver (exit code $code)." }
+        }
     } catch {
         $failure = $_.Exception.GetBaseException()
-        if ($failure -is [ComponentModel.Win32Exception] -and $failure.NativeErrorCode -eq 1223) {
+        if (($failure -is [ComponentModel.Win32Exception] -and $failure.NativeErrorCode -eq 1223) -or
+            ($failure -is [OperationCanceledException] -and $failure.Message -eq 'Windows elevation was declined.')) {
             return @{ state = 'Canceled'; message = 'Windows elevation was declined.' }
         }
         @{ state = 'Failed'; message = $failure.Message }
@@ -302,15 +281,14 @@ function Get-NetworkToolsXdpInstallResult {
         0x20000003 { @{ state = 'Failed'; message = 'Windows could not save current-user XDP access. Check the driver state and retry from administrator PowerShell.' } }
         0x20000004 { @{ state = 'PendingRestart'; message = 'Windows could not save current-user XDP access. Restart Windows to finish installation, then retry the access change.' } }
         0x20000005 { @{ state = 'AccessUnchanged'; message = 'The current user already has an XDP socket permission entry. Restart the driver if the change is still pending.' } }
+        0x20000006 { @{ state = 'Failed'; message = 'The XDP helper could not verify or stage the bundled driver. Check the bundled package and Windows setup logs.' } }
         default {
             @{ state = 'Failed'; message = "Microsoft XDP installation failed (netcfg exit 0x$($Code.ToString('X8'))). Check Windows setup logs or run Install-NetworkToolsXdp from elevated PowerShell." }
         }
     }
 }
 
-function Save-NetworkToolsXdpDriver {
-    param ([string]$Directory, [Collections.Generic.List[IO.Stream]]$Locks)
-
+function Open-NetworkToolsXdpPackage {
     $expectedHash = 'F78F091C3EDA1D17D2BF4F7E0DDC593FBEA1DAAC6A53CA69DE2F1854E8070D23'
     $package = $script:NetworkToolsXdpRuntimePath
     if (![IO.File]::Exists($package)) { throw 'The bundled Microsoft XDP package is missing. Reinstall Network Tools.' }
@@ -318,6 +296,18 @@ function Save-NetworkToolsXdpDriver {
     try {
         if ((Get-FileHash -InputStream $stream).Hash -cne $expectedHash) { throw 'The Microsoft XDP package checksum did not match.' }
         $stream.Position = 0
+        $stream
+    } catch {
+        $stream.Dispose()
+        throw
+    }
+}
+
+function Save-NetworkToolsXdpDriver {
+    param ([string]$Directory, [Collections.Generic.List[IO.Stream]]$Locks)
+
+    $stream = Open-NetworkToolsXdpPackage
+    try {
         $archive = [IO.Compression.ZipArchive]::new($stream, 'Read', $true)
         try {
             foreach ($name in 'xdp.inf', 'xdp.cat', 'xdp.sys', 'xdpapi.dll') {
@@ -351,7 +341,7 @@ function Install-NetworkToolsXdp {
     Install-NetworkToolsXdp
     #>
     [CmdletBinding(SupportsShouldProcess)]
-    param ([switch]$EnableForCurrentUser)
+    param ([switch]$EnableForCurrentUser, [Parameter(DontShow)]$ElevationGrant, [Parameter(DontShow)][switch]$FromWeb)
 
     $status = Get-NetworkToolsXdpStatus
     $needsInstall = !$status.installed
@@ -370,35 +360,32 @@ function Install-NetworkToolsXdp {
 
     $mutex = [Threading.Mutex]::new($false, 'NetworkTools.XdpInstall')
     $locked = $false
-    $folder = $null
-    $files = [Collections.Generic.List[IO.Stream]]::new()
     try {
         try { $locked = $mutex.WaitOne(0) }
         catch [Threading.AbandonedMutexException] { $locked = $true }
         if (!$locked) { throw 'An XDP installation is already in progress.' }
-        $infPath = $null
-        if ($needsInstall) {
-            $folder = Join-Path ([IO.Path]::GetTempPath()) ('networktools-xdp-' + [guid]::NewGuid().ToString('N'))
-            [void][IO.Directory]::CreateDirectory($folder)
-            Save-NetworkToolsXdpDriver $folder $files
-            $infPath = Join-Path $folder 'xdp.inf'
-        }
-        $sid = if ($EnableForCurrentUser) {
-            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-            try { $identity.User } finally { $identity.Dispose() }
-        }
+        if ($needsInstall) { (Open-NetworkToolsXdpPackage).Dispose() }
         try {
-            # Use the driver installation step from Microsoft's xdp-setup.ps1 and retain the netcfg result.
-            $process = Start-NetworkToolsXdpInstall $infPath $sid
-            try {
-                $process.WaitForExit()
-                $result = Get-NetworkToolsXdpInstallResult $process.ExitCode
-            } finally { $process.Dispose() }
+            if (!(Test-DhcpPacketPrivileges)) {
+                $code = Invoke-NetworkToolsXdpMaintenance $(if ($EnableForCurrentUser) { 2 } else { 1 }) $ElevationGrant -FromWeb:$FromWeb
+            } else {
+                $sid = if ($EnableForCurrentUser) {
+                    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+                    try { $identity.User } finally { $identity.Dispose() }
+                }
+                $process = Start-NetworkToolsXdpInstall $sid
+                try {
+                    $process.WaitForExit()
+                    $code = $process.ExitCode
+                } finally { $process.Dispose() }
+            }
         } catch {
             $failure = $_.Exception.GetBaseException()
-            if ($failure -isnot [ComponentModel.Win32Exception] -or $failure.NativeErrorCode -ne 1223) { throw }
-            $result = Get-NetworkToolsXdpInstallResult 1223
+            if (!(($failure -is [ComponentModel.Win32Exception] -and $failure.NativeErrorCode -eq 1223) -or
+                ($failure -is [OperationCanceledException] -and $failure.Message -eq 'Windows elevation was declined.'))) { throw }
+            $code = 1223
         }
+        $result = Get-NetworkToolsXdpInstallResult $code
         if ($result.state -eq 'Installed') {
             for ($attempt = 0; $attempt -lt 10; $attempt++) {
                 $status = Get-NetworkToolsXdpStatus
@@ -412,16 +399,6 @@ function Install-NetworkToolsXdp {
     } catch {
         [pscustomobject]@{ state = 'Failed'; message = $_.Exception.GetBaseException().Message }
     } finally {
-        foreach ($file in $files) { $file.Dispose() }
-        if ($folder -and [IO.Directory]::Exists($folder)) {
-            try {
-                foreach ($name in 'xdp.inf', 'xdp.cat', 'xdp.sys', 'xdpapi.dll') {
-                    [IO.File]::Delete((Join-Path $folder $name))
-                }
-                [IO.Directory]::Delete($folder)
-            }
-            catch { Write-Verbose "Could not remove the XDP staging directory. $_" }
-        }
         if ($locked) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
     }

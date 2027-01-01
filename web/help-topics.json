@@ -48,7 +48,7 @@
       "Select an adapter to view offers, lease timing and network options. The web tool leaves the host network configuration alone."
     ],
     "requirements": [
-      "Windows requires administrator access. Ethernet mode uses XDP and Packet Monitor, with Npcap available as an alternative. Linux requires root or CAP_NET_RAW."
+      "Choose Start with network access when DHCP needs packet access. Windows Ethernet mode uses XDP and Packet Monitor, with Npcap available as an alternative."
     ]
   },
   "traceroute": {
@@ -67,8 +67,8 @@
       "Auto-accept this session lasts until disconnect. Always accept requests from this key is available only for verified peers. Revoke it under Verified peers, even when offline. The requester resolves a destination hostname once for the group. Live totals include all observed probes. The timeline shows recent samples. Save CSV frees memory as probes are written. When the shared memory buffer fills, the oldest unsaved probes expire. Recording stops if the next batch could leave less than 1 GiB of disk space free."
     ],
     "requirements": [
-      "Windows UDP capture defaults to Packet Monitor as administrator. Npcap requires explicit selection. Check your license before using it. Loopback needs neither.",
-      "Linux uses native sockets. If ICMP is restricted, use Start with packet access where available.",
+      "Windows UDP capture defaults to Packet Monitor. If needed, choose Start with network access, then approve the Windows prompt. Release access stops traces using that access. Npcap requires explicit selection. Check your license before using it. Loopback works without either capture provider.",
+      "Linux uses native sockets. If ICMP is restricted, choose Start with network access when available.",
       "Comparing paths requires a reachable TCP listener on one machine and approval from both operators."
     ]
   },
@@ -114,7 +114,7 @@
       "Choose an adapter and protocol filters. Open sightings to inspect the packets and use Reset inventory to clear the accumulated results."
     ],
     "requirements": [
-      "Windows Ethernet capture uses Packet Monitor with administrator access, with Npcap available as an alternative. On Linux, raw capture requires root or CAP_NET_RAW."
+      "Choose Start with network access when Ethernet capture needs approval. Windows uses Packet Monitor, with Npcap available as an alternative."
     ]
   },
   "discovery-sender": {
@@ -160,7 +160,7 @@
       "Choose Save log to write unsaved messages to a local .log file. If the listener is running, recording continues until it stops. Recording leaves at least 1 GiB free. Download takes a snapshot without emptying the buffer.",
       "Clear log discards unsaved messages for all viewers. Restarting the listener keeps unsaved messages. Choose Save log again to resume recording. Closing the web server discards unsaved messages."
     ],
-    "requirements": ["Allow UDP traffic from trusted senders. The default is UDP 514. On Linux, approve a restricted port with Start as administrator when available, or choose a higher port."]
+    "requirements": ["Allow UDP traffic from trusted senders. The default is UDP 514. On Linux, choose Start with network access for a protected port, or choose a higher port."]
   },
   "snmpserver": {
     "section": "snmp-server-beta",

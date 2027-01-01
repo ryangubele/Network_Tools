@@ -191,15 +191,18 @@ function Test-WebEndpoint {
     $webPort = Get-TestPort $loopback
     while ($webPort -eq $port) { $webPort = Get-TestPort $loopback }
     $reference = Start-Reference @('-s', '-1', '-B', "$loopback", '-p', "$port", '-J')
-    $job = Start-ThreadJob -ArgumentList $modulePath, $webPort, $outputs -ScriptBlock {
-        param($Module, $Port, $Folder)
-        Import-Module $Module -Force
-        Start-NetworkToolsWebUI -Port $Port -OutputPath $Folder -NoBrowser
-    }
-    $client = [Net.Http.HttpClient]::new()
+    $job = $client = $null
     $response = $null
     $reader = $null
     try {
+        $job = Start-ThreadJob -ArgumentList $modulePath, $webPort, $outputs -ScriptBlock {
+            param($Module, $Port, $Folder)
+
+            $ErrorActionPreference = 'Stop'
+            Import-Module $Module -Force
+            Start-NetworkToolsWebUI -Port $Port -OutputPath $Folder -NoBrowser
+        }
+        $client = [Net.Http.HttpClient]::new()
         Wait-TestListener $loopback $port { $reference.Process.HasExited }
         Wait-TestListener $loopback $webPort { $job.State -in 'Completed', 'Failed', 'Stopped' }
         $url = "http://127.0.0.1:$webPort"
@@ -234,10 +237,13 @@ function Test-WebEndpoint {
     } finally {
         if ($reader) { $reader.Dispose() }
         if ($response) { $response.Dispose() }
-        $client.Dispose()
-        Remove-Job $job -Force
-        if (-not $reference.Process.HasExited) { $reference.Process.Kill(); $reference.Process.WaitForExit() }
-        $reference.Process.Dispose()
+        if ($client) { $client.Dispose() }
+        try {
+            if ($job) { Remove-Job $job -Force }
+        } finally {
+            if (-not $reference.Process.HasExited) { $reference.Process.Kill(); $reference.Process.WaitForExit() }
+            $reference.Process.Dispose()
+        }
     }
 }
 
