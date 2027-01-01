@@ -63,6 +63,8 @@ function Get-TlsReportCertificateFields {
             'Issuer and OCSP URLs' = $Certificate.AuthorityInformationAccess; 'Serial number' = $Certificate.SerialNumber
             'Path checks' = $Certificate.ChainStatus -join ', '; 'Quantum status' = $Certificate.PostQuantum.Timeline
             'Quantum findings' = $Certificate.PostQuantum.Reasons -join ', '
+            Revocation = $Certificate.Revocation.Status; 'Revocation source' = $Certificate.Revocation.Method
+            'Revocation details' = $Certificate.Revocation.Detail
         })
     }
 }
@@ -107,6 +109,14 @@ function ConvertTo-TlsInspectionReport {
                 & $formatFinding $issue.Severity "$($cert.Name): $($issue.Message)"
             }
         }
+        foreach ($check in $Report.Revocation.Certificates) {
+            if ($check.Status -eq 'Revoked') {
+                & $formatFinding Error "$($check.Name): Certificate has been revoked. $($check.Reason)"
+            }
+        }
+        if ($Report.Revocation.Status -eq 'Unknown' -and ($Report.Local.Trusted -or $file)) {
+            & $formatFinding Warning $Report.Revocation.Detail
+        }
         if ($request -and $request.SignatureValid -eq $false) { & $formatFinding Error 'The signing request self-signature is invalid.' }
         if ($Report.ExternalError) { & $formatFinding Warning "External check: $($Report.ExternalError)" }
         if ($external.Authorized -eq $false) {
@@ -146,7 +156,10 @@ function ConvertTo-TlsInspectionReport {
                 if ($remaining) { "$($remaining.Substring(0,1).ToUpperInvariant() + $remaining.Substring(1)): expires $until." }
             }
         }
-        if (!$request) { 'Revocation was not checked.' }
+        if (!$request) {
+            if ($Report.Revocation.Detail) { ConvertTo-TlsReportLine $Report.Revocation.Detail }
+            else { 'Revocation was not checked.' }
+        }
     )
     $sections = [Collections.Generic.List[object]]::new()
     $addSection = {
@@ -183,6 +196,18 @@ function ConvertTo-TlsInspectionReport {
         )
     }
     if ($local.Leaf) { & $addSection 'SERVER CERTIFICATE' @(Get-TlsReportCertificateFields $local.Leaf) }
+    if ($Detailed) {
+        & $addSection 'REVOCATION' @(
+            foreach ($check in $Report.Revocation.Certificates) {
+                "Certificate: $(ConvertTo-TlsReportLine $check.Name)"
+                Get-TlsReportFields ([ordered]@{
+                    Status = $check.Status; Source = $check.Method; Detail = $check.Detail
+                    'This update' = Format-TlsReportDate $check.ThisUpdate; 'Next update' = Format-TlsReportDate $check.NextUpdate
+                    'Revoked at' = Format-TlsReportDate $check.RevokedAt; Reason = $check.Reason
+                })
+            }
+        )
+    }
     if ($external) {
         & $addSection 'EXTERNAL CHECK BY DOMAINEE' @(
             Get-TlsReportFields ([ordered]@{
@@ -255,12 +280,15 @@ function ConvertTo-TlsInspectionReport {
         & $addSection 'INSPECTION OPTIONS' @(Get-TlsReportFields ([ordered]@{
             'Timeout (ms)' = $Report.Options.TimeoutMs; 'Expiry warning (days)' = $Report.Options.ExpiryWarningDays
             'Fetch issuers' = $Report.Options.FetchIssuers; 'External handshake' = $Report.Options.External
-            'Probe key exchange' = $Report.Options.ProbeKeyExchange
+            'Probe key exchange' = $Report.Options.ProbeKeyExchange; 'Check revocation' = $Report.Options.CheckRevocation
         }))
     }
     if ($Format -eq 'Json') {
         return ((ConvertTo-Json -InputObject ([ordered]@{
             Title = $title; Result = $result; Summary = $summary; Findings = $findings
+            Revocation = if ($Report.Revocation) {
+                [ordered]@{ Status = $Report.Revocation.Status; Detail = ConvertTo-TlsReportLine $Report.Revocation.Detail }
+            }
             Sections = $sections.ToArray(); InspectedAt = $Report.InspectedAt; Version = $version
         }) -Depth 8 -EscapeHandling EscapeHtml) + "`n")
     }

@@ -2277,14 +2277,17 @@ async function exerciseUi(fixture, catalogSnapshot) {
             }
 
             await navigate('tls');
-            const {TlsSource,TimeoutMs,ExpiryWarningDays} = find('#settings').elements;
+            const {TlsSource,TimeoutMs,ExpiryWarningDays,CheckRevocation,SkipRevocationCheck} = find('#settings').elements;
             for (const source of ['Local file','Server','Pasted text']) {
                 TlsSource.value = source;
                 TlsSource.dispatchEvent(new window.Event('change',{bubbles:true}));
                 await flush();
+                const server = source === 'Server';
                 assert.equal(TimeoutMs.closest('details').hidden,false,source);
                 assert.equal(ExpiryWarningDays.closest('.field').hidden,false,source + ' expiry warning');
-                assert.equal(TimeoutMs.closest('.field').hidden,source !== 'Server',source + ' timeout');
+                assert.equal(TimeoutMs.closest('.field').hidden,!server,source + ' timeout');
+                assert.equal(CheckRevocation.closest('.switch-option').hidden,server,source + ' opt-in');
+                assert.equal(SkipRevocationCheck.closest('.switch-option').hidden,!server,source + ' opt-out');
             }
             return;
         }

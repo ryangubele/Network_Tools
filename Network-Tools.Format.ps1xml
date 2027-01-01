@@ -254,6 +254,11 @@
               <ListItem><Label>File</Label><ScriptBlock>$_.File.Name</ScriptBlock></ListItem>
               <ListItem><Label>Format</Label><ScriptBlock>$_.File.Format</ScriptBlock></ListItem>
               <ListItem>
+                <Label>Revocation</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]$_.Revocation</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>$_.Revocation.Detail</ScriptBlock>
+              </ListItem>
+              <ListItem>
                 <Label>Certificates</Label>
                 <ScriptBlock>($_.File.Certificates | ForEach-Object { '{0} (expires {1:yyyy-MM-dd} UTC)' -f $_.Name, $_.ValidTo }) -join [Environment]::NewLine</ScriptBlock>
               </ListItem>
@@ -315,6 +320,11 @@
                 <Label>Trusted path</Label>
                 <ItemSelectionCondition><ScriptBlock>[bool]$_.Local</ScriptBlock></ItemSelectionCondition>
                 <ScriptBlock>if ($null -eq $_.Local.Trusted) { 'Unavailable' } else { "$($_.Local.Trusted) $(($_.Local.ChainStatus -join ', '))".TrimEnd() }</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <Label>Revocation</Label>
+                <ItemSelectionCondition><ScriptBlock>[bool]$_.Revocation</ScriptBlock></ItemSelectionCondition>
+                <ScriptBlock>$_.Revocation.Detail</ScriptBlock>
               </ListItem>
               <ListItem>
                 <Label>Certificates</Label>

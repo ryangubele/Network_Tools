@@ -2,7 +2,7 @@
 
 Open **Discover → TLS certificates** in the web UI. Enter an address such as `example.org`, `https://example.org:8443`, or `[2001:db8::1]:8443`, then select **Inspect**. A scheme can set the default port, as in `ldaps://example.org` for port 636. A bare address defaults to 443. Use a port that speaks TLS immediately after connecting. Enter an explicit **TLS server name (SNI)** under **More options** to inspect a certificate for a DNS name at a particular IP address.
 
-Server inspection runs in PowerShell on Windows and Linux. The report shows the negotiated TLS version and cipher, hostname coverage, system trust path, validity dates, weak key or signature warnings, and [post-quantum readiness](#post-quantum-readiness). The local and external handshake summaries both show expiry warnings. Revocation checks are off.
+Server inspection runs in PowerShell on Windows and Linux. The report shows the negotiated TLS version and cipher, hostname coverage, system trust path, validity dates, revocation, weak key or signature warnings, and [post-quantum readiness](#post-quantum-readiness). The local and external handshake summaries both show expiry warnings.
 
 A certificate is marked **Expires soon** when a third of its lifetime remains, or half for a lifetime under 10 days, and never more than 30 days before expiry. A 90-day certificate gets the warning 30 days ahead, a 47-day certificate about 15.7 days ahead, and a 6-day certificate 3 days ahead. **Expiry warning** in the report shows when the warning starts and why. To choose the number of days, use **Expiry warning (days)** under **More options**, or `-ExpiryWarningDays`. Enter 0 to turn the warning off.
 
@@ -17,6 +17,16 @@ Use **Copy report** to paste the findings into a ticket or chat, or **Download r
 An expired extra certificate sent by the server is a warning when this machine built a valid trust path without it.
 
 TLS 1.2 capture reads the certificate message received during the platform handshake. On Windows, TLS 1.3 capture uses a probe with AES-GCM, ChaCha20-Poly1305 where supported, RSA or ECDSA authentication, and the X25519, P-256, P-384, or P-521 key agreement groups. Peers restricted to other algorithms, such as X448, depend on the platform handshake. If the platform completes TLS 1.3 without exposing the peer list, the report gives the leaf and available trust path and marks the sent list unavailable.
+
+## Revocation
+
+The inspector checks the certificates on the local server trust path, up to the trust anchor. It tries a stapled OCSP response, a direct OCSP response, and then a certificate revocation list (CRL). A check can contact the issuer URLs listed in the certificates. The TLS 1.2 inspector can reconnect once to request a staple. If the platform does not expose a TLS 1.3 staple, the inspector tries the issuer URLs.
+
+**Good** means the inspector verified revocation information for the applicable certificates. **Revoked** means a verified response identified a revoked certificate. **Could not check** gives the reason when a trusted path, usable endpoint, or verifiable response was unavailable. An expired certificate or a local trust anchor may be marked **Not applicable**.
+
+Use **Skip revocation check** or `-SkipRevocationCheck` to turn off server checks. For a local file or pasted cert, use **Check revocation** or `-CheckRevocation` to opt in. PowerShell 7.0 needs local trust validation enabled through issuer downloads for server revocation checks and does not perform offline trust validation for files.
+
+OCSP and CRL retrieval uses HTTP and a shared timeout. It follows up to three redirects, blocks link-local addresses and public-to-private redirects, and limits responses to 256 KiB for OCSP and 20 MiB for CRLs. Readable reports include the check result. Use **Full details** or `-Detailed` for the response source and update times. The external Domainee handshake has its own validation result.
 
 ## Post-quantum readiness
 

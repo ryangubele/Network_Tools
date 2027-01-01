@@ -46,7 +46,8 @@ function Resolve-TlsInspectorEndpoint {
 function Initialize-TlsInspector {
     if ($script:TlsInspectorNamespace) { return $script:TlsInspectorNamespace }
     $source = @(
-        foreach ($file in 'TlsInspector.cs','TlsInspectorTls13.cs','TlsInspectorCertificate.cs','TlsInspectorPostQuantum.cs') {
+        foreach ($file in 'TlsInspector.cs','TlsInspectorTls13.cs','TlsInspectorCertificate.cs','TlsInspectorPostQuantum.cs',
+            'TlsInspectorRevocation.cs','TlsInspectorRevocationWire.cs') {
             [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot "src/$file"))
         }
         $script:NetworkInputSource.Replace('namespace NetworkTools', 'namespace __NAMESPACE__')
@@ -234,7 +235,7 @@ function Read-TlsInspectorCsr {
 function Get-TlsInspectorFileReport {
     param ([byte[]]$CertificateData, [string]$FileName, [Security.SecureString]$Password,
         [Nullable[int]]$ExpiryWarningDays,
-        [Threading.CancellationToken]$StopToken)
+        [Threading.CancellationToken]$StopToken, [bool]$CheckRevocation, [int]$TimeoutMs = 10000)
 
     $certificates = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
     $decoded = $null
@@ -321,12 +322,16 @@ function Get-TlsInspectorFileReport {
             $row.Source = 'File'
             $row
         })
+        $revocation = if ($CheckRevocation) {
+            Get-TlsInspectorFileRevocation $certificates $rows $TimeoutMs $StopToken
+        } else { New-TlsInspectorRevocationResult 'Skipped' 'Revocation was not checked.' }
         [pscustomobject]@{
             PSTypeName = 'NetworkTools.TlsCertificateReport'
             InspectedAt = $now
             File = [pscustomobject]@{ Name = $FileName; Format = $format; Certificates = $rows }
+            Revocation = $revocation
             PostQuantum = New-TlsInspectorReadiness $null (Get-TlsInspectorChainReadiness $rows)
-            Options = [ordered]@{ ExpiryWarningDays = $ExpiryWarningDays }
+            Options = [ordered]@{ ExpiryWarningDays = $ExpiryWarningDays; CheckRevocation = $CheckRevocation }
         }
     } finally {
         foreach ($cert in $certificates) { $cert.Dispose() }
@@ -364,14 +369,102 @@ function Set-TlsInspectorExtraCertificateFinding {
     }
 }
 
+function New-TlsInspectorRevocationResult {
+    param ([string]$Status, [string]$Detail, [object[]]$Checks = @())
+
+    if ($Checks.Count) {
+        $Status, $Detail = if ('Revoked' -in $Checks.Status) { 'Revoked'; 'A certificate has been revoked.' }
+            elseif ('Unknown' -in $Checks.Status) {
+                $unverified = $Checks | Where-Object Status -eq 'Unknown' | Select-Object -First 1
+                'Unknown'; "Revocation could not be checked for every certificate. $($unverified.Detail)".Trim()
+            }
+            elseif ('Good' -in $Checks.Status) { 'Good'; 'No checked certificate has been revoked.' }
+            else { 'NotApplicable'; 'No certificates required a revocation check.' }
+    }
+    [pscustomobject]@{ Status = $Status; Detail = $Detail; Certificates = $Checks }
+}
+
+function Set-TlsInspectorRevocationResults {
+    param ($Certificates, $Checks)
+
+    $byFingerprint = @{}
+    foreach ($check in $Checks) {
+        $byFingerprint[$check.Fingerprint] = [pscustomobject]@{
+            Fingerprint = $check.Fingerprint; Name = ConvertTo-TlsReportLine $check.Name
+            Status = $check.Status; Method = $check.Method; Detail = ConvertTo-TlsReportLine $check.Detail
+            ThisUpdate = $check.ThisUpdate; NextUpdate = $check.NextUpdate; RevokedAt = $check.RevokedAt; Reason = $check.Reason
+        }
+    }
+    foreach ($cert in $Certificates) {
+        if ($byFingerprint.ContainsKey($cert.Fingerprint)) {
+            $cert | Add-Member -NotePropertyName Revocation -NotePropertyValue $byFingerprint[$cert.Fingerprint]
+        }
+    }
+    foreach ($check in $Checks) { $byFingerprint[$check.Fingerprint] }
+}
+
+function Add-TlsInspectorRevocationResults {
+    param ([Collections.IDictionary]$Results, $Checks)
+
+    $priority = @{ Unknown = 0; NotApplicable = 1; Good = 2; Revoked = 3 }
+    foreach ($check in $Checks) {
+        $previous = $Results[$check.Fingerprint]
+        if (!$previous -or $priority[$check.Status] -gt $priority[$previous.Status]) {
+            $Results[$check.Fingerprint] = $check
+        }
+    }
+}
+
+function Get-TlsInspectorFileRevocation {
+    param ($Certificates, $Rows, [int]$TimeoutMs, [Threading.CancellationToken]$StopToken)
+
+    $engine = "$(Initialize-TlsInspector).CertificateRevocation" -as [type]
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $results = [ordered]@{}
+    foreach ($cert in $Certificates) {
+        $StopToken.ThrowIfCancellationRequested()
+        $fingerprint = $cert.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256)
+        if ($results.Contains($fingerprint)) { continue }
+        $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+        try {
+            $policy = $chain.ChainPolicy
+            if (!$policy.PSObject.Properties['DisableCertificateDownloads']) {
+                return New-TlsInspectorRevocationResult 'Unknown' 'Offline trust validation requires PowerShell 7.1 or later.'
+            }
+            $policy.DisableCertificateDownloads = $true
+            $policy.RevocationMode = 'NoCheck'
+            foreach ($issuer in $Certificates) {
+                if ($issuer.Thumbprint -ne $cert.Thumbprint) { [void]$policy.ExtraStore.Add($issuer) }
+            }
+            $remaining = $TimeoutMs - [int]$clock.ElapsedMilliseconds
+            $status, $detail = if ($remaining -le 0) { 'Unknown'; 'The revocation check reached its timeout.' }
+                elseif (!$chain.Build($cert)) { 'Unknown'; 'No trusted path was available for this certificate.' }
+                elseif ($chain.ChainElements.Count -eq 1) { 'NotApplicable'; 'The certificate is a local trust anchor.' }
+            if ($status) {
+                $results[$fingerprint] = [pscustomobject]@{
+                    Fingerprint = $fingerprint; Name = $cert.GetNameInfo('SimpleName', $false); Status = $status; Detail = $detail
+                }
+            } else {
+                $path = [byte[][]]@(foreach ($element in $chain.ChainElements) { ,$element.Certificate.RawData })
+                Add-TlsInspectorRevocationResults $results ($engine::Check($path, $null, '', 0, $remaining, $StopToken).GetAwaiter().GetResult())
+            }
+        } finally {
+            foreach ($element in $chain.ChainElements) { $element.Certificate.Dispose() }
+            $chain.Dispose()
+        }
+    }
+    $checks = @(Set-TlsInspectorRevocationResults $Rows @($results.Values))
+    New-TlsInspectorRevocationResult -Checks $checks
+}
+
 function Get-TlsInspectorLocalView {
     param ([string]$ComputerName, [string]$ServerName, [int]$Port, [int]$TimeoutMs, [Nullable[int]]$ExpiryWarningDays,
-        [bool]$FetchIssuers, [Threading.CancellationToken]$StopToken)
+        [bool]$FetchIssuers, [Threading.CancellationToken]$StopToken, [bool]$CheckRevocation, [ref]$RevocationWork)
 
     $namespace = Initialize-TlsInspector
     $handshakeType = "$namespace.Handshake" -as [type]
     $detailType = "$namespace.CertificateDetail" -as [type]
-    $handshake = $handshakeType::Inspect($ComputerName, $ServerName, $Port, $TimeoutMs, $StopToken)
+    $handshake = $handshakeType::Inspect($ComputerName, $ServerName, $Port, $TimeoutMs, $StopToken, $CheckRevocation)
     $endpoint = if ($ComputerName.Contains(':')) { "[$ComputerName]:$Port" } else { "$($ComputerName):$Port" }
     $certificates = [Collections.Generic.List[Security.Cryptography.X509Certificates.X509Certificate2]]::new()
     $rows = [Collections.Generic.List[object]]::new()
@@ -467,6 +560,11 @@ function Get-TlsInspectorLocalView {
         }
         if (!$handshake.Succeeded) {
             $findings.Add(@{ Severity = 'Warning'; Message = "The TLS exchange ended before authentication completed. $($handshake.Error)" })
+        }
+        if ($CheckRevocation -and $trusted -and $chain.ChainElements.Count -gt 1 -and $RevocationWork) {
+            $engine = "$namespace.CertificateRevocation" -as [type]
+            $path = [byte[][]]@(foreach ($element in $chain.ChainElements) { ,$element.Certificate.RawData })
+            $RevocationWork.Value = $engine::Check($path, $handshake, $ServerName, $Port, $TimeoutMs, $StopToken)
         }
         [pscustomobject]@{
             Endpoint = $endpoint; Address = $handshake.Address; ServerName = $ServerName
@@ -835,7 +933,7 @@ function New-TlsInspectorReadiness {
 function Get-TlsInspectorServerReport {
     param ([string]$ComputerName, [int]$Port, [string]$ServerName, [int]$TimeoutMs,
         [Nullable[int]]$ExpiryWarningDays, [bool]$FetchIssuers, [bool]$External, [Threading.CancellationToken]$StopToken,
-        [bool]$ProbeKeyExchange = $true)
+        [bool]$ProbeKeyExchange = $true, [bool]$CheckRevocation = $true)
 
     $ErrorActionPreference = 'Stop'
     $endpoint = Resolve-TlsInspectorEndpoint $ComputerName $Port
@@ -847,10 +945,12 @@ function Get-TlsInspectorServerReport {
         PSTypeName = 'NetworkTools.TlsCertificateReport'; ComputerName = $ComputerName; Port = $Port; ServerName = $ServerName
         Local = $null; LocalError = $null; External = $null; ExternalError = $null; Comparison = $null; PostQuantum = $null
         InspectedAt = [datetime]::UtcNow
+        Revocation = $null
         Options = [ordered]@{ TimeoutMs = $TimeoutMs; ExpiryWarningDays = $ExpiryWarningDays
-            FetchIssuers = $FetchIssuers; External = $External; ProbeKeyExchange = $ProbeKeyExchange }
+            FetchIssuers = $FetchIssuers; External = $External; ProbeKeyExchange = $ProbeKeyExchange; CheckRevocation = $CheckRevocation }
     }
-    try { $report.Local = Get-TlsInspectorLocalView $ComputerName $ServerName $Port $TimeoutMs $ExpiryWarningDays $FetchIssuers $StopToken }
+    $revocationWork = $null
+    try { $report.Local = Get-TlsInspectorLocalView $ComputerName $ServerName $Port $TimeoutMs $ExpiryWarningDays $FetchIssuers $StopToken $CheckRevocation ([ref]$revocationWork) }
     catch {
         $StopToken.ThrowIfCancellationRequested()
         $failure = $_.Exception
@@ -862,6 +962,21 @@ function Get-TlsInspectorServerReport {
     $chainRows = @($report.Local.Certificates | Where-Object { $null -ne $_.PathPosition })
     if (!$chainRows.Count) { $chainRows = @($report.Local.Certificates | Where-Object Role -ne 'Extra certificate') }
     $report.PostQuantum = New-TlsInspectorReadiness $keyExchange $(if ($chainRows.Count) { Get-TlsInspectorChainReadiness $chainRows })
+    $report.Revocation = if (!$CheckRevocation) {
+        New-TlsInspectorRevocationResult 'Skipped' 'Revocation was not checked.'
+    } elseif ($revocationWork) {
+        try {
+            $checks = @(Set-TlsInspectorRevocationResults $report.Local.Certificates ($revocationWork.GetAwaiter().GetResult()))
+            New-TlsInspectorRevocationResult -Checks $checks
+        } catch {
+            $StopToken.ThrowIfCancellationRequested()
+            New-TlsInspectorRevocationResult 'Unknown' (ConvertTo-TlsReportLine "Revocation could not be checked. $($_.Exception.GetBaseException().Message)")
+        }
+    } elseif ($report.Local.Trusted) {
+        New-TlsInspectorRevocationResult 'NotApplicable' 'The certificate is a local trust anchor.'
+    } else {
+        New-TlsInspectorRevocationResult 'Unknown' 'Revocation could not be checked because no trusted path was available.'
+    }
     if ($External) {
         $StopToken.ThrowIfCancellationRequested()
         try { $report.External = Get-TlsInspectorExternalView $ServerName $Port $TimeoutMs $ExpiryWarningDays }
@@ -880,7 +995,8 @@ function Get-TlsCertificate {
     Inspects TLS certificates and PKCS#10 certificate signing requests.
     .DESCRIPTION
     For a server, checks the name, records the peer's certificate list, and builds a path against
-    this machine's trust store. Revocation is not checked. The report also checks post-quantum
+    this machine's trust store. The inspector checks revocation for certificates on a trusted
+    server path using stapled OCSP, OCSP responders, or CRLs. The report also checks post-quantum
     readiness: whether the server negotiates hybrid ML-KEM key exchange, and how each certificate's
     algorithms fare under the NIST transition timeline. For a file, lists the certificates
     and their validity. Use -As to return certificate objects, PEM, or readable X.509 text.
@@ -925,6 +1041,10 @@ function Get-TlsCertificate {
     .PARAMETER SkipKeyExchangeProbe
     Skip the extra TLS 1.3 connections that check for hybrid post-quantum key exchange.
     The report still audits the certificate chain against the NIST transition timeline.
+    .PARAMETER SkipRevocationCheck
+    Skip revocation checking for a server. A check can contact OCSP and CRL URLs listed by the certificate issuer.
+    .PARAMETER CheckRevocation
+    Check revocation for a file or pasted certificates. A check can contact OCSP and CRL URLs listed by the certificate issuer.
     .EXAMPLE
     Get-TlsCertificate example.org
     .EXAMPLE
@@ -957,6 +1077,8 @@ function Get-TlsCertificate {
         [Parameter(ParameterSetName = 'Server')][switch]$FetchIssuers,
         [Parameter(ParameterSetName = 'Server')][switch]$External,
         [Parameter(ParameterSetName = 'Server')][switch]$SkipKeyExchangeProbe,
+        [Parameter(ParameterSetName = 'Server')][switch]$SkipRevocationCheck,
+        [Parameter(ParameterSetName = 'File')][Parameter(ParameterSetName = 'Text')][switch]$CheckRevocation,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
@@ -987,15 +1109,15 @@ function Get-TlsCertificate {
             if ($As -eq 'Leaf') { throw '-As Leaf requires a TLS server. Use -As Certificates to inspect a file.' }
             if ($PSCmdlet.ParameterSetName -eq 'Text') {
                 if ([Text.Encoding]::UTF8.GetByteCount($InputText) -gt 2MB) { throw 'Paste up to 2 MiB of certificate or CSR text.' }
-                Get-TlsInspectorFileReport ([Text.Encoding]::UTF8.GetBytes($InputText)) 'Pasted text' $null $warningDays $StopToken
+                Get-TlsInspectorFileReport ([Text.Encoding]::UTF8.GetBytes($InputText)) 'Pasted text' $null $warningDays $StopToken $CheckRevocation $TimeoutMs
             } else {
                 $item = Get-Item -LiteralPath $LiteralPath -ErrorAction Stop
                 if ($item -isnot [IO.FileInfo] -or $item.Length -gt 2MB) { throw 'Choose a certificate or CSR file up to 2 MiB.' }
-                Get-TlsInspectorFileReport ([IO.File]::ReadAllBytes($item.FullName)) $item.Name $Password $warningDays $StopToken
+                Get-TlsInspectorFileReport ([IO.File]::ReadAllBytes($item.FullName)) $item.Name $Password $warningDays $StopToken $CheckRevocation $TimeoutMs
             }
         } else {
             Get-TlsInspectorServerReport $ComputerName $Port $ServerName $TimeoutMs $warningDays $FetchIssuers $External $StopToken `
-                ($As -eq 'Report' -and !$SkipKeyExchangeProbe)
+                ($As -eq 'Report' -and !$SkipKeyExchangeProbe) (!$SkipRevocationCheck)
         }
 
         if ($formatReport) {

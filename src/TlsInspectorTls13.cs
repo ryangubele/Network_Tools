@@ -31,6 +31,7 @@ namespace __NAMESPACE__
 
         private readonly Stream stream;
         private readonly CancellationToken stop;
+        private readonly bool requestStaple;
         private readonly byte[] random = RandomBytes(32);
         private readonly byte[] session = RandomBytes(32);
         private readonly Dictionary<int, ECDiffieHellmanCng> keys = new Dictionary<int, ECDiffieHellmanCng>();
@@ -43,10 +44,10 @@ namespace __NAMESPACE__
         private int offeredGroup;
         private TrafficKey serverKey;
 
-        internal static async Task<Handshake> Probe(string host, string name, int port, CancellationToken stop)
+        internal static async Task<Handshake> Probe(string host, string name, int port, CancellationToken stop, bool requestStaple)
         {
             using (var client = await Handshake.Connect(host, port, stop).ConfigureAwait(false))
-            using (var probe = new Tls13(client.GetStream(), stop))
+            using (var probe = new Tls13(client.GetStream(), stop, requestStaple))
             {
                 var result = new Handshake { Address = Handshake.ConnectedAddress(client) };
                 try { await probe.Exchange(name, result).ConfigureAwait(false); }
@@ -56,10 +57,11 @@ namespace __NAMESPACE__
             }
         }
 
-        private Tls13(Stream stream, CancellationToken stop)
+        private Tls13(Stream stream, CancellationToken stop, bool requestStaple)
         {
             this.stream = stream;
             this.stop = stop;
+            this.requestStaple = requestStaple;
             try
             {
                 var key = new ECDiffieHellmanCng(ECCurve.CreateFromFriendlyName("curve25519"));
@@ -132,7 +134,8 @@ namespace __NAMESPACE__
                     next = await ReadMessage(11).ConfigureAwait(false);
                 }
                 if (next[0] != 11) throw new AuthenticationException("The TLS peer did not send an X.509 certificate list.");
-                result.Presented = TlsVector.Certificates(Body(next).Take(next.Length - 4), true);
+                result.Presented = TlsVector.Certificates(Body(next).Take(next.Length - 4), true, out var staples);
+                if (requestStaple) result.StapledOcsp = staples;
                 result.Leaf = result.Presented[0];
                 result.IssuerCandidates = result.Presented;
                 Append(next);
@@ -187,6 +190,7 @@ namespace __NAMESPACE__
             };
             if (StrictNetworkInput.Parse(name, "-ServerName", allowHostname: true, allowScope: false) == null)
                 extensions.Add(Extension(0, Vector(2, Join(new byte[] { 0 }, Vector(2, Encoding.ASCII.GetBytes(name))))));
+            if (requestStaple) extensions.Add(Extension(5, new byte[] { 1, 0, 0, 0, 0 }));
             if (cookie != null) extensions.Add(Extension(44, cookie));
             var hello = Message(1, Join(U16(0x0303), random, Vector(1, session), Vector(2, U16(Ciphers)),
                 new byte[] { 1, 0 }, Vector(2, Join(extensions.ToArray()))));

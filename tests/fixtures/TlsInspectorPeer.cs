@@ -50,10 +50,10 @@ public sealed class TlsInspectorPeer : IDisposable
         });
     }
 
-    public TlsInspectorPeer(X509Certificate2[] presented)
+    public TlsInspectorPeer(X509Certificate2[] presented, byte[] ocspStaple = null)
     {
         // Send the exact fixture list in a fragmented TLS 1.2 Certificate message, then close.
-        var hello = new byte[45];
+        var hello = new byte[ocspStaple == null ? 45 : 49];
         hello[0] = 3;
         hello[1] = 3;
         hello[35] = 0xc0;
@@ -62,6 +62,11 @@ public sealed class TlsInspectorPeer : IDisposable
         hello[40] = 0xff;
         hello[41] = 1;
         hello[43] = 1;
+        if (ocspStaple != null)
+        {
+            hello[39] = 9;
+            hello[46] = 5;
+        }
         var entries = new List<byte>();
         foreach (var cert in presented) AddVector(entries, cert.RawData);
         var list = new List<byte>();
@@ -70,6 +75,13 @@ public sealed class TlsInspectorPeer : IDisposable
         AddVector(messages, hello);
         messages.Add(11);
         AddVector(messages, list.ToArray());
+        if (ocspStaple != null)
+        {
+            var status = new List<byte> { 1 };
+            AddVector(status, ocspStaple);
+            messages.Add(22);
+            AddVector(messages, status.ToArray());
+        }
         var bytes = messages.ToArray();
         Listen(async stream =>
         {

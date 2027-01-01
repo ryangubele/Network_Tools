@@ -410,6 +410,7 @@ function commandFromTool(command,tool,form,action,traceArgs) {
         expressions.LiteralPath = pathPrompt(file ? 'Path to ' + file.name : 'Local certificate path');
         args = {};
         if (formField('ExpiryWarningDays').value) args.ExpiryWarningDays = formField('ExpiryWarningDays').value;
+        if (formField('CheckRevocation').checked) args.CheckRevocation = true;
     } else if (tool.id === 'tftpclient') {
         const remote = formField('TftpRemoteFile').value;
         const source = formField('TftpUpload');
