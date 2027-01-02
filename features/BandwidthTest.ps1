@@ -53,6 +53,7 @@ $script:BandwidthTestCsvHeader = 'Time,IntervalSeconds,Peer,InBpsMin,InBpsAvg,In
 function Initialize-BandwidthTestEngine {
     $engineSource = $script:BandwidthTestEngineSource + [Environment]::NewLine +
         [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/NpcapApi.cs')).Replace('namespace NetworkTools', 'namespace NetworkTools.BandwidthTest') + [Environment]::NewLine +
+        [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot 'src/LinuxBandwidthFilter.cs')) + [Environment]::NewLine +
         $script:NetworkInputSource.Replace('namespace NetworkTools', 'namespace NetworkTools.BandwidthTest')
 
     if ($script:BandwidthTestEngine) {
@@ -2986,11 +2987,11 @@ function Update-BandwidthTestAccepts {
     $byAddress = @{}
     foreach ($pending in $State.Pending) { $byAddress[$pending.Address]++ }
     $perAddress = [Math]::Max(1, [Math]::Min(16, [int][Math]::Floor($script:BandwidthTestMaxPendingConnections / [Math]::Max(1, $State.Peers.Count))))
-    while ($accepted -lt 16 -and $State.Listener.Pending()) {
+    while ($accepted -lt 16 -and $State.Listener.Poll(0, 'SelectRead')) {
         $accepted++
         $socket = $null
         try {
-            $socket = $State.Listener.AcceptSocket()
+            $socket = $State.Listener.Accept()
             $address = $socket.RemoteEndPoint.Address
             $addressKey = Get-BandwidthTestAddressText $address
             if ($State.Pending.Count -lt $script:BandwidthTestMaxPendingConnections -and $byAddress[$addressKey] -lt $perAddress -and
@@ -4133,7 +4134,7 @@ function Invoke-BandwidthTestTick {
                 $sample.InGoodputLatest = $source.Goodput.In.Measurement
             }
             $samples[$source.Name].InLayer = 'UDP datagram'
-            if ($source.Observation) {
+            if ($State.PacketObserver -and $source.Observation) {
                 $observed = $State.PacketObserver.Snapshot($source.Name)
                 if ($source.LastPackets -and (Test-BandwidthTestPacketInterval $source.LastPackets $observed)) {
                     $samples[$source.Name].InBytes = $observed.InBytes - $source.LastPackets.InBytes
@@ -4353,7 +4354,7 @@ function Invoke-BandwidthTestTick {
         $sent = [double]$State.MulticastTx.Value
         $total.OutBytes = ($sent - $State.MulticastTxLast) * (1.0 + 8.0 / $State.UdpSize)
         $total.OutLayer = 'UDP datagram'
-        if ($State.OutObservation) {
+        if ($State.PacketObserver -and $State.OutObservation) {
             $observed = $State.PacketObserver.Snapshot($script:BandwidthTestTotalName)
             if ($State.LastOutPackets -and (Test-BandwidthTestPacketInterval $State.LastOutPackets $observed)) {
                 $total.OutBytes = $observed.OutBytes - $State.LastOutPackets.OutBytes
@@ -4782,19 +4783,30 @@ function Complete-BandwidthTestOutputSave {
 function Close-BandwidthTestConnections {
     param ($State)
 
-    foreach ($entry in $State.Peers) {
-        Stop-BandwidthTestPeerTraffic -Peer $entry
-        if ($entry.Connect) { $entry.Connect.Socket.Dispose() }
-        foreach ($wrapper in $entry.Channels) { $wrapper.Channel.Dispose() }
-        foreach ($sink in $entry.Sinks) { $sink.Sink.Dispose() }
+    $failures = [Collections.Generic.List[Exception]]::new()
+    $close = {
+        param ($Resource)
+        if (!$Resource) { return }
+        try { $Resource.Dispose() }
+        catch [Management.Automation.PipelineStoppedException] { throw }
+        catch { $failures.Add($_.Exception) }
     }
-    foreach ($pending in $State.Pending) { $pending.Socket.Dispose() }
-    if ($State.PacketObserver) { $State.PacketObserver.Dispose() }
-    if ($State.MulticastSender) { $State.MulticastSender.Dispose() }
-    if ($State.Listener) { $State.Listener.Stop() }
-    if ($State.Udp) { $State.Udp.Dispose() }
-    if ($State.Receiver) { $State.Receiver.Dispose() }
+    foreach ($entry in $State.Peers) {
+        try { Stop-BandwidthTestPeerTraffic -Peer $entry }
+        catch [Management.Automation.PipelineStoppedException] { throw }
+        catch { $failures.Add($_.Exception) }
+        & $close $entry.Connect.Socket
+        foreach ($wrapper in $entry.Channels) { & $close $wrapper.Channel }
+        foreach ($sink in $entry.Sinks) { & $close $sink.Sink }
+    }
+    foreach ($pending in $State.Pending) { & $close $pending.Socket }
+    foreach ($resource in $State.PacketObserver, $State.MulticastSender, $State.Listener, $State.Udp, $State.Receiver) {
+        & $close $resource
+    }
     $State.ConnectionsClosed = $true
+    if ($failures.Count) {
+        throw [AggregateException]::new('Could not close all bandwidth test connections.', $failures.ToArray())
+    }
 }
 
 function Close-BandwidthTestOutputs {
@@ -5048,13 +5060,17 @@ function Get-BandwidthTestSummary {
 }
 
 function Open-BandwidthTestPacketObserver {
-    param ($Engine, [int]$Port, [int[]]$PeerPorts, [switch]$UseNpcap)
+    param ($Engine, [int]$Port, [int[]]$PeerPorts, [switch]$UseNpcap, $Lease, [switch]$RestrictedNpcap)
 
+    if ($Lease) {
+        $factory = if ($IsLinux) { $Lease.LinuxBandwidthFactory() } else { $Lease.BandwidthFactory() }
+        return $Engine.PacketObservation::TryOpen($Port, $PeerPorts, [bool]$UseNpcap, [bool]$RestrictedNpcap, $factory)
+    }
     return $Engine.PacketObservation::TryOpen($Port, $PeerPorts, [bool]$UseNpcap)
 }
 
 function New-BandwidthTestUdpSocket {
-    param ([System.Net.IPAddress]$LocalAddress, [System.Net.Sockets.AddressFamily]$Family = [System.Net.Sockets.AddressFamily]::Unspecified, [int]$Port, [switch]$Reuse)
+    param ([System.Net.IPAddress]$LocalAddress, [System.Net.Sockets.AddressFamily]$Family = [System.Net.Sockets.AddressFamily]::Unspecified, [int]$Port, [switch]$Reuse, $PortLease)
 
     $dualMode = $false
     if ($LocalAddress) {
@@ -5068,18 +5084,23 @@ function New-BandwidthTestUdpSocket {
         $Family = [System.Net.Sockets.AddressFamily]::InterNetwork
         $bind = [System.Net.IPAddress]::Any
     }
-    $socket = [System.Net.Sockets.Socket]::new($Family, [System.Net.Sockets.SocketType]::Dgram, [System.Net.Sockets.ProtocolType]::Udp)
+    $endpoint = [Net.IPEndPoint]::new($bind, $Port)
+    $preBound = $PortLease -and (Test-NetworkToolsProtectedPort $Port)
+    $socket = if ($preBound) {
+        $options = $(if ($Reuse) { 1 } else { 0 }) -bor $(if ($dualMode) { 4 } else { 0 })
+        $PortLease.OpenLinuxSocket($endpoint, $false, $options, 0)
+    } else { [Net.Sockets.Socket]::new($Family, 'Dgram', 'Udp') }
     try {
-        if ($dualMode) {
+        if ($dualMode -and !$preBound) {
             $socket.DualMode = $true
         }
-        if ($Reuse) {
+        if ($Reuse -and !$preBound) {
             $socket.SetSocketOption([System.Net.Sockets.SocketOptionLevel]::Socket, [System.Net.Sockets.SocketOptionName]::ReuseAddress, $true)
         }
         $socket.ReceiveBufferSize = 4MB
         $socket.SendBufferSize = 1MB
         $socket.ReceiveTimeout = 250
-        $socket.Bind([System.Net.IPEndPoint]::new($bind, $Port))
+        if (!$preBound) { $socket.Bind($endpoint) }
         $wire = $script:BandwidthTestEngine.Wire
         $wire::DisableUdpConnectionReset($socket)
     } catch {
@@ -5667,16 +5688,30 @@ function Invoke-BandwidthTest {
         [Parameter(DontShow)]
         [IO.StringWriter]$MemoryCsv,
         [Parameter(DontShow)]
+        $ElevationGrant,
+        [Parameter(DontShow)]
+        [switch]$NoElevationPrompt,
+        [Parameter(DontShow)]
         [System.Threading.CancellationToken]$StopToken = [System.Threading.CancellationToken]::None
     )
 
     $MemoryRecording = $null -ne $MemoryCsv
     $useLinkCapture = $false
+    $restrictedNpcap = $false
+    $observeViaHelper = ($IsWindows -or $IsLinux) -and !$Interop -and !(Test-DhcpPacketPrivileges)
     if ($UseNpcap) {
-        $access = Get-NpcapAccess (Test-DhcpPacketPrivileges)
-        $useLinkCapture = $access.available
+        $access = Get-NpcapAccess (!$observeViaHelper)
+        $restrictedNpcap = [bool]$access.requiresElevation
+        if ($restrictedNpcap -and !$Multicast -and !$NoElevationPrompt -and !$ElevationGrant) {
+            $ElevationGrant = Get-NetworkToolsTerminalGrant -Required
+        }
+        $useLinkCapture = $access.available -or ($restrictedNpcap -and !$Multicast -and $null -ne $ElevationGrant)
         if (!$useLinkCapture) { Write-Warning $access.reason }
     }
+    if ($observeViaHelper -and !$NoElevationPrompt -and !$ElevationGrant) {
+        $ElevationGrant = Get-NetworkToolsTerminalGrant
+    }
+    $observeViaHelper = $observeViaHelper -and (!$useLinkCapture -or $restrictedNpcap)
     $bandwidthBps = $null
     if ($PSBoundParameters.ContainsKey('Bandwidth')) {
         $bandwidthBps = ConvertFrom-BandwidthTestRate -Value $Bandwidth -Name 'Bandwidth'
@@ -5973,14 +6008,33 @@ function Invoke-BandwidthTest {
     $savedEncoding = $null
     $completed = $false
     $failed = $false
+    $observationLease = $null
+    $portLease = $portStop = $null
     try {
+        $listenPort = if ($Interop) {
+            if (!$interopSettings.Host) { $interopSettings.Port }
+            elseif ($Interop -eq 'iperf2' -and $interopSettings.Classic -and !$interopSettings.Udp) {
+                if ($interopSettings.ReturnPort) { $interopSettings.ReturnPort } else { $interopSettings.Port }
+            }
+        } elseif ($mode -eq 'Multicast') { $groupSpec.Port } else { $Port }
+        $portLease = New-NetworkToolsProtectedPortLease $listenPort $ElevationGrant -NoElevationPrompt:$NoElevationPrompt
+        if ($portLease) {
+            $portStop = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $portLease.StopRequested)
+            $StopToken = $portStop.Token
+            if ($Interop) { $interopSettings.BindProtected = $portLease.LinuxSocketFactory((Get-UdpServerBindAccess).firstUnprivilegedPort) }
+            elseif (!$ElevationGrant -and !$NoElevationPrompt) { $ElevationGrant = Get-NetworkToolsTerminalGrant }
+        }
+        if ($observeViaHelper -and $ElevationGrant -and ($IsLinux -or $mode -ne 'Multicast')) {
+            try { $observationLease = $ElevationGrant.BeginRun($false) }
+            catch { Write-Warning "Packet observation is unavailable. Using socket counters. $($_.Exception.GetBaseException().Message)" }
+        }
         if ($Interop) {
             $state.BandwidthInteropSession = $engine.BandwidthInteropSession::new($interopSettings)
         } elseif ($mode -eq 'Multicast') {
             $family = $group.AddressFamily
             $interfaceIndex = Get-BandwidthTestMulticastInterface $group $localIp
             try {
-                $state.Udp = New-BandwidthTestUdpSocket -Family $family -Port $groupSpec.Port -Reuse
+                $state.Udp = New-BandwidthTestUdpSocket -Family $family -Port $groupSpec.Port -Reuse -PortLease $portLease
             } catch {
                 throw "Can't listen on UDP port $($groupSpec.Port): $($_.Exception.Message)"
             }
@@ -6004,7 +6058,7 @@ function Invoke-BandwidthTest {
             $state.Group = $group
             $state.GroupPort = $groupSpec.Port
             $state.GroupInterface = $interfaceIndex
-            $state.PacketObserver = Open-BandwidthTestPacketObserver $engine $groupSpec.Port -UseNpcap:$useLinkCapture
+            $state.PacketObserver = Open-BandwidthTestPacketObserver $engine $groupSpec.Port -UseNpcap:$useLinkCapture -Lease $observationLease
             if ($state.PacketObserver) {
                 $state.OutObservation = $state.PacketObserver.RegisterMulticast($script:BandwidthTestTotalName, $null, $group, $groupSpec.Port, $localIp, $interfaceIndex, $script:BandwidthTestMulticastToken, $state.Key, $true)
             }
@@ -6014,10 +6068,18 @@ function Invoke-BandwidthTest {
             $state.MulticastSender.Start()
         } else {
             try {
-                $state.PacketObserver = Open-BandwidthTestPacketObserver $engine $Port @($peers | ForEach-Object Port) -UseNpcap:$useLinkCapture
-                $state.Listener = if ($localIp) { [System.Net.Sockets.TcpListener]::new($localIp, $Port) } else { [System.Net.Sockets.TcpListener]::Create($Port) }
-                $state.Listener.Start()
-                $state.Udp = New-BandwidthTestUdpSocket -LocalAddress $localIp -Port $Port
+                $observeSettings = @{ UseNpcap = $useLinkCapture; Lease = $observationLease; RestrictedNpcap = $restrictedNpcap }
+                $state.PacketObserver = Open-BandwidthTestPacketObserver $engine $Port @($peers | ForEach-Object Port) @observeSettings
+                if ($portLease) {
+                    $tcpIp = if ($localIp) { $localIp }
+                        elseif ([Net.Sockets.Socket]::OSSupportsIPv6) { [ipaddress]::IPv6Any } else { [ipaddress]::Any }
+                    $tcpOptions = if (!$localIp -and $tcpIp.AddressFamily -eq 'InterNetworkV6') { 'DualMode' } else { 'None' }
+                    $state.Listener = $portLease.OpenLinuxSocket([Net.IPEndPoint]::new($tcpIp, $Port), $true, $tcpOptions, 128)
+                } else {
+                    $listener = if ($localIp) { [Net.Sockets.TcpListener]::new($localIp, $Port) } else { [Net.Sockets.TcpListener]::Create($Port) }
+                    try { $listener.Start(); $state.Listener = $listener.Server } catch { $listener.Stop(); throw }
+                }
+                $state.Udp = New-BandwidthTestUdpSocket -LocalAddress $localIp -Port $Port -PortLease $portLease
             } catch {
                 throw "Can't listen on port ${Port}: $($_.Exception.Message). Choose another -Port."
             }
@@ -6043,6 +6105,24 @@ function Invoke-BandwidthTest {
         $lastSize = ''
         $running = $true
         while ($running -and !$StopToken.IsCancellationRequested) {
+            if ($observationLease -and ($observationLease.StopRequested.IsCancellationRequested -or !$state.PacketObserver -or $state.PacketObserver.RelayError)) {
+                $reason = if ($observationLease.StopRequested.IsCancellationRequested) { $observationLease.StopReason } else { $state.PacketObserver.RelayError }
+                Write-Warning "Packet observation stopped. Using socket counters. $reason"
+                try {
+                    # Keep the socket baselines so the next tick counts only the new datagrams.
+                    foreach ($source in $state.Sources.Values) {
+                        if ($source.Observation) { $source.Observation.Dispose() }
+                        $source.Observation = $source.LastPackets = $null
+                    }
+                    if ($state.OutObservation) { $state.OutObservation.Dispose() }
+                    $state.OutObservation = $state.LastOutPackets = $null
+                    if ($state.PacketObserver) { $state.PacketObserver.Dispose() }
+                }
+                finally {
+                    try { $observationLease.Dispose() }
+                    finally { $observationLease = $null; $state.PacketObserver = $null }
+                }
+            }
             if ($interactive) {
                 while ([Console]::KeyAvailable) {
                     $running = Invoke-BandwidthTestKey -State $state -Key ([Console]::ReadKey($true))
@@ -6119,9 +6199,11 @@ function Invoke-BandwidthTest {
             $state.FinalSample = $true
             Invoke-BandwidthTestTick -State $state
         }
+        Assert-NetworkToolsLeaseAvailable $portLease
         $completed = $true
     } catch {
         $failed = $_.Exception -isnot [Management.Automation.PipelineStoppedException]
+        Assert-NetworkToolsLeaseAvailable $portLease
         throw
     } finally {
         # PowerShell can stop the pipeline without running catch, for example on Ctrl+C.
@@ -6148,6 +6230,11 @@ function Invoke-BandwidthTest {
             }
         } finally {
             try {
+                foreach ($resource in $observationLease, $portStop, $portLease) {
+                    if (!$resource) { continue }
+                    try { $resource.Dispose() }
+                    catch { $outputFailures += "Couldn't release network access: $($_.Exception.Message)" }
+                }
                 $outputFailures += @(Close-BandwidthTestOutputs $outputs)
                 $outputsClosed = $true
             } finally {

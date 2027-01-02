@@ -1708,6 +1708,42 @@
           "advanced": true
         },
         {
+          "name": "ElevationGrant",
+          "type": "Object",
+          "kind": "text",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
+          "name": "NoElevationPrompt",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
           "name": "StopToken",
           "type": "CancellationToken",
           "kind": "variable",
@@ -2150,7 +2186,7 @@
           "switch": false,
           "default": "'PacketMonitor'",
           "aliases": [],
-          "description": "Windows UDP reply capture defaults to PacketMonitor as administrator. Select Npcap\nonly if your license permits this use. Loopback needs neither.",
+          "description": "Windows UDP reply capture defaults to PacketMonitor and needs administrator access. Select Npcap\nonly if your license permits this use. Loopback needs neither.",
           "choices": [
             "PacketMonitor",
             "Npcap"
@@ -2222,6 +2258,24 @@
           "advanced": true
         },
         {
+          "name": "ElevationGrant",
+          "type": "Object",
+          "kind": "text",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "Solo"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
           "name": "Stream",
           "type": "SwitchParameter",
           "kind": "boolean",
@@ -2267,6 +2321,54 @@
       ],
       "defaultSet": "Solo",
       "document": "tools/invoke-networktraceroute"
+    },
+    {
+      "name": "Start-NetworkToolsElevation",
+      "group": "Toolkit and automation",
+      "synopsis": "Gives this terminal access to Network Tools operations that need elevation.",
+      "aliases": [],
+      "description": "Approves access for Network Tools operations that require local privileges. The grant ends when you\nrelease it, close the terminal, or go two hours without using it.\nAn administrator or root PowerShell session already has access.",
+      "examples": [
+        "Start-NetworkToolsElevation"
+      ],
+      "parameters": [],
+      "sets": [
+        "__AllParameterSets"
+      ],
+      "defaultSet": null,
+      "document": null
+    },
+    {
+      "name": "Stop-NetworkToolsElevation",
+      "group": "Toolkit and automation",
+      "synopsis": "Releases elevated access for this terminal and stops runs using it.",
+      "aliases": [],
+      "description": "",
+      "examples": [
+        "Stop-NetworkToolsElevation"
+      ],
+      "parameters": [],
+      "sets": [
+        "__AllParameterSets"
+      ],
+      "defaultSet": null,
+      "document": null
+    },
+    {
+      "name": "Get-NetworkToolsElevation",
+      "group": "Toolkit and automation",
+      "synopsis": "Reports whether this terminal has a Network Tools elevation helper.",
+      "aliases": [],
+      "description": "",
+      "examples": [
+        "Get-NetworkToolsElevation"
+      ],
+      "parameters": [],
+      "sets": [
+        "__AllParameterSets"
+      ],
+      "defaultSet": null,
+      "document": null
     },
     {
       "name": "Get-NetworkToolsPeer",
@@ -4496,6 +4598,46 @@
           "advanced": true
         },
         {
+          "name": "ElevationGrant",
+          "type": "Object",
+          "kind": "text",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "Peer",
+            "Multicast",
+            "Interop"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
+          "name": "NoElevationPrompt",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "Peer",
+            "Multicast",
+            "Interop"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
           "name": "StopToken",
           "type": "CancellationToken",
           "kind": "variable",
@@ -4587,31 +4729,6 @@
           ],
           "required": [],
           "advanced": false
-        },
-        {
-          "name": "InitialTool",
-          "type": "String",
-          "kind": "text",
-          "array": false,
-          "multiline": false,
-          "switch": false,
-          "default": "",
-          "aliases": [],
-          "description": "",
-          "choices": [
-            "dhcp",
-            "discovery",
-            "discovery-sender",
-            "traceroute"
-          ],
-          "validation": [
-            "[ValidateSet('dhcp','discovery','discovery-sender','traceroute')]"
-          ],
-          "sets": [
-            "__AllParameterSets"
-          ],
-          "required": [],
-          "advanced": true
         }
       ],
       "sets": [
@@ -5731,12 +5848,33 @@
           "advanced": false
         },
         {
-          "name": "BindIdentity",
-          "type": "UInt32[]",
-          "kind": "number",
-          "array": true,
+          "name": "ElevationGrant",
+          "type": "Object",
+          "kind": "text",
+          "array": false,
           "multiline": false,
           "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "Host",
+            "Objects",
+            "File",
+            "Json"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
+          "name": "NoElevationPrompt",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
           "default": "",
           "aliases": [],
           "description": "",
@@ -5967,12 +6105,30 @@
           "advanced": true
         },
         {
-          "name": "BindIdentity",
-          "type": "UInt32[]",
-          "kind": "number",
-          "array": true,
+          "name": "ElevationGrant",
+          "type": "Object",
+          "kind": "text",
+          "array": false,
           "multiline": false,
           "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
+          "name": "NoElevationPrompt",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
           "default": "",
           "aliases": [],
           "description": "",
@@ -6169,7 +6325,7 @@
       "group": "Discover",
       "synopsis": "Watches a DHCPv4 exchange without applying the lease to the operating system.",
       "aliases": [],
-      "description": "Broadcasts DHCPDISCOVER, requests the first valid offer, and displays DHCP packets and their options.\nThe test client uses a temporary MAC and releases its lease on exit, including Ctrl+C.\nThe Windows socket mode requires administrator privileges and uses the adapter's configured source IP.\nLinux uses the kernel's Ethernet packet socket and requires CAP_NET_RAW.",
+      "description": "Broadcasts DHCPDISCOVER, requests the first valid offer, and displays DHCP packets and their options.\nThe test client uses a temporary MAC and releases its lease on exit, including Ctrl+C.\nThe Windows socket mode needs network access and uses the adapter's configured source IP.\nApprove access with Start-NetworkToolsElevation. An administrator session can run directly.\nLinux uses the kernel's Ethernet packet socket. Approve it with Start-NetworkToolsElevation when needed.",
       "examples": [
         "Invoke-DhcpClient -InterfaceName 'Ethernet' -QuietSeconds 30"
       ],
@@ -6239,7 +6395,7 @@
           "switch": true,
           "default": "",
           "aliases": [],
-          "description": "On Windows, send Ethernet frames with Microsoft XDP and receive replies passively with Packet Monitor.\nRun from an administrator PowerShell session. The adapter can be used before it has an IPv4 address.",
+          "description": "On Windows, send Ethernet frames with Microsoft XDP and receive replies passively with Packet Monitor.\nApprove network access before starting. The adapter can be used before it has an IPv4 address.",
           "choices": [],
           "validation": [],
           "sets": [
@@ -6439,12 +6595,30 @@
           "advanced": true
         },
         {
-          "name": "BindIdentity",
-          "type": "UInt32[]",
-          "kind": "number",
-          "array": true,
+          "name": "ElevationGrant",
+          "type": "Object",
+          "kind": "text",
+          "array": false,
           "multiline": false,
           "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
+          "name": "NoElevationPrompt",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
           "default": "",
           "aliases": [],
           "description": "",
@@ -7147,6 +7321,42 @@
           ],
           "required": [],
           "advanced": true
+        },
+        {
+          "name": "ElevationGrant",
+          "type": "Object",
+          "kind": "text",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
+          "name": "NoElevationPrompt",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
         }
       ],
       "sets": [
@@ -7330,6 +7540,42 @@
           ],
           "required": [],
           "advanced": false
+        },
+        {
+          "name": "ElevationGrant",
+          "type": "Object",
+          "kind": "text",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
+          "name": "NoElevationPrompt",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
         },
         {
           "name": "StopToken",
@@ -7525,6 +7771,42 @@
           "advanced": true
         },
         {
+          "name": "ElevationGrant",
+          "type": "Object",
+          "kind": "text",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
+          "name": "NoElevationPrompt",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
           "name": "SendEarly",
           "type": "AutoResetEvent",
           "kind": "variable",
@@ -7594,6 +7876,42 @@
           ],
           "required": [],
           "advanced": false
+        },
+        {
+          "name": "ElevationGrant",
+          "type": "Object",
+          "kind": "text",
+          "array": false,
+          "multiline": false,
+          "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
+          "name": "FromWeb",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
         }
       ],
       "sets": [
@@ -8697,12 +9015,30 @@
           "advanced": true
         },
         {
-          "name": "BindIdentity",
-          "type": "UInt32[]",
-          "kind": "number",
-          "array": true,
+          "name": "ElevationGrant",
+          "type": "Object",
+          "kind": "text",
+          "array": false,
           "multiline": false,
           "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
+          "name": "NoElevationPrompt",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
           "default": "",
           "aliases": [],
           "description": "",
@@ -9127,12 +9463,30 @@
           "advanced": true
         },
         {
-          "name": "BindIdentity",
-          "type": "UInt32[]",
-          "kind": "number",
-          "array": true,
+          "name": "ElevationGrant",
+          "type": "Object",
+          "kind": "text",
+          "array": false,
           "multiline": false,
           "switch": false,
+          "default": "",
+          "aliases": [],
+          "description": "",
+          "choices": [],
+          "validation": [],
+          "sets": [
+            "__AllParameterSets"
+          ],
+          "required": [],
+          "advanced": true
+        },
+        {
+          "name": "NoElevationPrompt",
+          "type": "SwitchParameter",
+          "kind": "boolean",
+          "array": false,
+          "multiline": false,
+          "switch": true,
           "default": "",
           "aliases": [],
           "description": "",
@@ -9238,7 +9592,7 @@
         "Select an adapter to view offers, lease timing and network options. The web tool leaves the host network configuration alone."
       ],
       "requirements": [
-        "Windows requires administrator access. Ethernet mode uses XDP and Packet Monitor, with Npcap available as an alternative. Linux requires root or CAP_NET_RAW."
+        "Choose Start with network access when DHCP needs packet access. Windows Ethernet mode uses XDP and Packet Monitor, with Npcap available as an alternative."
       ],
       "document": "web-ui",
       "section": "dhcp-client"
@@ -9322,7 +9676,7 @@
         "Choose an adapter and protocol filters. Open sightings to inspect the packets and use Reset inventory to clear the accumulated results."
       ],
       "requirements": [
-        "Windows Ethernet capture uses Packet Monitor with administrator access, with Npcap available as an alternative. On Linux, raw capture requires root or CAP_NET_RAW."
+        "Choose Start with network access when Ethernet capture needs approval. Windows uses Packet Monitor, with Npcap available as an alternative."
       ],
       "document": "web-ui",
       "section": "discovery"
@@ -9408,7 +9762,7 @@
         "Clear log discards unsaved messages for all viewers. Restarting the listener keeps unsaved messages. Choose Save log again to resume recording. Closing the web server discards unsaved messages."
       ],
       "requirements": [
-        "Allow UDP traffic from trusted senders. The default is UDP 514. On Linux, approve a restricted port with Start as administrator when available, or choose a higher port."
+        "Allow UDP traffic from trusted senders. The default is UDP 514. On Linux, choose Start with network access for a protected port, or choose a higher port."
       ],
       "document": "web-ui",
       "section": "syslog-server"
@@ -9491,8 +9845,8 @@
         "Auto-accept this session lasts until disconnect. Always accept requests from this key is available only for verified peers. Revoke it under Verified peers, even when offline. The requester resolves a destination hostname once for the group. Live totals include all observed probes. The timeline shows recent samples. Save CSV frees memory as probes are written. When the shared memory buffer fills, the oldest unsaved probes expire. Recording stops if the next batch could leave less than 1 GiB of disk space free."
       ],
       "requirements": [
-        "Windows UDP capture defaults to Packet Monitor as administrator. Npcap requires explicit selection. Check your license before using it. Loopback needs neither.",
-        "Linux uses native sockets. If ICMP is restricted, use Start with packet access where available.",
+        "Windows UDP capture defaults to Packet Monitor. If needed, choose Start with network access, then approve the Windows prompt. Release access stops traces using that access. Npcap requires explicit selection. Check your license before using it. Loopback works without either capture provider.",
+        "Linux uses native sockets. If ICMP is restricted, choose Start with network access when available.",
         "Comparing paths requires a reachable TCP listener on one machine and approval from both operators."
       ],
       "document": "web-ui",

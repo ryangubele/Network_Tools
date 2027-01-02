@@ -333,6 +333,7 @@ namespace NetworkTools.Ntp
     public sealed class NtsKeServer : IDisposable
     {
         private readonly TcpListener listener;
+        private readonly Socket protectedListener;
         private readonly CancellationTokenSource stop = new CancellationTokenSource();
         private readonly X509Certificate2[] chain;
         private readonly AsymmetricAlgorithm key;
@@ -346,7 +347,7 @@ namespace NetworkTools.Ntp
         public IPEndPoint Endpoint { get; private set; }
 
         public NtsKeServer(IPAddress address, int port, X509Certificate2[] chain, AsymmetricAlgorithm key, NtsCookieJar jar, int ntpPort,
-            Func<IPAddress, FaultPlan> faultFor, Action<NtpServerEvent> emit)
+            Func<IPAddress, FaultPlan> faultFor, Action<NtpServerEvent> emit, Socket preBound = null)
         {
             this.chain = chain;
             this.key = key;
@@ -354,11 +355,15 @@ namespace NetworkTools.Ntp
             this.ntpPort = ntpPort;
             this.faultFor = faultFor;
             this.emit = emit;
-            listener = new TcpListener(address, port);
-            if (address.AddressFamily == AddressFamily.InterNetworkV6) listener.Server.DualMode = false;
-            listener.ExclusiveAddressUse = true;
-            listener.Start(32);
-            Endpoint = (IPEndPoint)listener.LocalEndpoint;
+            protectedListener = preBound;
+            if (protectedListener == null)
+            {
+                listener = new TcpListener(address, port);
+                if (address.AddressFamily == AddressFamily.InterNetworkV6) listener.Server.DualMode = false;
+                listener.ExclusiveAddressUse = true;
+                listener.Start(32);
+            }
+            Endpoint = (IPEndPoint)(protectedListener?.LocalEndPoint ?? listener.LocalEndpoint);
             loop = Accept();
         }
 
@@ -367,7 +372,17 @@ namespace NetworkTools.Ntp
             while (!stop.IsCancellationRequested)
             {
                 TcpClient client;
-                try { client = await listener.AcceptTcpClientAsync().ConfigureAwait(false); }
+                try
+                {
+                    if (protectedListener == null) client = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+                    else
+                    {
+                        var accepted = await protectedListener.AcceptAsync().ConfigureAwait(false);
+                        client = new TcpClient(accepted.AddressFamily);
+                        client.Client.Dispose();
+                        client.Client = accepted;
+                    }
+                }
                 catch (Exception) when (stop.IsCancellationRequested) { return; }
                 catch (SocketException) { continue; }
                 if (!slots.Wait(0)) { client.Dispose(); continue; }
@@ -469,7 +484,8 @@ namespace NetworkTools.Ntp
         public void Dispose()
         {
             stop.Cancel();
-            listener.Stop();
+            listener?.Stop();
+            protectedListener?.Dispose();
             try { loop.Wait(1000); } catch (AggregateException) { }
         }
     }

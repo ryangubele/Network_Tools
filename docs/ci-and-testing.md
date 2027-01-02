@@ -39,7 +39,7 @@ For a focused edit-time check, use `pwsh -NoProfile -File ./tests/Invoke-CI.ps1 
 
 `tests/StartupSpeed.Tests.ps1` checks that the web UI serves its first page and local tools return their first result within 5 seconds after module import. Each check uses a fresh PowerShell process.
 
-The runner also includes the traceroute suites and the web tests. It checks that each `*.Tests.ps1` file belongs to one job family. On Linux it enables Discovery and DHCP tests over virtual Ethernet links in temporary network namespaces. To focus on those cases during development, set `NETWORK_TOOLS_TEST_LINUX_ETHERNET=1` and use `-Partial -Tag LinuxEthernet`.
+The runner also includes the traceroute, elevation, and web suites. It checks that each `*.Tests.ps1` file belongs to one job family and starts with `$env:NETWORK_TOOLS_TEST_NO_ELEVATION = '1'` after any parameter block. This guard also applies when you run one suite directly. On Linux the runner enables Discovery and DHCP tests over virtual Ethernet links in temporary network namespaces. To focus on those cases during development, set `NETWORK_TOOLS_TEST_LINUX_ETHERNET=1` and use `-Partial -Tag LinuxEthernet`.
 
 ## Loopback SNMP test agent
 

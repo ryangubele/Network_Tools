@@ -1636,13 +1636,19 @@ namespace NetworkTools.Ntp
         public IPEndPoint NtsEndpoint { get { return keServer != null ? keServer.Endpoint : null; } }
         public string Error { get { return error; } }
         public long Dropped;
+        private readonly Func<IPEndPoint, bool, int, int, Socket> bindProtected;
 
         public NtpServer(IPAddress address, int port, NtpServerSettings configuration) : this(address, port, configuration, null) { }
 
         // A pre-bound socket comes from an elevated helper that bound a privileged port and dropped its privileges.
         public NtpServer(IPAddress address, int port, NtpServerSettings configuration, Socket preBound)
+            : this(address, port, configuration, preBound, null) { }
+
+        public NtpServer(IPAddress address, int port, NtpServerSettings configuration, Socket preBound,
+            Func<IPEndPoint, bool, int, int, Socket> bindProtected)
         {
             settings = configuration;
+            this.bindProtected = bindProtected;
             startedReal = DateTime.UtcNow;
             startServed = configuration.StartTime ?? startedReal.AddTicks((long)Math.Round(configuration.ClockOffsetSeconds * TimeSpan.TicksPerSecond));
             try
@@ -1654,26 +1660,32 @@ namespace NetworkTools.Ntp
                 SocketException firstFailure = null;
                 foreach (var local in addresses)
                 {
-                    var socket = new Socket(local.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+                    Socket socket = null;
                     try
                     {
-                        if (local.AddressFamily == AddressFamily.InterNetworkV6) socket.DualMode = false;
-                        socket.ExclusiveAddressUse = true;
-                        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                        var endpoint = new IPEndPoint(local, boundPort);
+                        socket = bindProtected?.Invoke(endpoint, false, 0, 0);
+                        if (socket == null)
                         {
-                            try { socket.IOControl(-1744830452, new byte[] { 0, 0, 0, 0 }, null); } catch (SocketException) { }
+                            socket = new Socket(local.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+                            if (local.AddressFamily == AddressFamily.InterNetworkV6) socket.DualMode = false;
+                            socket.ExclusiveAddressUse = true;
+                            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                            {
+                                try { socket.IOControl(-1744830452, new byte[] { 0, 0, 0, 0 }, null); } catch (SocketException) { }
+                            }
+                            socket.Bind(endpoint);
                         }
-                        socket.Bind(new IPEndPoint(local, boundPort));
                         boundPort = ((IPEndPoint)socket.LocalEndPoint).Port;
                     }
                     catch (SocketException failure) when (IsWildcard(address))
                     {
                         // A wildcard listener answers on every address that binds. Others may be tentative or in use.
-                        socket.Dispose();
+                        socket?.Dispose();
                         if (firstFailure == null) firstFailure = failure;
                         continue;
                     }
-                    catch { socket.Dispose(); throw; }
+                    catch { socket?.Dispose(); throw; }
                     sockets.Add(socket);
                 }
                 if (sockets.Count == 0) throw firstFailure ?? new SocketException((int)SocketError.AddressNotAvailable);
@@ -1687,7 +1699,8 @@ namespace NetworkTools.Ntp
                 if (settings.Nts)
                 {
                     keServer = new NtsKeServer(address, settings.NtsPort, settings.CertificateChain, settings.CertificateKey, cookies, boundPort,
-                        client => FaultApplies(client) ? settings.Fault : null, Emit);
+                        client => FaultApplies(client) ? settings.Fault : null, Emit,
+                        bindProtected?.Invoke(new IPEndPoint(address, settings.NtsPort), true, 0, 32));
                 }
                 for (int i = 0; i < settings.Upstreams.Length; i++)
                     peers.Add(new UpstreamPeer { AssociationId = 1001 + i, Name = settings.UpstreamNames[i], Endpoint = settings.Upstreams[i] });
@@ -1968,9 +1981,14 @@ namespace NetworkTools.Ntp
                     {
                         if (fault != null && fault.SourcePort.HasValue)
                         {
-                            temporary = new Socket(socket.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
-                            if (socket.AddressFamily == AddressFamily.InterNetworkV6) temporary.DualMode = false;
-                            temporary.Bind(new IPEndPoint(((IPEndPoint)socket.LocalEndPoint).Address, fault.SourcePort.Value));
+                            var endpoint = new IPEndPoint(((IPEndPoint)socket.LocalEndPoint).Address, fault.SourcePort.Value);
+                            temporary = bindProtected?.Invoke(endpoint, false, 0, 0);
+                            if (temporary == null)
+                            {
+                                temporary = new Socket(socket.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+                                if (socket.AddressFamily == AddressFamily.InterNetworkV6) temporary.DualMode = false;
+                                temporary.Bind(endpoint);
+                            }
                             sender = temporary;
                         }
                         for (int copy = 0; copy < copies; copy++) sender.SendTo(wire, client);
@@ -1982,7 +2000,7 @@ namespace NetworkTools.Ntp
                     Emit(item);
                 }
                 catch (OperationCanceledException) { }
-                catch (Exception failure) when (failure is SocketException || failure is ObjectDisposedException)
+                catch (Exception failure) when (failure is SocketException || failure is ObjectDisposedException || failure is IOException)
                 {
                     if (Volatile.Read(ref disposed) != 0) return;
                     item.Event = "Error";

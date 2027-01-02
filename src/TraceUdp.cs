@@ -41,6 +41,11 @@ namespace NetworkTools
 
         public WindowsTraceUdp(IPAddress address, bool useNpcap,
             Func<NetworkInterface, Tuple<IDisposable, Func<(byte[], long)>, WaitHandle>> openMonitor)
+            : this(address, useNpcap, openMonitor, null) { }
+
+        public WindowsTraceUdp(IPAddress address, bool useNpcap,
+            Func<NetworkInterface, Tuple<IDisposable, Func<(byte[], long)>, WaitHandle>> openMonitor,
+            Func<NetworkInterface, IPAddress, Tuple<IDisposable, Func<(byte[], long)>, WaitHandle>> openHelper)
         {
             target = address;
             ipv6 = address.AddressFamily == AddressFamily.InterNetworkV6;
@@ -57,10 +62,19 @@ namespace NetworkTools
                 var adapter = interfaces.FirstOrDefault(n =>
                     n.GetIPProperties().UnicastAddresses.Any(a => a.Address.Equals(source)));
                 if (adapter == null) throw new InvalidOperationException("Cannot identify the outgoing adapter for UDP traceroute.");
+                if (openHelper != null)
+                {
+                    var link = openHelper(adapter, source);
+                    monitor = link.Item1;
+                    receive = link.Item2;
+                    packetReady = link.Item3;
+                    CaptureMethod = useNpcap ? "Npcap" : "Packet Monitor";
+                    return;
+                }
                 if (!useNpcap)
                 {
                     if (openMonitor == null)
-                        throw new InvalidOperationException("UDP capture requires Windows Packet Monitor. Run as administrator or select ICMP.");
+                        throw new InvalidOperationException("UDP capture needs network access. Run Start-NetworkToolsElevation or select ICMP.");
                     var link = openMonitor(adapter);
                     monitor = link.Item1;
                     receive = link.Item2;

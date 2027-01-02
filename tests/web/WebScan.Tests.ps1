@@ -1,3 +1,5 @@
+$env:NETWORK_TOOLS_TEST_NO_ELEVATION = '1'
+
 Describe 'Web network scan' -Tag 'WebScan' {
     BeforeAll {
         $module = Import-Module (Join-Path $PSScriptRoot '../../Network-Tools.psd1') -PassThru

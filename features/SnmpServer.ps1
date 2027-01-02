@@ -575,7 +575,8 @@ function Invoke-SnmpServer {
         [Parameter(Mandatory,ParameterSetName='Objects')][hashtable[]]$Object,
         [Parameter(Mandatory,ParameterSetName='File')][string]$Path,
         [Parameter(Mandatory,ParameterSetName='Json')][string]$OidJson,
-        [Parameter(DontShow)][uint32[]]$BindIdentity,
+        [Parameter(DontShow)]$ElevationGrant,
+        [Parameter(DontShow)][switch]$NoElevationPrompt,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
@@ -592,14 +593,8 @@ function Invoke-SnmpServer {
     if ($Version -eq '1/2c') { $options.Version = '2c' }
     if ([Text.Encoding]::UTF8.GetByteCount($Context) -gt 32) { throw 'Context exceeds 32 UTF-8 bytes.' }
     $udp = $session = $null
+    $portLease = $portStop = $null
     try {
-        if ($null -ne $BindIdentity) {
-            # Only the isolated Linux helper binds as root. Drop privileges before
-            # processing records, deriving keys or receiving any network data.
-            $namespace = Initialize-Tftp
-            $serverType = "$namespace.Server" -as [type]
-            $udp = $serverType::BindUdpListener($listenIP, $Port, $BindIdentity)
-        }
         if ($Path) { $OidJson = Get-Content -LiteralPath $Path -Raw -Encoding utf8 }
         if ($PSCmdlet.ParameterSetName -in 'Json','File') { $Object = @(Read-SnmpServerObjects $OidJson) }
         $session = New-SnmpSession -ComputerName '127.0.0.1' -NoSocket @options
@@ -625,7 +620,15 @@ function Invoke-SnmpServer {
         else { $table = New-SnmpServerTable @(Get-SnmpServerHostObjects 0) $StopToken }
         $refresh = $clock.ElapsedMilliseconds + 1000
         if (!$udp) {
-            try { $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new($listenIP, $Port)) }
+            try {
+                $endpoint = [Net.IPEndPoint]::new($listenIP, $Port)
+                if (Test-NetworkToolsProtectedPort $Port) {
+                    $portLease = New-NetworkToolsProtectedPortLease $Port $ElevationGrant -NoElevationPrompt:$NoElevationPrompt
+                    $portStop = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $portLease.StopRequested)
+                    $StopToken = $portStop.Token
+                    $udp = New-NetworkToolsBoundUdpClient $endpoint $portLease
+                } else { $udp = [Net.Sockets.UdpClient]::new($endpoint) }
+            }
             catch {
                 $cause = $_.Exception.GetBaseException()
                 if ($cause -is [Net.Sockets.SocketException] -and $cause.SocketErrorCode -eq 'AddressAlreadyInUse') {
@@ -707,10 +710,14 @@ function Invoke-SnmpServer {
                 foreach ($change in $transaction.Changes) { [pscustomobject]($activity + $change) }
             } else { [pscustomobject]$activity }
         }
-    } catch [OperationCanceledException] {
-        if (!$StopToken.IsCancellationRequested) { throw }
+        Assert-NetworkToolsLeaseAvailable $portLease
+    } catch {
+        Assert-NetworkToolsLeaseAvailable $portLease
+        if (!$StopToken.IsCancellationRequested -or $_.Exception.GetBaseException() -isnot [OperationCanceledException]) { throw }
     } finally {
         if ($udp) { $udp.Dispose() }
+        if ($portStop) { $portStop.Dispose() }
+        if ($portLease) { $portLease.Dispose() }
         Close-SnmpSession $session
     }
 }

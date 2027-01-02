@@ -271,6 +271,31 @@ namespace NetworkTools.Traces
         internal string State = "Running";
         internal DateTime Ended;
         internal bool PeerStarted;
+        public bool RequestedByPeer => PeerStarted;
+        volatile bool operatorUsesAccess;
+        Action<bool> elevationOwner;
+        readonly object operatorAccessGate = new object();
+        public bool OperatorUsesAccess => operatorUsesAccess;
+
+        public void WatchElevationOwner(Action<bool> observer)
+        {
+            lock (operatorAccessGate)
+            {
+                elevationOwner = observer;
+                observer?.Invoke(operatorUsesAccess);
+            }
+        }
+
+        internal void SetOperatorAccess(bool owned)
+        {
+            lock (operatorAccessGate)
+            {
+                if (operatorUsesAccess == owned) return;
+                operatorUsesAccess = owned;
+                elevationOwner?.Invoke(owned);
+            }
+        }
+
         internal TraceRecording Recording;
         internal bool Started;
         internal ProbeHistory Samples = new ProbeHistory();
@@ -1013,6 +1038,7 @@ namespace NetworkTools.Traces
                     throw new InvalidOperationException("Trace capacity reached.");
                 c = new Capture { Target = target, Rounds = rounds, Hops = hops, Timeout = timeout, Probe = probe,
                     UdpCapture = provider, PeerStarted = peerStarted };
+                c.SetOperatorAccess(!peerStarted);
                 if (command)
                 {
                     commandCapture = c;
@@ -1222,6 +1248,7 @@ namespace NetworkTools.Traces
                     throw new ArgumentException("Use continuous or 1–1000 rounds, 1–64 hops and a timeout of 100–10000 ms.");
                 var c = GetCapture(Literal(target),rounds,hops,timeout,ProbeMode(probe),Provider(provider));
                 c.LocalTab = true;
+                c.SetOperatorAccess(true);
                 if (!CommandSession) BindCommandRecording(c);
                 Changed();
                 return c.Id;
@@ -1308,6 +1335,7 @@ namespace NetworkTools.Traces
                     // The lock keeps the matching capture active across the whole selection.
                     Attach(p, x, false, provider);
                     p.Exchanges.Add(x);
+                    x.Local.SetOperatorAccess(true);
                     x.Local.Recording?.Include(p,x);
                     p.Wire.Send(new Message { Kind = "request", Id = x.Id, Target = x.Target,
                         Rounds = x.Rounds, Hops = x.Hops, Timeout = x.Timeout, Probe = x.Probe });
@@ -1320,6 +1348,7 @@ namespace NetworkTools.Traces
         static void OpenComparison(Peer p, Exchange x)
         {
             x.Open = true;
+            x.Local?.SetOperatorAccess(true);
             x.State = "Running";
             x.Local.Recording?.Include(p,x);
             p.Wire.Send(new Message { Kind = "watch", Id = x.Id });
@@ -1613,6 +1642,9 @@ namespace NetworkTools.Traces
 
         void StopUnused()
         {
+            foreach (var c in captures.Where(c => c.State == "Running"))
+                c.SetOperatorAccess(c.LocalTab || c == commandCapture ||
+                    peers.Any(p => p.Exchanges.Any(x => x.Local == c && x.Open && x.Id != "link")));
             foreach (var c in captures.Where(c => c != commandCapture && !c.LocalTab && c.State == "Running"))
                 if (!peers.Any(p => (p.Ready || (p.Verified && p.Approved && !p.Closed)) && p.Exchanges.Any(x => x.Local == c))) c.Stop.Cancel();
             // Cancellation is asynchronous. A started worker owns its slot until Finish.

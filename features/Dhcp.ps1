@@ -18,170 +18,26 @@ using System.Text;
 using System.Threading;
 
 namespace __NAMESPACE__ {
-    public sealed class DhcpTransportException : IOException {
-        public DhcpTransportException(string message, Exception cause = null) : base(message, cause) { }
-    }
 
-    public abstract class DhcpLink : IDisposable {
-        public virtual uint SourceAddress { get { return 0; } }
-        public virtual bool HasEthernetHeader { get { return true; } }
-        public virtual byte[] EthernetMac { get { return null; } }
-        public virtual bool IsHostAddress(uint address) { return false; }
-        public virtual void Register(byte[] mac) { }
-        public abstract byte[] Receive();
-        public abstract void Send(byte[] frame);
-        public abstract void Dispose();
-    }
 
-    public sealed class PcapLink : DhcpLink {
-        private const string Library = "network-tools-pcap";
-        private const uint SearchDllDirectory = 0x100, SearchSystem32 = 0x800;
-        private readonly string adapter;
-        private const string Fallback = "Clear the Npcap checkbox or omit -UseNpcap to use Windows sockets.";
-        private IntPtr handle;
-
-        private static string CaptureLibraryPath {
-            get {
-                string system = Environment.SystemDirectory;
-                return string.IsNullOrEmpty(system) ? null : Path.Combine(system, "Npcap", "wpcap.dll");
-            }
-        }
-
-        public static bool IsAvailable { get { return File.Exists(CaptureLibraryPath); } }
-
-        static PcapLink() {
-            NativeLibrary.SetDllImportResolver(typeof(PcapLink).Assembly, Resolve);
-        }
-
-        private static IntPtr Resolve(string name, Assembly assembly, DllImportSearchPath? path) {
-            if (name != Library) return IntPtr.Zero;
-            string candidate = CaptureLibraryPath;
-            if (candidate == null)
-                throw new DhcpTransportException("Windows did not report the system folder for Npcap.");
-            if (!File.Exists(candidate))
-                throw new DhcpTransportException("The Npcap capture library is missing. Install or repair Npcap for Ethernet framing.");
-            IntPtr library = LoadLibraryExW(candidate, IntPtr.Zero, SearchDllDirectory | SearchSystem32);
-            if (library != IntPtr.Zero) return library;
-            throw new DhcpTransportException("Windows could not load the Npcap capture library. Repair or reinstall Npcap.",
-                new Win32Exception(Marshal.GetLastWin32Error()));
-        }
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-        private static extern IntPtr LoadLibraryExW(string fileName, IntPtr file, uint flags);
-
-        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-        private static extern IntPtr pcap_open_live([MarshalAs(UnmanagedType.LPUTF8Str)] string device,
-            int snaplen, int promisc, int timeout, StringBuilder error);
-        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int pcap_setnonblock(IntPtr capture, int nonblock, StringBuilder error);
-        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int pcap_datalink(IntPtr capture);
-        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int pcap_compile(IntPtr capture, ref Filter filter, string expression, int optimize, uint mask);
-        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int pcap_setfilter(IntPtr capture, ref Filter filter);
-        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-        private static extern void pcap_freecode(ref Filter filter);
-        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int pcap_next_ex(IntPtr capture, out IntPtr header, out IntPtr data);
-        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int pcap_sendpacket(IntPtr capture, byte[] data, int length);
-        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-        private static extern IntPtr pcap_geterr(IntPtr capture);
-        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-        private static extern void pcap_close(IntPtr capture);
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct Filter {
-            public uint Length;
-            public IntPtr Instructions;
-        }
-
-        public PcapLink(string device, string adapter, byte[] ethernetMac) :
-            this(device, adapter, ethernetMac, "arp or (ip and udp src port 67 and dst port 68)") { }
-
-        public static PcapLink OpenTransmitter(string device, string adapter) {
-            return new PcapLink(device, adapter, null, null);
-        }
-
-        public PcapLink(string device, string adapter, byte[] ethernetMac, string captureFilter) {
-            this.adapter = adapter;
-            EthernetMac = ethernetMac;
-            if (!IsAvailable)
-                throw new DhcpTransportException("The Npcap capture library is missing. Install or repair Npcap for Ethernet framing. " + Fallback);
-            var error = new StringBuilder(256);
-            try { handle = pcap_open_live(device, 65535, captureFilter == null ? 0 : 1, 10, error); }
-            catch (DhcpTransportException ex) { throw new DhcpTransportException(ex.Message + " " + Fallback, ex); }
-            catch (EntryPointNotFoundException ex) {
-                throw new DhcpTransportException("The Npcap capture library is incompatible. Update or reinstall Npcap. " + Fallback, ex);
-            }
-            if (handle == IntPtr.Zero) throw new DhcpTransportException("Npcap could not open adapter '" + adapter + "'. " +
-                "Check that the adapter is connected and the Npcap driver is running. If Npcap is restricted to administrators, run PowerShell as administrator. " + Fallback,
-                new IOException(error.ToString()));
-            try {
-                if (pcap_datalink(handle) != 1)
-                    throw new DhcpTransportException("Npcap did not provide Ethernet frames on '" + adapter + "'. Select an Ethernet adapter. " + Fallback);
-                if (captureFilter == null) return;
-                if (pcap_setnonblock(handle, 1, error) != 0)
-                    throw Error("set up capture", error.ToString());
-                var filter = new Filter();
-                if (pcap_compile(handle, ref filter, captureFilter, 1, uint.MaxValue) != 0)
-                    throw Error("compile the capture filter");
-                try {
-                    if (pcap_setfilter(handle, ref filter) != 0) throw Error("apply the capture filter");
-                } finally { pcap_freecode(ref filter); }
-            } catch {
-                Dispose();
-                throw;
-            }
-        }
-
-        public override byte[] EthernetMac { get; }
-        public override bool IsHostAddress(uint address) { return Wire.IsHostAddress(address); }
-
-        private DhcpTransportException Error(string action, string detail = null) {
-            return new DhcpTransportException("Npcap could not " + action + ". Check the adapter connection and Npcap installation. " + Fallback,
-                new IOException(detail ?? Marshal.PtrToStringAnsi(pcap_geterr(handle))));
-        }
-
-        public override byte[] Receive() {
-            int result = pcap_next_ex(handle, out var header, out var data);
-            if (result == 0) return null;
-            if (result != 1) throw Error("receive Ethernet frames");
-            int length = Marshal.ReadInt32(header, 8);
-            if (length < 0 || length > 65535) throw Error("read the captured DHCP frame length", "The capture length was invalid.");
-            var bytes = new byte[length];
-            Marshal.Copy(data, bytes, 0, length);
-            return bytes;
-        }
-
-        public override void Send(byte[] frame) {
-            if (pcap_sendpacket(handle, frame, frame.Length) == 0) return;
-            string detail = Marshal.PtrToStringAnsi(pcap_geterr(handle));
-            string message = "Npcap could not send an Ethernet frame on '" + adapter +
-                "'. Check that the adapter is connected or select another adapter. " + Fallback;
-            if (!string.IsNullOrWhiteSpace(detail)) message += " Driver reported \"" + detail.Trim() + "\".";
-            throw new DhcpTransportException(message, new IOException(detail));
-        }
-
-        public override void Dispose() {
-            if (handle == IntPtr.Zero) return;
-            pcap_close(handle);
-            handle = IntPtr.Zero;
-        }
-    }
 
     public sealed class WindowsSocketLink : DhcpLink {
         private static readonly object RegistryGate = new object();
-        private static readonly Dictionary<uint, AdapterSockets> Registry = new Dictionary<uint, AdapterSockets>();
+        private static readonly Dictionary<(uint, object), AdapterSockets> Registry = new Dictionary<(uint, object), AdapterSockets>();
         private readonly IPAddress local;
+        private readonly Func<IPAddress, Tuple<IDisposable, Func<byte[]>>> openRelay;
+        private readonly (uint, object) registryKey;
         private readonly Queue<byte[]> frames = new Queue<byte[]>();
         private AdapterSockets sockets;
         private ulong clientKey;
 
-        public WindowsSocketLink(IPAddress local) {
+        public WindowsSocketLink(IPAddress local) : this(local, null, null) { }
+
+        public WindowsSocketLink(IPAddress local, Func<IPAddress, Tuple<IDisposable, Func<byte[]>>> openRelay, object grant) {
             this.local = local;
+            this.openRelay = openRelay;
             SourceAddress = Wire.U32(local.GetAddressBytes(), 0);
+            registryKey = (SourceAddress, grant);
         }
 
         public override uint SourceAddress { get; }
@@ -198,9 +54,9 @@ namespace __NAMESPACE__ {
         public override void Register(byte[] mac) {
             clientKey = ClientKey(mac, 0);
             lock (RegistryGate) {
-                if (!Registry.TryGetValue(SourceAddress, out var endpoint)) {
-                    endpoint = new AdapterSockets(local);
-                    Registry.Add(SourceAddress, endpoint);
+                if (!Registry.TryGetValue(registryKey, out var endpoint)) {
+                    endpoint = new AdapterSockets(local, openRelay);
+                    Registry.Add(registryKey, endpoint);
                 }
                 lock (endpoint.Gate) endpoint.Clients.Add(clientKey, frames);
                 sockets = endpoint;
@@ -209,8 +65,12 @@ namespace __NAMESPACE__ {
 
         public override byte[] Receive() {
             lock (sockets.Gate) {
-                if (sockets.Failure != null) throw new DhcpTransportException("Windows stopped receiving DHCP replies on " + local +
-                    ". Check that the adapter is connected and still has this IPv4 address, then retry.", sockets.Failure);
+                sockets.DrainRelay();
+                if (sockets.Failure != null) {
+                    string message = openRelay != null ? sockets.Failure.Message : "Windows stopped receiving DHCP replies on " + local +
+                        ". Check that the adapter is connected and still has this IPv4 address, then retry.";
+                    throw new DhcpTransportException(message, sockets.Failure);
+                }
                 return frames.Count == 0 ? null : frames.Dequeue();
             }
         }
@@ -234,7 +94,7 @@ namespace __NAMESPACE__ {
                 sockets = null;
                 lock (endpoint.Gate) endpoint.Clients.Remove(clientKey);
                 if (endpoint.Clients.Count == 0) {
-                    Registry.Remove(SourceAddress);
+                    Registry.Remove(registryKey);
                     endpoint.Dispose();
                 }
             }
@@ -244,17 +104,16 @@ namespace __NAMESPACE__ {
             internal readonly object Gate = new object();
             internal readonly Dictionary<ulong, Queue<byte[]>> Clients = new Dictionary<ulong, Queue<byte[]>>();
             internal readonly Socket Sender;
-            internal SocketException Failure;
-            private readonly Socket receiver;
+            internal Exception Failure;
+            private readonly WindowsDhcpReplyCapture receiver;
+            private readonly Tuple<IDisposable, Func<byte[]>> relay;
             private readonly Thread reader;
             private volatile bool stopping;
 
-            internal AdapterSockets(IPAddress local) {
+            internal AdapterSockets(IPAddress local, Func<IPAddress, Tuple<IDisposable, Func<byte[]>>> openRelay) {
                 try {
-                    receiver = new Socket(AddressFamily.InterNetwork, SocketType.Raw, ProtocolType.IP);
-                    receiver.Bind(new IPEndPoint(local, 0));
-                    receiver.IOControl(IOControlCode.ReceiveAll, BitConverter.GetBytes(3), null);
-                    receiver.ReceiveBufferSize = 1024 * 1024;
+                    if (openRelay == null) receiver = new WindowsDhcpReplyCapture(local);
+                    else relay = openRelay(local);
                 } catch (SocketException ex) {
                     receiver?.Dispose();
                     string action = ex.SocketErrorCode == SocketError.AccessDenied
@@ -271,8 +130,10 @@ namespace __NAMESPACE__ {
                     Sender.EnableBroadcast = true;
                     Sender.SendTimeout = 1000;
                     Sender.Bind(new IPEndPoint(local, 68));
-                    reader = new Thread(ReadReplies) { IsBackground = true, Name = "DHCP IPv4 replies" };
-                    reader.Start();
+                    if (receiver != null) {
+                        reader = new Thread(ReadReplies) { IsBackground = true, Name = "DHCP IPv4 replies" };
+                        reader.Start();
+                    }
                 } catch (SocketException ex) {
                     Dispose();
                     string action = ex.SocketErrorCode == SocketError.AddressAlreadyInUse || ex.SocketErrorCode == SocketError.AccessDenied
@@ -286,1067 +147,45 @@ namespace __NAMESPACE__ {
             }
 
             private void ReadReplies() {
-                var packet = new byte[8192];
                 while (!stopping) {
-                    int length;
-                    try { length = receiver.Receive(packet); }
+                    byte[] frame;
+                    try { frame = receiver.Receive(); }
                     catch (ObjectDisposedException) when (stopping) { return; }
                     catch (SocketException ex) {
                         if (stopping) return;
-                        if (ex.SocketErrorCode == SocketError.MessageSize || ex.SocketErrorCode == SocketError.Interrupted) continue;
                         lock (Gate) Failure = ex;
                         return;
                     }
-                    if (length < 269 || (packet[0] >> 4) != 4 || packet[9] != 17 ||
-                        (Wire.U16(packet, 6) & 0x3fff) != 0) continue;
-                    int udp = (packet[0] & 15) * 4;
-                    int start = udp + 8;
-                    if (udp < 20 || length < start + 241 || Wire.U16(packet, udp) != 67 || Wire.U16(packet, udp + 2) != 68 ||
-                        packet[start] != 2 || packet[start + 1] != 1 || packet[start + 2] != 6) continue;
-                    ulong key = ClientKey(packet, start + 28);
-                    lock (Gate) {
-                        if (!Clients.TryGetValue(key, out var queue)) continue;
-                        // Winsock delivers IPv4. The shared decoder expects a link header before it.
-                        var frame = new byte[length + 14];
-                        Wire.Set16(frame, 12, 0x800);
-                        Buffer.BlockCopy(packet, 0, frame, 14, length);
-                        if (queue.Count == 128) queue.Dequeue();
-                        queue.Enqueue(frame);
-                    }
+                    if (frame != null) lock (Gate) Publish(frame);
                 }
+            }
+
+            internal void DrainRelay() {
+                if (relay == null) return;
+                try {
+                    for (int i = 0; i < 128; i++) {
+                        var frame = relay.Item2();
+                        if (frame == null) break;
+                        Publish(frame);
+                    }
+                } catch (Exception ex) when (ex is IOException || ex is Win32Exception) { Failure = ex; }
+            }
+
+            private void Publish(byte[] frame) {
+                if (frame.Length < 283) return;
+                int client = 14 + (frame[14] & 15) * 4 + 8 + 28;
+                if (client + 6 > frame.Length || !Clients.TryGetValue(ClientKey(frame, client), out var queue)) return;
+                if (queue.Count == 128) queue.Dequeue();
+                queue.Enqueue(frame);
             }
 
             public void Dispose() {
                 stopping = true;
                 receiver?.Dispose();
+                relay?.Item1.Dispose();
                 Sender?.Dispose();
                 if (reader != null && reader.IsAlive) reader.Join(250);
             }
-        }
-    }
-
-    public enum EthernetCapture { Dhcp, Discovery, DiscoveryUdp, TransmitOnly }
-
-    // AF_XDP v3 user-mode ABI from Microsoft's afxdp.h and xdp/details/afxdp.h.
-    public sealed class WindowsXdpTransmitter : IDisposable {
-        private const int ChunkSize = 4096, RingSize = 1;
-        private const int Pending = 0x103, Timeout = 0x102;
-        private const int NameNotFound = unchecked((int)0xc0000034), PathNotFound = unchecked((int)0xc000003a);
-        private const uint Bind = 0x128000, Activate = 0x128004, GetOption = 0x128008,
-            SetOption = 0x12800c, Notify = 0x128013;
-        private const int UmemOption = 1, TxSizeOption = 4, CompletionSizeOption = 5, RingInfoOption = 6;
-        private const int TxGeneric = 0x2 | 0x4, PokeTx = 0x2, WaitTx = 0x8, RingError = 0x1;
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct UnicodeString {
-            public ushort Length, MaximumLength;
-            public IntPtr Buffer;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct ObjectAttributes {
-            public int Length;
-            public IntPtr Root, Name;
-            public int Flags;
-            public IntPtr Security, QualityOfService;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct IoStatus {
-            public IntPtr Status, Information;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct RingInfo {
-            public IntPtr Ring;
-            public int Descriptors, Producer, Consumer, Flags, Size, Stride, Reserved;
-
-            public int Read(int offset) {
-                int value = Marshal.ReadInt32(Ring, offset);
-                Thread.MemoryBarrier();
-                return value;
-            }
-
-            public void Publish(int offset, int value) {
-                Thread.MemoryBarrier();
-                Marshal.WriteInt32(Ring, offset, value);
-            }
-
-            public IntPtr Element(int index) {
-                return IntPtr.Add(Ring, Descriptors + (index & (Size - 1)) * Stride);
-            }
-
-            public bool IsValid(int descriptorSize) {
-                return Ring != IntPtr.Zero && Size == RingSize && Stride >= descriptorSize;
-            }
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct RingInfoSet {
-            public RingInfo Fill, Completion, Rx, Tx;
-        }
-
-        [DllImport("ntdll.dll")]
-        private static extern int NtCreateFile(out Microsoft.Win32.SafeHandles.SafeFileHandle file, uint access,
-            ref ObjectAttributes attributes, out IoStatus ioStatus, IntPtr allocation, uint flags,
-            uint share, uint disposition, uint options, byte[] ea, int eaLength);
-
-        [DllImport("ntdll.dll")]
-        private static extern int NtDeviceIoControlFile(Microsoft.Win32.SafeHandles.SafeFileHandle file,
-            Microsoft.Win32.SafeHandles.SafeWaitHandle completed, IntPtr apc, IntPtr context, IntPtr ioStatus,
-            uint code, IntPtr input, int inputLength, IntPtr output, int outputLength);
-
-        [DllImport("ntdll.dll")]
-        private static extern int RtlNtStatusToDosError(int status);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool SetFileCompletionNotificationModes(Microsoft.Win32.SafeHandles.SafeFileHandle file, byte flags);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern IntPtr VirtualAlloc(IntPtr address, UIntPtr size, uint allocation, uint protection);
-
-        [DllImport("kernel32.dll")]
-        private static extern bool VirtualFree(IntPtr address, UIntPtr size, uint allocation);
-
-        private readonly object gate = new object();
-        private Microsoft.Win32.SafeHandles.SafeFileHandle socket;
-        private IntPtr umem;
-        private RingInfo tx, completion;
-
-        public static bool IsSupported {
-            get {
-                return RuntimeInformation.IsOSPlatform(OSPlatform.Windows) &&
-                    Environment.OSVersion.Version.Build >= 17763 &&
-                    RuntimeInformation.ProcessArchitecture == RuntimeInformation.OSArchitecture &&
-                    (RuntimeInformation.OSArchitecture == Architecture.X64 || RuntimeInformation.OSArchitecture == Architecture.Arm64);
-            }
-        }
-
-        private static Exception Error(string operation, int status) {
-            var detail = new Win32Exception(RtlNtStatusToDosError(status));
-            string message = operation + " failed (0x" + status.ToString("X8") + "). " + detail.Message;
-            if (status == unchecked((int)0xC0000022)) return new UnauthorizedAccessException(message);
-            return new InvalidOperationException(message);
-        }
-
-        private static byte[] OpenPacket() {
-            byte[] name = Encoding.ASCII.GetBytes("XdpOpenPacket000\0");
-            const int packetSize = 12;
-            var ea = new byte[12 + name.Length + packetSize];
-            ea[5] = (byte)(name.Length - 1);
-            ea[6] = packetSize;
-            name.CopyTo(ea, 8);
-            int packet = 8 + name.Length;
-            ea[packet] = 1;      // XDP_OPEN_PACKET major version
-            ea[packet + 4] = 3;  // XDP_API_VERSION_3
-            ea[packet + 8] = 1;  // XDP_OBJECT_TYPE_XSK
-            return ea;
-        }
-
-        private static int OpenDevice(string name, out Microsoft.Win32.SafeHandles.SafeFileHandle file) {
-            IntPtr chars = Marshal.StringToHGlobalUni(name);
-            IntPtr nativeName = Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeString>());
-            try {
-                var unicode = new UnicodeString {
-                    Length = (ushort)(name.Length * 2), MaximumLength = (ushort)((name.Length + 1) * 2), Buffer = chars
-                };
-                Marshal.StructureToPtr(unicode, nativeName, false);
-                var attributes = new ObjectAttributes { Length = Marshal.SizeOf<ObjectAttributes>(), Name = nativeName, Flags = 0x40 };
-                byte[] ea = OpenPacket();
-                return NtCreateFile(out file, 0xc0100000, ref attributes, out _, IntPtr.Zero, 0, 3, 2, 0, ea, ea.Length);
-            } finally {
-                Marshal.FreeHGlobal(nativeName);
-                Marshal.FreeHGlobal(chars);
-            }
-        }
-
-        private static Microsoft.Win32.SafeHandles.SafeFileHandle OpenSocket() {
-            if (!IsSupported) throw new PlatformNotSupportedException("XDP requires native x64 or Arm64 PowerShell on Windows build 17763 or later.");
-            int status = OpenDevice(@"\Device\xdpapi\xsk", out var file);
-            if (status == NameNotFound || status == PathNotFound) {
-                file?.Dispose();
-                status = OpenDevice(@"\Device\xdp", out file);
-            }
-            if (status < 0) {
-                file?.Dispose();
-                throw Error("Opening the XDP socket", status);
-            }
-            if (!SetFileCompletionNotificationModes(file, 2)) {
-                var error = new Win32Exception(Marshal.GetLastWin32Error());
-                file.Dispose();
-                throw error;
-            }
-            return file;
-        }
-
-        public static void Probe() {
-            using (OpenSocket()) { }
-        }
-
-        private int Control(uint code, string operation, byte[] input, IntPtr output, int outputLength) {
-            var pinned = GCHandle.Alloc(input, GCHandleType.Pinned);
-            IntPtr statusBlock = Marshal.AllocHGlobal(Marshal.SizeOf<IoStatus>());
-            try {
-                using (var completed = new AutoResetEvent(false)) {
-                    Marshal.StructureToPtr(new IoStatus(), statusBlock, false);
-                    int status = NtDeviceIoControlFile(socket, completed.SafeWaitHandle, IntPtr.Zero, IntPtr.Zero,
-                        statusBlock, code, pinned.AddrOfPinnedObject(), input.Length, output, outputLength);
-                    if (status == Pending) {
-                        completed.WaitOne();
-                        status = Marshal.ReadInt32(statusBlock);
-                    }
-                    if ((status == Timeout || status == unchecked((int)0xc00000b5)) && code == Notify) return 0;
-                    if (status < 0) throw Error(operation, status);
-                    return Marshal.PtrToStructure<IoStatus>(statusBlock).Information.ToInt32();
-                }
-            } finally {
-                Marshal.FreeHGlobal(statusBlock);
-                pinned.Free();
-            }
-        }
-
-        private void Set(int option, byte[] value) {
-            var pinned = GCHandle.Alloc(value, GCHandleType.Pinned);
-            try {
-                byte[] request = new byte[16];
-                BitConverter.GetBytes(option).CopyTo(request, 0);
-                BitConverter.GetBytes(value.Length).CopyTo(request, 4);
-                BitConverter.GetBytes(pinned.AddrOfPinnedObject().ToInt64()).CopyTo(request, 8);
-                Control(SetOption, "Configuring XDP option " + option, request, IntPtr.Zero, 0);
-            } finally { pinned.Free(); }
-        }
-
-        private RingInfoSet GetRings() {
-            int length = Marshal.SizeOf<RingInfoSet>();
-            IntPtr output = Marshal.AllocHGlobal(length);
-            try {
-                if (Control(GetOption, "Reading XDP rings", BitConverter.GetBytes(RingInfoOption), output, length) != length)
-                    throw new InvalidOperationException("XDP returned an incomplete ring layout.");
-                return Marshal.PtrToStructure<RingInfoSet>(output);
-            } finally { Marshal.FreeHGlobal(output); }
-        }
-
-        public WindowsXdpTransmitter(int interfaceIndex) {
-            if (interfaceIndex <= 0) throw new ArgumentOutOfRangeException(nameof(interfaceIndex));
-            try {
-                socket = OpenSocket();
-                umem = VirtualAlloc(IntPtr.Zero, (UIntPtr)ChunkSize, 0x3000, 4);
-                if (umem == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
-                var registration = new byte[24];
-                BitConverter.GetBytes((long)ChunkSize).CopyTo(registration, 0);
-                BitConverter.GetBytes(ChunkSize).CopyTo(registration, 8);
-                BitConverter.GetBytes(umem.ToInt64()).CopyTo(registration, 16);
-                Set(UmemOption, registration);
-                Set(TxSizeOption, BitConverter.GetBytes(RingSize));
-                Set(CompletionSizeOption, BitConverter.GetBytes(RingSize));
-
-                var binding = new byte[12];
-                BitConverter.GetBytes(interfaceIndex).CopyTo(binding, 0);
-                BitConverter.GetBytes(TxGeneric).CopyTo(binding, 8);
-                Control(Bind, "Binding XDP TX to interface " + interfaceIndex, binding, IntPtr.Zero, 0);
-                Control(Activate, "Activating XDP TX", new byte[4], IntPtr.Zero, 0);
-                var rings = GetRings();
-                tx = rings.Tx;
-                completion = rings.Completion;
-                if (!tx.IsValid(16) || !completion.IsValid(8))
-                    throw new InvalidOperationException("XDP returned an invalid transmit ring layout.");
-            } catch {
-                Dispose();
-                throw;
-            }
-        }
-
-        public void Send(byte[] frame) {
-            if (frame == null || frame.Length < 14 || frame.Length > ChunkSize)
-                throw new ArgumentException("An XDP Ethernet frame must contain 14 to " + ChunkSize + " bytes.", nameof(frame));
-            lock (gate) {
-                if (socket == null) throw new ObjectDisposedException(nameof(WindowsXdpTransmitter));
-                try {
-                    CheckRings();
-                    int producer = tx.Read(tx.Producer);
-                    if (producer != tx.Read(tx.Consumer))
-                        throw new InvalidOperationException("The previous XDP frame is still queued.");
-                    Marshal.Copy(frame, 0, umem, frame.Length);
-                    IntPtr descriptor = tx.Element(producer);
-                    Marshal.WriteInt64(descriptor, 0); // UMEM chunk zero, offset zero
-                    Marshal.WriteInt32(descriptor, 8, frame.Length);
-                    Marshal.WriteInt32(descriptor, 12, 0);
-                    tx.Publish(tx.Producer, unchecked(producer + 1));
-
-                    var notification = new byte[8];
-                    BitConverter.GetBytes(PokeTx | WaitTx).CopyTo(notification, 0);
-                    BitConverter.GetBytes(500).CopyTo(notification, 4);
-                    int consumer = completion.Read(completion.Consumer);
-                    for (int attempt = 0; attempt < 4; attempt++) {
-                        Control(Notify, "Waiting for XDP TX", notification, IntPtr.Zero, 0);
-                        CheckRings();
-                        if (completion.Read(completion.Producer) == consumer) continue;
-                        if (Marshal.ReadInt64(completion.Element(consumer)) != 0)
-                            throw new InvalidOperationException("XDP completed an unexpected UMEM address.");
-                        completion.Publish(completion.Consumer, unchecked(consumer + 1));
-                        return;
-                    }
-                    throw new TimeoutException("XDP did not complete the Ethernet transmission.");
-                } catch {
-                    // Windows can block closing an XDP socket after a send fails.
-                    // Keep the UMEM alive until the driver releases the socket.
-                    var failedSocket = socket;
-                    var failedUmem = umem;
-                    socket = null;
-                    umem = IntPtr.Zero;
-                    ThreadPool.QueueUserWorkItem(_ => Release(failedSocket, failedUmem));
-                    throw;
-                }
-            }
-        }
-
-        private void CheckRings() {
-            if (((tx.Read(tx.Flags) | completion.Read(completion.Flags)) & RingError) != 0)
-                throw new InvalidOperationException("The XDP transmit rings reported an error. Check the adapter connection.");
-        }
-
-        public void Dispose() {
-            lock (gate) {
-                Release(socket, umem);
-                socket = null;
-                umem = IntPtr.Zero;
-            }
-            GC.SuppressFinalize(this);
-        }
-
-        private static void Release(Microsoft.Win32.SafeHandles.SafeFileHandle file, IntPtr memory) {
-            file?.Dispose();
-            if (memory != IntPtr.Zero) VirtualFree(memory, UIntPtr.Zero, 0x8000);
-        }
-
-        ~WindowsXdpTransmitter() { Dispose(); }
-    }
-
-    public sealed class PktmonDiscoveryLink : IDisposable {
-        private const string Library = "Pktmonapi.dll";
-        private const uint ApiVersion = 0x00010000, NetworkInterface = 1;
-        private const int SourceTextSize = 384, SourceFlagsOffset = 400, SourceDetailOffset = 408, SourceSize = 424;
-        private const ushort CaptureSize = 4096, Ethernet = 1, Wifi = 2;
-        private const int QueueCapacity = 512;
-        private readonly ConcurrentQueue<byte[]> frames = new ConcurrentQueue<byte[]>();
-        private readonly ConcurrentQueue<byte[]> udpFrames = new ConcurrentQueue<byte[]>();
-        private bool traceClosed;
-        public AutoResetEvent TraceReady { get; }
-        private readonly ConcurrentQueue<(byte[], long)> traceFrames = new ConcurrentQueue<(byte[], long)>();
-        private readonly DataCallback callback;
-        private readonly bool captureTopology, captureOspf, captureDhcp, captureTrace;
-        private readonly HashSet<int> udpPorts;
-        private IntPtr handle, session, stream;
-        private int queued, udpQueued, traceQueued;
-
-        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
-        private delegate void DataCallback(IntPtr context, ref StreamData data);
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct StreamData {
-            public IntPtr Data;
-            public uint DataSize, MetadataOffset, PacketOffset, PacketLength, MissedWrites, MissedReads;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct StreamConfiguration {
-            public IntPtr Context, EventCallback, DataCallback;
-            public ushort BufferMultiplier, TruncationSize;
-        }
-
-        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static extern int PacketMonitorInitialize(uint version, IntPtr reserved, out IntPtr handle);
-        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static extern void PacketMonitorUninitialize(IntPtr handle);
-        [DllImport(Library, ExactSpelling = true, CharSet = CharSet.Unicode), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static extern int PacketMonitorCreateLiveSession(IntPtr handle, string name, out IntPtr session);
-        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static extern void PacketMonitorCloseSessionHandle(IntPtr session);
-        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static extern int PacketMonitorEnumDataSources(IntPtr handle, uint kind, byte showHidden,
-            UIntPtr capacity, out UIntPtr needed, IntPtr sources);
-        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static extern int PacketMonitorAddSingleDataSourceToSession(IntPtr session, IntPtr source);
-        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static extern int PacketMonitorCreateRealtimeStream(IntPtr handle, ref StreamConfiguration config, out IntPtr stream);
-        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static extern void PacketMonitorCloseRealtimeStream(IntPtr stream);
-        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static extern int PacketMonitorAttachOutputToSession(IntPtr session, IntPtr stream);
-        [DllImport(Library, ExactSpelling = true), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static extern int PacketMonitorSetSessionActive(IntPtr session, byte active);
-
-        public static bool IsAvailable {
-            get {
-                if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ||
-                    !NativeLibrary.TryLoad(Library, typeof(PktmonDiscoveryLink).Assembly, DllImportSearchPath.System32, out var library))
-                    return false;
-                try { return NativeLibrary.TryGetExport(library, "PacketMonitorCreateRealtimeStream", out _); }
-                finally { NativeLibrary.Free(library); }
-            }
-        }
-
-        internal PktmonDiscoveryLink(bool captureTopology, bool captureOspf, int[] ports, bool captureDhcp)
-            : this(captureTopology, captureOspf, ports, captureDhcp, false) { }
-
-        internal PktmonDiscoveryLink(bool captureTopology, bool captureOspf, int[] ports, bool captureDhcp, bool captureTrace) {
-            callback = Capture;
-            this.captureTrace = captureTrace;
-            if (captureTrace) TraceReady = new AutoResetEvent(false);
-            this.captureTopology = captureTopology;
-            this.captureOspf = captureOspf;
-            this.captureDhcp = captureDhcp;
-            udpPorts = new HashSet<int>(ports);
-        }
-
-        public PktmonDiscoveryLink(string adapterId, string description, byte[] mac, bool captureTopology,
-                                   bool captureOspf, int[] ports) : this(adapterId, description, mac, captureTopology, captureOspf, ports, false) { }
-
-        // The traceroute assembly is compiled independently. Only pass BCL types across that boundary.
-        public static Tuple<IDisposable, Func<(byte[], long)>, WaitHandle> OpenTrace(System.Net.NetworkInformation.NetworkInterface adapter) {
-            var link = new PktmonDiscoveryLink(adapter.Id, adapter.Description, adapter.GetPhysicalAddress().GetAddressBytes(),
-                false, false, Array.Empty<int>(), false, true);
-            return Tuple.Create<IDisposable, Func<(byte[], long)>, WaitHandle>(link, link.ReceiveTrace, link.TraceReady);
-        }
-
-        internal PktmonDiscoveryLink(string adapterId, string description, byte[] mac, bool captureTopology,
-                                     bool captureOspf, int[] ports, bool captureDhcp, bool captureTrace = false)
-            : this(captureTopology, captureOspf, ports, captureDhcp, captureTrace) {
-            try {
-                Check(PacketMonitorInitialize(ApiVersion, IntPtr.Zero, out handle), "open Packet Monitor");
-                string tool = captureTrace ? "traceroute" : captureDhcp ? "DHCP" : "discovery";
-                Check(PacketMonitorCreateLiveSession(handle, "Network Tools " + tool + " " + Guid.NewGuid(), out session), "create a capture session");
-                SelectAdapter(adapterId, description, mac);
-                var config = new StreamConfiguration {
-                    DataCallback = Marshal.GetFunctionPointerForDelegate(callback),
-                    BufferMultiplier = 2,
-                    TruncationSize = captureTrace ? (ushort)256 : CaptureSize
-                };
-                Check(PacketMonitorCreateRealtimeStream(handle, ref config, out stream), "open the packet stream");
-                Check(PacketMonitorAttachOutputToSession(session, stream), "attach the packet stream");
-                Check(PacketMonitorSetSessionActive(session, 1), "start the capture session");
-            } catch { Dispose(); throw; }
-        }
-
-        private static void Check(int result, string operation) {
-            if (result < 0)
-                throw new IOException("Windows Packet Monitor could not " + operation + " (0x" + result.ToString("X8") + ").");
-        }
-
-        private void SelectAdapter(string adapterId, string description, byte[] mac) {
-            Check(PacketMonitorEnumDataSources(handle, NetworkInterface, 0, UIntPtr.Zero, out var required, IntPtr.Zero),
-                "size the interface list");
-            ulong capacity = required.ToUInt64();
-            if (capacity < (uint)IntPtr.Size || capacity > 1048576) throw new IOException("Invalid Packet Monitor interface list size.");
-            var buffer = Marshal.AllocHGlobal((int)capacity);
-            try {
-                Check(PacketMonitorEnumDataSources(handle, NetworkInterface, 0, required, out required, buffer),
-                    "read the interface list");
-                int size = (int)Math.Min(capacity, required.ToUInt64());
-                if (size < IntPtr.Size) throw new IOException("Invalid Packet Monitor interface list.");
-                int count = Marshal.ReadInt32(buffer);
-                if (count < 0 || count > size / IntPtr.Size - 1) throw new IOException("Invalid Packet Monitor interface count.");
-                bool hasId = Guid.TryParse(adapterId, out var id);
-                IntPtr match = IntPtr.Zero;
-                int best = 0;
-                for (int i = 0; i < count; i++) {
-                    IntPtr source = Marshal.ReadIntPtr(buffer, IntPtr.Size * (i + 1));
-                    long offset = source.ToInt64() - buffer.ToInt64();
-                    if (offset < 0 || offset > size - SourceSize || Marshal.ReadInt32(source) != NetworkInterface) continue;
-                    int flags = Marshal.ReadInt32(source, SourceFlagsOffset);
-                    IntPtr detail = IntPtr.Add(source, SourceDetailOffset);
-                    int rank = 0;
-                    if ((flags & 1) != 0 && hasId && Marshal.PtrToStructure<Guid>(detail) == id) rank = 3;
-                    if (rank == 0 && (flags & 8) != 0 && mac.Length == 6) {
-                        var hardware = new byte[6];
-                        Marshal.Copy(detail, hardware, 0, hardware.Length);
-                        if (hardware.SequenceEqual(mac)) rank = 2;
-                    }
-                    if (rank == 0 && !string.IsNullOrWhiteSpace(description)) {
-                        string names = Marshal.PtrToStringUni(IntPtr.Add(source, 4), SourceTextSize / 2);
-                        if (names.Split('\0').Contains(description, StringComparer.OrdinalIgnoreCase)) rank = 1;
-                    }
-                    if (rank > best) { best = rank; match = source; }
-                    else if (rank == best) match = IntPtr.Zero;
-                }
-                if (match == IntPtr.Zero) throw new IOException("Packet Monitor could not identify the selected adapter.");
-                Check(PacketMonitorAddSingleDataSourceToSession(session, match), "select the adapter");
-            } finally { Marshal.FreeHGlobal(buffer); }
-        }
-
-        private void Capture(IntPtr context, ref StreamData data) {
-            long received = captureTrace ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-            if (data.Data == IntPtr.Zero || data.PacketOffset > data.DataSize || data.PacketLength < 14 ||
-                data.PacketLength > CaptureSize || data.PacketLength > data.DataSize - data.PacketOffset ||
-                data.MetadataOffset > data.DataSize || data.DataSize - data.MetadataOffset < 16) return;
-            int packetType = Marshal.ReadInt16(data.Data, (int)data.MetadataOffset + 14);
-            var packet = IntPtr.Add(data.Data, (int)data.PacketOffset);
-            int size = (int)data.PacketLength;
-            byte[] bytes;
-            if (packetType == Wifi) {
-                bytes = ReadWifiFrame(packet, size, out bool udp);
-                if (bytes == null) return;
-                if (captureTrace) EnqueueTrace(bytes, received);
-                else if (udp) Enqueue(udpFrames, ref udpQueued, bytes);
-                else Enqueue(frames, ref queued, bytes);
-            } else if (packetType == Ethernet) {
-                int offset = 14, type = ReadU16(packet, 12);
-                if (captureDhcp || captureTrace) {
-                    bytes = captureTrace ? ReadTraceFrame(packet, size, type, offset) : ReadDhcpFrame(packet, size, 0, 6, type, offset);
-                    if (bytes != null) {
-                        if (captureTrace) EnqueueTrace(bytes, received);
-                        else Enqueue(frames, ref queued, bytes);
-                    }
-                    return;
-                }
-                if (!ReadVlanType(packet, size, ref offset, ref type)) return;
-                bool topology = IsDiscoveryPayload(packet, offset, size, type);
-                if (!topology && (udpPorts.Count == 0 || !IsDiscoveryUdpPayload(packet, offset, size, type, udpPorts))) return;
-                bytes = new byte[size];
-                Marshal.Copy(packet, bytes, 0, size);
-                if (topology) Enqueue(frames, ref queued, bytes);
-                else Enqueue(udpFrames, ref udpQueued, bytes);
-            }
-        }
-
-        private void EnqueueTrace(byte[] bytes, long received) {
-            // A native callback can finish after the stream is closed.
-            lock (traceFrames) {
-                if (traceClosed) return;
-                Enqueue(traceFrames, ref traceQueued, (bytes, received));
-                TraceReady.Set();
-            }
-        }
-
-        private static void Enqueue<T>(ConcurrentQueue<T> frames, ref int queued, T frame) {
-            if (Interlocked.Increment(ref queued) > QueueCapacity) { Interlocked.Decrement(ref queued); return; }
-            frames.Enqueue(frame);
-        }
-
-        private byte[] ReadWifiFrame(IntPtr packet, int size, out bool udp) {
-            udp = false;
-            if (size < 32) return null;
-            int control = Marshal.ReadByte(packet) | (Marshal.ReadByte(packet, 1) << 8);
-            if ((control & 0x400f) != 8) return null;
-            bool toDs = (control & 0x0100) != 0, fromDs = (control & 0x0200) != 0;
-            int header = toDs && fromDs ? 30 : 24;
-            int dst = toDs ? 16 : 4;
-            int src = fromDs ? toDs ? 24 : 16 : 10;
-            if ((control & 0x0080) != 0) {
-                if (header + 2 > size || (Marshal.ReadByte(packet, header) & 0x80) != 0) return null;
-                header += (control & 0x8000) == 0 ? 2 : 6;
-            }
-            if (header + 8 > size || Marshal.ReadByte(packet, header) != 0xaa ||
-                Marshal.ReadByte(packet, header + 1) != 0xaa || Marshal.ReadByte(packet, header + 2) != 3) return null;
-            int vendor = (Marshal.ReadByte(packet, header + 3) << 16) |
-                (Marshal.ReadByte(packet, header + 4) << 8) | Marshal.ReadByte(packet, header + 5);
-            bool lengthEncoded = vendor == 0x00000c;
-            int type = (Marshal.ReadByte(packet, header + 6) << 8) | Marshal.ReadByte(packet, header + 7);
-            if (captureTrace) return vendor == 0 ? ReadTraceFrame(packet, size, type, header + 8) : null;
-            if (captureDhcp) return vendor == 0 ? ReadDhcpFrame(packet, size, dst, src, type, header + 8) : null;
-            if (vendor != 0 && !lengthEncoded) return null;
-            if (lengthEncoded) {
-                if (!captureTopology || (type != 0x2000 && type != 0x0111)) return null;
-            } else {
-                int network = header + 8, innerType = type;
-                if (!ReadVlanType(packet, size, ref network, ref innerType)) return null;
-                if (!IsDiscoveryPayload(packet, network, size, innerType)) {
-                    udp = udpPorts.Count != 0 && IsDiscoveryUdpPayload(packet, network, size, innerType, udpPorts);
-                    if (!udp) return null;
-                }
-            }
-            int offset = lengthEncoded ? header : header + 8;
-            int payload = size - offset;
-            if (lengthEncoded && payload > 1500) return null;
-            var bytes = new byte[14 + payload];
-            Marshal.Copy(IntPtr.Add(packet, dst), bytes, 0, 6);
-            Marshal.Copy(IntPtr.Add(packet, src), bytes, 6, 6);
-            int field = lengthEncoded ? payload : type;
-            bytes[12] = (byte)(field >> 8);
-            bytes[13] = (byte)field;
-            Marshal.Copy(IntPtr.Add(packet, offset), bytes, 14, payload);
-            return bytes;
-        }
-
-        private static byte[] ReadTraceFrame(IntPtr packet, int size, int type, int offset) {
-            if (!ReadVlanType(packet, size, ref offset, ref type)) return null;
-            bool v6 = type == 0x86dd;
-            if ((!v6 && type != 0x0800) || size - offset < (v6 ? 40 : 20) ||
-                Marshal.ReadByte(packet, offset + (v6 ? 6 : 9)) != (v6 ? 58 : 1)) return null;
-            int header = v6 ? 40 : (Marshal.ReadByte(packet, offset) & 15) * 4;
-            if (header < 20 || size - offset < header + 8) return null;
-            int icmp = Marshal.ReadByte(packet, offset + header);
-            if (v6 ? icmp != 1 && icmp != 3 : icmp != 3 && icmp != 11) return null;
-            // Normalize Wi-Fi and VLAN encapsulation for the common ICMP quote parser.
-            var bytes = new byte[14 + Math.Min(size - offset, 178)];
-            Wire.Set16(bytes, 12, type);
-            Marshal.Copy(IntPtr.Add(packet, offset), bytes, 14, bytes.Length - 14);
-            return bytes;
-        }
-
-        private static byte[] ReadDhcpFrame(IntPtr packet, int size, int dst, int src, int type, int offset) {
-            if (!ReadVlanType(packet, size, ref offset, ref type)) return null;
-            if (type == 0x0800) {
-                if (size - offset < 20 || Marshal.ReadByte(packet, offset + 9) != 17 ||
-                    (ReadU16(packet, offset + 6) & 0x3fff) != 0) return null;
-                int header = (Marshal.ReadByte(packet, offset) & 15) * 4;
-                int udp = offset + header;
-                if (header < 20 || size - udp < 8 || ReadU16(packet, udp) != 67 || ReadU16(packet, udp + 2) != 68)
-                    return null;
-            } else if (type != 0x0806 || size - offset < 28) return null;
-
-            // The DHCP parser expects a plain Ethernet header ahead of IP or ARP.
-            var bytes = new byte[14 + size - offset];
-            Marshal.Copy(IntPtr.Add(packet, dst), bytes, 0, 6);
-            Marshal.Copy(IntPtr.Add(packet, src), bytes, 6, 6);
-            Wire.Set16(bytes, 12, type);
-            Marshal.Copy(IntPtr.Add(packet, offset), bytes, 14, size - offset);
-            return bytes;
-        }
-
-        private static bool ReadVlanType(IntPtr packet, int size, ref int offset, ref int type) {
-            for (int tags = 0; type == 0x8100 || type == 0x88a8 || type == 0x9100; tags++) {
-                if (tags == 4 || offset + 4 > size) return false;
-                type = ReadU16(packet, offset + 2);
-                offset += 4;
-            }
-            return true;
-        }
-
-        private static int ReadU16(IntPtr packet, int offset) {
-            return (Marshal.ReadByte(packet, offset) << 8) | Marshal.ReadByte(packet, offset + 1);
-        }
-
-        private static bool IsDiscoveryUdpPayload(IntPtr packet, int offset, int size, int type, HashSet<int> ports) {
-            int udp;
-            if (type == 0x0800 && offset + 20 <= size && Marshal.ReadByte(packet, offset + 9) == 17) {
-                int header = (Marshal.ReadByte(packet, offset) & 15) * 4;
-                if (header < 20) return false;
-                udp = offset + header;
-            } else if (type == 0x86dd && offset + 40 <= size && Marshal.ReadByte(packet, offset + 6) == 17) {
-                udp = offset + 40;
-            } else return false;
-            return udp + 8 <= size && ports.Contains(ReadU16(packet, udp + 2));
-        }
-
-        private bool IsDiscoveryPayload(IntPtr packet, int offset, int size, int type) {
-            if (!captureTopology && !captureOspf) return false;
-            if (captureTopology) {
-                if (DiscoveryWire.IsDiscoveryEtherType(type)) return true;
-                if (type >= 3 && type <= 1500 && size - offset >= 3) {
-                    int dsap = Marshal.ReadByte(packet, offset);
-                    return dsap == 0x42 || dsap == 0xfe || dsap == 0xaa;
-                }
-            }
-            bool v6 = type == 0x86dd;
-            if ((!v6 && type != 0x0800) || size - offset < (v6 ? 40 : 20)) return false;
-            int next = Marshal.ReadByte(packet, offset + (v6 ? 6 : 9));
-            int header = v6 ? 40 : (Marshal.ReadByte(packet, offset) & 15) * 4;
-            if (header < 20) return false;
-            offset += header;
-            while (v6 && (next == 0 || next == 43 || next == 60 || next == 51) && size - offset >= 2) {
-                int units = Marshal.ReadByte(packet, offset + 1);
-                int length = next == 51 ? (units + 2) * 4 : (units + 1) * 8;
-                next = Marshal.ReadByte(packet, offset);
-                offset += length;
-            }
-            if (size <= offset) return false;
-            if (next == 89) return captureOspf;
-            if (!captureTopology) return false;
-            if (next == 58 && v6) {
-                int icmp = Marshal.ReadByte(packet, offset);
-                return icmp >= 133 && icmp <= 136;
-            }
-            if (next == 103 || next == 112 || next == 88) return true;
-            if (next != 17 || size - offset < 8) return false;
-            int port = v6 ? 547 : 67;
-            return ReadU16(packet, offset) == port || ReadU16(packet, offset + 2) == port;
-        }
-
-        private static T Dequeue<T>(ConcurrentQueue<T> frames, ref int queued) {
-            if (!frames.TryDequeue(out var frame)) return default;
-            Interlocked.Decrement(ref queued);
-            return frame;
-        }
-
-        public byte[] Receive() { return Dequeue(frames, ref queued); }
-        public byte[] ReceiveUdp() { return Dequeue(udpFrames, ref udpQueued); }
-        public (byte[], long) ReceiveTrace() { return Dequeue(traceFrames, ref traceQueued); }
-
-        public void Dispose() {
-            if (session != IntPtr.Zero) { PacketMonitorSetSessionActive(session, 0); }
-            if (stream != IntPtr.Zero) { PacketMonitorCloseRealtimeStream(stream); stream = IntPtr.Zero; }
-            if (session != IntPtr.Zero) { PacketMonitorCloseSessionHandle(session); session = IntPtr.Zero; }
-            if (handle != IntPtr.Zero) { PacketMonitorUninitialize(handle); handle = IntPtr.Zero; }
-            if (captureTrace) lock (traceFrames) {
-                traceClosed = true;
-                TraceReady.Dispose();
-            }
-            GC.KeepAlive(callback);
-        }
-    }
-
-    public sealed class WindowsXdpDhcpLink : DhcpLink {
-        private readonly Action<byte[]> send;
-        private readonly IDisposable transmitter;
-        private readonly PktmonDiscoveryLink capture;
-        private readonly byte[] adapterMac;
-        private readonly Socket promiscuousSocket;
-        private byte[] clientMac;
-        private bool closed;
-
-        internal WindowsXdpDhcpLink(Action<byte[]> send, IDisposable transmitter, PktmonDiscoveryLink capture,
-                                   byte[] adapterMac, bool wireless, Socket promiscuousSocket = null) {
-            this.send = send;
-            this.transmitter = transmitter;
-            this.capture = capture;
-            this.adapterMac = adapterMac;
-            this.promiscuousSocket = promiscuousSocket;
-            EthernetMac = wireless ? adapterMac : null;
-        }
-
-        public static WindowsXdpDhcpLink Open(int index, string adapterId, string description, byte[] mac, bool wireless,
-                                              IPAddress[] localAddresses) {
-            PktmonDiscoveryLink capture = null;
-            WindowsXdpTransmitter transmitter = null;
-            Socket promiscuous = null;
-            try {
-                capture = new PktmonDiscoveryLink(adapterId, description, mac, false, false, Array.Empty<int>(), true);
-                transmitter = new WindowsXdpTransmitter(index);
-                string warning = null;
-                if (!wireless) promiscuous = OpenPromiscuousSocket(localAddresses, out warning);
-                return new WindowsXdpDhcpLink(transmitter.Send, transmitter, capture, mac, wireless, promiscuous) {
-                    PromiscuousCaptureWarning = warning
-                };
-            } catch {
-                try { promiscuous?.Dispose(); }
-                finally {
-                    try { capture?.Dispose(); }
-                    finally { transmitter?.Dispose(); }
-                }
-                throw;
-            }
-        }
-
-        private static Socket OpenPromiscuousSocket(IPAddress[] addresses, out string warning) {
-            warning = "Wired promiscuous capture requires a local IPv4 or IPv6 address.";
-            foreach (var address in addresses.OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : a.IsIPv6LinkLocal ? 1 : 2)) {
-                Socket socket = null;
-                try {
-                    var protocol = address.AddressFamily == AddressFamily.InterNetwork ? ProtocolType.IP : ProtocolType.IPv6;
-                    socket = new Socket(address.AddressFamily, SocketType.Raw, protocol);
-                    socket.ReceiveBufferSize = 4096;
-                    socket.Bind(new IPEndPoint(address, 0));
-                    // Keep RCVALL_ON active while Packet Monitor reads Ethernet frames.
-                    socket.IOControl(IOControlCode.ReceiveAll, BitConverter.GetBytes(1), null);
-                    warning = null;
-                    return socket;
-                } catch (SocketException ex) {
-                    socket?.Dispose();
-                    warning = "Windows could not enable promiscuous capture (" + ex.SocketErrorCode + ").";
-                }
-            }
-            return null;
-        }
-
-        public string PromiscuousCaptureWarning { get; private set; }
-        public override byte[] EthernetMac { get; }
-        public override bool IsHostAddress(uint address) { return Wire.IsHostAddress(address); }
-        public override void Register(byte[] mac) { clientMac = mac; }
-
-        public override byte[] Receive() {
-            for (int i = 0; i < 128; i++) {
-                var frame = capture.Receive();
-                if (frame == null) return null;
-                if (Wire.U16(frame, 12) == 0x0806 || Wire.Matches(frame, 0, Wire.Broadcast) ||
-                    Wire.Matches(frame, 0, adapterMac) || (clientMac != null && Wire.Matches(frame, 0, clientMac)))
-                    return frame;
-            }
-            return null;
-        }
-
-        public override void Send(byte[] frame) {
-            try { send(frame); }
-            catch (Exception ex) when (ex is IOException || ex is Win32Exception || ex is InvalidOperationException || ex is TimeoutException) {
-                throw new DhcpTransportException("XDP could not send a DHCP Ethernet frame. " + ex.Message +
-                    " If the adapter supports Npcap, retry with -UseNpcap.", ex);
-            }
-        }
-
-        public override void Dispose() {
-            if (closed) return;
-            closed = true;
-            try { promiscuousSocket?.Dispose(); }
-            finally {
-                try { capture.Dispose(); }
-                finally { transmitter.Dispose(); }
-            }
-        }
-    }
-
-    public sealed class LinuxPacketLink : DhcpLink {
-        private const int PacketFamily = 17, RawSocket = 3, CloseOnExec = 0x80000, DontWait = 0x40;
-        private const ushort AllProtocols = 3;
-        private const int SocketLevel = 1, AttachFilter = 26, PacketLevel = 263, AddMembership = 1;
-        private const ushort PromiscuousMembership = 1;
-        private const int PermissionDenied = 1, Interrupted = 4, WouldBlock = 11, AccessDenied = 13;
-        private const int NetworkDown = 100, NetworkReset = 102;
-        private readonly byte[] buffer = new byte[8192];
-        private readonly int index;
-        private readonly bool dhcp;
-        private bool checkingBinding;
-        private int fd = -1;
-
-        [StructLayout(LayoutKind.Sequential, Size = 20)]
-        private struct PacketAddress {
-            public ushort Family, Protocol;
-            public int Interface;
-        }
-
-        [StructLayout(LayoutKind.Sequential, Size = 16)]
-        private struct Membership {
-            public int Interface;
-            public ushort Type;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct PacketInstruction {
-            public ushort Code;
-            public byte True, False;
-            public uint Value;
-
-            public PacketInstruction(ushort code, uint value, byte yes = 0, byte no = 0) {
-                Code = code; True = yes; False = no; Value = value;
-            }
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct PacketProgram {
-            public ushort Length;
-            public IntPtr Instructions;
-        }
-
-        [DllImport("libc", SetLastError = true)]
-        private static extern uint if_nametoindex([MarshalAs(UnmanagedType.LPUTF8Str)] string name);
-        [DllImport("libc", SetLastError = true)]
-        private static extern int socket(int domain, int type, int protocol);
-        [DllImport("libc", SetLastError = true)]
-        private static extern int bind(int socket, ref PacketAddress address, uint length);
-        [DllImport("libc", SetLastError = true)]
-        private static extern int getsockname(int socket, out PacketAddress address, ref uint length);
-        [DllImport("libc", SetLastError = true)]
-        private static extern int setsockopt(int socket, int level, int option, ref Membership value, uint length);
-        [DllImport("libc", SetLastError = true)]
-        private static extern int setsockopt(int socket, int level, int option, ref PacketProgram value, uint length);
-        [DllImport("libc", SetLastError = true)]
-        private static extern IntPtr recv(int socket, [Out] byte[] bytes, UIntPtr length, int flags);
-        [DllImport("libc", SetLastError = true)]
-        private static extern IntPtr sendto(int socket, byte[] bytes, UIntPtr length, int flags, ref PacketAddress address, uint addressLength);
-        [DllImport("libc", SetLastError = true)]
-        private static extern int close(int socket);
-
-        public LinuxPacketLink(string name) : this(name, false) { }
-
-        public LinuxPacketLink(string name, bool server) : this(name, EthernetCapture.Dhcp, null, server) { }
-        public LinuxPacketLink(string name, EthernetCapture capture) : this(name, capture, null) { }
-
-        public LinuxPacketLink(string name, EthernetCapture capture, int[] ports, bool server = false) {
-            dhcp = capture == EthernetCapture.Dhcp;
-            index = (int)if_nametoindex(name);
-            if (index == 0) throw Error("Linux could not find adapter '" + name + "'. Reconnect it or select an active adapter.");
-            fd = socket(PacketFamily, RawSocket | CloseOnExec, 0);
-            if (fd < 0) {
-                int error = Marshal.GetLastWin32Error();
-                string action = error == PermissionDenied || error == AccessDenied
-                    ? "Run PowerShell with CAP_NET_RAW and check that the environment allows raw packet sockets."
-                    : "Check that the Linux environment supports packet sockets, then retry.";
-                throw new DhcpTransportException("Linux could not open the Ethernet packet socket. " + action, new Win32Exception(error));
-            }
-            if (capture == EthernetCapture.TransmitOnly) return;
-            try {
-                InstallFilter(capture == EthernetCapture.Dhcp ? DhcpFilter(server) :
-                    capture == EthernetCapture.DiscoveryUdp ? DiscoveryUdpFilter(ports) : DiscoveryFilter());
-                var address = LinkAddress(AllProtocols);
-                if (bind(fd, ref address, (uint)Marshal.SizeOf<PacketAddress>()) != 0)
-                    throw Error("Linux could not bind the packet socket to '" + name + "'. Check the adapter connection or select another adapter.");
-                if (!server && capture != EthernetCapture.DiscoveryUdp) {
-                    var membership = new Membership { Interface = index, Type = PromiscuousMembership };
-                    if (setsockopt(fd, PacketLevel, AddMembership, ref membership, (uint)Marshal.SizeOf<Membership>()) != 0)
-                        throw Error("Linux could not enable promiscuous capture on '" + name +
-                            "'. Check that the adapter supports promiscuous mode or select another adapter.");
-                }
-            } catch {
-                Dispose();
-                throw;
-            }
-        }
-
-        private PacketAddress LinkAddress(ushort protocol) {
-            return new PacketAddress { Family = PacketFamily, Protocol = (ushort)IPAddress.HostToNetworkOrder((short)protocol), Interface = index };
-        }
-
-        private PacketInstruction[] DhcpFilter(bool server) {
-            // The test client also needs ARP for its temporary IPv4 address.
-            return new[] {
-                new PacketInstruction(0x28, 12),
-                new PacketInstruction(0x15, 0x806, server ? (byte)11 : (byte)10),
-                new PacketInstruction(0x15, 0x800, 0, 10),
-                new PacketInstruction(0x30, 23),
-                new PacketInstruction(0x15, 17, 0, 8),
-                new PacketInstruction(0x28, 20),
-                new PacketInstruction(0x45, 0x3fff, 6),
-                new PacketInstruction(0xb1, 14),
-                new PacketInstruction(0x48, 14),
-                new PacketInstruction(0x15, server ? 68u : 67u, 0, 3),
-                new PacketInstruction(0x48, 16),
-                new PacketInstruction(0x15, server ? 67u : 68u, 0, 1),
-                new PacketInstruction(0x06, (uint)buffer.Length),
-                new PacketInstruction(0x06, 0)
-            };
-        }
-
-        private PacketInstruction[] DiscoveryFilter() {
-            var filter = new List<PacketInstruction> { new PacketInstruction(0x28, 12) };
-            var matches = new List<int>();
-            void Accept(uint value) {
-                matches.Add(filter.Count);
-                filter.Add(new PacketInstruction(0x15, value));
-            }
-            foreach (int type in DiscoveryWire.CaptureEtherTypes) Accept((uint)type);
-            // Tagged frames reach the bounded VLAN and IP parsers before classification.
-            foreach (uint type in new uint[] { 0x8100, 0x88a8, 0x9100 }) Accept(type);
-            int ipv4 = filter.Count;
-            filter.Add(new PacketInstruction(0x15, 0x0800));
-            filter.Add(new PacketInstruction(0x30, 23));
-            foreach (uint protocol in new uint[] { 88, 89, 103, 112 }) Accept(protocol);
-            filter.Add(new PacketInstruction(0x15, 17, 0, 5));
-            filter.Add(new PacketInstruction(0xb1, 14)); // Actual IPv4 header size.
-            filter.Add(new PacketInstruction(0x48, 14));
-            Accept(67);
-            filter.Add(new PacketInstruction(0x48, 16));
-            Accept(67);
-            filter.Add(new PacketInstruction(0x06, 0));
-
-            int ipv6 = filter.Count;
-            filter.Add(new PacketInstruction(0x15, 0x86dd));
-            filter.Add(new PacketInstruction(0x30, 20));
-            foreach (uint protocol in new uint[] { 0, 43, 51, 58, 60, 88, 89, 103, 112 }) Accept(protocol);
-            filter.Add(new PacketInstruction(0x15, 17, 0, 4));
-            filter.Add(new PacketInstruction(0x28, 54));
-            Accept(547);
-            filter.Add(new PacketInstruction(0x28, 56));
-            Accept(547);
-            filter.Add(new PacketInstruction(0x06, 0));
-
-            int llc = filter.Count;
-            filter.Add(new PacketInstruction(0x25, 1500, 4));
-            filter.Add(new PacketInstruction(0x30, 14));
-            foreach (uint dsap in new uint[] { 0x42, 0xaa, 0xfe }) Accept(dsap);
-            filter.Add(new PacketInstruction(0x06, 0));
-            int accept = filter.Count;
-            filter.Add(new PacketInstruction(0x06, (uint)buffer.Length));
-            filter[ipv4] = new PacketInstruction(0x15, 0x0800, 0, (byte)(ipv6 - ipv4 - 1));
-            filter[ipv6] = new PacketInstruction(0x15, 0x86dd, 0, (byte)(llc - ipv6 - 1));
-            foreach (int match in matches)
-                filter[match] = new PacketInstruction(0x15, filter[match].Value, (byte)(accept - match - 1));
-            return filter.ToArray();
-        }
-
-        private PacketInstruction[] DiscoveryUdpFilter(int[] ports) {
-            if (ports == null || ports.Length == 0 || ports.Length > 64)
-                throw new ArgumentException("Supply up to 64 UDP ports for discovery capture.", nameof(ports));
-            var ipv4 = DiscoveryUdpPortFilter(ports, false);
-            var ipv6 = DiscoveryUdpPortFilter(ports, true);
-            var filter = new List<PacketInstruction> {
-                new PacketInstruction(0x28, 12),
-                new PacketInstruction(0x15, 0x0800, 0, (byte)ipv4.Length)
-            };
-            filter.AddRange(ipv4);
-            filter.Add(new PacketInstruction(0x15, 0x86dd, 0, (byte)ipv6.Length));
-            filter.AddRange(ipv6);
-            filter.Add(new PacketInstruction(0x06, 0));
-            return filter.ToArray();
-        }
-
-        private PacketInstruction[] DiscoveryUdpPortFilter(int[] ports, bool ipv6) {
-            // For IPv4, the BPF index register holds the actual IP header length.
-            var filter = new List<PacketInstruction> {
-                new PacketInstruction(0x30, ipv6 ? 20u : 23u),
-                new PacketInstruction(0x15, 17)
-            };
-            if (!ipv6) {
-                filter.Add(new PacketInstruction(0x28, 20));
-                filter.Add(new PacketInstruction(0x45, 0x3fff));
-                filter.Add(new PacketInstruction(0xb1, 14));
-            }
-            ushort loadPort = ipv6 ? (ushort)0x28 : (ushort)0x48;
-            uint offset = ipv6 ? 54u : 14u;
-            var matches = new List<int>();
-            for (int i = 0; i < 2; i++) {
-                filter.Add(new PacketInstruction(loadPort, offset + (uint)(2 * i)));
-                foreach (int port in ports) {
-                    matches.Add(filter.Count);
-                    filter.Add(new PacketInstruction(0x15, (uint)port));
-                }
-            }
-            int reject = filter.Count;
-            filter[1] = new PacketInstruction(0x15, 17, 0, (byte)(reject - 2));
-            if (!ipv6) filter[3] = new PacketInstruction(0x45, 0x3fff, (byte)(reject - 4));
-            foreach (int match in matches)
-                filter[match] = new PacketInstruction(0x15, filter[match].Value, (byte)(reject - match));
-            filter.Add(new PacketInstruction(0x06, 0));
-            filter.Add(new PacketInstruction(0x06, (uint)buffer.Length));
-            return filter.ToArray();
-        }
-
-        private void InstallFilter(PacketInstruction[] instructions) {
-            var pinned = GCHandle.Alloc(instructions, GCHandleType.Pinned);
-            try {
-                var program = new PacketProgram { Length = (ushort)instructions.Length, Instructions = pinned.AddrOfPinnedObject() };
-                if (setsockopt(fd, SocketLevel, AttachFilter, ref program, (uint)Marshal.SizeOf<PacketProgram>()) != 0)
-                    throw Error("Linux could not attach the packet filter. Check that the environment allows classic BPF socket filters, then retry.");
-            } finally { pinned.Free(); }
-        }
-
-        private static DhcpTransportException Error(string message) {
-            return new DhcpTransportException(message, new Win32Exception(Marshal.GetLastWin32Error()));
-        }
-
-        public override byte[] Receive() {
-            long count = recv(fd, buffer, (UIntPtr)(uint)buffer.Length, DontWait).ToInt64();
-            if (count >= 0) {
-                checkingBinding = false;
-                return Wire.Slice(buffer, 0, (int)count);
-            }
-            int error = Marshal.GetLastWin32Error();
-            // Linux reattaches the packet socket to the same interface on NETDEV_UP.
-            bool temporary = dhcp && IsTemporaryNetworkError(error);
-            if (temporary) checkingBinding = true;
-            if (temporary || error == WouldBlock || error == Interrupted) {
-                if (checkingBinding) {
-                    uint size = (uint)Marshal.SizeOf<PacketAddress>();
-                    if (getsockname(fd, out var address, ref size) != 0 || address.Interface != index)
-                        throw new DhcpTransportException("The Linux packet socket lost its DHCP adapter binding. Reconnect the adapter, then retry.");
-                }
-                return null;
-            }
-            throw new DhcpTransportException("Linux could not receive an Ethernet frame. Check the adapter connection, then retry.", new Win32Exception(error));
-        }
-
-        public static bool IsTemporaryNetworkError(int error) => error == NetworkDown || error == NetworkReset;
-
-        public override void Send(byte[] frame) {
-            ushort type = Wire.U16(frame, 12);
-            var address = LinkAddress(type < 0x600 ? (ushort)4 : type);
-            long count = sendto(fd, frame, (UIntPtr)(uint)frame.Length, DontWait, ref address, (uint)Marshal.SizeOf<PacketAddress>()).ToInt64();
-            if (count < 0) throw Error("Linux could not send an Ethernet frame. Check the adapter connection, then retry.");
-            if (count != frame.Length) throw new DhcpTransportException("Linux sent only part of the Ethernet frame. Check the adapter connection, then retry.");
-        }
-
-        public override void Dispose() {
-            if (fd < 0) return;
-            close(fd);
-            fd = -1;
         }
     }
 
@@ -1388,31 +227,41 @@ namespace __NAMESPACE__ {
         public DiscoveryDatagramSocket(AddressFamily family, int port, IPAddress group, int index, IPAddress local) :
             this(family, port, group == null ? null : new[] { group }, index, local, false) { }
 
+        public DiscoveryDatagramSocket(AddressFamily family, int port, IPAddress group, int index, IPAddress local, Socket preBound) :
+            this(family, port, group == null ? null : new[] { group }, index, local, false, preBound) { }
+
         public static DiscoveryDatagramSocket ListenUdp(AddressFamily family, int port, IPAddress[] groups, int index) {
             return new DiscoveryDatagramSocket(family, port, groups, index, null, false);
+        }
+
+        public static DiscoveryDatagramSocket ListenUdp(AddressFamily family, int port, IPAddress[] groups, int index, Socket preBound) {
+            return new DiscoveryDatagramSocket(family, port, groups, index, null, false, preBound);
         }
 
         public static DiscoveryDatagramSocket ListenOspf(AddressFamily family, int index) {
             return new DiscoveryDatagramSocket(family, 0, null, index, null, true);
         }
 
-        private DiscoveryDatagramSocket(AddressFamily family, int port, IPAddress[] groups, int index, IPAddress local, bool ospf) {
+        private DiscoveryDatagramSocket(AddressFamily family, int port, IPAddress[] groups, int index, IPAddress local, bool ospf,
+                                       Socket preBound = null) {
             this.index = index;
             this.ospf = ospf;
             bool v6 = family == AddressFamily.InterNetworkV6;
             ipv4Header = ospf && !v6;
             endpoint = new IPEndPoint(v6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
             SocketOptionLevel level = v6 ? SocketOptionLevel.IPv6 : SocketOptionLevel.IP;
-            socket = ospf ? new Socket(family, SocketType.Raw, (ProtocolType)89)
-                          : new Socket(family, SocketType.Dgram, ProtocolType.Udp);
+            socket = preBound ?? (ospf ? new Socket(family, SocketType.Raw, (ProtocolType)89)
+                          : new Socket(family, SocketType.Dgram, ProtocolType.Udp));
             try {
-                if (v6) socket.DualMode = false;
-                if (!ospf) {
-                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) socket.ExclusiveAddressUse = false;
-                    socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                if (preBound == null) {
+                    if (v6) socket.DualMode = false;
+                    if (!ospf) {
+                        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) socket.ExclusiveAddressUse = false;
+                        socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    }
+                    socket.SetSocketOption(level, SocketOptionName.PacketInformation, true);
+                    socket.Bind(new IPEndPoint(local ?? endpoint.Address, port));
                 }
-                socket.SetSocketOption(level, SocketOptionName.PacketInformation, true);
-                socket.Bind(new IPEndPoint(local ?? endpoint.Address, port));
                 localPort = ospf ? 0 : ((IPEndPoint)socket.LocalEndPoint).Port;
                 if (ospf) {
                     Join(IPAddress.Parse(v6 ? "ff02::5" : "224.0.0.5"), v6, level);
@@ -2000,98 +849,6 @@ namespace __NAMESPACE__ {
         }
     }
 
-    internal static class Wire {
-        internal static readonly byte[] Broadcast = { 255, 255, 255, 255, 255, 255 };
-        internal const uint Any = 0, All = uint.MaxValue;
-
-        internal static ushort U16(byte[] bytes, int i) { return (ushort)((bytes[i] << 8) | bytes[i + 1]); }
-        internal static uint U32(byte[] bytes, int i) { return ((uint)U16(bytes, i) << 16) | U16(bytes, i + 2); }
-        internal static void Set16(byte[] bytes, int i, int value) {
-            bytes[i] = (byte)(value >> 8);
-            bytes[i + 1] = (byte)value;
-        }
-        internal static void Set32(byte[] bytes, int i, uint value) {
-            Set16(bytes, i, (int)(value >> 16));
-            Set16(bytes, i + 2, (int)value);
-        }
-        private static int SumWords(byte[] bytes, int offset, int length) {
-            int end = offset + length;
-            int sum = 0;
-            for (; offset + 1 < end; offset += 2) sum += U16(bytes, offset);
-            return offset == end ? sum : sum + (bytes[offset] << 8);
-        }
-        private static ushort Checksum(int sum) {
-            while ((sum >> 16) != 0) sum = (sum & 65535) + (sum >> 16);
-            return (ushort)~sum;
-        }
-        internal static bool ValidDatagramChecksums(byte[] frame, int headerLength, int udpOffset, int udpLength) {
-            if (Checksum(SumWords(frame, 14, headerLength)) != 0) return false;
-            if (U16(frame, udpOffset + 6) == 0) return true;
-            int pseudoHeader = SumWords(frame, 26, 8) + 17 + udpLength;
-            return Checksum(pseudoHeader + SumWords(frame, udpOffset, udpLength)) == 0;
-        }
-        internal static byte[] Slice(byte[] bytes, int i, int count) {
-            var result = new byte[count];
-            Buffer.BlockCopy(bytes, i, result, 0, count);
-            return result;
-        }
-        internal static string Address(uint value) {
-            return new IPAddress(new[] { (byte)(value >> 24), (byte)(value >> 16), (byte)(value >> 8), (byte)value }).ToString();
-        }
-        internal static string Hex(byte[] bytes) { return BitConverter.ToString(bytes).Replace('-', ':'); }
-        internal static bool IsHostAddress(uint address) {
-            return NetworkInterface.GetAllNetworkInterfaces().Any(adapter => adapter.GetIPProperties().UnicastAddresses.Any(item =>
-                item.Address.AddressFamily == AddressFamily.InterNetwork && U32(item.Address.GetAddressBytes(), 0) == address));
-        }
-        internal static bool IsUnicast(uint address) {
-            return (address >> 24) > 0 && (address >> 24) != 127 && (address >> 24) < 224;
-        }
-        internal static bool IsUnicastMac(byte[] mac) { return (mac[0] & 1) == 0 && mac.Any(value => value != 0); }
-        internal static bool Matches(byte[] bytes, int offset, byte[] value) {
-            for (int i = 0; i < value.Length; i++) if (bytes[offset + i] != value[i]) return false;
-            return true;
-        }
-
-        private static byte[] Ethernet(byte[] mac, byte[] target, int protocol, int length) {
-            var frame = new byte[length];
-            target.CopyTo(frame, 0);
-            mac.CopyTo(frame, 6);
-            Set16(frame, 12, protocol);
-            return frame;
-        }
-
-        internal static byte[] Datagram(byte[] mac, byte[] target, uint from, uint to, byte[] payload, bool reply = false) {
-            int ipLength = 28 + payload.Length;
-            var frame = Ethernet(mac, target, 0x800, 14 + ipLength);
-            frame[14] = 0x45;
-            Set16(frame, 16, ipLength);
-            Set16(frame, 20, 0x4000);
-            frame[22] = 64;
-            frame[23] = 17;
-            Set32(frame, 26, from);
-            Set32(frame, 30, to);
-            Set16(frame, 24, Checksum(SumWords(frame, 14, 20)));
-            Set16(frame, 34, reply ? 67 : 68);
-            Set16(frame, 36, reply ? 68 : 67);
-            Set16(frame, 38, 8 + payload.Length);
-            payload.CopyTo(frame, 42);
-            return frame;
-        }
-
-        internal static byte[] Arp(byte[] mac, byte[] targetMac, uint from, uint target, bool reply = false) {
-            var frame = Ethernet(mac, reply ? targetMac : Broadcast, 0x806, 60);
-            Set16(frame, 14, 1);
-            Set16(frame, 16, 0x800);
-            frame[18] = 6;
-            frame[19] = 4;
-            Set16(frame, 20, reply ? 2 : 1);
-            mac.CopyTo(frame, 22);
-            Set32(frame, 28, from);
-            if (reply) targetMac.CopyTo(frame, 32);
-            Set32(frame, 38, target);
-            return frame;
-        }
-    }
 
     public sealed class DhcpOption {
         public int Code { get; internal set; }
@@ -3137,7 +1894,8 @@ namespace __NAMESPACE__ {
                     xid = NewTransactionId();
                     Send(7, now);
                 }
-            } catch (DhcpTransportException ex) when (link is LinuxPacketLink && ex.InnerException is Win32Exception native &&
+            } catch (DhcpTransportException ex) when ((link is LinuxPacketLink || link is RelayedDhcpEthernetLink &&
+                RuntimeInformation.IsOSPlatform(OSPlatform.Linux)) && ex.InnerException is Win32Exception native &&
                 LinuxPacketLink.IsTemporaryNetworkError(native.NativeErrorCode)) {
                 // The client cannot deliver a best-effort release while the interface is down.
             } finally { link.Dispose(); }
@@ -3146,7 +1904,7 @@ namespace __NAMESPACE__ {
 }
 '@
 
-foreach ($file in 'DiscoveryAddresses.cs','DiscoveryTopology.cs','DiscoveryServices.cs') {
+foreach ($file in 'DiscoveryAddresses.cs','DiscoveryTopology.cs','DiscoveryServices.cs','PktmonDiscoveryLink.cs','WindowsDhcpReplyCapture.cs','DhcpPacketLinks.cs','LinuxPacketLink.cs') {
     $script:DhcpClientSource += "`n" + [IO.File]::ReadAllText((Join-Path $script:NetworkToolsRoot "src/$file"))
 }
 
@@ -3220,7 +1978,7 @@ function Test-DhcpPacketPrivileges {
 }
 
 function Get-DhcpXdpAccess {
-    param ([string]$Namespace = (Initialize-DhcpClient), [bool]$Elevated, [switch]$PendingRestart)
+    param ([string]$Namespace = (Initialize-DhcpClient), [bool]$Elevated, [switch]$PendingRestart, [switch]$ViaHelper)
 
     $access = @{ installed = $false; available = $false; canInstall = $false; reason = '' }
     if (!$IsWindows) {
@@ -3238,17 +1996,20 @@ function Get-DhcpXdpAccess {
     }
     $access.installed = $driver.installed
     $access.canInstall = !$driver.installed -and $driver.canInstall
-    if (!$driver.usable) {
+    if (!$driver.usable -and !($ViaHelper -and $driver.canElevate)) {
+        $capture = "$Namespace.PktmonDiscoveryLink" -as [type]
+        $access.needsNetworkAccess = $driver.canElevate -and $capture::IsAvailable
         $access.reason = $driver.reason
-        return $access
-    }
-    if (!$Elevated) {
-        $access.reason = 'Open PowerShell as administrator to capture DHCP replies with Packet Monitor.'
         return $access
     }
     $capture = "$Namespace.PktmonDiscoveryLink" -as [type]
     if (!$capture::IsAvailable) {
         $access.reason = 'Packet Monitor streaming is unavailable on this Windows build.'
+        return $access
+    }
+    if (!$Elevated -and !$ViaHelper) {
+        $access.needsNetworkAccess = $true
+        $access.reason = 'DHCP Ethernet uses network access to capture replies with Packet Monitor.'
         return $access
     }
     $access.available = $true
@@ -3304,6 +2065,22 @@ function New-DhcpNpcapLink {
     $type::new(('\Device\NPF_' + $Adapter.Id), $Adapter.Name, $ethernetMac)
 }
 
+function New-RelayedDhcpEthernetLink {
+    param ($Adapter, [string]$Namespace, $ElevationGrant, [bool]$Npcap)
+    [byte[]]$mac = if ($Adapter.NetworkInterfaceType -eq 'Wireless80211') { $Adapter.GetPhysicalAddress().GetAddressBytes() }
+    $type = "$Namespace.RelayedDhcpEthernetLink" -as [type]
+    $link = $type::new($ElevationGrant.OpenDhcpEthernet($Adapter, $Npcap), $mac)
+    try {
+        if ($link.PromiscuousCaptureWarning) {
+            Write-Warning "$($link.PromiscuousCaptureWarning) Packet Monitor may miss replies addressed to the temporary MAC."
+        }
+        $link
+    } catch {
+        $link.Dispose()
+        throw
+    }
+}
+
 function Format-DhcpEvent {
     param ($Event)
 
@@ -3324,7 +2101,7 @@ function Format-DhcpEvent {
 }
 
 function New-DhcpClientSocketLink {
-    param ($Adapter, [string]$Namespace)
+    param ($Adapter, [string]$Namespace, $ElevationGrant)
 
     if ($IsWindows) {
         $local = $Adapter.GetIPProperties().UnicastAddresses.Where({
@@ -3334,6 +2111,7 @@ function New-DhcpClientSocketLink {
             throw "Windows sockets require an IPv4 address on '$($Adapter.Name)'. Select an adapter with IPv4 configured, or use -UseXdp or -UseNpcap if available."
         }
         $linkType = "$Namespace.WindowsSocketLink" -as [type]
+        if ($ElevationGrant) { return $linkType::new($local.Address, $ElevationGrant.DhcpReplyFactory(), $ElevationGrant) }
         return $linkType::new($local.Address)
     }
     $linkType = "$Namespace.LinuxPacketLink" -as [type]
@@ -3342,32 +2120,44 @@ function New-DhcpClientSocketLink {
 
 function Invoke-DhcpClientSession {
     param ([string]$InterfaceName, [double]$QuietSeconds, [switch]$UseEthernet, [switch]$UseXdp, [switch]$UseNpcap,
-        [switch]$AsObject, [switch]$XdpPendingRestart, [Threading.CancellationToken]$StopToken)
+        [switch]$AsObject, [switch]$XdpPendingRestart, [Threading.CancellationToken]$StopToken, $ElevationGrant, [switch]$AllowTerminalElevation)
 
     if ($StopToken.IsCancellationRequested) { return }
     if (@($UseEthernet, $UseXdp, $UseNpcap).Where({ $_ }).Count -gt 1) { throw 'Choose one DHCP Ethernet transport.' }
     if ($UseNpcap -and !$IsWindows) { throw 'Npcap is available on Windows. Clear the Npcap checkbox or omit -UseNpcap to use the Linux packet socket.' }
     $ethernet = $UseEthernet -or $UseXdp
     if ($ethernet -and !$IsWindows) { throw 'Omit -UseEthernet and -UseXdp to use the Linux packet socket.' }
-    $elevated = !$UseNpcap -and (Test-DhcpPacketPrivileges)
-    if (!$UseNpcap -and !$ethernet -and !$elevated) {
-        if ($IsWindows) { throw 'The DHCP reply socket requires administrator access. Open PowerShell as administrator and run Invoke-DhcpClient again.' }
-        throw 'The DHCP packet socket requires CAP_NET_RAW. Run PowerShell as root or with CAP_NET_RAW, then run Invoke-DhcpClient again.'
+    $elevated = Test-DhcpPacketPrivileges
+    if ($IsLinux -and !$elevated -and $AllowTerminalElevation -and !$ElevationGrant) {
+        $ElevationGrant = Get-NetworkToolsTerminalGrant -Required
+    } elseif ($IsWindows -and !$elevated -and $AllowTerminalElevation) {
+        $needsAccess = if ($UseNpcap) { (Get-NpcapAccess $false).requiresElevation }
+            elseif ($ethernet) {
+                (Get-DhcpXdpAccess (Initialize-DhcpClient) $false -ViaHelper -PendingRestart:$XdpPendingRestart).available
+            } else { $true }
+        if ($needsAccess) { $ElevationGrant = Get-NetworkToolsTerminalGrant -Required }
     }
+    if (!$UseNpcap -and !$ethernet -and !$elevated -and !$ElevationGrant) {
+        if ($IsWindows) { throw 'The DHCP reply socket needs network access. Run Start-NetworkToolsElevation or use an unrestricted Npcap installation.' }
+        throw 'The DHCP packet socket requires network access. Run Start-NetworkToolsElevation to approve it.'
+    }
+    if ($StopToken.IsCancellationRequested) { return }
     $adapter = Get-DhcpAdapter $InterfaceName
     $namespace = Initialize-DhcpClient
     $clientType = "$namespace.Client" -as [type]
-    if ($StopToken.IsCancellationRequested) { return }
     $client = $null
     $link = $null
     $transportError = "$namespace.DhcpTransportException" -as [type]
     $sessionFailure = $null
     try {
         if ($ethernet) {
-            $xdp = Get-DhcpXdpAccess $namespace $elevated -PendingRestart:$XdpPendingRestart
+            $xdp = Get-DhcpXdpAccess $namespace $elevated -PendingRestart:$XdpPendingRestart -ViaHelper:(!$elevated -and $null -ne $ElevationGrant)
             $reason = $xdp.reason
             if ($xdp.available) {
-                try { $link = New-DhcpXdpLink $adapter $namespace }
+                try {
+                    $link = if (!$elevated -and $ElevationGrant) { New-RelayedDhcpEthernetLink $adapter $namespace $ElevationGrant $false }
+                        else { New-DhcpXdpLink $adapter $namespace }
+                }
                 catch { $reason = "Could not open XDP and Packet Monitor on '$($adapter.Name)'. $($_.Exception.GetBaseException().Message)" }
             }
             if (!$link -and $StopToken.IsCancellationRequested) { return }
@@ -3376,9 +2166,18 @@ function Invoke-DhcpClientSession {
                 throw "$reason Use Windows sockets on an adapter with IPv4 configured, or explicitly select -UseNpcap if your use complies with the Npcap terms."
             }
         } elseif ($UseNpcap) {
-            $link = New-DhcpNpcapLink $adapter $namespace
+            $npcap = Get-NpcapAccess $elevated
+            $link = if ($npcap.requiresElevation) {
+                if (!$ElevationGrant) { throw 'Npcap needs network access. Run Start-NetworkToolsElevation first.' }
+                New-RelayedDhcpEthernetLink $adapter $namespace $ElevationGrant $true
+            } elseif ($npcap.available) { New-DhcpNpcapLink $adapter $namespace }
+            else { throw "$($npcap.reason) Clear the Npcap checkbox or omit -UseNpcap to use Windows sockets." }
+        } elseif ($IsLinux -and !$elevated -and $ElevationGrant) {
+            $relayType = "$namespace.RelayedDhcpEthernetLink" -as [type]
+            $link = $relayType::new($ElevationGrant.OpenLinuxDhcpClient($adapter.Name), $null)
         } else {
-            $link = New-DhcpClientSocketLink $adapter $namespace
+            $grant = if (!$elevated) { $ElevationGrant }
+            $link = New-DhcpClientSocketLink $adapter $namespace $grant
         }
         $client = $clientType::new($link, $QuietSeconds)
         while (!$client.Finished -and !$StopToken.IsCancellationRequested) {
@@ -3386,7 +2185,7 @@ function Invoke-DhcpClientSession {
             catch {
                 $failure = $_.Exception.GetBaseException()
                 if (!$IsLinux -or $failure -isnot [ComponentModel.Win32Exception] -or
-                    !(($link.GetType())::IsTemporaryNetworkError($failure.NativeErrorCode))) { throw }
+                    !(("$namespace.LinuxPacketLink" -as [type])::IsTemporaryNetworkError($failure.NativeErrorCode))) { throw }
             }
             while ($event = $client.NextEvent()) {
                 if ($AsObject) { $event } else { Format-DhcpEvent $event }
@@ -3422,8 +2221,9 @@ function Invoke-DhcpClient {
     .DESCRIPTION
     Broadcasts DHCPDISCOVER, requests the first valid offer, and displays DHCP packets and their options.
     The test client uses a temporary MAC and releases its lease on exit, including Ctrl+C.
-    The Windows socket mode requires administrator privileges and uses the adapter's configured source IP.
-    Linux uses the kernel's Ethernet packet socket and requires CAP_NET_RAW.
+    The Windows socket mode needs network access and uses the adapter's configured source IP.
+    Approve access with Start-NetworkToolsElevation. An administrator session can run directly.
+    Linux uses the kernel's Ethernet packet socket. Approve it with Start-NetworkToolsElevation when needed.
     .PARAMETER InterfaceName
     Local adapter name or ID. Defaults to the sole active Ethernet adapter or the sole one with an IPv4 gateway.
     .PARAMETER QuietSeconds
@@ -3432,7 +2232,7 @@ function Invoke-DhcpClient {
     Use XDP transmission with passive Packet Monitor capture on Windows. Equivalent to -UseXdp.
     .PARAMETER UseXdp
     On Windows, send Ethernet frames with Microsoft XDP and receive replies passively with Packet Monitor.
-    Run from an administrator PowerShell session. The adapter can be used before it has an IPv4 address.
+    Approve network access before starting. The adapter can be used before it has an IPv4 address.
     .PARAMETER UseNpcap
     Explicitly use Npcap for DHCP Ethernet on Windows. On Wi-Fi, the Ethernet header uses the adapter's MAC.
     Npcap may require a license. Check the terms for your use at https://npcap.com/oem/.
@@ -3451,7 +2251,7 @@ function Invoke-DhcpClient {
         [switch]$AsObject
     )
 
-    Invoke-DhcpClientSession -InterfaceName $InterfaceName -QuietSeconds $QuietSeconds -UseEthernet:$UseEthernet -UseXdp:$UseXdp -UseNpcap:$UseNpcap -AsObject:$AsObject
+    Invoke-DhcpClientSession -InterfaceName $InterfaceName -QuietSeconds $QuietSeconds -UseEthernet:$UseEthernet -UseXdp:$UseXdp -UseNpcap:$UseNpcap -AsObject:$AsObject -AllowTerminalElevation
 }
 
 function ConvertTo-DhcpIPv4 {
@@ -3507,7 +2307,7 @@ function ConvertTo-DhcpOptionData {
 
 function New-DhcpServerEngine {
     param ($Adapter, [string]$Namespace, $Local, $IPv4Properties, $First, $Last, $Prefix, $LeaseSeconds,
-        $Next, $Mtu, $Options, [ref]$Port, [ref]$Link)
+        $Next, $Mtu, $Options, [ref]$Port, [ref]$Link, $Lease, [switch]$RawViaHelper, [switch]$BindViaHelper)
 
     $serverType = "$Namespace.Server" -as [type]
     if ($IsWindows) {
@@ -3515,22 +2315,31 @@ function New-DhcpServerEngine {
         $Link.Value = $linkType::new($Local, $IPv4Properties.Index)
         return $serverType::new($Link.Value, $Local, $First, $Last, $Prefix, $LeaseSeconds, $Next, $Mtu, $Options)
     }
-    $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork, [Net.Sockets.SocketType]::Dgram,
-        [Net.Sockets.ProtocolType]::Udp)
-    $Port.Value = $socket
-    # The raw link processes requests. This socket reserves the port and absorbs unicast datagrams.
-    $socket.ReceiveBufferSize = 4096
-    try { $socket.Bind([Net.IPEndPoint]::new($Local, 67)) }
-    catch [Net.Sockets.SocketException] {
-        $detail = $_.Exception.GetBaseException()
-        $hint = if ($detail.SocketErrorCode -eq 'AccessDenied') {
-            ' Run as root or grant CAP_NET_BIND_SERVICE as well as CAP_NET_RAW.'
+    $endpoint = [Net.IPEndPoint]::new($Local, 67)
+    try {
+        if ($BindViaHelper) {
+            $Port.Value = $Lease.OpenLinuxSocket($endpoint, $false, 'None', 0)
+        } else {
+            $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork, [Net.Sockets.SocketType]::Dgram,
+                [Net.Sockets.ProtocolType]::Udp)
+            $Port.Value = $socket
+            # The raw link processes requests. This socket reserves the port and absorbs unicast datagrams.
+            $socket.ReceiveBufferSize = 4096
+            $socket.Bind($endpoint)
         }
-        throw "Could not bind UDP port 67 on $Local. $($detail.Message)$hint"
+        if ($BindViaHelper) { $Port.Value.ReceiveBufferSize = 4096 }
+    } catch {
+        $detail = $_.Exception.GetBaseException()
+        throw "Could not bind UDP port 67 on $Local. $($detail.Message)"
     }
     $mac = $Adapter.GetPhysicalAddress().GetAddressBytes()
-    $linkType = "$Namespace.LinuxPacketLink" -as [type]
-    $Link.Value = $linkType::new($Adapter.Name, $true)
+    if ($RawViaHelper) {
+        $relayType = "$Namespace.RelayedDhcpEthernetLink" -as [type]
+        $Link.Value = $relayType::new($Lease.OpenLinuxDhcp($Adapter.Name, $Local), $mac)
+    } else {
+        $linkType = "$Namespace.LinuxPacketLink" -as [type]
+        $Link.Value = $linkType::new($Adapter.Name, $true)
+    }
     $serverType::new($Link.Value, $mac, $Local, $First, $Last, $Prefix, $LeaseSeconds, $Next, $Mtu, $Options)
 }
 
@@ -3592,7 +2401,9 @@ function Invoke-DhcpServer {
         [ValidateLength(0, 16384)][string]$CustomOptions,
         [switch]$AsObject,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken,
-        [Parameter(DontShow)][switch]$LeaseSnapshot
+        [Parameter(DontShow)][switch]$LeaseSnapshot,
+        [Parameter(DontShow)]$ElevationGrant,
+        [Parameter(DontShow)][switch]$NoElevationPrompt
     )
 
     if ($StopToken.IsCancellationRequested) { return }
@@ -3695,8 +2506,11 @@ function Invoke-DhcpServer {
     $ipv4Properties = $ipProperties.GetIPv4Properties()
     $mtu = $ipv4Properties.Mtu
     if ($mtu -lt 576) { throw "The IPv4 MTU on '$($adapter.Name)' must be at least 576 bytes." }
-    if (!$IsWindows -and !(Test-DhcpPacketPrivileges)) {
-        throw 'The DHCP server requires CAP_NET_RAW on Linux. Start PowerShell as root or with CAP_NET_RAW.'
+    $rawViaHelper = $IsLinux -and !(Test-DhcpPacketPrivileges)
+    $bindViaHelper = Test-NetworkToolsProtectedPort 67
+    if (($rawViaHelper -or $bindViaHelper) -and !$ElevationGrant) {
+        if ($NoElevationPrompt) { throw 'Start with network access to use the DHCP server.' }
+        $ElevationGrant = Get-NetworkToolsTerminalGrant -Required
     }
 
     $namespace = Initialize-DhcpClient
@@ -3711,13 +2525,20 @@ function Invoke-DhcpServer {
     $port = $null
     $server = $null
     $link = $null
+    $accessLease = $accessStop = $null
     try {
         try { $locked = $gate.WaitOne(0) }
         catch [Threading.AbandonedMutexException] { $locked = $true }
         if (!$locked) { throw "A Network Tools DHCP server is already running on '$($adapter.Name)'." }
         if ($StopToken.IsCancellationRequested) { return }
+        if ($rawViaHelper -or $bindViaHelper) {
+            $accessLease = $ElevationGrant.BeginRun($false)
+            $accessStop = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $accessLease.StopRequested)
+            $StopToken = $accessStop.Token
+        }
+        $accessOptions = @{ Lease = $accessLease; RawViaHelper = $rawViaHelper; BindViaHelper = $bindViaHelper }
         $server = New-DhcpServerEngine $adapter $namespace $local $ipv4Properties $first $last $prefix $LeaseSeconds `
-            $next $mtu $options ([ref]$port) ([ref]$link)
+            $next $mtu $options ([ref]$port) ([ref]$link) @accessOptions
         $leaseVersion = -1L
         $snapshotAt = [datetime]::MinValue
         while (!$StopToken.IsCancellationRequested) {
@@ -3732,12 +2553,18 @@ function Invoke-DhcpServer {
             }
             Start-Sleep -Milliseconds 40
         }
+        Assert-NetworkToolsLeaseAvailable $accessLease
+    } catch {
+        Assert-NetworkToolsLeaseAvailable $accessLease
+        throw
     } finally {
         try {
             if ($server) { $server.Dispose() } elseif ($link) { $link.Dispose() }
         } finally {
             try { if ($port) { $port.Dispose() } }
             finally {
+                if ($accessStop) { $accessStop.Dispose() }
+                if ($accessLease) { $accessLease.Dispose() }
                 if ($locked) { $gate.ReleaseMutex() }
                 $gate.Dispose()
             }

@@ -124,15 +124,17 @@ function Get-NpcapAccess {
 
     if (!$IsWindows) { return @{ available = $false; reason = 'Npcap is available on Windows.' } }
     $system = [Environment]::SystemDirectory
-    if (!$system -or ![IO.File]::Exists([IO.Path]::Combine($system, 'Npcap', 'wpcap.dll'))) {
-        return @{ available = $false; install = $true; reason = 'Npcap is missing.' }
+    if (!$system -or !(Test-Path -LiteralPath ([IO.Path]::Combine($system, 'Npcap', 'wpcap.dll')) -PathType Leaf -ErrorAction SilentlyContinue)) {
+        return @{ available = $false; install = $true
+            reason = 'The Npcap capture library is missing. Install or repair Npcap for Ethernet framing.' }
     }
     $driver = Get-Service -Name npcap -ErrorAction SilentlyContinue
     if (!$driver) {
-        return @{ available = $false; install = $true; reason = 'The Npcap driver service is missing.' }
+        return @{ available = $false; install = $true
+            reason = 'The Npcap driver service is missing. Install or repair Npcap.' }
     }
     if ($driver.Status -ne 'Running') {
-        return @{ available = $false; reason = 'The Npcap driver service is stopped.' }
+        return @{ available = $false; reason = 'The Npcap driver service is stopped. Start the Npcap service or repair Npcap.' }
     }
     if (!$Elevated) {
         $key = 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\npcap'
@@ -142,7 +144,7 @@ function Get-NpcapAccess {
         } catch [UnauthorizedAccessException], [Security.SecurityException] { $adminOnly = $true }
         if ($adminOnly) {
             return @{ available = $false; requiresElevation = $true
-                reason = 'This Npcap installation requires an administrator PowerShell session.' }
+                reason = 'This Npcap installation requires administrator network access.' }
         }
     }
     @{ available = $true }
@@ -366,7 +368,7 @@ function Get-DiscoveryBroadcast {
 }
 
 function New-DiscoveryProbeTransport {
-    param ([string]$Protocol, $Definition, $Family, $Properties, [type]$SocketType, [int]$Port = $Definition.Port)
+    param ([string]$Protocol, $Definition, $Family, $Properties, [type]$SocketType, [int]$Port = $Definition.Port, $PortLease)
 
     $v6 = $Family.Family -eq [Net.Sockets.AddressFamily]::InterNetworkV6
     $local = $Properties.UnicastAddresses | Where-Object {
@@ -387,8 +389,13 @@ function New-DiscoveryProbeTransport {
     if (!$destinations.Count) { return }
     if ($v6 -and !$source.ScopeId) { $source = [ipaddress]::new($source.GetAddressBytes(), $Family.Index) }
     $sourcePort = if ($Protocol -eq 'MNDP' -or $Definition.SamePort) { $Port } else { 0 }
-    $socket = $SocketType::new($Family.Family, $sourcePort, $null, $Family.Index, $source)
-    @{ Socket = $socket; Protocol = $Protocol; Targets = $destinations; Source = $source }
+    $preBound = $null
+    if (Test-NetworkToolsProtectedPort $sourcePort) {
+        if (!$PortLease) { throw "Network access is required to use UDP port $sourcePort." }
+        $preBound = $PortLease.OpenLinuxSocket([Net.IPEndPoint]::new($source, $sourcePort), $false, 'ReuseAddress,PacketInformation', 0)
+    }
+    $socket = $SocketType::new($Family.Family, $sourcePort, $null, $Family.Index, $source, $preBound)
+    @{ Socket = $socket; Protocol = $Protocol; Targets = $destinations; Source = $source; Protected = $null -ne $preBound }
 }
 
 function New-DiscoveryProbePayload {
@@ -506,6 +513,39 @@ function Send-DiscoveryProbeRound {
     }
 }
 
+function Get-DiscoveryUdpPorts {
+    param ($Definition, [string]$Family)
+
+    if ($Family -eq 'IPv6' -and $Definition.IPv6Port) { $Definition.IPv6Port } else { $Definition.Port }
+    if ($Definition.AdditionalPort) { $Definition.AdditionalPort }
+}
+
+function Get-DiscoveryAddressFamilies {
+    param ($Adapter, $Properties)
+
+    if ($Adapter.Supports([Net.NetworkInformation.NetworkInterfaceComponent]::IPv4)) {
+        @{ Key = 'IPv4'; Family = [Net.Sockets.AddressFamily]::InterNetwork; Index = $Properties.GetIPv4Properties().Index }
+    }
+    if ($Adapter.Supports([Net.NetworkInformation.NetworkInterfaceComponent]::IPv6)) {
+        @{ Key = 'IPv6'; Family = [Net.Sockets.AddressFamily]::InterNetworkV6; Index = $Properties.GetIPv6Properties().Index }
+    }
+}
+
+function Get-DiscoveryListenerUdpPorts {
+    param ($Adapter, $Properties)
+
+    $families = @(Get-DiscoveryAddressFamilies $Adapter $Properties | Where-Object Index)
+    $portsByProtocol = @{}
+    foreach ($protocol in $script:DiscoveryUdpProtocols.GetEnumerator()) {
+        $definition = $protocol.Value
+        $ports = @(foreach ($family in $families.Where({ $definition[$_.Key] })) {
+            Get-DiscoveryUdpPorts $definition $family.Key
+        })
+        if ($ports.Count) { $portsByProtocol[$protocol.Key] = $ports }
+    }
+    $portsByProtocol
+}
+
 function Invoke-DiscoveryListener {
     <#
     .SYNOPSIS
@@ -545,10 +585,13 @@ function Invoke-DiscoveryListener {
         [bool]$Probe = $true,
         [ValidateRange(10,3600)][int]$ProbeIntervalSeconds = 60,
         [switch]$UseNpcap,
+        [Parameter(DontShow)]$ElevationGrant,
+        [Parameter(DontShow)][switch]$NoElevationPrompt,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken
     )
 
     $adapter = Get-DhcpAdapter $InterfaceName
+    $properties = $families = $null
     $namespace = Initialize-DhcpClient
     $wire = "$namespace.DiscoveryWire" -as [type]
     $udpType = "$namespace.DiscoveryDatagramSocket" -as [type]
@@ -557,24 +600,60 @@ function Invoke-DiscoveryListener {
     $raw = Test-DhcpPacketPrivileges
     $pktmonType = "$namespace.PktmonDiscoveryLink" -as [type]
     $pktmonAvailable = $IsWindows -and $pktmonType::IsAvailable
-    $pktmon = $pktmonAvailable -and $raw
     $npcap = if ($UseNpcap) { Get-NpcapAccess $raw }
-    if ($UseNpcap -and !$npcap.available) { Write-Warning $npcap.reason }
-    $captureAvailable = $pktmon -or $npcap.available -or ($IsLinux -and $raw)
+    if (($IsWindows -or $IsLinux) -and !$NoElevationPrompt -and !$ElevationGrant) {
+        $packetApproval = !$raw -and !$npcap.available -and ($IsLinux -or $pktmonAvailable -or $npcap.requiresElevation)
+        $ordinaryProtocol = $false
+        $protectedPacket = $false
+        $protectedPort = $false
+        foreach ($name in $selectedProtocols) {
+            if ($name -in $script:DiscoveryCaptureProtocols -or $name -eq 'OSPF') {
+                if ($packetApproval) { $protectedPacket = $true }
+                else { $ordinaryProtocol = $true }
+                continue
+            }
+            $definition = $script:DiscoveryUdpProtocols[$name]
+            if (!$definition) { continue }
+            if (!$IsLinux) { $ordinaryProtocol = $true; continue }
+            if ($null -eq $families) {
+                $properties = $adapter.GetIPProperties()
+                $families = @(Get-DiscoveryAddressFamilies $adapter $properties)
+            }
+            $ports = @(foreach ($family in $families.Where({ $_.Index -and $definition[$_.Key] })) {
+                Get-DiscoveryUdpPorts $definition $family.Key
+            })
+            $restricted = @($ports.Where({ Test-NetworkToolsProtectedPort $_ }))
+            if ($restricted.Count) { $protectedPort = $true }
+            if ($restricted.Count -lt $ports.Count -or ($name -eq 'PTP' -and $raw)) {
+                $ordinaryProtocol = $true
+            }
+        }
+        if (!$raw -or $protectedPort) {
+            $ElevationGrant = Get-NetworkToolsTerminalGrant -Required:(!$automatic -and !$ordinaryProtocol -and ($protectedPacket -or $protectedPort))
+        }
+    }
+    $relayed = $IsWindows -and !$raw -and $ElevationGrant -and $ElevationGrant.GetStatus().State -eq 'Active'
+    $linuxRelay = $IsLinux -and !$raw -and $ElevationGrant -and $ElevationGrant.GetStatus().State -eq 'Active'
+    $pktmon = $pktmonAvailable -and ($raw -or $relayed)
+    if ($UseNpcap -and !$npcap.available -and !($relayed -and $npcap.requiresElevation)) { Write-Warning $npcap.reason }
+    $captureAvailable = $pktmon -or $npcap.available -or ($relayed -and $npcap.requiresElevation) -or ($IsLinux -and $raw) -or $linuxRelay
     if (!$captureAvailable) {
         $unavailable = @($selectedProtocols | Where-Object { $_ -in $script:DiscoveryCaptureProtocols })
         if (!$automatic -and $unavailable.Count) {
-            $action = if ($pktmonAvailable) { 'Open PowerShell as administrator for Packet Monitor, or pass -UseNpcap with an installed driver.' }
+            $action = if ($pktmonAvailable) { 'Run Start-NetworkToolsElevation for Packet Monitor, or pass -UseNpcap with an installed driver.' }
                 elseif ($IsWindows) { 'Packet Monitor streaming is unavailable. Pass -UseNpcap with an installed driver.' }
-                else { 'Run PowerShell with CAP_NET_RAW for Ethernet capture.' }
+                else { 'Run Start-NetworkToolsElevation for Ethernet capture.' }
             Write-Warning "Ethernet capture is unavailable for $($unavailable -join ', '). $action"
         }
         $selectedProtocols = @($selectedProtocols | Where-Object { $_ -notin $script:DiscoveryCaptureProtocols })
     }
-    if ($automatic -and !$raw -and !$npcap.available) { $selectedProtocols = @($selectedProtocols -ne 'OSPF') }
+    if ($automatic -and !$captureAvailable) { $selectedProtocols = @($selectedProtocols -ne 'OSPF') }
     if (!$selectedProtocols.Count) { return }
     $dns = if ('MDNS' -in $selectedProtocols -or 'LLMNR' -in $selectedProtocols -or 'NBNS' -in $selectedProtocols) { Initialize-DnsClient }
-    $properties = $adapter.GetIPProperties()
+    if ($null -eq $families) {
+        $properties = $adapter.GetIPProperties()
+        $families = @(Get-DiscoveryAddressFamilies $adapter $properties)
+    }
     $localAdapter = @{
         Mac = ($adapter.GetPhysicalAddress().GetAddressBytes() | ForEach-Object { $_.ToString('x2') }) -join ':'
         Addresses = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -583,14 +662,6 @@ function Invoke-DiscoveryListener {
     foreach ($localAddress in $properties.UnicastAddresses) {
         [void]$localAdapter.Addresses.Add(($localAddress.Address.ToString() -replace '%\d+$',''))
     }
-    $families = @(
-        if ($adapter.Supports([Net.NetworkInformation.NetworkInterfaceComponent]::IPv4)) {
-            @{ Key = 'IPv4'; Family = [Net.Sockets.AddressFamily]::InterNetwork; Index = $properties.GetIPv4Properties().Index }
-        }
-        if ($adapter.Supports([Net.NetworkInformation.NetworkInterfaceComponent]::IPv6)) {
-            @{ Key = 'IPv6'; Family = [Net.Sockets.AddressFamily]::InterNetworkV6; Index = $properties.GetIPv6Properties().Index }
-        }
-    )
     $udp = [Collections.Generic.List[object]]::new()
     $probes = [Collections.Generic.List[object]]::new()
     $ethernet = $null
@@ -604,6 +675,8 @@ function Invoke-DiscoveryListener {
     $ssdpDescriptions = @{}
     $failures = [Collections.Generic.List[string]]::new()
     $ospfRawErrors = @{}
+    $helperCaptures = [Collections.Generic.HashSet[object]]::new()
+    $lease = $portLease = $null
     try {
         if ('OSPF' -in $selectedProtocols) {
             foreach ($family in $families.Where({ $_.Index })) {
@@ -625,21 +698,24 @@ function Invoke-DiscoveryListener {
             foreach ($family in $families) {
                 if (!$definition[$family.Key] -or !$family.Index) { continue }
                 $groups = [ipaddress[]]@($definition[$family.Key] | Where-Object { $_ -is [string] })
-                $ports = @(
-                    if ($family.Key -eq 'IPv6' -and $definition.IPv6Port) { $definition.IPv6Port } else { $definition.Port }
-                    if ($definition.AdditionalPort) { $definition.AdditionalPort }
-                )
-                foreach ($port in $ports) {
+                foreach ($port in @(Get-DiscoveryUdpPorts $definition $family.Key)) {
                     try {
-                        $socket = $udpType::ListenUdp($family.Family, $port, $groups, $family.Index)
-                        $udp.Add(@{ Protocol = $name.ToUpperInvariant(); Socket = $socket })
+                        $preBound = $null
+                        if (Test-NetworkToolsProtectedPort $port) {
+                            if (!$ElevationGrant) { throw 'Start with network access to use this port.' }
+                            if (!$portLease) { $portLease = $ElevationGrant.BeginRun($false) }
+                            $address = if ($family.Key -eq 'IPv6') { [ipaddress]::IPv6Any } else { [ipaddress]::Any }
+                            $preBound = $portLease.OpenLinuxSocket([Net.IPEndPoint]::new($address, $port), $false, 'ReuseAddress,PacketInformation', 0)
+                        }
+                        $socket = $udpType::ListenUdp($family.Family, $port, $groups, $family.Index, $preBound)
+                        $udp.Add(@{ Protocol = $name.ToUpperInvariant(); Socket = $socket; Protected = $null -ne $preBound })
                         $opened = $true
                     } catch {
                         $failures.Add("$name $($family.Key) UDP ${port} is unavailable. $($_.Exception.GetBaseException().Message)")
                     }
                     if ($Probe -and $definition.Probe) {
                         try {
-                            $transport = New-DiscoveryProbeTransport $name.ToUpperInvariant() $definition $family $properties $udpType $port
+                            $transport = New-DiscoveryProbeTransport $name.ToUpperInvariant() $definition $family $properties $udpType $port $portLease
                             if ($transport) { $probes.Add($transport); $udp.Add($transport) }
                         } catch {
                             $failures.Add("$name $($family.Key) probes are unavailable. $($_.Exception.GetBaseException().Message)")
@@ -651,6 +727,10 @@ function Invoke-DiscoveryListener {
                 $failures.Add("$name requires an IP interface on '$($adapter.Name)'.")
             }
         }
+        if ($portLease -and !$udp.Where({ $_.Protected }, 'First').Count) {
+            $portLease.Dispose()
+            $portLease = $null
+        }
         [int[]]$ports = @($udp | Where-Object Protocol -ne OSPF | ForEach-Object { $_.Socket.LocalPort } | Sort-Object -Unique)
         $ospfFallback = if ($captureAvailable) { @($ospfRawErrors.Keys) }
         $captureRequested = @($selectedProtocols | Where-Object { $_ -in $script:DiscoveryCaptureProtocols })
@@ -659,8 +739,14 @@ function Invoke-DiscoveryListener {
         $captureErrors = @()
         if ($pktmon -and ($linkRequested -or $ports.Count)) {
             try {
-                $monitor = $pktmonType::new($adapter.Id, $adapter.Description, $adapter.GetPhysicalAddress().GetAddressBytes(),
-                    $topology, [bool]$ospfFallback, $ports)
+                $monitor = if ($relayed) {
+                    if (!$lease) { $lease = $ElevationGrant.BeginRun($false) }
+                    $lease.OpenDiscovery($adapter, $false, $topology, [bool]$ospfFallback, $ports)
+                } else {
+                    $pktmonType::new($adapter.Id, $adapter.Description, $adapter.GetPhysicalAddress().GetAddressBytes(),
+                        $topology, [bool]$ospfFallback, $ports)
+                }
+                if ($relayed -and $monitor) { [void]$helperCaptures.Add($monitor) }
                 $monitorMac = $ports.Count -gt 0
                 if ($linkRequested) { $ethernet = $monitor }
             } catch {
@@ -668,12 +754,34 @@ function Invoke-DiscoveryListener {
                 $captureErrors += $failure
             }
         }
-        if (!$monitor -and $ports.Count -and (!$IsWindows -or $npcap.available)) {
-            try { $macCapture = New-DiscoveryMacCapture $adapter $namespace $ports }
+        if (!$monitor -and $ports.Count -and (!$IsWindows -or $npcap.available -or ($relayed -and $npcap.requiresElevation))) {
+            try {
+                $macCapture = if ($linuxRelay) {
+                    if (!$lease) { $lease = $ElevationGrant.BeginRun($false) }
+                    $lease.OpenLinuxDiscovery($adapter.Name, $ports)
+                } elseif ($relayed -and $npcap.requiresElevation) {
+                    if (!$lease) { $lease = $ElevationGrant.BeginRun($false) }
+                    $lease.OpenDiscovery($adapter, $true, $false, $false, $ports)
+                } else { New-DiscoveryMacCapture $adapter $namespace $ports }
+                if ($macCapture -and ($linuxRelay -or ($relayed -and $npcap.requiresElevation))) {
+                    [void]$helperCaptures.Add($macCapture)
+                }
+            }
             catch { Write-Verbose "Frame source addresses are unavailable. $($_.Exception.GetBaseException().Message)" }
         }
-        if ($linkRequested -and !$ethernet -and (!$IsWindows -or $npcap.available)) {
-            try { $ethernet = New-DiscoveryEthernetLink $adapter $namespace -OspfFamilies $ospfFallback }
+        if ($linkRequested -and !$ethernet -and (!$IsWindows -or $npcap.available -or ($relayed -and $npcap.requiresElevation))) {
+            try {
+                $ethernet = if ($linuxRelay) {
+                    if (!$lease) { $lease = $ElevationGrant.BeginRun($false) }
+                    $lease.OpenLinuxDiscovery($adapter.Name, [int[]]@())
+                } elseif ($relayed -and $npcap.requiresElevation) {
+                    if (!$lease) { $lease = $ElevationGrant.BeginRun($false) }
+                    $lease.OpenDiscovery($adapter, $true, $topology, [bool]$ospfFallback, [int[]]@())
+                } else { New-DiscoveryEthernetLink $adapter $namespace -OspfFamilies $ospfFallback }
+                if ($ethernet -and ($linuxRelay -or ($relayed -and $npcap.requiresElevation))) {
+                    [void]$helperCaptures.Add($ethernet)
+                }
+            }
             catch { $captureErrors += $_.Exception.GetBaseException().Message }
         }
         if ($linkRequested -and !$ethernet) {
@@ -689,6 +797,10 @@ function Invoke-DiscoveryListener {
             if (!$ethernet -or $familyKey -notin $ospfFallback) {
                 $failures.Add("OSPF $familyKey raw capture is unavailable on '$($adapter.Name)'. $($ospfRawErrors[$familyKey])")
             }
+        }
+        if ($lease -and !$helperCaptures.Count) {
+            $lease.Dispose()
+            $lease = $null
         }
         foreach ($failure in $failures) { Write-Warning $failure }
         if (!$ethernet -and !$udp.Count) { return }
@@ -717,7 +829,31 @@ function Invoke-DiscoveryListener {
         $nextFramePrune = 0.0
         $pendingUdp = [Collections.Generic.Queue[object]]::new()
         $arp = @{}
-        while (($ethernet -or $udp.Count) -and !$StopToken.IsCancellationRequested -and (!$DurationSeconds -or $clock.Elapsed.TotalSeconds -lt $DurationSeconds)) {
+        while (($ethernet -or $udp.Count) -and !$StopToken.IsCancellationRequested -and
+            (!$DurationSeconds -or $clock.Elapsed.TotalSeconds -lt $DurationSeconds)) {
+            if ($portLease -and $portLease.StopRequested.IsCancellationRequested) {
+                Write-Warning "Protected Discovery UDP listeners stopped. $($portLease.StopReason)"
+                foreach ($entry in @($udp.Where({ $_.Protected }))) {
+                    $entry.Socket.Dispose()
+                    [void]$udp.Remove($entry)
+                    [void]$probes.Remove($entry)
+                }
+                $portLease.Dispose()
+                $portLease = $null
+            }
+            if ($lease -and $lease.StopRequested.IsCancellationRequested) {
+                Write-Warning "Elevated Discovery captures stopped. $($lease.StopReason)"
+                if ($helperCaptures.Contains($ethernet)) { $ethernet = $null }
+                if ($helperCaptures.Contains($macCapture)) { $macCapture = $null }
+                if ($helperCaptures.Contains($monitor)) {
+                    $monitor = $null
+                    $monitorMac = $false
+                }
+                $lease.Dispose()
+                $lease = $null
+                $helperCaptures.Clear()
+                if (!$ethernet -and !$udp.Count) { break }
+            }
             $elapsed = $clock.Elapsed.TotalSeconds
             foreach ($location in @($ssdpPending.Keys)) {
                 $lookup = $ssdpPending[$location]
@@ -769,7 +905,10 @@ function Invoke-DiscoveryListener {
                     }
                 } catch {
                     Write-Verbose "Frame source capture stopped. $($_.Exception.GetBaseException().Message)"
-                    if ($macCapture) { $macCapture.Dispose() }
+                    if ($macCapture) {
+                        [void]$helperCaptures.Remove($macCapture)
+                        $macCapture.Dispose()
+                    }
                     $monitorMac = $false
                     $macCapture = $null
                     $frameSources.Clear()
@@ -780,7 +919,10 @@ function Invoke-DiscoveryListener {
                 try { $frame = $ethernet.Receive() }
                 catch {
                     Write-Warning "Ethernet capture stopped. $($_.Exception.GetBaseException().Message)"
-                    if ($ethernet -ne $monitor) { $ethernet.Dispose() }
+                    if ($ethernet -ne $monitor) {
+                        [void]$helperCaptures.Remove($ethernet)
+                        $ethernet.Dispose()
+                    }
                     $ethernet = $null
                 }
                 if ($null -ne $frame) {
@@ -795,6 +937,15 @@ function Invoke-DiscoveryListener {
                     }
                 }
             }
+            if ($monitor -and !$monitorMac -and $ethernet -ne $monitor) {
+                [void]$helperCaptures.Remove($monitor)
+                $monitor.Dispose()
+                $monitor = $null
+            }
+            if ($lease -and !$helperCaptures.Count) {
+                $lease.Dispose()
+                $lease = $null
+            }
             $datagrams = @(
                 while ($pendingUdp.Count) {
                     $pending = $pendingUdp.Peek()
@@ -802,7 +953,16 @@ function Invoke-DiscoveryListener {
                     $pendingUdp.Dequeue()
                 }
                 foreach ($inputSocket in $udp) {
-                    $datagram = $inputSocket.Socket.Receive()
+                    try { $datagram = $inputSocket.Socket.Receive() }
+                    catch [ObjectDisposedException], [Net.Sockets.SocketException] {
+                        # The grant may close an adopted socket after the loop checks cancellation.
+                        $cause = $_.Exception.GetBaseException()
+                        if (!$inputSocket.Protected -or !$portLease.StopRequested.IsCancellationRequested -or
+                            ($cause -is [Net.Sockets.SocketException] -and $cause.SocketErrorCode -notin 'OperationAborted','Interrupted','NotSocket')) {
+                            throw
+                        }
+                        continue
+                    }
                     if (!$datagram) { continue }
                     $received = $true
                     $entry = @{ Protocol = $inputSocket.Protocol; Datagram = $datagram }
@@ -872,6 +1032,8 @@ function Invoke-DiscoveryListener {
         if ($monitor) { $monitor.Dispose() }
         if ($macCapture) { $macCapture.Dispose() }
         foreach ($inputSocket in $udp) { $inputSocket.Socket.Dispose() }
+        if ($lease) { $lease.Dispose() }
+        if ($portLease) { $portLease.Dispose() }
     }
 }
 
@@ -894,10 +1056,11 @@ function New-DiscoveryNpcapTransmitter {
 }
 
 function Open-DiscoveryWindowsTransmitter {
-    param ($Adapter, [string]$Namespace, [hashtable]$Xdp, [hashtable]$Npcap, [switch]$WiredXdp)
+    param ($Adapter, [string]$Namespace, [hashtable]$Xdp, [hashtable]$Npcap, [switch]$WiredXdp,
+        [switch]$UseNpcap, $ElevationGrant, [switch]$NoElevationPrompt, [switch]$RequireElevation)
 
-    $xdpReason = $Xdp.reason
-    if ($Xdp.usable) {
+    $xdpReason = if (!$UseNpcap) { $Xdp.reason }
+    if (!$UseNpcap -and $Xdp.usable) {
         try {
             $link = if ($WiredXdp) { New-DiscoveryXdpTransmitter $Adapter $Namespace }
                 else { New-NetworkToolsEthernetTransmitter $Adapter $Namespace }
@@ -912,6 +1075,24 @@ function Open-DiscoveryWindowsTransmitter {
         try {
             return @{ link = (New-DiscoveryNpcapTransmitter $Adapter $Namespace); transport = 'Npcap'; xdpReason = $xdpReason }
         } catch { $npcapReason = "Npcap could not open '$($Adapter.Name)'. $($_.Exception.Message)" }
+    }
+    $wireless = $Adapter.NetworkInterfaceType -eq 'Wireless80211'
+    $canElevateXdp = !$UseNpcap -and !$Xdp.usable -and $Xdp.canElevate -and !($WiredXdp -and $wireless)
+    if (!$Npcap.available -and ($canElevateXdp -or $Npcap.requiresElevation)) {
+        if (!$ElevationGrant -and !$NoElevationPrompt) {
+            $ElevationGrant = Get-NetworkToolsTerminalGrant -Required:$RequireElevation
+        }
+        if (!$ElevationGrant) { throw 'Ethernet announcements require administrator access.' }
+        $lease = $ElevationGrant.BeginRun($false)
+        try {
+            $elevateNpcap = $Npcap.requiresElevation -and (!$canElevateXdp -or $wireless)
+            $link = $lease.OpenDiscoverySender($Adapter, $elevateNpcap)
+            if ($elevateNpcap) { return @{ link = $link; lease = $lease; transport = 'Npcap'; xdpReason = $xdpReason } }
+            return @{ link = $link; lease = $lease; transport = 'XDP' }
+        } catch {
+            $lease.Dispose()
+            throw
+        }
     }
     if ($Npcap) { throw "LLDP and CDP require XDP or Npcap. $xdpReason $npcapReason".Trim() }
     throw $xdpReason
@@ -943,13 +1124,16 @@ function Get-DiscoverySenderAccess {
         $udpReason = "MNDP and UBDP require an IPv4 address on '$($adapter.Name)'."
     }
     $ethernetReason = $adapterReason
-    $xdp = $null
+    $xdp = $npcap = $null
+    $xdpEligible = $false
     $npcapAvailable = $false
     if ($IsWindows -and $adapter) {
+        $xdpEligible = $adapter.NetworkInterfaceType -ne 'Wireless80211'
         $namespace = Initialize-DhcpClient
         $xdp = Get-DiscoverySenderXdpAccess $namespace -PendingRestart:$PendingRestart
         if (!$xdp.usable) {
-            $ethernetReason = 'LLDP and CDP require XDP.'
+            $ethernetReason = if ($xdpEligible) { 'LLDP and CDP require XDP.' }
+                else { 'Select Npcap to send LLDP and CDP on Wi-Fi.' }
         } elseif (!$ProbeTransports) {
             $ethernetReason = 'Check XDP availability on the selected adapter.'
         } else {
@@ -958,16 +1142,19 @@ function Get-DiscoverySenderAccess {
                 $transmitter.Dispose()
             } catch { $ethernetReason = $_.Exception.Message }
         }
-        if ($ethernetReason -and $ProbeTransports -and (Get-NpcapAccess (Test-DhcpPacketPrivileges)).available) {
-            try {
-                $transmitter = New-DiscoveryNpcapTransmitter $adapter $namespace
-                $transmitter.Dispose()
-                $npcapAvailable = $true
-            } catch { Write-Verbose $_.Exception.GetBaseException().Message }
+        if ($ethernetReason -and $ProbeTransports) {
+            $npcap = Get-NpcapAccess (Test-DhcpPacketPrivileges)
+            if ($npcap.available) {
+                try {
+                    $transmitter = New-DiscoveryNpcapTransmitter $adapter $namespace
+                    $transmitter.Dispose()
+                    $npcapAvailable = $true
+                } catch { Write-Verbose $_.Exception.GetBaseException().Message }
+            }
         }
     }
     if ($IsLinux -and $adapter -and !(Test-DhcpPacketPrivileges)) {
-        $ethernetReason = 'LLDP and CDP require CAP_NET_RAW. Run PowerShell with that capability.'
+        $ethernetReason = 'LLDP and CDP need packet access. Choose Start with network access when available.'
     }
     if ($adapter -and !$ethernetReason -and !$IsWindows) {
         try {
@@ -979,7 +1166,10 @@ function Get-DiscoverySenderAccess {
     }
     @{
         windows = $IsWindows; xdp = $xdp; pendingRestart = [bool]$PendingRestart
+        xdpEligible = $xdpEligible
         npcapAvailable = $npcapAvailable
+        npcapRequiresElevation = [bool]$npcap.requiresElevation
+        npcapReason = [string]$npcap.reason
         ethernetReason = [string]$ethernetReason; udpReason = [string]$udpReason; adapterReason = [string]$adapterReason
     }
 }
@@ -1015,6 +1205,8 @@ function Send-DiscoveryAdvertisement {
         [Parameter(DontShow)][switch]$AutomaticXdp,
         [Parameter(DontShow)][switch]$UseNpcap,
         [Parameter(DontShow)][switch]$XdpPendingRestart,
+        [Parameter(DontShow)]$ElevationGrant,
+        [Parameter(DontShow)][switch]$NoElevationPrompt,
         [Parameter(DontShow)][Threading.AutoResetEvent]$SendEarly,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken
     )
@@ -1038,8 +1230,21 @@ function Send-DiscoveryAdvertisement {
     $requested = @($requested)
     $failures = @{}
     $states = @{}
+    $lease = $null
+    $portLease = $null
+    $ethernetProtocols = @($requested.Where({ $_ -in 'LLDP','CDP' }))
+    $udpProtocols = @($requested.Where({ $_ -in 'MNDP','UBNT' }))
+    $neededPorts = @($udpProtocols | ForEach-Object { $script:DiscoveryUdpProtocols[$_].Port } |
+        Where-Object { Test-NetworkToolsProtectedPort $_ })
+    $needsPacketAccess = $IsLinux -and $ethernetProtocols.Count -and !(Test-DhcpPacketPrivileges)
+    if (!$ElevationGrant -and !$NoElevationPrompt -and ($needsPacketAccess -or $neededPorts.Count)) {
+        $needsApproval = $neededPorts.Count
+        if ($needsPacketAccess) { $needsApproval += $ethernetProtocols.Count }
+        $ElevationGrant = Get-NetworkToolsTerminalGrant -Required:(!$automatic -and $needsApproval -eq $requested.Count)
+    }
+    $protectedMndp = $script:DiscoveryUdpProtocols.MNDP.Port -in $neededPorts
+    $protectedUbnt = $script:DiscoveryUdpProtocols.UBNT.Port -in $neededPorts
     try {
-        $ethernetProtocols = @($requested.Where({ $_ -in 'LLDP','CDP' }))
         if ($IsWindows -and !$UseEthernet -and !$AutomaticXdp) {
             if (!$automatic) {
                 foreach ($name in $ethernetProtocols) { $failures[$name] = 'Enable -UseEthernet to send LLDP and CDP on Windows.' }
@@ -1047,26 +1252,36 @@ function Send-DiscoveryAdvertisement {
         } elseif ($ethernetProtocols.Count) {
             try {
                 if ($IsWindows) {
-                    $xdp = Get-DiscoverySenderXdpAccess $namespace -PendingRestart:$XdpPendingRestart
+                    $xdp = if (!$UseNpcap) { Get-DiscoverySenderXdpAccess $namespace -PendingRestart:$XdpPendingRestart }
                     if (!$AutomaticXdp -and $xdp.canInstall) { $xdp.reason += ' Run Install-NetworkToolsXdp.' }
                     $npcap = if (!$AutomaticXdp -or $UseNpcap) {
                         Get-NpcapAccess (Test-DhcpPacketPrivileges)
                     }
-                    $opened = Open-DiscoveryWindowsTransmitter $adapter $namespace $xdp $npcap -WiredXdp:$AutomaticXdp
+                    $opened = Open-DiscoveryWindowsTransmitter $adapter $namespace $xdp $npcap -WiredXdp:$AutomaticXdp `
+                        -UseNpcap:$UseNpcap -ElevationGrant $ElevationGrant -NoElevationPrompt:$NoElevationPrompt `
+                        -RequireElevation:(!$automatic -or $UseNpcap -or $UseEthernet)
                     $ethernet = $opened.link
+                    $lease = $opened.lease
                     if ($opened.xdpReason) { Write-Verbose "$($opened.xdpReason) Using Npcap." }
+                } elseif ($needsPacketAccess) {
+                    if (!$ElevationGrant) { throw 'Run Start-NetworkToolsElevation to send Ethernet announcements.' }
+                    $lease = $ElevationGrant.BeginRun($false)
+                    $ethernet = $lease.OpenLinuxDiscoverySender($adapter.Name)
                 } else {
                     $ethernet = New-NetworkToolsEthernetTransmitter $adapter $namespace
                 }
             } catch {
                 $reason = $_.Exception.GetBaseException().Message
+                if ($lease -and !$ethernet) {
+                    $lease.Dispose()
+                    $lease = $null
+                }
                 if (!$automatic -or $UseNpcap -or ($UseEthernet -and !$AutomaticXdp)) {
                     foreach ($name in $ethernetProtocols) { $failures[$name] = $reason }
                 } else { Write-Verbose $reason }
             }
         }
 
-        $udpProtocols = @($requested.Where({ $_ -in 'MNDP','UBNT' }))
         if ($udpProtocols.Count) {
             $properties = $adapter.GetIPProperties()
             $local = $properties.UnicastAddresses |
@@ -1077,12 +1292,19 @@ function Send-DiscoveryAdvertisement {
         }
         if ($local -and 'MNDP' -in $requested) {
             try {
-                $udp = [Net.Sockets.Socket]::new('InterNetwork','Dgram','Udp')
-                if ($IsWindows) { $udp.ExclusiveAddressUse = $false }
-                $udp.SetSocketOption('Socket','ReuseAddress',$true)
-                $udp.EnableBroadcast = $true
                 $port = $script:DiscoveryUdpProtocols.MNDP.Port
-                $udp.Bind([Net.IPEndPoint]::new($local.Address, $port))
+                $endpoint = [Net.IPEndPoint]::new($local.Address, $port)
+                if ($protectedMndp) {
+                    if (!$ElevationGrant) { throw 'Start with network access to use this Discovery port.' }
+                    if (!$portLease) { $portLease = $ElevationGrant.BeginRun($false) }
+                    $udp = $portLease.OpenLinuxSocket($endpoint, $false, 'ReuseAddress,Broadcast', 0)
+                } else {
+                    $udp = [Net.Sockets.Socket]::new('InterNetwork','Dgram','Udp')
+                    if ($IsWindows) { $udp.ExclusiveAddressUse = $false }
+                    $udp.SetSocketOption('Socket','ReuseAddress',$true)
+                    $udp.EnableBroadcast = $true
+                    $udp.Bind($endpoint)
+                }
                 $destination = [Net.IPEndPoint]::new((Get-DiscoveryBroadcast $local), $port)
             } catch {
                 if ($udp) { $udp.Dispose(); $udp = $null }
@@ -1097,12 +1319,25 @@ function Send-DiscoveryAdvertisement {
                 $family = [Net.Sockets.AddressFamily]::InterNetwork
                 $group = [ipaddress]$definition.IPv4
                 $broadcast = Get-DiscoveryBroadcast $local
-                $ubdpReceiver = $udpType::new($family, $definition.Port, $group, $index)
-                $ubdpSender = $udpType::new($family, $definition.Port, $null, $index, $local.Address)
+                if ($protectedUbnt) {
+                    if (!$ElevationGrant) { throw 'Start with network access to use this Discovery port.' }
+                    if (!$portLease) { $portLease = $ElevationGrant.BeginRun($false) }
+                    $rx = $portLease.OpenLinuxSocket([Net.IPEndPoint]::new([ipaddress]::Any, $definition.Port), $false, 'ReuseAddress,PacketInformation', 0)
+                    $ubdpReceiver = $udpType::new($family, $definition.Port, $group, $index, $null, $rx)
+                    $tx = $portLease.OpenLinuxSocket([Net.IPEndPoint]::new($local.Address, $definition.Port), $false, 'ReuseAddress,PacketInformation', 0)
+                    $ubdpSender = $udpType::new($family, $definition.Port, $null, $index, $local.Address, $tx)
+                } else {
+                    $ubdpReceiver = $udpType::new($family, $definition.Port, $group, $index)
+                    $ubdpSender = $udpType::new($family, $definition.Port, $null, $index, $local.Address)
+                }
             } catch {
                 if ($ubdpReceiver) { $ubdpReceiver.Dispose(); $ubdpReceiver = $null }
                 $failures['UBNT'] = $_.Exception.GetBaseException().Message
             }
+        }
+        if ($portLease -and !(($protectedMndp -and $udp) -or ($protectedUbnt -and $ubdpSender))) {
+            $portLease.Dispose()
+            $portLease = $null
         }
         $protocols = @($requested.Where({ ($_ -in 'LLDP','CDP' -and $ethernet) -or ($_ -eq 'MNDP' -and $udp) }))
         foreach ($name in $requested) {
@@ -1126,6 +1361,7 @@ function Send-DiscoveryAdvertisement {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $nextSend = $nextReply = 0.0
         $sequence = 0
+        $released = [ordered]@{}
         if ($ubdpSender) {
             $replies = @{
                 1 = $wire::BuildUbdpReply(1, $mac, $hostname, $local.Address)
@@ -1138,6 +1374,55 @@ function Send-DiscoveryAdvertisement {
         }
         while (($protocols.Count -or $ubdpSender) -and !$StopToken.IsCancellationRequested -and
             (!$DurationSeconds -or $clock.Elapsed.TotalSeconds -lt $DurationSeconds)) {
+            if ($portLease -and $portLease.StopRequested.IsCancellationRequested) {
+                Write-Warning "Protected Discovery UDP announcements stopped. $($portLease.StopReason)"
+                if ($protectedMndp -and $udp) {
+                    $released['MNDP'] = $portLease.StopReason
+                    $protocols = @($protocols -ne 'MNDP')
+                    $udp.Dispose()
+                    $udp = $null
+                }
+                if ($protectedUbnt) {
+                    if ($ubdpReceiver) { $ubdpReceiver.Dispose(); $ubdpReceiver = $null }
+                    if ($ubdpSender) {
+                        $released['UBNT'] = $portLease.StopReason
+                        $ubdpSender.Dispose()
+                        $ubdpSender = $null
+                    }
+                }
+                $portLease.Dispose()
+                $portLease = $null
+            }
+            if ($portLease -and !(($protectedMndp -and $udp) -or ($protectedUbnt -and $ubdpSender))) {
+                $portLease.Dispose()
+                $portLease = $null
+            }
+            if ($lease -and ($lease.StopRequested.IsCancellationRequested -or !$protocols.Where({ $_ -in 'LLDP','CDP' }, 'First').Count)) {
+                if ($lease.StopRequested.IsCancellationRequested) {
+                    Write-Warning "Elevated Discovery announcements stopped. $($lease.StopReason)"
+                    foreach ($name in $protocols.Where({ $_ -in 'LLDP','CDP' })) {
+                        $released[$name] = $lease.StopReason
+                    }
+                }
+                if ($advertisedLldp -and $ethernet) {
+                    try { $ethernet.Send($wire::BuildAdvertisement('LLDP', $mac, $hostname, $adapter.Name, 0, 0, $null)) }
+                    catch { Write-Verbose $_.Exception.GetBaseException().Message }
+                }
+                $lease.Dispose()
+                $lease = $null
+                $ethernet = $null
+                $advertisedLldp = $false
+                $protocols = @($protocols.Where({ $_ -notin 'LLDP','CDP' }))
+            }
+            foreach ($release in $released.GetEnumerator()) {
+                $state = $states[$release.Key]
+                $state.NextSend = $null
+                $state.AwaitingProbe = $false
+                $state.Summary = "Stopped. $($release.Value)"
+                [pscustomobject](@{ PSTypeName = 'NetworkTools.DiscoveryAdvertisement' } + $state)
+            }
+            $released.Clear()
+            if (!$protocols.Count -and !$ubdpSender) { break }
             $elapsed = $clock.Elapsed.TotalSeconds
             if ($ubdpSender -and $elapsed -ge $nextReply) {
                 try {
@@ -1150,6 +1435,8 @@ function Send-DiscoveryAdvertisement {
                     Write-Warning "UBDP $($replyStatus.Summary)"
                     $ubdpSender.Dispose()
                     $ubdpSender = $null
+                    $ubdpReceiver.Dispose()
+                    $ubdpReceiver = $null
                     $probe = $null
                 }
                 if ($probe -and $probe.Bytes.Length -eq 4 -and $probe.Source.Port -gt 0 -and
@@ -1190,6 +1477,7 @@ function Send-DiscoveryAdvertisement {
                     $state.Summary = "Sending stopped. $($_.Exception.GetBaseException().Message)"
                     Write-Warning "$name $($state.Summary)"
                     $protocols = @($protocols -ne $name)
+                    if ($name -eq 'MNDP') { $udp.Dispose(); $udp = $null }
                 }
                 [pscustomobject](@{ PSTypeName = 'NetworkTools.DiscoveryAdvertisement' } + $state)
             }
@@ -1207,6 +1495,8 @@ function Send-DiscoveryAdvertisement {
             } catch { Write-Verbose "Could not send the LLDP shutdown frame. $($_.Exception.GetBaseException().Message)" }
             finally { $ethernet.Dispose() }
         }
+        if ($lease) { $lease.Dispose() }
+        if ($portLease) { $portLease.Dispose() }
     }
 }
 

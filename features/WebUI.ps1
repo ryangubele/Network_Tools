@@ -43,6 +43,10 @@ function Test-NetworkToolsWebInput {
             'tls-endpoint' { $null = Resolve-TlsInspectorEndpoint $value }
             'tls-name' { $null = Resolve-TlsInspectorHost $value 'TLS server name' -NoScope }
             'ntp-server' { $null = Get-NtpEndpointSpec $value 123 }
+            'ntp-server-fault' {
+                $fault = ConvertFrom-NtpFaultText $value -Server
+                return @{ ok = $true; sourcePort = $fault.SourcePort }
+            }
             { $_ -cin 'ntp-servers','ntp-broadcasts','ntp-multicast-groups' } {
                 foreach ($entry in (($value -split '[\s,]+') -ne '')) {
                     $null = switch -CaseSensitive ($Kind) {
@@ -270,8 +274,7 @@ function Start-NetworkToolsWebUI {
     Print the local address without opening the default browser.
     #>
     [CmdletBinding()]
-    param ([ValidateRange(1, 65535)][int]$Port = 13579, [string]$OutputPath = '.', [switch]$NoBrowser,
-        [Parameter(DontShow)][ValidateSet('dhcp','discovery','discovery-sender','traceroute')][string]$InitialTool)
+    param ([ValidateRange(1, 65535)][int]$Port = 13579, [string]$OutputPath = '.', [switch]$NoBrowser)
 
     $ErrorActionPreference = 'Stop'
     $explicitPort = $PSBoundParameters.ContainsKey('Port')
@@ -298,8 +301,13 @@ function Start-NetworkToolsWebUI {
     $canElevateDhcp = !$dhcpAvailable -and (($IsWindows -and [Environment]::UserInteractive) -or $packetLauncher)
     $catalog.dhcpAccess = @{ available = $dhcpAvailable; canElevate = $canElevateDhcp; windows = $IsWindows }
     $udpBind = Get-UdpServerBindAccess
+    $directAccess = $dhcpAvailable -and $udpBind.available
     $catalog.udpBind = @{ available = $udpBind.available; firstUnprivilegedPort = $udpBind.firstUnprivilegedPort
-        canElevate = [bool]$udpBind.launcher }
+        canElevate = [bool]$packetLauncher }
+    if ($IsLinux) {
+        $catalog.linuxIcmp = Test-NetworkToolsLinuxIcmp 'InterNetwork'
+        $catalog.linuxIcmpV6 = Test-NetworkToolsLinuxIcmp 'InterNetworkV6'
+    }
     $catalog.tftpBind = $catalog.udpBind
     $catalog.syslogLogCapacity = Get-NetworkToolsMemoryLimit
     $pktmonAvailable = $false
@@ -326,10 +334,19 @@ function Start-NetworkToolsWebUI {
     $catalog.dhcpTabLimit = $dhcpTabLimit
     $catalog.discoveryAccess = @{ windows = $IsWindows; raw = $dhcpAvailable; pktmon = $pktmonAvailable
         captureProtocols = $script:DiscoveryCaptureProtocols; canElevate = $canElevateDhcp; npcap = $npcapPending }
+    if ($IsLinux) {
+        $udpPorts = @{}
+        foreach ($protocol in $script:DiscoveryUdpProtocols.GetEnumerator()) {
+            $definition = $protocol.Value
+            $udpPorts[$protocol.Key] = @($definition.Port
+                if ($definition.IPv6Port) { $definition.IPv6Port }
+                if ($definition.AdditionalPort) { $definition.AdditionalPort })
+        }
+        $catalog.discoveryAccess.udpPorts = $udpPorts
+    }
     $listener = $null
     $xdpInstall = $null
     $xdpPendingRestart = $false
-    $elevation = $null
     $hostJob = $null
     $certificateTools = $certificateReader = $null
     $certificateLoads = [Collections.Generic.List[object]]::new()
@@ -481,19 +498,18 @@ function Start-NetworkToolsWebUI {
         }
     }
     $worker = {
-        param ($module, $command, $arguments, $launcher)
+        param ($module, $command, $arguments)
         $ErrorActionPreference = 'Stop'
         $loaded = Import-Module $module -PassThru -ErrorAction Stop
-        if ($launcher -or $command -in 'Invoke-DhcpClient','Invoke-DhcpServer') {
+        if ($command -in 'Invoke-DhcpClient','Invoke-DhcpServer') {
             & $loaded {
-                param($launcher, $manifest, $settings, $toolCommand)
-                if ($launcher) { Start-LinuxToolElevation $launcher $manifest $settings $toolCommand }
-                else { Invoke-NetworkToolsWebCommand $toolCommand $settings }
-            } $launcher $module $arguments $command
+                param($settings, $toolCommand)
+                Invoke-NetworkToolsWebCommand $toolCommand $settings
+            } $arguments $command
             return
         }
         if ($command -eq 'Restart-NetworkToolsXdpDriver') {
-            & $loaded { Restart-NetworkToolsXdpDriver }
+            & $loaded { param($settings) Restart-NetworkToolsXdpDriver @settings } $arguments
             return
         }
         if ($command -eq 'Get-TlsCertificate' -and $arguments.Contains('CertificateData')) {
@@ -561,6 +577,7 @@ function Start-NetworkToolsWebUI {
                 $networkInterfaces = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
                 $allAdapters = @(Get-DhcpAdapters -IncludeDown -NetworkInterfaces $networkInterfaces | Sort-Object Name)
                 $adapters = @($allAdapters.Where({ Test-NetworkAdapterUp $_ }))
+                $listenerUdpPortsByAdapter = @{}
                 $result = @{
                     adapters = @($adapters | ForEach-Object Name)
                     serverAdapters = @($allAdapters | ForEach-Object Name)
@@ -570,12 +587,17 @@ function Start-NetworkToolsWebUI {
                     listenAddresses = @(
                         foreach ($adapter in $networkInterfaces) {
                             if (!(Test-NetworkAdapterUp $adapter)) { continue }
-                            foreach ($ip in $adapter.GetIPProperties().UnicastAddresses) {
+                            $properties = $adapter.GetIPProperties()
+                            if ($IsLinux -and $adapter -in $adapters) {
+                                $listenerUdpPortsByAdapter[$adapter.Name] = Get-DiscoveryListenerUdpPorts $adapter $properties
+                            }
+                            foreach ($ip in $properties.UnicastAddresses) {
                                 @{ value = $ip.Address.ToString(); label = $adapter.Name }
                             }
                         }
                     )
                 }
+                if ($IsLinux) { $result.listenerUdpPortsByAdapter = $listenerUdpPortsByAdapter }
                 $senderAdapters = @(Get-DiscoverySenderAdapters $adapters)
                 $result.senderAdapters = @($senderAdapters | ForEach-Object Name)
                 $result.senderAutomaticAdapter = (Select-DhcpAutomaticAdapter $senderAdapters).Name
@@ -663,12 +685,16 @@ function Start-NetworkToolsWebUI {
         Write-Host "Network Tools is listening at $address/  (Ctrl+C to stop)"
         if ($savingOff) { Write-Host $savingOff }
         if (!$NoBrowser) {
-            $browserUrl = if ($InitialTool) { "$address/#$InitialTool" } else { "$address/" }
+            $browserUrl = "$address/"
             try { [void][Diagnostics.Process]::Start([Diagnostics.ProcessStartInfo]@{ FileName = $browserUrl; UseShellExecute = $true }) }
             catch { Write-Warning "Open $browserUrl in a browser." }
         }
         $pending = $listener.GetContextAsync()
         $traceHub = $null
+        $networkElevation = $null
+        $networkApproval = $null
+        $networkElevationState = if ($directAccess) { 'Direct' } else { 'Inactive' }
+        $missingElevationWorkers = @()
         $traceJobs = [Collections.Generic.List[object]]::new()
         $traceWarnings = New-NetworkTraceWarnings
         $traceLookups = [Collections.Generic.List[object]]::new()
@@ -743,7 +769,27 @@ function Start-NetworkToolsWebUI {
         while ($listener.IsListening -and !$shutdownRequested) {
             # Observe before draining so a notification racing this pass cannot be lost.
             $changed = $wakeup.Observe()
-            if ($traceHub) { Update-NetworkTraceJobs $traceHub $traceJobs $manifest $capacity -Wakeup $wakeup -Reported $traceWarnings }
+            if ($networkApproval -and $networkApproval.Task.IsCompleted) {
+                try {
+                    $networkApproval.Task.GetAwaiter().GetResult()
+                    try { & $sendAgentJson $networkApproval.Response ($networkElevation.GetStatus()) } catch {}
+                } catch {
+                    try { & $sendAgentText $networkApproval.Response 409 (Get-NetworkTraceError $_.Exception) } catch {}
+                } finally {
+                    try { $networkApproval.Response.Close() } catch {}
+                    $networkApproval = $null
+                }
+            }
+            if ($traceHub) { Update-NetworkTraceJobs $traceHub $traceJobs $manifest $capacity -Wakeup $wakeup -Reported $traceWarnings -ElevationGrant $networkElevation }
+            if ($networkElevation) {
+                $accessStatus = $networkElevation.GetStatus()
+                if ($accessStatus.State -cne $networkElevationState -or
+                    ($accessStatus.MissingWorkers -join ',') -cne ($missingElevationWorkers -join ',')) {
+                    $networkElevationState = $accessStatus.State
+                    $missingElevationWorkers = @($accessStatus.MissingWorkers)
+                    $version++
+                }
+            }
             # Resolve once on the requesting host without blocking other tabs, incoming peers or trace jobs.
             foreach ($lookup in $traceLookups.ToArray()) {
                 if (!$lookup.Task.IsCompleted -and $lookup.Deadline -gt [datetime]::UtcNow) { continue }
@@ -812,6 +858,7 @@ function Start-NetworkToolsWebUI {
                         $catalog.dhcpAccess.automaticAdapter = $catalog.discoveryAccess.automaticAdapter = $result.automaticAdapter
                         $catalog.dhcpAccess.xdp = $result.xdp
                         $catalog.discoveryAccess.npcap = $result.npcap
+                        if ($IsLinux) { $catalog.discoveryAccess.listenerUdpPortsByAdapter = $result.listenerUdpPortsByAdapter }
                         foreach ($npcapField in $npcapFields) {
                             $npcapField.disabled = !$result.npcap.available
                             $npcapField.disabledReason = $result.npcap.reason
@@ -879,34 +926,23 @@ function Start-NetworkToolsWebUI {
                 }
             }
             if ($xdpInstall -and $xdpInstall.Job.State -in 'Completed','Failed','Stopped') {
+                $setupWarnings = @()
                 try {
-                    $result = Receive-Job $xdpInstall.Job -ErrorAction Stop
+                    $result = Receive-Job $xdpInstall.Job -ErrorAction Stop -WarningAction SilentlyContinue -WarningVariable setupWarnings
                     if (!$result) { throw 'The XDP installer returned no result.' }
+                    if ($setupWarnings.Count) { $result.message += ' ' + ($setupWarnings -join ' ') }
                     $xdpPendingRestart = $result.state -eq 'PendingRestart'
                     & $sendSenderJson $xdpInstall.Response $result
                     $xdpInstall.Response.Close()
                 } catch {
                     try {
-                        & $sendSenderJson $xdpInstall.Response @{ message = $_.Exception.GetBaseException().Message } 500
+                        $setupError = (@($_.Exception.GetBaseException().Message) + $setupWarnings) -join ' '
+                        & $sendSenderJson $xdpInstall.Response @{ message = $setupError } 500
                         $xdpInstall.Response.Close()
                     } catch { $xdpInstall.Response.Abort() }
                 } finally {
                     Remove-Job $xdpInstall.Job -Force
                     $xdpInstall = $null
-                }
-            }
-            if ($elevation -and $elevation.Process.HasExited) {
-                try {
-                    switch ($elevation.Process.ExitCode) {
-                        0 { $elevation.Response.StatusCode = 204 }
-                        2 { $elevation.Response.StatusCode = 409; $elevation.Response.StatusDescription = 'Windows elevation was canceled' }
-                        default { $elevation.Response.StatusCode = 500; $elevation.Response.StatusDescription = 'Could not start the web UI as administrator' }
-                    }
-                    $elevation.Response.Close()
-                } catch { $elevation.Response.Abort() }
-                finally {
-                    $elevation.Process.Dispose()
-                    $elevation = $null
                 }
             }
             foreach ($load in $certificateLoads.ToArray()) {
@@ -1008,11 +1044,6 @@ function Start-NetworkToolsWebUI {
                     if ($msg) { $run.View.message = [string]$msg; $version++ }
                 }
                 foreach ($record in $records) {
-                    if ($record.PSObject.TypeNames -contains 'NetworkTools.ElevationApproved') {
-                        $run.View.elevatedBind = $false
-                        $version++
-                        continue
-                    }
                     if ($null -ne $run.DiscoveryEvidence -and $record.Time -lt $run.DiscoveryResetAfter) { continue }
                     if ($run.View.tool -eq 'snmp') {
                         $run.View.browser = $record
@@ -1215,6 +1246,8 @@ function Start-NetworkToolsWebUI {
                             networkRevision = $ntpDhcp.Revision
                             agent = Get-NetworkToolsAgentView $agent
                             trace = $traceUpdate
+                            networkAccess = $networkElevationState
+                            missingElevationWorkers = $missingElevationWorkers
                         } -Depth 16 -Compress
                         $packet = "data: $json`n`n"
                     } elseif ($traceUpdate) {
@@ -1248,6 +1281,7 @@ function Start-NetworkToolsWebUI {
                 $tasks = [Threading.Tasks.Task[]]@(
                     $pending
                     $changed
+                    if ($networkApproval) { $networkApproval.Task }
                     if ($logSignal -and !$logPending) { $logSignal }
                     foreach ($download in $downloads) { $download.Copy }
                     foreach ($lookup in $traceLookups) { $lookup.Task }
@@ -1328,6 +1362,46 @@ function Start-NetworkToolsWebUI {
                             continue
                         }
                     }
+                }
+                if (($IsWindows -or $IsLinux) -and $path -cmatch '^/network/access/(start|stop|status)$') {
+                    $accessAction = $Matches[1]
+                    if (!(Test-NetworkToolsWebAccessRequest $request $address)) {
+                        $response.StatusCode = 403
+                        continue
+                    }
+                    if ($accessAction -eq 'start' -and !$directAccess) {
+                        $grantTool = $request.Headers['X-Network-Tools-Grant-Tool']
+                        if ($grantTool -cnotin 'traceroute','dhcp','dhcpserver','discovery','discovery-sender','bandwidth','scan',
+                            'dnsserver','ntpserver','ntplistener','snmpserver','syslog','tftpserver') { $response.StatusCode = 403; continue }
+                        $held = $null
+                        foreach ($holdKey in @($agent.Holds.Keys)) {
+                            if ($holdKey -cne $grantTool -and !$holdKey.StartsWith("$grantTool/", [StringComparison]::Ordinal)) { continue }
+                            $held = Get-NetworkToolsAgentHoldMessage $agent $holdKey
+                            if ($held) { break }
+                        }
+                        if ($held) { & $sendAgentText $response 409 $held; $held = $null; continue }
+                        if (($IsWindows -and (!$canElevateDhcp -or (Test-NetworkTraceNonInteractive) -or $env:SSH_CONNECTION -or
+                            $env:SSH_TTY -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0)) -or ($IsLinux -and !$packetLauncher)) {
+                            & $sendAgentText $response 409 'Network access approval is unavailable in this session.'
+                            continue
+                        }
+                        if ($networkApproval) { & $sendAgentText $response 409 'Network access approval is already pending.'; continue }
+                        if (!$networkElevation) {
+                            Initialize-NetworkToolsElevation
+                            $networkElevation = [NetworkTools.Elevation.ElevationGrant]::new([Action]$wakeup.Notify)
+                        }
+                        $task = if ($IsWindows) { Start-WindowsNetworkToolsGrant $networkElevation }
+                            else { Start-LinuxNetworkToolsGrant $networkElevation }
+                        $networkApproval = @{ Response = $response; Task = $task }
+                        $isStream = $true
+                        continue
+                    }
+                    if ($accessAction -eq 'stop' -and $networkElevation) { $networkElevation.Stop() }
+                    $accessStatus = if ($networkElevation) { $networkElevation.GetStatus() }
+                        elseif ($directAccess) { @{ State = 'Direct'; ActiveRuns = 0 } }
+                        else { @{ State = 'Inactive'; ActiveRuns = 0 } }
+                    & $sendAgentJson $response $accessStatus
+                    continue
                 }
                 if ($path -ceq '/trace/peers') {
                     if ($request.HttpMethod -cne 'POST' -or $request.Headers['X-Network-Tools'] -cne '1' -or
@@ -2032,8 +2106,7 @@ function Start-NetworkToolsWebUI {
                     $response.StatusCode = 202
                     $shutdownRequested = $true
                 } elseif ($request.HttpMethod -eq 'POST' -and $path -cin '/tools/discovery-sender/install-xdp','/tools/discovery-sender/restart-xdp') {
-                    if (!$IsWindows -or $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1' -or
-                        $request.ContentType -notmatch '^application/json(;|$)') {
+                    if (!$IsWindows -or !(Test-NetworkToolsWebAccessRequest $request $address)) {
                         $response.StatusCode = 403
                         continue
                     }
@@ -2043,6 +2116,21 @@ function Start-NetworkToolsWebUI {
                         continue
                     }
                     $restartDriver = $path -ceq '/tools/discovery-sender/restart-xdp'
+                    $setup = @{ FromWeb = $true }
+                    if (!$dhcpAvailable) {
+                        $held = Get-NetworkToolsAgentHoldMessage $agent 'discovery-sender'
+                        if ($held) { & $sendSenderJson $response @{ message = $held } 409; continue }
+                        if (!$canElevateDhcp -or (Test-NetworkTraceNonInteractive) -or $env:SSH_CONNECTION -or $env:SSH_TTY -or
+                            [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+                            & $sendSenderJson $response @{ message = 'Windows network access is unavailable in this session.' } 409
+                            continue
+                        }
+                        if (!$networkElevation) {
+                            Initialize-NetworkToolsElevation
+                            $networkElevation = [NetworkTools.Elevation.ElevationGrant]::new([Action]$wakeup.Notify)
+                        }
+                        $setup.ElevationGrant = $networkElevation
+                    }
                     if ($restartDriver) {
                         if ($runs['discovery-sender'].Job) {
                             & $sendSenderJson $response @{ message = 'Stop the Discovery sender before restarting the driver.' } 409
@@ -2052,53 +2140,24 @@ function Start-NetworkToolsWebUI {
                             & $sendSenderJson $response @{ message = 'The XDP driver restart is unavailable. Check availability and try again.' } 403
                             continue
                         }
-                        $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,'Restart-NetworkToolsXdpDriver',@{} -ThrottleLimit $capacity
+                        $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,'Restart-NetworkToolsXdpDriver',$setup -ThrottleLimit $capacity
                     } else {
-                        $setup = @{ Confirm = $false; EnableForCurrentUser = ($request.QueryString['enableForCurrentUser'] -ceq '1') }
+                        $setup.Confirm = $false
+                        $setup.EnableForCurrentUser = ($request.QueryString['enableForCurrentUser'] -ceq '1')
                         $job = Start-ThreadJob -ScriptBlock $worker -ArgumentList $manifest,'Install-NetworkToolsXdp',$setup -ThrottleLimit $capacity
                     }
                     $wakeup.WatchJob($job, $false)
                     $xdpInstall = @{ Job = $job; Response = $response; RestartDriver = $restartDriver }
                     $isStream = $true
-                } elseif ($IsWindows -and $request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(dhcp|discovery|discovery-sender|traceroute)/elevate$') {
-                    $initial = $Matches[1]
-                    if (!$canElevateDhcp -or $request.Headers['Origin'] -cne $address -or $request.Headers['X-Network-Tools'] -cne '1') {
-                        $response.StatusCode = 403
-                        continue
-                    }
-                    if ($elevation) { $response.StatusCode = 409; continue }
-                    if ($initial -eq 'traceroute' -and !$pktmonAvailable -and !$catalog.discoveryAccess.npcap.requiresElevation) {
-                        $response.StatusCode = 403
-                        continue
-                    }
-                    if ($initial -eq 'discovery-sender' -and !(Get-DiscoverySenderXdpAccess -PendingRestart:$xdpPendingRestart).canElevate) {
-                        $response.StatusCode = 403
-                        continue
-                    }
-                    $elevation = @{ Process = Start-NetworkToolsWebElevation -Manifest $manifest -OutputPath $folder -Tool $initial
-                        Response = $response }
-                    $isStream = $true
-                    $wakeup.WatchProcess($elevation.Process)
-                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(discovery-sender|[a-z]+)(?:/([a-f0-9]{32}))?/(start|stop|add|close|leave|elevate|apply|reset|send-early|browse|save)$') {
+                } elseif ($request.HttpMethod -eq 'POST' -and $path -cmatch '^/tools/(discovery-sender|[a-z]+)(?:/([a-f0-9]{32}))?/(start|stop|add|close|leave|apply|reset|send-early|browse|save)$') {
                     $id = $Matches[1]
                     $slot = if ($Matches[2]) { $Matches[2] } else { $id }
                     # Tab ids are only unique within a tool, so runs are keyed by tool/tab.
                     $runKey = if ($slot -ceq $id) { $id } else { "$id/$slot" }
                     $action = $Matches[3]
                     if ($action -eq 'save' -and $id -ne 'syslog') { $response.StatusCode = 404; continue }
-                    # Standard local and peer traces share the workspace. Only the
-                    # Linux packet-access worker uses the generic tool runner.
+                    # Local and peer traces share the workspace.
                     if ($id -eq 'traceroute' -and $action -eq 'start') { $response.StatusCode = 404; continue }
-                    $launcher = $null
-                    if ($action -eq 'elevate') {
-                        if ($id -in 'tftpserver','snmpserver','ntpserver','ntplistener','syslog' -and $slot -eq $id) {
-                            $launcher = $udpBind.launcher
-                        } elseif ($IsLinux -and $id -in 'dhcp','dhcpserver','discovery','discovery-sender','traceroute') {
-                            $launcher = $packetLauncher
-                        } else { $response.StatusCode = 404; continue }
-                        if (!$launcher -or $request.Headers['Origin'] -cne $address) { $response.StatusCode = 403; continue }
-                        $action = 'start'
-                    }
                     $tool = $catalog.tools.Where({ $_.id -ceq $id }) | Select-Object -First 1
                     $agentTicket = $request.Headers['X-Network-Tools-Ticket']
                     if ($agentTicket -cnotmatch '^t[a-f0-9]{32}$') { $agentTicket = $null }
@@ -2121,15 +2180,16 @@ function Start-NetworkToolsWebUI {
                         $owner = $request.Headers['X-Network-Tools-Owner']
                         if ($owner -cnotmatch '^[a-f0-9]{32}$') { $response.StatusCode = 403; continue }
                         $available = if ($id -eq 'dhcpserver') { $dhcpServerAvailable } else { $dhcpAvailable }
-                        if ($launcher -and $available) { $response.StatusCode = 400; continue }
-                        if ($action -eq 'start' -and !$available -and !$launcher) {
+                        $granted = $networkElevation -and $networkElevation.GetStatus().State -eq 'Active'
+                        $regularNpcap = $IsWindows -and $id -eq 'dhcp' -and $catalog.discoveryAccess.npcap.available
+                        if ($action -eq 'start' -and !$available -and !$granted -and !$regularNpcap) {
                             $response.StatusCode = 403
                             $response.ContentType = 'text/plain; charset=utf-8'
                             $reason = if ($packetLauncher) {
-                                if ($id -eq 'dhcpserver') { 'The DHCP server requires CAP_NET_RAW and access to UDP port 67. Choose Start as administrator.' }
-                                else { 'The DHCP packet socket requires CAP_NET_RAW. Choose Start as administrator.' }
+                                if ($id -eq 'dhcpserver') { 'The DHCP server requires packet access and UDP port 67. Choose Start with network access.' }
+                                else { 'The DHCP packet socket requires network access. Choose Start with network access.' }
                             } elseif ($id -eq 'dhcpserver') { $dhcpServerUnavailableReason } elseif ($IsWindows) {
-                                'The DHCP reply socket requires administrator access. Open PowerShell as administrator and restart the web UI.'
+                                'The DHCP reply socket requires administrator access. Choose Start with network access.'
                             } else {
                                 'The DHCP packet socket requires CAP_NET_RAW. Run PowerShell as root or with CAP_NET_RAW and restart the web UI.'
                             }
@@ -2364,24 +2424,8 @@ function Start-NetworkToolsWebUI {
                         if ($id -eq 'dhcp' -and $argsMap.UseEthernet -and $argsMap.UseNpcap) {
                             throw 'Choose one DHCP Ethernet transport.'
                         }
-                        if ($IsLinux -and $id -in 'discovery','discovery-sender') {
-                            $rawProtocols = if ($id -eq 'discovery') { $script:DiscoveryCaptureProtocols + 'OSPF' } else { 'LLDP','CDP' }
-                            $rawRequested = @($argsMap.Protocol | Where-Object { $_ -in $rawProtocols }).Count -gt 0
-                            # Automatic and PTP can use UDP alone or include Ethernet with approval.
-                            $optionalCapture = !$argsMap.Protocol -or ($id -eq 'discovery' -and 'PTP' -in $argsMap.Protocol)
-                            if ($launcher -and ($dhcpAvailable -or (!$optionalCapture -and !$rawRequested))) {
-                                $response.StatusCode = 400
-                                continue
-                            }
-                            if (!$launcher -and !$dhcpAvailable -and $rawRequested) {
-                                $response.StatusCode = 403
-                                $response.ContentType = 'text/plain; charset=utf-8'
-                                $reason = if ($packetLauncher) { 'Choose Start as administrator or select UDP protocols.' }
-                                    else { 'Start PowerShell with CAP_NET_RAW or select UDP protocols.' }
-                                $bytes = [Text.Encoding]::UTF8.GetBytes("The selected protocols require CAP_NET_RAW. $reason")
-                                $response.OutputStream.Write($bytes, 0, $bytes.Length)
-                                continue
-                            }
+                        if ($id -eq 'dhcp' -and !$available -and !$granted -and !$argsMap.UseNpcap) {
+                            throw 'Choose Npcap or start with network access to use the selected DHCP transport.'
                         }
                         if ($id -eq 'discovery-sender' -and $xdpInstall.RestartDriver) {
                             $response.StatusCode = 409
@@ -2390,19 +2434,28 @@ function Start-NetworkToolsWebUI {
                             $response.OutputStream.Write($bytes, 0, $bytes.Length)
                             continue
                         }
+                        if ($IsLinux -and !$dhcpAvailable -and $argsMap.Protocol.Count -and $id -in 'discovery','discovery-sender') {
+                            $packetProtocols = if ($id -eq 'discovery-sender') { 'LLDP','CDP' }
+                                else { @($script:DiscoveryCaptureProtocols) + @('OSPF') }
+                            $access = if ($networkElevation) { $networkElevation.GetStatus() }
+                            if (!($argsMap.Protocol | Where-Object { $_ -notin $packetProtocols }) -and
+                                ($access.State -ne 'Active' -or $access.MissingWorkers -contains 'packet')) {
+                                & $sendAgentText $response 403 'The selected protocols need packet access. Choose Start with network access.'
+                                continue
+                            }
+                        }
                         if ($id -in 'tftpserver','snmpserver','ntpserver','ntplistener','syslog') {
                             $requestPort = switch ($id) { 'snmpserver' { 161 } 'ntpserver' { 123 } 'ntplistener' { 123 } 'syslog' { 514 } default { 69 } }
                             if ($argsMap.Contains('Port') -and (![int]::TryParse([string]$argsMap.Port, [ref]$requestPort) -or
                                 $requestPort -lt 0 -or $requestPort -gt 65535)) { throw 'Enter a UDP port between 0 and 65535.' }
                             $requiresElevation = !$udpBind.available -and $requestPort -gt 0 -and $requestPort -lt $udpBind.firstUnprivilegedPort
-                            if ($requiresElevation -and !$launcher) {
+                            if ($requiresElevation -and (!$networkElevation -or $networkElevation.GetStatus().State -ne 'Active')) {
                                 $response.StatusCode = 403
                                 $response.ContentType = 'text/plain; charset=utf-8'
                                 $bytes = [Text.Encoding]::UTF8.GetBytes((Get-UdpServerBindMessage $requestPort $udpBind.firstUnprivilegedPort))
                                 $response.OutputStream.Write($bytes, 0, $bytes.Length)
                                 continue
                             }
-                            if ($launcher -and !$requiresElevation) { $response.StatusCode = 400; continue }
                         }
                         if ($id -eq 'dnsserver') {
                             $mode = $argsMap.Mode ?? 'Forward'
@@ -2437,7 +2490,7 @@ function Start-NetworkToolsWebUI {
                                     throw 'Enter a whole-number port from 1 to 65535.'
                                 }
                                 $serverType::CheckForwarding([Net.IPEndPoint]::new($ip, [int]$portValue), $config, $otherListeners)
-                                $dnsListener = Start-DnsServerListener -ListenAddress $ip -Port $portValue -Settings $config
+                                $dnsListener = Start-DnsServerListener $ip $portValue $config -ElevationGrant $networkElevation -NoElevationPrompt
                                 $settings.ListenAddress = $ip.ToString()
                                 $settings.Port = $dnsListener.Endpoint.Port
                                 $run = @{ Key = $runKey; DnsListener = $dnsListener; View = @{
@@ -2458,6 +2511,10 @@ function Start-NetworkToolsWebUI {
                         $stopSource = $null
                         $memoryCsv = $null
                         if ($id -eq 'bandwidth') {
+                            $argsMap.NoElevationPrompt = $true
+                            if ($networkElevation -and $networkElevation.GetStatus().State -eq 'Active') {
+                                $argsMap.ElevationGrant = $networkElevation
+                            }
                             if ($argsMap.Interop) {
                                 if ($argsMap.Interop -cnotin 'iperf3', 'iperf2', 'btest' -or !$argsMap.InteropArgs -or
                                     $argsMap.Peer -or $argsMap.Multicast -or $argsMap.UseNpcap) {
@@ -2539,11 +2596,6 @@ function Start-NetworkToolsWebUI {
                             $argsMap.StopToken = $stopSource.Token
                         }
                         if ($id -eq 'scan') { $argsMap.StreamLookups = $true }
-                        if ($id -eq 'traceroute') {
-                            if (!$launcher -or $dhcpAvailable -or $argsMap.Probe -eq 'UDP') { $response.StatusCode = 400; continue }
-                            $settings.Destination = $argsMap.Destination
-                            $argsMap.Stream = $true
-                        }
                         if ($id -in 'ntp','ntpserver','ntpcontrol','ntplistener') { $argsMap.AsObject = $true }
                         if ($id -eq 'ntp') { $argsMap.StreamSamples = $true }
                         if ($id -eq 'ntpserver' -and $argsMap.CertificatePassword) {
@@ -2554,6 +2606,8 @@ function Start-NetworkToolsWebUI {
                                 throw 'The DHCP session limit is full. Close a DHCP tab with a session to start another.'
                             }
                             if ($id -eq 'dhcp' -and $xdpPendingRestart) { $argsMap.XdpPendingRestart = $true }
+                            if ($granted) { $argsMap.ElevationGrant = $networkElevation }
+                            if ($id -eq 'dhcpserver') { $argsMap.NoElevationPrompt = $true }
                         }
                         if ($id -eq 'snmp') { $argsMap.BrowserActions = [Collections.Concurrent.ConcurrentQueue[object]]::new() }
                         if ($owner -or $id -in 'scan','traceroute','discovery','discovery-sender','tls','snmp','ntp','ntpserver','ntpcontrol','ntplistener','syslog') {
@@ -2567,6 +2621,12 @@ function Start-NetworkToolsWebUI {
                             $sendEarly = [Threading.AutoResetEvent]::new($false)
                             $argsMap.SendEarly = $sendEarly
                         }
+                        if ($id -in 'discovery','discovery-sender','scan','ntpserver','ntplistener','snmpserver','syslog','tftpserver') {
+                            $argsMap.NoElevationPrompt = $true
+                            if ($networkElevation -and $networkElevation.GetStatus().State -eq 'Active') {
+                                $argsMap.ElevationGrant = $networkElevation
+                            }
+                        }
                         $reuseBoard = $id -eq 'discovery' -and $null -ne $run.DiscoveryEvidence
                         if ($id -eq 'syslog') {
                             if (!$syslogLog) {
@@ -2576,7 +2636,6 @@ function Start-NetworkToolsWebUI {
                         }
                         $resultRows = if ($reuseBoard) { ,$run.View.rows } else { ,[Collections.Generic.Queue[object]]::new() }
                         $workerArgs = @($manifest, $tool.command, $argsMap)
-                        if ($launcher) { $workerArgs += $launcher }
                         $plotWatcher = if ($dir) {
                             try { $wakeup.WatchPlot($dir) } catch { $null }
                         }
@@ -2619,7 +2678,6 @@ function Start-NetworkToolsWebUI {
                         if ($id -eq 'syslog') {
                             $null = Update-SyslogWebView $syslogLog $runs[$runKey].View -Force
                         }
-                        if ($launcher) { $runs[$runKey].View.elevatedBind = $true }
                         Register-NetworkToolsAgentRunStart $agent $runs[$runKey] $agentTicket
                         $version++
                     }
@@ -2647,8 +2705,10 @@ function Start-NetworkToolsWebUI {
         if ($shutdownRequested) { Write-Host 'Network Tools was shut down from the web UI.' }
     } finally {
         if ($traceHub) { $traceHub.Dispose() }
+        if ($networkApproval) { $networkApproval.Response.Abort() }
         foreach ($lookup in $traceLookups) { try { $lookup.Response.Abort() } catch {} }
         foreach ($entry in $traceJobs) { Remove-Job $entry.Job -Force -ErrorAction SilentlyContinue }
+        foreach ($client in $clients) { try { $client.Response.Abort() } catch {} }
         if ($listener) { $listener.Close() }
         foreach ($batch in $snmpValidations.Values) {
             if ($batch.Job) {
@@ -2682,7 +2742,6 @@ function Start-NetworkToolsWebUI {
             if ($transfer.Stop) { $transfer.Stop.Dispose() }
         }
         $tftpShutdown.Dispose()
-        if ($elevation) { $elevation.Response.Abort(); $elevation.Process.Dispose() }
         if ($xdpInstall) {
             $xdpInstall.Response.Abort()
             Remove-Job $xdpInstall.Job -Force -ErrorAction SilentlyContinue
@@ -2708,6 +2767,7 @@ function Start-NetworkToolsWebUI {
             if ($r.StopSource) { $r.StopSource.Dispose() }
             if ($r.SendEarly) { $r.SendEarly.Dispose() }
         }
+        if ($networkElevation) { $networkElevation.Dispose() }
         if ($syslogLog) {
             $syslogLog.FinishRecording()
             $lastLog = $syslogLog.TakeChanges()

@@ -1,3 +1,5 @@
+$env:NETWORK_TOOLS_TEST_NO_ELEVATION = '1'
+
 Describe 'Startup after module import' -Tag 'StartupSpeed' {
     BeforeAll {
         $startupLimitMs = 5000

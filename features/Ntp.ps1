@@ -976,7 +976,8 @@ function Invoke-NtpServer {
         [string[]]$BroadcastFault,
         [switch]$AsObject,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
-        [Parameter(DontShow)][uint32[]]$BindIdentity
+        [Parameter(DontShow)]$ElevationGrant,
+        [Parameter(DontShow)][switch]$NoElevationPrompt
     )
 
     $ErrorActionPreference = 'Stop'
@@ -988,13 +989,8 @@ function Invoke-NtpServer {
     }
     $listenIP = ConvertTo-NetworkInput $ListenAddress '-ListenAddress'
     $Upstream = @($Upstream | ForEach-Object { $_ -split ',' } | ForEach-Object Trim | Where-Object { $_ })
-    $preBound = $null
+    $portLease = $portStop = $null
     try {
-        if ($null -ne $BindIdentity) {
-            # Only the isolated Linux helper binds as root. It drops to the requesting account before it reads any key or certificate file.
-            $tftpType = "$(Initialize-Tftp).Server" -as [type]
-            $preBound = $tftpType::BindUdpListener($listenIP, $Port, $BindIdentity)
-        }
         $config = New-NtpServerSettings -TimeSource $TimeSource -Upstream $Upstream -Stratum $Stratum -ReferenceId $ReferenceId `
             -ClockOffsetSeconds $ClockOffsetSeconds -StartTime $StartTime -Frozen $Frozen.IsPresent -ClockRatePpm $ClockRatePpm `
             -UpstreamPollSeconds $UpstreamPollSeconds -Fault $Fault -FaultClient $FaultClient -Bound $bound -Port $Port `
@@ -1010,11 +1006,20 @@ function Invoke-NtpServer {
         }
         if (!$AsObject) { foreach ($warning in $config.Warnings) { Write-Warning $warning } }
         $serverType = "$namespace.NtpServer" -as [type]
-        if ($preBound) { $server = $serverType::new($listenIP, $Port, $config.Settings, $preBound.Client) }
+        $requestedPorts = @($Port; if ($Nts) { $NtsPort }; if ($config.Settings.Fault.SourcePort) { $config.Settings.Fault.SourcePort })
+        $restrictedPort = $requestedPorts.Where({ Test-NetworkToolsProtectedPort $_ }, 'First')
+        if ($restrictedPort.Count) {
+            $portLease = New-NetworkToolsProtectedPortLease $restrictedPort[0] $ElevationGrant -NoElevationPrompt:$NoElevationPrompt
+            $portStop = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $portLease.StopRequested)
+            $StopToken = $portStop.Token
+            $factory = $portLease.LinuxSocketFactory((Get-UdpServerBindAccess).firstUnprivilegedPort)
+            $server = $serverType::new($listenIP, $Port, $config.Settings, $null, $factory)
+        }
         else { $server = $serverType::new($listenIP, $Port, $config.Settings) }
     }
     catch {
-        if ($preBound) { $preBound.Dispose() }
+        if ($portStop) { $portStop.Dispose() }
+        if ($portLease) { $portLease.Dispose() }
         $cause = $_.Exception.GetBaseException()
         if ($cause -is [Net.Sockets.SocketException]) {
             $endpointText = [Net.IPEndPoint]::new($listenIP, $Port)
@@ -1077,8 +1082,14 @@ function Invoke-NtpServer {
             $output.PSObject.TypeNames.Insert(0, 'NetworkTools.NtpServerEvent')
             $output
         }
+        Assert-NetworkToolsLeaseAvailable $portLease
+    } catch {
+        Assert-NetworkToolsLeaseAvailable $portLease
+        throw
     } finally {
         $server.Dispose()
+        if ($portStop) { $portStop.Dispose() }
+        if ($portLease) { $portLease.Dispose() }
     }
 }
 
@@ -1207,7 +1218,8 @@ function Invoke-NtpListener {
         [ValidateRange(0, [int]::MaxValue)][int]$Count = 0,
         [switch]$AsObject,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
-        [Parameter(DontShow)][uint32[]]$BindIdentity
+        [Parameter(DontShow)]$ElevationGrant,
+        [Parameter(DontShow)][switch]$NoElevationPrompt
     )
 
     $ErrorActionPreference = 'Stop'
@@ -1222,18 +1234,22 @@ function Invoke-NtpListener {
         }
     })
     $listenerType = "$namespace.NtpListener" -as [type]
+    $portLease = $portStop = $null
     try {
         $preBound = $null
-        if ($null -ne $BindIdentity) {
-            # Only the isolated Linux helper binds as root. It drops to the requesting account before it reads the key file.
-            $tftpType = "$(Initialize-Tftp).Server" -as [type]
-            $preBound = ($tftpType::BindUdpListener($listenIP, $Port, $BindIdentity)).Client
+        if (Test-NetworkToolsProtectedPort $Port) {
+            $portLease = New-NetworkToolsProtectedPortLease $Port $ElevationGrant -NoElevationPrompt:$NoElevationPrompt
+            $portStop = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $portLease.StopRequested)
+            $StopToken = $portStop.Token
+            $preBound = $portLease.OpenLinuxSocket([Net.IPEndPoint]::new($listenIP, $Port), $false, 'ReuseAddress', 0)
         }
         $keys = if ($Key -or $KeyFile) { Read-NtpKeys -Key $Key -KeyFile $KeyFile } else { $null }
         $listener = $listenerType::new($listenIP, $Port, [Net.IPAddress[]]$groups, $InterfaceAddress, $keys, $preBound)
     }
     catch {
         if ($preBound) { $preBound.Dispose() }
+        if ($portStop) { $portStop.Dispose() }
+        if ($portLease) { $portLease.Dispose() }
         $cause = $_.Exception.GetBaseException()
         if ($cause -is [Net.Sockets.SocketException]) {
             $endpointText = [Net.IPEndPoint]::new($listenIP, $Port)
@@ -1267,7 +1283,15 @@ function Invoke-NtpListener {
             if (!$AsObject) { foreach ($warning in $packet.Warnings) { Write-Warning "$($packet.Source): $warning" } }
             $output
         }
-    } finally { $listener.Dispose() }
+        Assert-NetworkToolsLeaseAvailable $portLease
+    } catch {
+        Assert-NetworkToolsLeaseAvailable $portLease
+        throw
+    } finally {
+        $listener.Dispose()
+        if ($portStop) { $portStop.Dispose() }
+        if ($portLease) { $portLease.Dispose() }
+    }
 }
 
 #endregion NTP

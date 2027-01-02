@@ -47,7 +47,7 @@ Comparison CSVs include the full public certificate fingerprint of each source i
 
 The **Sample buffer** meter above the configuration form estimates how much memory unsaved probes use across all traces. Select **Show raw counts** to see used and total MiB instead of the percentage used. When the buffer fills, new probes replace the oldest ones. Live statistics still include those older probes, but their individual timestamps and latencies are no longer available for export.
 
-Recording checks the destination's free disk space before each batch and stops if the estimated write would leave less than 1 GiB free. Unsaved probes remain in the memory buffer until saved or expired. Choose another folder or free disk space and save again. A shared capture can record to only one file at a time. On Linux, a separate elevated worker provides the local summary only.
+Recording checks the destination's free disk space before each batch and stops if the estimated write would leave less than 1 GiB free. Unsaved probes remain in the memory buffer until saved or expired. Choose another folder or free disk space and save again. A shared capture can record to only one file at a time.
 
 Choose **SVG** (default) or **PNG** for **Download graph** and **Copy graph**. Both include all displayed protocols, off-screen hops and the current percentage or count labels. Use PNG to paste an image into chat. Browsers without SVG clipboard support copy the SVG source as text. Downloads include the UTC date and time with milliseconds in the filename.
 
@@ -61,17 +61,23 @@ In a peer comparison, a hop with both replies and timeouts has a separate **No r
 
 If UDP replies stop, the web UI summarizes the unanswered tail in one line. Probing continues to the hop limit. A later reply makes any intervening gaps visible. The CSV includes the unanswered hops. An ICMP reply from the destination does not establish that UDP took the same route or reached it.
 
+The web UI and terminal each have their own network access approval. Access expires after two hours without local use. A shared trace counts as local use while you use the elevated capture. When only peers still need it, the idle timer runs even if they keep probing. Joining after the deadline requires fresh approval for elevated access.
+
+If a trace stops using a protocol because its helper failed, it releases that protocol's access while the other probes continue. A temporary route failure can still be retried with the same access.
+
 ### Windows
 
-ICMP uses .NET. UDP loopback uses a socket. For other UDP destinations, **UDP capture** defaults to **Packet Monitor** (`-UdpCapture PacketMonitor`), which requires administrator access. If the selected provider needs elevation, choose **Open as administrator** beneath the selector to open a separate web UI.
+ICMP uses .NET. UDP to a local address uses a socket. For other UDP destinations, **UDP capture** defaults to **Packet Monitor** (`-UdpCapture PacketMonitor`), which requires administrator access. Choose **Start with network access** if the selected provider needs it. Windows may name PowerShell in its prompt. The trace starts in the same web UI.
+
+A direct interactive UDP trace can request access when it needs it. Scripts can call `Start-NetworkToolsElevation` from an interactive terminal first. `Get-NetworkToolsElevation` reports access for that terminal, and `Stop-NetworkToolsElevation` releases it and stops dependent runs. In the web UI, choose **Release access**.
 
 Traceroute uses Npcap only when you select **Npcap** on this computer or specify `-UdpCapture Npcap`. Check the [Npcap license](https://npcap.com/guide/#npcap-license) before using it. Some installations restrict Npcap to administrators. Automatic probing continues with ICMP if the selected capture provider is unavailable. The UDP graph and `CaptureMethod` in object output identify the provider used.
 
 ### Linux
 
-Both protocols use sockets directly. The kernel's socket error queue identifies intermediate routers. Neither the `traceroute` nor the `ping` executable is required. UDP normally runs unprivileged. ICMP uses a datagram socket when the user's group is allowed by `net.ipv4.ping_group_range`, then tries a raw socket if permitted. If Linux denies both, Auto switches to UDP.
+Both protocols use sockets directly. The kernel's socket error queue identifies intermediate routers. Neither the `traceroute` nor the `ping` executable is required. UDP normally runs unprivileged. ICMP uses a datagram socket when the user's group is allowed by `net.ipv4.ping_group_range`, then tries a raw socket if permitted. When ICMP needs network access and access is unavailable, Auto switches to UDP and Both continues its UDP probes.
 
-Try **Start trace** first. On desktops with polkit and `setpriv`, **Start with packet access** can grant `CAP_NET_RAW` to a single local ICMP-capable trace under your account. The web UI stays open under its original permissions. This worker runs independently of peer captures. Peer requests use the local session's existing permissions and never trigger an elevation prompt.
+Try **Start trace** first. UDP and ICMP datagram sockets often work with ordinary access. On desktops with polkit and `setpriv`, **Start with network access** can approve raw ICMP for the current web UI. Peers can use access the operator already granted. A peer request cannot ask for approval.
 
 ## Comparing paths with peers
 

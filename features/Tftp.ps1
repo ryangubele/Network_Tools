@@ -58,25 +58,9 @@ namespace __TFTP_NAMESPACE__ {
         private static extern int setxattr(string path, string name, byte[] data, UIntPtr size, int flags);
         [DllImport("libc", SetLastError = true)]
         private static extern int removexattr(string path, string name);
-        [DllImport("libc", SetLastError = true)]
-        private static extern int setgroups(UIntPtr count, uint[] groups);
-        [DllImport("libc", SetLastError = true)]
-        private static extern int setgid(uint gid);
-        [DllImport("libc", SetLastError = true)]
-        private static extern int setuid(uint uid);
 
         private static IOException FileError(string message, int error) {
             return new IOException(message, new Win32Exception(error));
-        }
-
-        internal static void DropBindPrivileges(uint[] identity) {
-            if (!Linux || identity.Length < 2 || identity[0] == 0 ||
-                !UInt32.TryParse(Environment.GetEnvironmentVariable("PKEXEC_UID"), out uint caller) || caller != identity[0])
-                throw new UnauthorizedAccessException("The UDP bind requires authorization from the original Linux user.");
-            var groups = new uint[identity.Length - 2];
-            Array.Copy(identity, 2, groups, 0, groups.Length);
-            if (setgroups((UIntPtr)groups.Length, groups) != 0 || setgid(identity[1]) != 0 || setuid(caller) != 0)
-                throw FileError("Cannot return the UDP server to the original user's permissions.", Marshal.GetLastWin32Error());
         }
 
         internal static FileStream OpenRead(string path, bool followLink = false) {
@@ -636,17 +620,12 @@ namespace __TFTP_NAMESPACE__ {
         public IPEndPoint Endpoint { get; }
 
         public Server(string path, IPAddress address, int port, bool allowWrite, int timeout, int retries,
-            CancellationToken token, uint[] bindIdentity, string[] ownFolders) {
+            CancellationToken token, string[] ownFolders, Socket elevatedListener) {
             if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
             if (address.Equals(Transfer.AnyAddress(address.AddressFamily)))
                 throw new ArgumentException("Specify one local interface address for the TFTP server.");
-            Socket elevatedListener = null;
             try {
                 token.ThrowIfCancellationRequested();
-                if (bindIdentity != null) {
-                    elevatedListener = Transfer.OpenSocket(new IPEndPoint(address, port));
-                    LocalFile.DropBindPrivileges(bindIdentity);
-                }
                 if (Directory.Exists(path)) root = PhysicalRoot(path);
                 else if (File.Exists(path)) {
                     singleFile = Path.GetFileName(path);
@@ -669,30 +648,6 @@ namespace __TFTP_NAMESPACE__ {
             shutdown = CancellationTokenSource.CreateLinkedTokenSource(token);
             stop = shutdown.Token;
             worker = Task.Factory.StartNew(Listen, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-        }
-
-        public static UdpClient BindUdpListener(IPAddress address, int port, uint[] identity) {
-            var udp = new UdpClient(new IPEndPoint(address, port));
-            try {
-                LocalFile.DropBindPrivileges(identity);
-                return udp;
-            } catch {
-                udp.Dispose();
-                throw;
-            }
-        }
-
-        public static CancellationTokenSource StopWhenInputCloses(AutoResetEvent sendEarly) {
-            var cancellation = new CancellationTokenSource();
-            _ = Task.Run(() => {
-                try {
-                    while (Console.In.ReadLine() == "send-early" && sendEarly != null) sendEarly.Set();
-                } catch (ObjectDisposedException) { }
-                finally {
-                    try { cancellation.Cancel(); } catch (ObjectDisposedException) { }
-                }
-            });
-            return cancellation;
         }
 
         private static string PhysicalRoot(string path) {
@@ -857,7 +812,8 @@ function Start-TftpServer {
         [ValidateRange(100,60000)][int]$TimeoutMs = 1000,
         [ValidateRange(0,20)][int]$Retries = 4,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
-        [Parameter(DontShow)][uint32[]]$BindIdentity,
+        [Parameter(DontShow)]$ElevationGrant,
+        [Parameter(DontShow)][switch]$NoElevationPrompt,
         [Parameter(DontShow)][string[]]$OwnFolder
     )
 
@@ -868,10 +824,21 @@ function Start-TftpServer {
     }
     $namespace = Initialize-Tftp
     $serverType = "$namespace.Server" -as [type]
+    $portLease = $portStop = $preBound = $null
     try {
-        $server = $serverType::new($pathOnDisk, $localIp, $Port, $AllowWrite.IsPresent, $TimeoutMs, $Retries, $StopToken, $BindIdentity,
-            [string[]]@(Get-NetworkToolsOwnFolder; if ($OwnFolder) { $OwnFolder }))
+        if (Test-NetworkToolsProtectedPort $Port) {
+            $portLease = New-NetworkToolsProtectedPortLease $Port $ElevationGrant -NoElevationPrompt:$NoElevationPrompt
+            $portStop = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $portLease.StopRequested)
+            $StopToken = $portStop.Token
+            if ($localIp.IsIPv4MappedToIPv6) { $localIp = $localIp.MapToIPv4() }
+            $preBound = $portLease.OpenLinuxSocket([Net.IPEndPoint]::new($localIp, $Port), $false, 'None', 0)
+        }
+        $server = $serverType::new($pathOnDisk, $localIp, $Port, $AllowWrite.IsPresent, $TimeoutMs, $Retries, $StopToken,
+            [string[]]@(Get-NetworkToolsOwnFolder; if ($OwnFolder) { $OwnFolder }), $preBound)
     } catch {
+        if ($preBound) { $preBound.Dispose() }
+        if ($portStop) { $portStop.Dispose() }
+        if ($portLease) { $portLease.Dispose() }
         $cause = $_.Exception.GetBaseException()
         if ($Port -gt 0 -and $cause -is [Net.Sockets.SocketException] -and
             $cause.SocketErrorCode -eq [Net.Sockets.SocketError]::AddressAlreadyInUse) {
@@ -901,8 +868,11 @@ function Start-TftpServer {
             $activity = $server.NextEvent()
             if ($activity) { $activity } else { Start-Sleep -Milliseconds 50 }
         }
+        Assert-NetworkToolsLeaseAvailable $portLease
     } finally {
         $server.Dispose()
+        if ($portStop) { $portStop.Dispose() }
+        if ($portLease) { $portLease.Dispose() }
     }
     while ($activity = $server.NextEvent()) { $activity }
 }

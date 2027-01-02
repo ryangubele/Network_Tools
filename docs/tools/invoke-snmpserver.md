@@ -10,7 +10,7 @@ Invoke-SnmpServer
 
 The default is **Host** mode on UDP `127.0.0.1:161` with community `public`. The first output row shows the listening endpoint and OID count. Subsequent rows show the client endpoint, operation, version, first OID and number of requested bindings. Use `-Port 0` to let the OS pick a free port.
 
-On Linux, binding UDP 161 may require elevated permissions. The WebUI checks the system's port policy and offers **Start as administrator** when desktop authorization is available. The helper drops privileges immediately after binding. For a regular start, choose a permitted port such as `-Port 1161` and use the same port on the client.
+On Linux, binding UDP 161 may require network access approval. The web UI offers **Start with network access** when desktop authorization is available. The helper binds the socket and hands it back to the server in the regular session. In a terminal, use `Start-NetworkToolsElevation`. You can also choose a permitted port such as `-Port 1161` and use the same port on the client.
 
 Try one of these in a second PowerShell window.
 

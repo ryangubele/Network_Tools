@@ -120,7 +120,7 @@ Upstream polling starts with the same short burst as the NTP client and adapts i
 
 UDP port 123 is the default because devices usually can't change their NTP port. Use `-Port 0` to have the OS choose a port for local tests.
 
-If another program holds the port, the error names the process. On Windows, this is usually the Windows Time service. Run `Stop-Service w32time` from an administrator PowerShell to free the port, and `Start-Service w32time` when you finish. On Linux, ports below 1024 need root or `CAP_NET_BIND_SERVICE`. Start PowerShell with `sudo`, or use a higher port for local tests. In the web UI on a Linux desktop with polkit, **Start as administrator** binds the port with your approval and then runs the server with your own permissions.
+If another program holds the port, the error names the process. On Windows, this is usually the Windows Time service. Run `Stop-Service w32time` from an administrator PowerShell to free the port, and `Start-Service w32time` when you finish. On Linux, `Start-NetworkToolsElevation` can approve protected ports in a terminal. In the web UI, choose **Start with network access** when desktop approval is available. NTP uses the socket in your regular session. You can also choose a higher port for local tests.
 
 ## Authenticate
 

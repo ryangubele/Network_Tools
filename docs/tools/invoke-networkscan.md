@@ -4,7 +4,7 @@ Runs a parallel IPv4 ping sweep and returns each responding host's IP address, M
 
 Requires PowerShell 7.
 
-On Linux, the scan reads the kernel's IPv4 neighbor cache. It uses raw ICMP sockets or, for users permitted by `net.ipv4.ping_group_range`, ICMP echo sockets. The scan reports an error if neither socket is available.
+On Linux, the scan reads the kernel's IPv4 neighbor cache. It uses raw ICMP sockets or, for users permitted by `net.ipv4.ping_group_range`, ICMP echo sockets. If neither socket is available, the scan uses the network access helper. An interactive terminal can request access when the scan starts. To run the scan from a script, first run `Start-NetworkToolsElevation` in the same PowerShell session. In the web UI, choose **Start with network access**.
 
 ## Parameters
 
@@ -12,7 +12,7 @@ On Linux, the scan reads the kernel's IPv4 neighbor cache. It uses raw ICMP sock
 |---|---|---|---|
 | `-Target` | string | Attached IPv4 subnets, position 0 | A single IPv4 address (`192.168.1.5`), a CIDR network (`192.168.1.0/24`), or an address and contiguous subnet mask separated by a space or comma (`'192.168.1.0, 255.255.255.0'`). Enter each IPv4 address and mask as four decimal octets without leading zeros. |
 | `-TimeoutMs` | int | `300` | Native ICMP timeout. The worker retries a probe once if it is still pending 50 ms after this timeout. |
-| `-ThrottleLimit` | int | 1,024 on Windows and Linux with raw ICMP access, 256 with Linux ICMP echo sockets, 50 on other platforms | Maximum concurrent pings, up to 1,024. |
+| `-ThrottleLimit` | int | 1,024 on Windows and Linux with raw ICMP access, 256 with Linux ICMP echo sockets, 50 on other platforms | Maximum concurrent pings, up to 1,024. Linux scans through the helper use up to 24 concurrent pings. |
 | `-ResolveMacVendor` | switch | | Look up the vendor of each discovered MAC address (see [Resolve-MacVendor](resolve-macvendor.md)). |
 | `-ResolveDns` | switch | | Reverse DNS (PTR) lookup for each host. |
 | `-DnsTimeout` | int | `5` | Timeout in seconds for each reverse DNS lookup. Increase it if hostnames are missed on slow DNS. |

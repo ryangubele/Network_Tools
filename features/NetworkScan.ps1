@@ -207,7 +207,7 @@ namespace NetworkTools
                 }
                 catch (SocketException error)
                 {
-                    throw new InvalidOperationException("Linux ICMP sockets are unavailable. Allow the current group in net.ipv4.ping_group_range or run PowerShell with CAP_NET_RAW.", error);
+                    throw new InvalidOperationException("Linux ICMP sockets are unavailable. Choose Start with network access or run Start-NetworkToolsElevation.", error);
                 }
             }
         }
@@ -241,7 +241,7 @@ namespace NetworkTools
 
         public async Task<int[]> Probe(string[] addresses, int timeoutMs, int limit)
         {
-            int slots = Math.Min(addresses.Length, limit);
+            int slots = Math.Min(addresses.Length, useLinuxEchoSocket ? Math.Min(256, limit) : limit);
             var requests = new Task[slots];
             var stalled = new ConcurrentQueue<int>();
             int cursor = slots - 1;
@@ -311,6 +311,17 @@ namespace NetworkTools
 function Start-NetworkScanWorker {
     param ([hashtable]$Worker, [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None)
 
+    if ($IsLinux -and !$Worker.Assembly -and !(Test-NetworkToolsLinuxIcmp 'InterNetwork')) {
+        $grant = $Worker.ElevationGrant
+        if (!$grant) {
+            if ($Worker.NoElevationPrompt) {
+                throw 'Linux ICMP sockets are unavailable. Choose Start with network access to scan this network.'
+            }
+            $grant = Get-NetworkToolsTerminalGrant -Required
+        }
+        $Worker.AccessLease = $grant.BeginRun($false)
+        return
+    }
     if (!$Worker.Assembly) {
         $Worker.Directory = Join-Path ([IO.Path]::GetTempPath()) ('network-tools-scan-' + [guid]::NewGuid().ToString('N'))
         [void][IO.Directory]::CreateDirectory($Worker.Directory)
@@ -383,6 +394,35 @@ function Invoke-NetworkScanProbe {
         [scriptblock]$OnIdle,
         [Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
+
+    if (!$Addresses.Count -or $StopToken.IsCancellationRequested) { return }
+    if (!$Worker.AccessLease -and !$Worker.Process) { Start-NetworkScanWorker $Worker $StopToken }
+    if ($Worker.AccessLease) {
+        $pending = [Collections.Generic.List[object]]::new()
+        $next = 0
+        $limit = [Math]::Min(24, $ThrottleLimit)
+        while (($next -lt $Addresses.Count -or $pending.Count) -and !$StopToken.IsCancellationRequested) {
+            while ($pending.Count -lt $limit -and $next -lt $Addresses.Count) {
+                $address = $Addresses[$next++]
+                $pending.Add(@{ Address = $address; Task = $Worker.AccessLease.ProbeLinuxAsync([ipaddress]$address, 128, $TimeoutMs, $StopToken) })
+            }
+            $index = [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$pending.Task, 25)
+            if ($index -ge 0) {
+                $entry = $pending[$index]
+                $pending.RemoveAt($index)
+                try { $reply = $entry.Task.GetAwaiter().GetResult() }
+                catch {
+                    if ($Worker.AccessLease.StopRequested.IsCancellationRequested) { throw $Worker.AccessLease.StopReason }
+                    if ($StopToken.IsCancellationRequested) { return }
+                    if (!(Get-NetworkTraceSocketFailure $_.Exception)) { throw }
+                    $reply = $null
+                }
+                if ($reply.Status -eq 'Success') { [pscustomobject]@{ IPAddress = $entry.Address; LatencyMs = [long]$reply.RoundtripTime } }
+            }
+            if ($OnIdle) { & $OnIdle }
+        }
+        return
+    }
 
     for ($attempt = 0; $attempt -lt 2 -and $Addresses.Count -and !$StopToken.IsCancellationRequested; $attempt++) {
         if (!$Worker.Process) { Start-NetworkScanWorker $Worker $StopToken }
@@ -705,6 +745,8 @@ function Invoke-NetworkScan {
         [switch]$ResolveMacVendor,
         [switch]$ResolveDns,
         [Parameter(DontShow)][switch]$StreamLookups,
+        [Parameter(DontShow)]$ElevationGrant,
+        [Parameter(DontShow)][switch]$NoElevationPrompt,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None
     )
 
@@ -730,7 +772,7 @@ function Invoke-NetworkScan {
     if (!$ranges.Count) { return }
 
 
-    $worker = @{}
+    $worker = @{ ElevationGrant = $ElevationGrant; NoElevationPrompt = [bool]$NoElevationPrompt }
     $probeLimit = [Math]::Min(1024, $ThrottleLimit)
     $dnsLimit = if ($PSBoundParameters.ContainsKey('ThrottleLimit')) { $ThrottleLimit } else { 50 }
     $state = @{
@@ -806,6 +848,7 @@ function Invoke-NetworkScan {
     } finally {
         try { Stop-NetworkScanWorker $worker }
         finally {
+            if ($worker.AccessLease) { $worker.AccessLease.Dispose() }
             foreach ($kind in 'Arp','Oui') {
                 $reader = $state["${kind}Reader"]
                 if (!$reader) { continue }

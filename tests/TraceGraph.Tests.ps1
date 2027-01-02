@@ -1,6 +1,8 @@
 # RenderFromStdin supplies the C# half of tests/web/trace-graph-parity.cjs.
 param([switch]$RenderFromStdin)
 
+$env:NETWORK_TOOLS_TEST_NO_ELEVATION = '1'
+
 if ($RenderFromStdin) {
     $ErrorActionPreference = 'Stop'
     Add-Type -Path (Join-Path $PSScriptRoot '../src/TraceGraph.cs')

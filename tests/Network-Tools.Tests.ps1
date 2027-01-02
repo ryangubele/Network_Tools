@@ -1,3 +1,5 @@
+﻿$env:NETWORK_TOOLS_TEST_NO_ELEVATION = '1'
+
 BeforeAll {
     $modulePath = Join-Path $PSScriptRoot '../Network-Tools.psd1'
     $testAgentPath = Join-Path $PSScriptRoot 'SnmpTestAgent.ps1'
@@ -6,6 +8,18 @@ BeforeAll {
     . $testAgentPath
     $testPortsPath = Join-Path $PSScriptRoot 'TestPorts.ps1'
     . $testPortsPath
+    function Test-LocalIcmpSocket {
+        if (!$IsLinux) { return $true }
+        foreach ($kind in 'Dgram', 'Raw') {
+            try {
+                [Net.Sockets.Socket]::new('InterNetwork', $kind, 'Icmp').Dispose()
+                return $true
+            } catch [Net.Sockets.SocketException] {
+                # Linux grants access to echo sockets and raw sockets independently.
+            }
+        }
+        return $false
+    }
     function Send-PktmonTestFrame($Link, [byte[]]$Frame, [int16]$PacketType) {
         $type = $Link.GetType()
         $dataType = $type.GetNestedType('StreamData', [Reflection.BindingFlags]::NonPublic)
@@ -475,6 +489,8 @@ $module = Import-Module $Manifest -PassThru
             'trace-probe-windowstraceudp' = { Initialize-NetworkTraceProbe WindowsTraceUdp }
             'xdp-access' = { Initialize-NetworkToolsXdpSocketAccess }
             'scan-worker' = {
+                # The worker compiles only where this process can open ICMP sockets.
+                function Test-NetworkToolsLinuxIcmp { $true }
                 $worker = @{}
                 try { Start-NetworkScanWorker $worker ([Threading.CancellationToken]::new($true)) }
                 finally {
@@ -872,8 +888,9 @@ Describe 'Where files are saved' -Tag 'UserFiles' {
                 'Whois.ps1' = 1
                 'BandwidthTest.ps1' = 8; 'BandwidthTestEngine.ps1' = 4; 'Certificates.ps1' = 1; 'Common.ps1' = 5; 'Discovery.ps1' = 2; 'Dns.ps1' = 2; 'NetworkScan.ps1' = 1
                 'SnmpBrowser.ps1' = 4; 'Syslog.ps1' = 1; 'Tftp.ps1' = 7; 'Traceroute.ps1' = 1; 'UserFiles.ps1' = 3; 'WebUI.ps1' = 2
-                'Xdp.ps1' = 3
-                'CertificateTools.cs' = 3; 'SnmpMibCatalog.cs' = 1; 'Syslog.cs' = 1; 'TraceGraph.cs' = 3; 'TraceRecording.cs' = 1
+                'Xdp.ps1' = 2
+                # The three LinuxElevationTransport matches include a read-only FileStream for helper errors.
+                'CertificateTools.cs' = 3; 'LinuxElevationTransport.cs' = 3; 'SnmpMibCatalog.cs' = 1; 'Syslog.cs' = 1; 'TraceGraph.cs' = 3; 'TraceRecording.cs' = 1
                 'TraceTrust.cs' = 6; 'UserFiles.cs' = 3
             }
             $writes = '\bFile\]?(?:\.|::)(?:WriteAll\w*|Append\w*|Create|Open|OpenWrite|Move|Copy|Replace)\(|\bnew FileStream\(|\bFileStream\]::new\(|' +
@@ -1114,20 +1131,6 @@ Describe 'Where files are saved' -Tag 'UserFiles' {
             $local = Join-Path $TestDrive 'read.psd1'
             $null = Invoke-TftpClient @server get 'Modules/Network-Tools/9.9.9/Network-Tools.psd1' $local
             (Get-FileHash -LiteralPath $local).Hash | Should -Be (Get-FileHash -LiteralPath $manifestCopy).Hash
-        }
-
-        It 'tells an elevated server which folders belong to the user' -Skip:(!$IsLinux) {
-            $launcher = Join-Path $TestDrive 'launcher.sh'
-            $received = Join-Path $TestDrive 'received'
-            [IO.File]::WriteAllText($launcher, "#!/bin/sh`nhead -n 1 > '$received'`n")
-            & chmod +x $launcher
-            InModuleScope Network-Tools -Parameters @{ launcher = $launcher; share = $share } {
-                param($launcher, $share)
-                Start-LinuxToolElevation $launcher 'unused' @{ Path = $share; AllowWrite = $true; StopToken = [Threading.CancellationToken]::None } 'Start-TftpServer'
-            }
-            $settings = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([IO.File]::ReadAllText($received).Trim())) | ConvertFrom-Json
-            $settings.OwnFolder | Should -Contain $env:NETWORK_TOOLS_CACHE_DIR
-            $settings.OwnFolder | Should -Contain $moduleFolder
         }
 
         It 'shares the module folder for reading only' {
@@ -1918,22 +1921,20 @@ Describe 'Invoke-NetworkScan' -Tag 'NetworkScan' {
 }
 
 Describe 'IPv4 probe worker' -Tag 'NetworkScan' {
+    It 'checks the target first and reports how to scan when Linux denies ICMP' -Skip:(!$IsLinux) {
+        Mock Test-NetworkToolsLinuxIcmp { $false } -ModuleName Network-Tools
+        Mock Get-NetworkToolsTerminalGrant { throw 'Unexpected grant request.' } -ModuleName Network-Tools
+        { Invoke-NetworkScan '127.1' -NoElevationPrompt } | Should -Throw '*IPv4 address*'
+        Should -Invoke Test-NetworkToolsLinuxIcmp -ModuleName Network-Tools -Times 0 -Exactly
+        { Invoke-NetworkScan '127.0.0.1' -NoElevationPrompt } |
+            Should -Throw 'Linux ICMP sockets are unavailable. Choose Start with network access to scan this network.'
+        Should -Invoke Get-NetworkToolsTerminalGrant -ModuleName Network-Tools -Times 0 -Exactly
+    }
+
     It 'starts the real worker for one loopback probe and removes its assembly directory' {
         # Keep the worker lifecycle independent of explicit target selection.
         Mock Get-NetworkScanHostRange { [pscustomobject]@{ First = 0x7f000001; Last = 0x7f000001 } } -ModuleName Network-Tools
-        $icmpAvailable = !$IsLinux
-        if ($IsLinux) {
-            foreach ($socketType in 'Raw', 'Dgram') {
-                try {
-                    $socket = [Net.Sockets.Socket]::new('InterNetwork', $socketType, 'Icmp')
-                    $socket.Dispose()
-                    $icmpAvailable = $true
-                    break
-                } catch [Net.Sockets.SocketException] {
-                    # Raw ICMP and unprivileged ICMP echo sockets have separate permissions on Linux.
-                }
-            }
-        }
+        $icmpAvailable = Test-LocalIcmpSocket
 
         $scratch = Join-Path $TestDrive 'scan-worker-temp'
         [void][IO.Directory]::CreateDirectory($scratch)
@@ -1952,8 +1953,8 @@ Describe 'IPv4 probe worker' -Tag 'NetworkScan' {
                 $results[0].IPAddress | Should -Be '127.0.0.1'
                 $results[0].LatencyMs | Should -BeGreaterOrEqual 0
             } else {
-                { Invoke-NetworkScan @scan } | Should -Throw -ExpectedMessage (
-                    'Linux ICMP sockets are unavailable. Allow the current group in net.ipv4.ping_group_range or run PowerShell with CAP_NET_RAW.')
+                { Invoke-NetworkScan @scan -NoElevationPrompt } |
+                    Should -Throw 'Linux ICMP sockets are unavailable. Choose Start with network access to scan this network.'
             }
             @(Get-ChildItem -LiteralPath $scratch -Filter 'network-tools-scan-*' -Directory).Count | Should -Be 0
         } finally {
@@ -2088,6 +2089,30 @@ public sealed class TraceTestLookup {
             foreach ($name in $Fields.Keys) { $message.$name = $Fields[$name] }
             $null = $send.Invoke($Wire,@($message))
         }
+
+        function New-TraceTestGrant {
+            & (Get-Module Network-Tools) { Initialize-NetworkToolsElevation }
+            if (!('TraceLeaseTestUdp' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+public sealed class TraceLeaseTestClock {
+    public long Now;
+    public long Read() => Now;
+}
+public sealed class TraceLeaseTestUdp : IDisposable {
+    public static bool FailOpen;
+    public TraceLeaseTestUdp(object address, bool npcap, object monitor, Delegate helper) {
+        if (helper == null) throw new InvalidOperationException("Missing helper");
+        if (FailOpen) throw new InvalidOperationException("Fixture reopen failed");
+    }
+    public void Dispose() { }
+}
+'@
+            }
+            $clock = [TraceLeaseTestClock]::new()
+            $grant = [NetworkTools.Elevation.ElevationGrant]::WithoutHelper([Func[long]]$clock.Read)
+            @{ Grant = $grant; Clock = $clock }
+        }
     }
 
     It 'preserves the provider exception type for callers handling restricted ICMP sockets' {
@@ -2096,6 +2121,52 @@ public sealed class TraceTestLookup {
             try { Invoke-NetworkTraceroute 127.0.0.1 -Probe ICMP -Count 1 -AsObject }
             catch [UnauthorizedAccessException] { $_.Exception.Message }
         } | Should -Be 'Choose UDP.'
+    }
+
+    It 'keeps tracing over UDP when Linux denies ICMP and terminal access is unavailable' -Skip:(!$IsLinux) {
+        Mock Test-NetworkToolsLinuxIcmp { $false } -ModuleName Network-Tools
+        Mock Get-NetworkToolsTerminalGrant { throw 'Run Start-NetworkToolsElevation in this terminal first.' } -ModuleName Network-Tools
+        $trace = @{ Destination = '127.0.0.1'; Count = 2; MaxHops = 1; AsObject = $true }
+        { Invoke-NetworkTraceroute @trace -Probe ICMP } | Should -Throw '*Run Start-NetworkToolsElevation*'
+        $rows = @(Invoke-NetworkTraceroute @trace -Probe Both)
+        $rows.Count | Should -Be 1
+        $rows[0].Protocol | Should -Be 'UDP'
+        $rows[0].DestinationReplies | Should -Be 2
+        Should -Invoke Get-NetworkToolsTerminalGrant -ModuleName Network-Tools -Times 2 -Exactly -ParameterFilter { $Required }
+    }
+
+    It 'handles approval before opening a live Linux trace in <Mode> mode' -Skip:(!$IsLinux) -ForEach @(
+        @{ Mode = 'Both'; Order = @('approval', 'screen') }
+        @{ Mode = 'ICMP'; Order = @('approval') }
+        @{ Mode = 'Auto'; Order = @('screen') }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Mode = $Mode; Order = $Order } {
+            param ($Mode, $Order)
+            $events = [Collections.Generic.List[string]]::new()
+            function Test-NetworkTraceLiveTerminal { $true }
+            function Test-NetworkToolsLinuxIcmp { $false }
+            function Get-NetworkToolsTerminalGrant {
+                param ([switch]$Required)
+                if ($Required) {
+                    $events.Add('approval')
+                    throw 'Network access was declined.'
+                }
+            }
+            function Open-NetworkTraceTerminal { $events.Add('screen') }
+            function Close-NetworkTraceTerminal {}
+            function Read-NetworkTraceKey {}
+            function Update-NetworkTraceTerminal {}
+            $trace = @{ Destination = '127.0.0.1'; Probe = $Mode; Count = 1; MaxHops = 1 }
+            if ($Mode -eq 'ICMP') {
+                { Invoke-NetworkTraceroute @trace } | Should -Throw '*Network access was declined*'
+            } else {
+                $rows = @(Invoke-NetworkTraceroute @trace)
+                $rows.Count | Should -Be 1
+                $rows[0].Protocol | Should -Be 'UDP'
+                $rows[0].DestinationReached | Should -BeTrue
+            }
+            ($events -join ',') | Should -Be ($Order -join ',')
+        }
     }
 
     It 'reports the provider error without PowerShell invocation wrappers on the command and hub' {
@@ -2121,10 +2192,7 @@ public sealed class TraceTestLookup {
         @{ PeerCount = 1; Match = $false; ObjectMode = $true }
     ) {
         $mode = 'Both'
-        if ($IsLinux) {
-            try { Invoke-NetworkTraceroute 127.0.0.1 -Probe ICMP -Count 1 -MaxHops 1 -AsObject | Out-Null }
-            catch [UnauthorizedAccessException] { $mode = 'UDP' }
-        }
+        $icmpAvailable = Test-LocalIcmpSocket
         $port = Get-TracePairTestPort
         $hosts = @()
         $workers = @()
@@ -2164,7 +2232,7 @@ public sealed class TraceTestLookup {
                 }
                 if ($rows.Count -eq 1 -and $rows[0] -is [string]) { throw $rows[0] }
                 $protocols = @('UDP')
-                if ($mode -eq 'Both') { $protocols = @('ICMP','UDP') }
+                if ($icmpAvailable) { $protocols = @('ICMP','UDP') }
                 $sources = if ($worker -eq $workers[0]) { $PeerCount + 1 } else { 2 }
                 $rows.Count | Should -Be ($sources * $protocols.Count)
                 ($rows | Out-String -Width 140) | Should -Match 'Source\s+Hop\s+Protocol\s+Responders'
@@ -2593,6 +2661,130 @@ public sealed class TraceTestLookup {
         }
     }
 
+    It 'does not revive expired peer access when the operator joins at the idle deadline' {
+        $fixture = New-TraceTestGrant
+        $grant = $fixture.Grant
+        $lease = $grant.BeginRun($true)
+        try {
+            $fixture.Clock.Now = 7200L * [Diagnostics.Stopwatch]::Frequency
+            # No status read or timer callback between the deadline and the ownership change.
+            $lease.SetOperatorUse($true)
+            $grant.GetStatus().State | Should -Be Releasing
+            $lease.StopReason | Should -Match 'expired'
+            $lease.Dispose()
+            $grant.GetStatus().State | Should -Be Inactive
+        } finally { $lease.Dispose(); $grant.Dispose() }
+    }
+
+    It 'releases access during <Mode> tracing when <FailedProtocol> is abandoned' -ForEach @(
+        @{ Mode = 'Auto'; FailedProtocol = 'ICMP' }
+        @{ Mode = 'Both'; FailedProtocol = 'ICMP' }
+        @{ Mode = 'Auto'; FailedProtocol = 'UDP' }
+    ) {
+        if ($FailedProtocol -eq 'ICMP' -and !$IsLinux) {
+            Set-ItResult -Skipped -Because 'Only Linux uses the ICMP helper.'
+            return
+        }
+        $fixture = New-TraceTestGrant
+        InModuleScope Network-Tools -Parameters @{ Grant = $fixture.Grant; Mode = $Mode; FailedProtocol = $FailedProtocol } {
+            param($Grant, $Mode, $FailedProtocol)
+            $hub = New-NetworkTraceHub -Temporary
+            $capture = ("$(Initialize-NetworkTraceHub).Capture" -as [type])::new()
+            $owner = $capture.GetType().GetField('elevationOwner','NonPublic,Instance')
+            $observed = @{}
+            function New-NetworkTraceTask($Item, $Transport) {
+                if (!$Item.Hop) { return [Threading.Tasks.Task]::CompletedTask }
+                # Auto starts with ICMP. A silent first round makes it try Windows UDP.
+                if ($FailedProtocol -eq 'UDP' -and $Item.Round -eq 1) {
+                    return [Threading.Tasks.Task]::FromResult(@{ Status = 'TimedOut' })
+                }
+                if ($Item.Protocol -eq $FailedProtocol) {
+                    $Transport.TraceLease = $Grant.BeginRun($true)
+                    $capture.WatchElevationOwner([Action[bool]]$Transport.TraceLease.SetOperatorUse)
+                    $Transport.LinuxIcmpViaHelper = $FailedProtocol -eq 'ICMP'
+                    $Item.OpeningUdp = $FailedProtocol -eq 'UDP'
+                    $observed.Before = $Grant.GetStatus().ActiveRuns
+                    throw [IO.IOException]::new('The helper stopped.')
+                }
+                if ($Item.Round -eq 2) {
+                    # Check while the other protocol is still probing, before final cleanup.
+                    $observed.During = $Grant.GetStatus().ActiveRuns
+                    $observed.Lease = $Transport.TraceLease
+                    $observed.Owner = $owner.GetValue($capture)
+                }
+                [Threading.Tasks.Task]::FromResult(@{ Status = 'Success'; Address = $Transport.Target; RoundtripTime = 1 })
+            }
+            try {
+                Invoke-NetworkTraceroute 127.0.0.1 -Probe $Mode -Stream -Count 2 -MaxHops 1 -TraceHub $hub `
+                    -Capture $capture -ElevationGrant $Grant
+                $observed.Before | Should -Be 1
+                $observed.During | Should -Be 0
+                $observed.Lease | Should -BeNullOrEmpty
+                $observed.Owner | Should -BeNullOrEmpty
+                $Grant.GetStatus().ActiveRuns | Should -Be 0
+            } finally { $hub.Dispose(); $Grant.Dispose() }
+        }
+    }
+
+    It 'keeps one shared Windows UDP lease through route loss and <Ending>' -ForEach @(
+        @{ Ending = 'completion' }
+        @{ Ending = 'failed reopen' }
+        @{ Ending = 'cancellation' }
+    ) {
+        InModuleScope Network-Tools -Parameters ((New-TraceTestGrant) + @{ Ending = $Ending }) {
+            param($Ending, $Grant, $Clock)
+            $private = [Reflection.BindingFlags]'NonPublic,Instance'
+            $hub = New-NetworkTraceHub -Temporary
+            $capture = ("$(Initialize-NetworkTraceHub).Capture" -as [type])::new()
+            $setOwner = $capture.GetType().GetMethod('SetOperatorAccess',$private)
+            $stop = [Threading.CancellationTokenSource]::new()
+            $counts = [Collections.Generic.List[int]]::new()
+            function Test-DhcpPacketPrivileges { $false }
+            function Test-WindowsTraceNeedsElevation { $true }
+            function Initialize-NetworkTraceProbe { [TraceLeaseTestUdp] }
+            function New-NetworkTraceTask($Item, $Transport) {
+                if ($Transport.Udp) { throw 'The old socket is still open.' }
+                if ($Item.Hop -eq 2) {
+                    [void]$setOwner.Invoke($capture,@($true))
+                    $clock.Now = 8000L * [Diagnostics.Stopwatch]::Frequency
+                }
+                if ($Item.Hop -eq 3) {
+                    [void]$setOwner.Invoke($capture,@($false))
+                    $clock.Now += 1000L * [Diagnostics.Stopwatch]::Frequency
+                    [TraceLeaseTestUdp]::FailOpen = $Ending -eq 'failed reopen'
+                }
+                try {
+                    $Transport.Udp = New-WindowsTraceUdp $Transport.Target PacketMonitor $grant $capture $Transport
+                } finally { $counts.Add($grant.GetStatus().ActiveRuns) }
+                if ($Item.Hop -lt 3) {
+                    throw [Net.Sockets.SocketException]::new([int][Net.Sockets.SocketError]::NetworkUnreachable)
+                }
+                if ($Ending -eq 'cancellation') { $stop.Cancel() }
+                [Threading.Tasks.Task]::FromResult(@{ Address = $Transport.Target; Status = 'Success'; RoundtripTime = 1 })
+            }
+            try {
+                $run = {
+                    Invoke-NetworkTraceroute 127.0.0.1 -Probe UDP -Stream -Count 1 -MaxHops 3 -TraceHub $hub `
+                        -Capture $capture -ElevationGrant $grant -StopToken $stop.Token
+                }
+                if ($Ending -eq 'failed reopen') { $run | Should -Throw '*Fixture reopen failed*' }
+                else { & $run }
+                $counts.ToArray() | Should -Be @(1,1,1)
+                $capture.GetType().GetField('elevationOwner',$private).GetValue($capture) | Should -BeNullOrEmpty
+                $grant.GetStatus().ActiveRuns | Should -Be 0
+                $grant.GetStatus().State | Should -Be Active
+                # Idle time starts when the operator leaves, even if the peer continues.
+                $clock.Now += 6200L * [Diagnostics.Stopwatch]::Frequency
+                $grant.GetStatus().State | Should -Be Inactive
+            } finally {
+                [TraceLeaseTestUdp]::FailOpen = $false
+                $stop.Dispose()
+                $hub.Dispose()
+                $grant.Dispose()
+            }
+        }
+    }
+
     It 'uses the Windows ICMP target scope only when a matching link-local reply omits it' -Skip:(!$IsWindows) {
         InModuleScope Network-Tools {
             function New-NetworkTraceTask($Item, $Transport) {
@@ -2795,10 +2987,7 @@ public sealed class TraceSourcePort {
     }
 
     It 'counts ICMP and UDP rounds separately and keeps separate hop rows' -Skip:(!$IsWindows -and !$IsLinux) {
-        if ($IsLinux) {
-            try { Invoke-NetworkTraceroute 127.0.0.1 -Probe ICMP -Count 1 -MaxHops 1 -AsObject | Out-Null }
-            catch [UnauthorizedAccessException] { Set-ItResult -Skipped -Because 'ICMP sockets are restricted'; return }
-        }
+        if (!(Test-LocalIcmpSocket)) { Set-ItResult -Skipped -Because 'ICMP sockets are restricted'; return }
         $rows = @(Invoke-NetworkTraceroute 127.0.0.1 -Probe Both -Count 2 -AsObject -MaxHops 1)
         $rows.Protocol | Should -Be @('ICMP','UDP')
         $rows[0].Probes.Round | Should -Be @(1,2)
@@ -10473,6 +10662,93 @@ Describe 'Bandwidth test automatic short duration' {
 }
 
 Describe 'Bandwidth test instrumentation' {
+    It 'uses multicast socket counters after <Ending> on an ordinary port' -Skip:(!$IsLinux) -ForEach @(
+        @{ Ending = 'access release' }
+        @{ Ending = 'relay failure' }
+    ) {
+        InModuleScope Network-Tools -Parameters @{ Ending = $Ending } {
+            param($Ending)
+            # Keep the real measurement loop and counters, but never open a socket.
+            if (!('MulticastTestSocket' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+public sealed class MulticastTestSocket : IDisposable {
+    int packets;
+    public bool Silent;
+    public MulticastTestSocket(params object[] args) { }
+    public void SetSocketOption(object level, object name, object value) { }
+    public void SetMulticastDestination(object group, int index) { }
+    public void Start() { }
+    public void Dispose() { }
+    public object Snapshot(long now) {
+        if (Silent) return null;
+        packets++;
+        return new { Source = "127.0.0.2", Key = 1, Bytes = packets * 100, Datagrams = packets,
+            Expected = packets, Received = packets };
+    }
+}
+'@
+            }
+            $testEngine = (Initialize-BandwidthTestEngine).Clone()
+            $testEngine.UdpReceiver = $testEngine.UdpSender = [MulticastTestSocket]
+            function Initialize-BandwidthTestEngine { $testEngine }
+            function Test-DhcpPacketPrivileges { $false }
+            function Test-NetworkToolsProtectedPort { $false }
+            function New-BandwidthTestUdpSocket { [MulticastTestSocket]::new() }
+            $release = [Threading.CancellationTokenSource]::new()
+            $stop = [Threading.CancellationTokenSource]::new()
+            $grant = [pscustomobject]@{ StopRequested = $release.Token; Closed = $false }
+            $grant | Add-Member ScriptMethod BeginRun { $this }
+            $grant | Add-Member ScriptMethod Dispose { $this.Closed = $true }
+            $observer = [pscustomobject]@{ Registrations = @{}; RelayError = $null; Closed = $false }
+            $observer | Add-Member ScriptMethod RegisterMulticast {
+                param($name)
+                $this.Registrations[$name] = [IO.MemoryStream]::new()
+                $this.Registrations[$name]
+            }
+            $observer | Add-Member ScriptMethod Snapshot { @{ Valid = $true; Layer = 'IP'; InBytes = 500; OutBytes = 600 } }
+            $observer | Add-Member ScriptMethod Dispose { $this.Closed = $true }
+            function Open-BandwidthTestPacketObserver { $observer }
+            $result = @{}
+            function Write-BandwidthTestSamples($State,$Samples) {
+                if ($State.FinalSample) { return }
+                if ($State.PacketObserver) {
+                    $State.MulticastTx.Add(200)
+                    if ($Ending -eq 'access release') { $release.Cancel() }
+                    else {
+                        # No incoming samples on the next tick, so exercise the outgoing counter independently.
+                        $State.Receiver.Silent = $true
+                        $observer.RelayError = 'Fixture relay stopped'
+                    }
+                } else {
+                    $result.State = $State
+                    $result.Samples = $Samples
+                    $stop.Cancel()
+                }
+            }
+            try {
+                $null = Invoke-BandwidthTest -Multicast '239.255.77.77:5301' -PacketSize 100 -PacketRate 1 `
+                    -NoDisplay -NoPlot -Duration 3 -StopToken $stop.Token -ElevationGrant $grant -NoElevationPrompt `
+                    -WarningAction SilentlyContinue -WarningVariable warnings
+                $warnings -join ' ' | Should -Match 'Using socket counters'
+                $grant.Closed | Should -BeTrue
+                $observer.Closed | Should -BeTrue
+                $observer.Registrations.Count | Should -Be 2
+                foreach ($registration in $observer.Registrations.Values) { $registration.CanWrite | Should -BeFalse }
+                if ($Ending -eq 'access release') {
+                    $result.State.Sources['127.0.0.2|1'].Observation | Should -BeNullOrEmpty
+                    $result.State.Sources['127.0.0.2|1'].LastPackets | Should -BeNullOrEmpty
+                    $result.Samples['127.0.0.2'].InLayer | Should -Be 'UDP datagram'
+                    $result.Samples['127.0.0.2'].InBytes | Should -Be 108
+                } else { $result.State.Sources.Count | Should -Be 0 }
+                $result.State.OutObservation | Should -BeNullOrEmpty
+                $result.State.LastOutPackets | Should -BeNullOrEmpty
+                $result.Samples.Total.OutLayer | Should -Be 'UDP datagram'
+                $result.Samples.Total.OutBytes | Should -Be 216
+            } finally { $release.Dispose(); $stop.Dispose() }
+        }
+    }
+
     It 'paces receive-only reports from their outbound direction and still echoes focus changes promptly' {
         InModuleScope Network-Tools {
             $channel = [pscustomobject]@{ Closed = $false; Reports = [System.Collections.Generic.List[string]]::new() }
@@ -11289,8 +11565,11 @@ Describe 'Bandwidth test connection admission' {
     It 'bounds aborted accepts per tick and propagates listener faults' {
         InModuleScope Network-Tools {
             $listener = [pscustomobject]@{ Calls = 0; Failure = [Net.Sockets.SocketError]::ConnectionReset }
-            $listener | Add-Member ScriptMethod Pending { $true }
-            $listener | Add-Member ScriptMethod AcceptSocket {
+            $listener | Add-Member ScriptMethod Poll {
+                param([int]$Timeout, [Net.Sockets.SelectMode]$Mode)
+                $Timeout -eq 0 -and $Mode -eq 'SelectRead'
+            }
+            $listener | Add-Member ScriptMethod Accept {
                 $this.Calls++
                 throw [Net.Sockets.SocketException]::new([int]$this.Failure)
             }
@@ -11298,7 +11577,11 @@ Describe 'Bandwidth test connection admission' {
             Update-BandwidthTestAccepts $state 10
             $listener.Calls | Should -Be 16
             $listener.Failure = [Net.Sockets.SocketError]::AccessDenied
-            { Update-BandwidthTestAccepts $state 11 } | Should -Throw
+            $failure = $null
+            try { Update-BandwidthTestAccepts $state 11 }
+            catch { $failure = $_.Exception.GetBaseException() }
+            $failure | Should -BeOfType ([Net.Sockets.SocketException])
+            $failure.SocketErrorCode | Should -Be 'AccessDenied'
             $listener.Calls | Should -Be 17
         }
     }
@@ -11307,7 +11590,7 @@ Describe 'Bandwidth test connection admission' {
         InModuleScope Network-Tools {
             $engine = Initialize-BandwidthTestEngine
             $local = [System.Net.IPAddress]::Loopback
-            $listener = [System.Net.Sockets.TcpListener]::new($local, 0)
+            $listener = [Net.Sockets.Socket]::new('InterNetwork', 'Stream', 'Tcp')
             $clients = [System.Collections.Generic.List[System.Net.Sockets.TcpClient]]::new()
             $reports = [System.Collections.Generic.List[string]]::new()
             $channel = [pscustomobject]@{ Closed = $false; Reports = $reports }
@@ -11332,7 +11615,7 @@ Describe 'Bandwidth test connection admission' {
                 $hello = @{ type = 'data'; v = 2; token = '000000000000002a'; port = $peer.Port; flow = $Flow; key = $Key }
                 $client = [System.Net.Sockets.TcpClient]::new()
                 $clients.Add($client)
-                $client.Connect($listener.LocalEndpoint)
+                $client.Connect($listener.LocalEndPoint)
                 $bytes = [System.Text.Encoding]::UTF8.GetBytes(($hello | ConvertTo-Json -Compress) + "`n")
                 $client.GetStream().Write($bytes, 0, $bytes.Length)
             }
@@ -11340,13 +11623,14 @@ Describe 'Bandwidth test connection admission' {
                 $timeout = [Diagnostics.Stopwatch]::StartNew()
                 do {
                     Update-BandwidthTestAccepts $state $timeout.Elapsed.TotalSeconds
-                    if (-not $listener.Pending() -and -not $state.Pending.Count) { return }
+                    if (-not $listener.Poll(0, 'SelectRead') -and -not $state.Pending.Count) { return }
                     Start-Sleep -Milliseconds 5
                 } while ($timeout.Elapsed.TotalSeconds -lt 2)
                 throw 'Queued data hellos did not finish'
             }
             try {
-                $listener.Start()
+                $listener.Bind([Net.IPEndPoint]::new($local, 0))
+                $listener.Listen(128)
                 & $connect 1
                 & $connect 2 -Key '0000000000000008'
                 & $connect 3
@@ -11383,7 +11667,7 @@ Describe 'Bandwidth test connection admission' {
                 foreach ($entry in $state.Pending) { $entry.Socket.Dispose() }
                 foreach ($entry in $peer.Sinks) { $entry.Sink.Dispose() }
                 foreach ($client in $clients) { $client.Dispose() }
-                $listener.Stop()
+                $listener.Dispose()
             }
         }
     }
@@ -11868,7 +12152,7 @@ Describe 'Bandwidth peer admission and reporting' {
 
     It 'reserves pending handshake slots for another configured peer' {
         InModuleScope Network-Tools {
-            $listener = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0)
+            $listener = [Net.Sockets.Socket]::new('InterNetwork', 'Stream', 'Tcp')
             $state = @{
                 Engine = Initialize-BandwidthTestEngine
                 Listener = $listener
@@ -11879,11 +12163,12 @@ Describe 'Bandwidth peer admission and reporting' {
             $limit = $script:BandwidthTestMaxPendingConnections
             try {
                 $script:BandwidthTestMaxPendingConnections = 4
-                $listener.Start()
+                $listener.Bind([Net.IPEndPoint]::new([ipaddress]::Loopback, 0))
+                $listener.Listen(128)
                 foreach ($addr in '127.0.0.1','127.0.0.1','127.0.0.1','127.0.0.2') {
                     $client = [Net.Sockets.TcpClient]::new([Net.IPEndPoint]::new([ipaddress]$addr, 0))
                     $clients.Add($client)
-                    $client.Connect($listener.LocalEndpoint)
+                    $client.Connect($listener.LocalEndPoint)
                     Update-BandwidthTestAccepts $state 1
                 }
                 @($state.Pending | Where-Object { $_.Address -eq '127.0.0.1' }).Count | Should -Be 2
@@ -11894,7 +12179,7 @@ Describe 'Bandwidth peer admission and reporting' {
                 $script:BandwidthTestMaxPendingConnections = $limit
                 foreach ($entry in $state.Pending) { $entry.Socket.Dispose() }
                 foreach ($client in $clients) { $client.Dispose() }
-                $listener.Stop()
+                $listener.Dispose()
             }
         }
     }
@@ -14551,7 +14836,8 @@ Describe 'Invoke-BandwidthTest interoperability on loopback' {
             $engine = (Initialize-BandwidthTestEngine).BandwidthInteropSession
             $flags = [Reflection.BindingFlags]'Static, NonPublic'
             $open = $engine.GetMethod('OpenBtestServerUdp', $flags, $null,
-                [type[]]@([ipaddress], [int], [Collections.Generic.IEnumerable[int]]), $null)
+                [type[]]@([ipaddress], [int], [Collections.Generic.IEnumerable[int]],
+                    [Func[Net.IPEndPoint,bool,int,int,Net.Sockets.Socket]]), $null)
             $sockets = [Collections.Generic.List[Net.Sockets.Socket]]::new()
             $bind = {
                 param ($address, $port)
@@ -14565,12 +14851,12 @@ Describe 'Invoke-BandwidthTest interoperability on loopback' {
                 $null = & $bind ([ipaddress]::Loopback) $taken
                 $null = & $bind ([ipaddress]::Any) $takenOnAll
                 $limit = $tooHigh - 1
-                $socket = $open.Invoke($null, @([ipaddress]::Loopback, $limit, [int[]]@($tooHigh, $taken, $takenOnAll, $usable)))
+                $socket = $open.Invoke($null, @([ipaddress]::Loopback, $limit, [int[]]@($tooHigh, $taken, $takenOnAll, $usable), $null))
                 $sockets.Add($socket)
                 $socket.LocalEndPoint.Port | Should -Be $usable
                 # The port that was too high is free again.
                 & $bind ([ipaddress]::Loopback) $tooHigh | Should -Be $tooHigh
-                { $open.Invoke($null, @([ipaddress]::Loopback, $limit, [int[]]@($taken, $takenOnAll))) } |
+                { $open.Invoke($null, @([ipaddress]::Loopback, $limit, [int[]]@($taken, $takenOnAll), $null)) } |
                     Should -Throw '*Cannot allocate a valid MikroTik btest UDP port*'
             } finally { foreach ($socket in $sockets) { $socket.Dispose() } }
 
@@ -15971,9 +16257,9 @@ namespace NetworkTools.Dhcp.Tests {
     It 'explains how to get packet privileges before selecting an adapter' {
         InModuleScope Network-Tools {
             Mock Test-DhcpPacketPrivileges { $false }
+            Mock Test-NetworkToolsDirectElevationCommand { $false }
             Mock Get-DhcpAdapter { throw 'The preflight should stop before adapter selection.' }
-            $action = if ($IsWindows) { 'Open PowerShell as administrator' } else { 'Run PowerShell as root or with CAP_NET_RAW' }
-            { Invoke-DhcpClient } | Should -Throw "*$action*"
+            { Invoke-DhcpClient } | Should -Throw '*Start-NetworkToolsElevation*'
             Should -Invoke Get-DhcpAdapter -Times 0 -Exactly
         }
     }
@@ -16150,6 +16436,9 @@ namespace NetworkTools.Dhcp.Tests {
             param ($SystemDirectory)
 
             Mock Get-DhcpAdapter { [pscustomobject]@{ Id = 'Diagnostic'; Name = 'Diagnostic'; NetworkInterfaceType = [Net.NetworkInformation.NetworkInterfaceType]::Ethernet } }
+            Mock Test-Path { $false } -ParameterFilter {
+                $LiteralPath -eq [IO.Path]::Combine([Environment]::SystemDirectory, 'Npcap', 'wpcap.dll')
+            }
             $source = $script:DhcpClientSource
             $isolatedSource = $source.Replace('Environment.SystemDirectory', (ConvertTo-Json -InputObject $SystemDirectory -Compress))
             if ($isolatedSource -ceq $source) { throw 'Could not isolate the Npcap system directory lookup.' }
@@ -19145,21 +19434,6 @@ public static class NtpDhcpTestRequest$PID {
         { Invoke-NtpServer -Port 0 -Nts -NtsPort 0 -Certificate $pemPath -CertificateKey $otherKey } | Should -Throw '*doesn''t belong*'
     }
 
-    It 'carries a PFX password to the elevated helper and rebuilds it as a SecureString' {
-        InModuleScope Network-Tools {
-            $token = [Threading.CancellationTokenSource]::new()
-            $arguments = @{ Nts = $true; Port = 123; StopToken = $token.Token
-                CertificatePassword = ConvertTo-SecureString -String 'lab "pass", 1' -AsPlainText -Force }
-            $wire = ConvertTo-Json -InputObject (ConvertTo-UdpElevationSettings $arguments) -Compress
-            $wire | Should -Not -Match 'StopToken'
-            $settings = ConvertFrom-UdpElevationSettings ($wire | ConvertFrom-Json -AsHashtable)
-            $settings.CertificatePassword | Should -BeOfType ([securestring])
-            [Net.NetworkCredential]::new('', $settings.CertificatePassword).Password | Should -Be 'lab "pass", 1'
-            $settings.Port | Should -Be 123
-            $token.Dispose()
-        }
-    }
-
     It 'explains authentication settings that can''t work' {
         { Invoke-NtpServer -Port 0 -RequireAuthentication } | Should -Throw '*Add -Key, -KeyFile, or -Nts*'
         { Invoke-NtpServer -Port 0 -Certificate ./missing.pfx } | Should -Throw '*Add -Nts*'
@@ -19354,6 +19628,44 @@ public static class NtpDhcpTestRequest$PID {
             ($logged | Where-Object Event -eq 'Ignored').Summary | Should -Match 'version 7'
             ($logged | Where-Object Event -eq 'Replied').Notes | Should -Match 'transmit timestamp is zero'
         } finally { Stop-NtpTestServer $server }
+    }
+}
+
+Describe 'Packet Monitor adapter selection' -Tag 'Dhcp' {
+    BeforeAll {
+        $link = & (Get-Module Network-Tools) { "$(Initialize-DhcpClient).PktmonDiscoveryLink" -as [type] }
+        $findSource = $link.GetMethod('FindAdapterSource', [Reflection.BindingFlags]'NonPublic,Static')
+        $firstId = [guid]'a8de15c1-bfdc-433b-aa45-0bd59df4a992'
+        $secondId = [guid]'c88905e9-dcf3-4ab6-a881-be09f4efe37d'
+        $mac = [byte[]](0x7c,0xed,0x8d,0x88,0x7b,0x1a)
+        function New-PktmonTestSource([int]$Flags, [byte[]]$Detail) {
+            $bytes = [byte[]]::new(424)
+            [BitConverter]::GetBytes($Flags).CopyTo($bytes, 400)
+            $Detail.CopyTo($bytes, 408)
+            return ,$bytes
+        }
+        function Find-PktmonTestSource([byte[][]]$Sources, [guid]$Id, [byte[]]$Mac) {
+            $findSource.Invoke($null, @($Sources, $Id.ToString(), '', $Mac))
+        }
+        $first = New-PktmonTestSource 9 (0x7c,0xed,0x8d,0x88,0x7b,0x1a,0x3b,0x43,0xaa,0x45,0x0b,0xd5,0x9d,0xf4,0xa9,0x92)
+        $second = New-PktmonTestSource 9 (0x7c,0xed,0x8d,0x88,0x7b,0x1a,0xb6,0x4a,0xa8,0x81,0xbe,0x09,0xf4,0xef,0xe3,0x7d)
+    }
+
+    It 'selects either adapter when both sources report the same MAC address' {
+        Find-PktmonTestSource @($first, $second) $firstId $mac | Should -Be 0
+        Find-PktmonTestSource @($first, $second) $secondId $mac | Should -Be 1
+    }
+
+    It 'reports how to recover when matching sources genuinely tie' {
+        { Find-PktmonTestSource @($first, $first) $firstId $mac } |
+            Should -Throw '*multiple matching interfaces*Select an adapter with a distinct hardware address*'
+    }
+
+    It 'accepts sources that report only a GUID or only a MAC address' {
+        $guidOnly = New-PktmonTestSource 1 ($firstId.ToByteArray())
+        $macOnly = New-PktmonTestSource 8 $mac
+        Find-PktmonTestSource @($macOnly, $guidOnly) $firstId $mac | Should -Be 1
+        Find-PktmonTestSource @($guidOnly, $macOnly) $secondId $mac | Should -Be 1
     }
 }
 
@@ -19631,6 +19943,7 @@ namespace NetworkTools.Dhcp.ServerTests {
             }
             Mock Get-DhcpAdapters { $adapter }
             Mock Test-DhcpPacketPrivileges { $true }
+            Mock Test-NetworkToolsProtectedPort { $false } -ParameterFilter { $Port -eq 67 }
             Mock New-DhcpServerEngine { $run.Fixture.Server }
             Mock Start-Sleep {
                 $run.Tick++
@@ -19731,6 +20044,312 @@ Describe 'Linux Ethernet integration' -Tag 'LinuxEthernet' -Skip:(!$IsLinux -or 
     }
 }
 
+Describe 'Discovery approval and lease ownership' -Tag 'Discovery' -Skip:(!$IsLinux) {
+    BeforeAll {
+        if (!('DiscoveryLifetimeFixture.Adapter' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+
+namespace DiscoveryLifetimeFixture
+{
+    public sealed class Adapter
+    {
+        public string Name => "offline adapter";
+        public NetworkInterfaceType NetworkInterfaceType { get; set; } = NetworkInterfaceType.Ethernet;
+        public bool IPv4 { get; set; } = true;
+        public bool IPv6 { get; set; }
+        public int IPv6Index { get; set; } = 1;
+        public PhysicalAddress GetPhysicalAddress() => new PhysicalAddress(new byte[6]);
+        public bool Supports(NetworkInterfaceComponent family) => family == NetworkInterfaceComponent.IPv4 ? IPv4 : IPv6;
+        public AdapterProperties GetIPProperties() => new AdapterProperties { IPv6Index = IPv6Index };
+    }
+
+    public sealed class AdapterProperties
+    {
+        public AddressEntry[] UnicastAddresses => new[] { new AddressEntry() };
+        public int IPv6Index { get; set; }
+        public AdapterProperties GetIPv4Properties() => this;
+        public AdapterProperties GetIPv6Properties() => new AdapterProperties { Index = IPv6Index };
+        public int Index { get; set; } = 1;
+    }
+
+    public sealed class AddressEntry
+    {
+        public IPAddress Address => IPAddress.Loopback;
+        public int PrefixLength => 32;
+    }
+
+    public static class PktmonDiscoveryLink
+    {
+        public static bool IsAvailable => true;
+    }
+
+    public sealed class DiscoveryDatagramSocket : IDisposable
+    {
+        public int LocalPort { get; }
+        public DiscoveryDatagramSocket(AddressFamily family, int port, IPAddress group, int index, IPAddress local = null, object adopted = null)
+        {
+            LocalPort = port;
+        }
+
+        public static DiscoveryDatagramSocket ListenUdp(AddressFamily family, int port, IPAddress[] groups, int index, object adopted)
+            => new DiscoveryDatagramSocket(family, port, null, index);
+        public object Receive() => null;
+        public void Send(byte[] frame) {}
+        public int SendTo(byte[] packet, IPEndPoint destination) => packet.Length;
+        public void Dispose() {}
+    }
+
+    public static class DiscoveryWire
+    {
+        public static byte[] BuildAdvertisement(string protocol, byte[] mac, string host, string adapter, int ttl,
+            int sequence, IPAddress address) => Array.Empty<byte>();
+        public static byte[] BuildUbdpReply(int version, byte[] mac, string host, IPAddress address) => Array.Empty<byte>();
+    }
+}
+'@
+        }
+        function New-FailedDiscoveryLease {
+            $lease = [pscustomobject]@{ Disposals = 0; StopRequested = [Threading.CancellationToken]::None }
+            $lease | Add-Member ScriptMethod OpenLinuxSocket { throw 'Fixture protected bind failed' }
+            $lease | Add-Member ScriptMethod OpenLinuxDiscoverySender { throw 'Fixture packet open failed' }
+            $lease | Add-Member ScriptMethod Dispose { $this.Disposals++ }
+            $lease
+        }
+    }
+
+    It 'requires one Linux approval when packet and protected UDP protocols are all restricted' {
+        InModuleScope Network-Tools {
+            Mock Get-DhcpAdapter { [DiscoveryLifetimeFixture.Adapter]::new() }
+            Mock Initialize-DhcpClient { 'DiscoveryLifetimeFixture' }
+            Mock Initialize-DnsClient { 'DiscoveryLifetimeFixture' }
+            Mock Test-DhcpPacketPrivileges { $false }
+            Mock Test-NetworkToolsProtectedPort { $Port -in 137,5678 }
+            Mock Get-NetworkToolsTerminalGrant { if ($Required) { throw 'Fixture approval required' } }
+            Mock New-DiscoveryMacCapture {}
+            { Invoke-DiscoveryListener -Protocol LLDP,NBNS -Probe:$false } | Should -Throw '*Fixture approval required*'
+            { Send-DiscoveryAdvertisement -Protocol LLDP,MNDP } | Should -Throw '*Fixture approval required*'
+            Should -Invoke Get-NetworkToolsTerminalGrant -Times 2 -Exactly -ParameterFilter { $Required }
+            $stop = [Threading.CancellationTokenSource]::new()
+            $stop.Cancel()
+            try {
+                Invoke-DiscoveryListener -Protocol LLDP,NBNS,UBNT -Probe:$false -StopToken $stop.Token -WarningAction SilentlyContinue
+                $null = Send-DiscoveryAdvertisement -Protocol LLDP,MNDP,UBNT -StopToken $stop.Token -WarningAction SilentlyContinue
+                Should -Invoke Get-NetworkToolsTerminalGrant -Times 2 -Exactly -ParameterFilter { !$Required }
+            } finally { $stop.Dispose() }
+            Mock Get-DhcpAdapter { @{ Name = 'packet-only fixture' } }
+            { Invoke-DiscoveryListener -Protocol LLDP -NoElevationPrompt -Probe:$false -WarningAction SilentlyContinue } |
+                Should -Not -Throw
+        }
+    }
+
+    It 'evaluates Discovery UDP approval with <Families>' -ForEach @(
+        @{ Families = 'IPv4 only'; IPv4 = $true; IPv6 = $false; IPv6Index = 0; Threshold = 2000; Protocols = @('HSRP'); Required = $true }
+        @{ Families = 'dual stack'; IPv4 = $true; IPv6 = $true; IPv6Index = 1; Threshold = 2000; Protocols = @('HSRP'); Required = $false }
+        @{ Families = 'IPv6 only'; IPv4 = $false; IPv6 = $true; IPv6Index = 1; Threshold = 2000; Protocols = @('HSRP'); Required = $false }
+        @{ Families = 'IPv6 support without an interface index'; IPv4 = $true; IPv6 = $true; IPv6Index = 0; Threshold = 2000; Protocols = @('HSRP'); Required = $true }
+        @{ Families = 'IPv6 only with an IPv4-only protocol selected'; IPv4 = $false; IPv6 = $true; IPv6Index = 1; Threshold = 6000
+            Protocols = @('HSRP','UBNT'); Required = $true }
+    ) {
+        $adapter = [DiscoveryLifetimeFixture.Adapter]@{ IPv4 = $IPv4; IPv6 = $IPv6; IPv6Index = $IPv6Index }
+        InModuleScope Network-Tools -Parameters @{
+            Adapter = $adapter; Threshold = $Threshold; Protocols = $Protocols; Expected = $Required
+        } {
+            param ($Adapter,$Threshold,$Protocols,$Expected)
+            Mock Get-DhcpAdapter { $Adapter }
+            Mock Initialize-DhcpClient { 'DiscoveryLifetimeFixture' }
+            Mock Test-DhcpPacketPrivileges { $false }
+            Mock Test-NetworkToolsProtectedPort { $Port -gt 0 -and $Port -lt $Threshold }
+            Mock Get-NetworkToolsTerminalGrant {}
+            Mock New-DiscoveryMacCapture {}
+            $stop = [Threading.CancellationTokenSource]::new()
+            $stop.Cancel()
+            try {
+                Invoke-DiscoveryListener -Protocol $Protocols -Probe:$false -StopToken $stop.Token -WarningAction SilentlyContinue
+                Should -Invoke Get-NetworkToolsTerminalGrant -Times 1 -Exactly
+                Should -Invoke Get-NetworkToolsTerminalGrant -Times 1 -Exactly -ParameterFilter { [bool]$Required -eq $Expected }
+            } finally { $stop.Dispose() }
+        }
+    }
+
+    It 'publishes terminal sender status on <Release> while ordinary Discovery continues' -ForEach @(
+        @{ Release = 'packet and MNDP bind release'; ProtectPacket = $true; ProtectedPort = 5678
+            Protocols = @('LLDP','CDP','MNDP','UBNT'); StoppedProtocols = @('LLDP','CDP','MNDP'); Continuing = 'UBNT'; Trigger = 'MNDP' }
+        @{ Release = 'UBNT bind release'; ProtectPacket = $false; ProtectedPort = 10001
+            Protocols = @('LLDP','UBNT'); StoppedProtocols = @('UBNT'); Continuing = 'LLDP'; Trigger = 'UBNT' }
+    ) {
+        InModuleScope Network-Tools -Parameters @{
+            ProtectPacket = $ProtectPacket; ProtectedPort = $ProtectedPort; Protocols = $Protocols
+            StoppedProtocols = $StoppedProtocols; Continuing = $Continuing; Trigger = $Trigger
+        } {
+            param ($ProtectPacket,$ProtectedPort,$Protocols,$StoppedProtocols,$Continuing,$Trigger)
+            Mock Get-DhcpAdapter { [DiscoveryLifetimeFixture.Adapter]::new() }
+            Mock Initialize-DhcpClient { 'DiscoveryLifetimeFixture' }
+            Mock Test-DhcpPacketPrivileges { !$ProtectPacket }
+            Mock Test-NetworkToolsProtectedPort { $Port -eq $ProtectedPort }
+            Mock New-NetworkToolsEthernetTransmitter { [DiscoveryLifetimeFixture.DiscoveryDatagramSocket]::new('InterNetwork',0,$null,1) }
+            $stop = [Threading.CancellationTokenSource]::new()
+            $releaseToken = [Threading.CancellationTokenSource]::new()
+            Mock Start-Sleep { $stop.Cancel() }
+            $grant = [pscustomobject]@{ ReleaseToken = $releaseToken.Token }
+            $grant | Add-Member ScriptMethod BeginRun {
+                $lease = [pscustomobject]@{ StopRequested = $this.ReleaseToken; StopReason = 'Fixture release.' }
+                $lease | Add-Member ScriptMethod OpenLinuxSocket {
+                    param ($endpoint)
+                    [DiscoveryLifetimeFixture.DiscoveryDatagramSocket]::new('InterNetwork',$endpoint.Port,$null,1)
+                }
+                $lease | Add-Member ScriptMethod OpenLinuxDiscoverySender {
+                    [DiscoveryLifetimeFixture.DiscoveryDatagramSocket]::new('InterNetwork',0,$null,1)
+                }
+                $lease | Add-Member ScriptMethod Dispose {}
+                $lease
+            }
+            try {
+                $rows = @(Send-DiscoveryAdvertisement -Protocol $Protocols -ElevationGrant $grant -NoElevationPrompt `
+                    -StopToken $stop.Token -IntervalSeconds 1 -DurationSeconds 3 -WarningAction SilentlyContinue | ForEach-Object {
+                    if ($_.Protocol -eq $Trigger -and ($_.NextSend -or $_.AwaitingProbe)) { $releaseToken.Cancel() }
+                    $_
+                })
+                foreach ($protocol in $StoppedProtocols) {
+                    $protocolRows = @($rows.Where({ $_.Protocol -eq $protocol }))
+                    $protocolRows.Count | Should -Be 2 -Because "$protocol publishes its active and released status"
+                    [bool]($protocolRows[0].NextSend -or $protocolRows[0].AwaitingProbe) | Should -BeTrue
+                    $protocolRows[1].Summary | Should -BeExactly 'Stopped. Fixture release.'
+                    $protocolRows[1].NextSend | Should -BeNullOrEmpty
+                    $protocolRows[1].AwaitingProbe | Should -BeFalse
+                }
+                $active = $rows.Where({ $_.Protocol -eq $Continuing })[-1]
+                [bool]($active.NextSend -or $active.AwaitingProbe) | Should -BeTrue
+            } finally { $releaseToken.Dispose(); $stop.Dispose() }
+        }
+    }
+
+    It 'reports web listener UDP ports only for usable adapter families' {
+        InModuleScope Network-Tools {
+            $adapter = [DiscoveryLifetimeFixture.Adapter]::new()
+            $ports = Get-DiscoveryListenerUdpPorts $adapter ($adapter.GetIPProperties())
+            $ports.HSRP | Should -Be @(1985)
+            $ports.UBNT | Should -Be @(10001)
+            $adapter.IPv6 = $true
+            $ports = Get-DiscoveryListenerUdpPorts $adapter ($adapter.GetIPProperties())
+            $ports.HSRP | Should -Be @(1985,2029)
+            $adapter.IPv6Index = 0
+            $ports = Get-DiscoveryListenerUdpPorts $adapter ($adapter.GetIPProperties())
+            $ports.HSRP | Should -Be @(1985)
+            $adapter.IPv4 = $false
+            $adapter.IPv6Index = 1
+            $ports = Get-DiscoveryListenerUdpPorts $adapter ($adapter.GetIPProperties())
+            $ports.HSRP | Should -Be @(2029)
+            $ports.ContainsKey('UBNT') | Should -BeFalse
+        }
+    }
+
+    It 'continues with ordinary Discovery UDP after disposing an unused protected bind lease' {
+        InModuleScope Network-Tools -Parameters @{ Lease = (New-FailedDiscoveryLease) } {
+            param ($Lease)
+            Mock Get-DhcpAdapter { [DiscoveryLifetimeFixture.Adapter]::new() }
+            Mock Initialize-DhcpClient { 'DiscoveryLifetimeFixture' }
+            Mock Initialize-DnsClient { 'DiscoveryLifetimeFixture' }
+            Mock Test-DhcpPacketPrivileges { $false }
+            Mock Test-NetworkToolsProtectedPort { $Port -eq 137 }
+            $grant = [pscustomobject]@{ Lease = $Lease }
+            $grant | Add-Member ScriptMethod GetStatus { @{ State = 'Inactive' } }
+            $grant | Add-Member ScriptMethod BeginRun { $this.Lease }
+            $stop = [Threading.CancellationTokenSource]::new()
+            $capture = [pscustomobject]@{ Stopped = $stop; Lease = $Lease; Port = 0; DisposedBeforeRead = $false }
+            $capture | Add-Member ScriptMethod Receive {
+                $this.DisposedBeforeRead = $this.Lease.Disposals -eq 1
+                $this.Stopped.Cancel()
+            }
+            $capture | Add-Member ScriptMethod Dispose {}
+            Mock New-DiscoveryMacCapture { $capture.Port = $Ports[0]; $capture }
+            try {
+                Invoke-DiscoveryListener -Protocol NBNS,MNDP -Probe:$false -NoElevationPrompt -DurationSeconds 2 `
+                    -ElevationGrant $grant -StopToken $stop.Token -WarningAction SilentlyContinue
+                $capture.Port | Should -Be 5678
+                $capture.DisposedBeforeRead | Should -BeTrue
+                $Lease.Disposals | Should -Be 1
+            } finally { $stop.Dispose() }
+        }
+    }
+
+    It 'disposes both unused Discovery sender leases before continuing with ordinary UDP' {
+        InModuleScope Network-Tools -Parameters @{
+            PacketLease = (New-FailedDiscoveryLease); BindLease = (New-FailedDiscoveryLease)
+        } {
+            param ($PacketLease,$BindLease)
+            Mock Get-DhcpAdapter { [DiscoveryLifetimeFixture.Adapter]::new() }
+            Mock Initialize-DhcpClient { 'DiscoveryLifetimeFixture' }
+            Mock Test-DhcpPacketPrivileges { $false }
+            Mock Test-NetworkToolsProtectedPort { $Port -eq 5678 }
+            $grant = [pscustomobject]@{ Leases = @($PacketLease,$BindLease); Opened = 0 }
+            $grant | Add-Member ScriptMethod BeginRun { $this.Leases[$this.Opened]; $this.Opened++ }
+            $stop = [Threading.CancellationTokenSource]::new()
+            $stop.Cancel()
+            try {
+                $rows = @(Send-DiscoveryAdvertisement -Protocol LLDP,MNDP,UBNT -NoElevationPrompt -ElevationGrant $grant `
+                    -StopToken $stop.Token -WarningAction SilentlyContinue | ForEach-Object {
+                    $PacketLease.Disposals | Should -Be 1
+                    $BindLease.Disposals | Should -Be 1
+                    $_
+                })
+                $rows.Where({ $_.AwaitingProbe }).Protocol | Should -Be 'UBNT'
+                $grant.Opened | Should -Be 2
+            } finally { $stop.Dispose() }
+        }
+    }
+
+    It 'keeps direct Npcap running and disposes it after a failed Packet Monitor lease' {
+        $probe = Start-ThreadJob -ArgumentList $modulePath {
+            param ($manifest)
+            $ErrorActionPreference = 'Stop'
+            Import-Module $manifest
+            Set-Variable IsWindows -Scope Global -Value $true -Force
+            Set-Variable IsLinux -Scope Global -Value $false -Force
+            & (Get-Module Network-Tools) {
+                function Get-DhcpAdapter { [DiscoveryLifetimeFixture.Adapter]::new() }
+                function Initialize-DhcpClient { 'DiscoveryLifetimeFixture' }
+                function Test-DhcpPacketPrivileges { $false }
+                function Get-NpcapAccess { @{ available = $true } }
+                function New-DiscoveryEthernetLink { $capture }
+                $stop = [Threading.CancellationTokenSource]::new()
+                $release = [Threading.CancellationTokenSource]::new()
+                $lease = [pscustomobject]@{ Disposals = 0; StopRequested = $release.Token; StopReason = 'Fixture release' }
+                $lease | Add-Member ScriptMethod OpenDiscovery { throw 'Fixture Packet Monitor open failed' }
+                $lease | Add-Member ScriptMethod Dispose { $this.Disposals++ }
+                $grant = [pscustomobject]@{ Lease = $lease }
+                $grant | Add-Member ScriptMethod GetStatus { @{ State = 'Active' } }
+                $grant | Add-Member ScriptMethod BeginRun { $this.Lease }
+                $capture = [pscustomobject]@{ Reads = 0; Disposals = 0; Stop = $stop; Release = $release; Lease = $lease; LeaseDisposalsAtFirstRead = -1 }
+                $capture | Add-Member ScriptMethod Receive {
+                    $this.Reads++
+                    if ($this.Reads -eq 1) {
+                        $this.LeaseDisposalsAtFirstRead = $this.Lease.Disposals
+                        $this.Release.Cancel()
+                    } else { $this.Stop.Cancel() }
+                }
+                $capture | Add-Member ScriptMethod Dispose { $this.Disposals++ }
+                try {
+                    Invoke-DiscoveryListener -Protocol LLDP -UseNpcap -NoElevationPrompt -Probe:$false -DurationSeconds 2 `
+                        -ElevationGrant $grant -StopToken $stop.Token -WarningAction SilentlyContinue
+                    @{ Reads = $capture.Reads; Disposals = $capture.Disposals; LeaseDisposalsAtFirstRead = $capture.LeaseDisposalsAtFirstRead }
+                } finally { $release.Dispose(); $stop.Dispose() }
+            }
+        }
+        try {
+            $null = Wait-Job $probe -Timeout 10
+            $result = Receive-Job $probe -ErrorAction Stop
+            $probe.State | Should -Be 'Completed'
+            $result.LeaseDisposalsAtFirstRead | Should -Be 1
+            $result.Reads | Should -Be 2
+            $result.Disposals | Should -Be 1
+        } finally { Remove-Job $probe -Force }
+    }
+}
+
 Describe 'Discovery listener' -Tag 'Discovery' {
     BeforeAll {
         $discoveryModule = Get-Module Network-Tools
@@ -19760,6 +20379,70 @@ Describe 'Discovery listener' -Tag 'Discovery' {
 00 04 00 08 00 00 00 10 00 05 00 11 4e 65 74 77 6f 72 6b 20 54 6f 6f 6c 73
 00 06 00 11 4e 65 74 77 6f 72 6b 20 54 6f 6f 6c 73
 '@)
+        }
+    }
+
+    It 'keeps ordinary Discovery UDP alive when a released socket closes during receive' -Skip:(!$IsLinux) {
+        InModuleScope Network-Tools {
+            $ErrorActionPreference = 'Stop'
+            $adapter = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces().Where({
+                $_.NetworkInterfaceType -eq 'Loopback'
+            }, 'First')[0]
+            Mock Get-DhcpAdapter { $adapter }
+            Mock Test-DhcpPacketPrivileges { $false }
+            Mock Test-NetworkToolsProtectedPort { $Port -eq 5678 }
+            $mndp = $script:DiscoveryUdpProtocols.MNDP
+            $nbns = $script:DiscoveryUdpProtocols.NBNS
+            try {
+                $script:DiscoveryUdpProtocols.MNDP = @{ Port = 5678; IPv4 = $true }
+                $script:DiscoveryUdpProtocols.NBNS = @{ Port = 0; IPv4 = $true }
+                foreach ($release in $true,$false) {
+                    $stop = [Threading.CancellationTokenSource]::new()
+                    $leaseStop = [Threading.CancellationTokenSource]::new()
+                    $lease = [pscustomobject]@{
+                        StopRequested = $leaseStop.Token; StopReason = 'Fixture release'; Adopted = $null; Disposed = $false
+                    }
+                    $lease | Add-Member ScriptMethod OpenLinuxSocket {
+                        $this.Adopted = [Net.Sockets.Socket]::new('InterNetwork','Dgram','Udp')
+                        $this.Adopted.Bind([Net.IPEndPoint]::new([ipaddress]::Loopback,0))
+                        $this.Adopted
+                    }
+                    $lease | Add-Member ScriptMethod Dispose { $this.Adopted.Dispose(); $this.Disposed = $true }
+                    $grant = [pscustomobject]@{ Lease = $lease }
+                    $grant | Add-Member ScriptMethod BeginRun { $this.Lease }
+                    $grant | Add-Member ScriptMethod GetStatus { @{ State = 'Inactive' } }
+                    $capture = [pscustomobject]@{ Reads = 0; Lease = $lease; LeaseStop = $leaseStop; Stop = $stop; Release = $release }
+                    $capture | Add-Member ScriptMethod Receive {
+                        $this.Reads++
+                        if ($this.Reads -eq 1) {
+                            if ($this.Release) { $this.LeaseStop.Cancel() }
+                            $this.Lease.Adopted.Dispose()
+                        } else { $this.Stop.Cancel() }
+                    }
+                    $capture | Add-Member ScriptMethod Dispose {}
+                    Mock New-DiscoveryMacCapture { $capture }
+                    try {
+                        $params = @{ Protocol = 'MNDP','NBNS'; Probe = $false; ElevationGrant = $grant
+                            StopToken = $stop.Token; NoElevationPrompt = $true; DurationSeconds = 3 }
+                        if ($release) {
+                            Invoke-DiscoveryListener @params -WarningVariable warnings
+                            $capture.Reads | Should -Be 2
+                            $warnings -join ' ' | Should -Match 'Protected Discovery UDP listeners stopped.*Fixture release'
+                            $lease.Disposed | Should -BeTrue
+                        } else {
+                            { Invoke-DiscoveryListener @params } | Should -Throw '*disposed*'
+                            $capture.Reads | Should -Be 1
+                        }
+                    } finally {
+                        if ($lease.Adopted) { $lease.Adopted.Dispose() }
+                        $leaseStop.Dispose()
+                        $stop.Dispose()
+                    }
+                }
+            } finally {
+                $script:DiscoveryUdpProtocols.MNDP = $mndp
+                $script:DiscoveryUdpProtocols.NBNS = $nbns
+            }
         }
     }
 
@@ -20189,12 +20872,17 @@ ff ff ff 00 00 0a 02 01 00 00 00 28 c0 00 02 01 00 00 00 00 c0 00 02 02
         }
     }
 
-    It 'returns with a warning when the requested Windows Ethernet protocols are unavailable' -Skip:(!$IsWindows) {
+    It 'explains how to get access when the requested Windows Ethernet protocols are unavailable' -Skip:(!$IsWindows) {
         InModuleScope Network-Tools {
             Mock Get-DhcpAdapter { @{ Name = 'fixture' } }
             Mock Test-DhcpPacketPrivileges { $false }
-            Invoke-DiscoveryListener -Protocol CDP,LLDP -Probe:$false -DurationSeconds 1 3>&1 |
-                Should -Match 'Packet Monitor'
+            Mock Test-NetworkToolsDirectElevationCommand { $false }
+            $listen = @{ Protocol = 'CDP','LLDP'; Probe = $false; DurationSeconds = 1 }
+            Invoke-DiscoveryListener @listen -NoElevationPrompt 3>&1 | Should -Match 'Packet Monitor'
+            $capture = "$(Initialize-DhcpClient).PktmonDiscoveryLink" -as [type]
+            if ($capture::IsAvailable) {
+                { Invoke-DiscoveryListener @listen } | Should -Throw '*Start-NetworkToolsElevation*'
+            }
         }
     }
 
@@ -20723,6 +21411,76 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         }
     }
 
+    It 'releases Ethernet announcements with <Selection>' -ForEach @(
+        @{ Selection = 'MNDP still running'; Protocols = @('LLDP','CDP','MNDP') }
+        @{ Selection = 'Ethernet only'; Protocols = @('LLDP','CDP') }
+    ) {
+        $adapter = [pscustomobject]@{ Name = 'discovery-fixture'; Mac = $mac }
+        $adapter | Add-Member ScriptMethod GetPhysicalAddress { [Net.NetworkInformation.PhysicalAddress]::new($this.Mac) }
+        $adapter | Add-Member ScriptMethod GetIPProperties {
+            @{ UnicastAddresses = @(@{ Address = [ipaddress]::Loopback; PrefixLength = 32 }) }
+        }
+        Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
+        Mock Get-DiscoveryBroadcast { [ipaddress]::Loopback } -ModuleName Network-Tools
+        Mock Test-NetworkToolsProtectedPort { $Port -eq 5678 } -ModuleName Network-Tools
+        Mock Test-DhcpPacketPrivileges { $false } -ModuleName Network-Tools
+        Mock Get-DiscoverySenderXdpAccess { @{ usable = $false; canElevate = $true } } -ModuleName Network-Tools
+        Mock Get-NpcapAccess { @{ available = $false } } -ModuleName Network-Tools
+        $release = [Threading.CancellationTokenSource]::new()
+        $stop = [Threading.CancellationTokenSource]::new()
+        $early = [Threading.AutoResetEvent]::new($false)
+        $lease = [pscustomobject]@{
+            StopRequested = $release.Token; StopReason = 'Fixture release.'; Closed = $false
+            Frames = [Collections.Generic.List[byte[]]]::new()
+        }
+        $lease | Add-Member ScriptMethod OpenLinuxDiscoverySender { $this }
+        $lease | Add-Member ScriptMethod OpenDiscoverySender { $this }
+        $lease | Add-Member ScriptMethod Send { param($frame) $this.Frames.Add($frame) }
+        $lease | Add-Member ScriptMethod Dispose { $this.Closed = $true }
+        # The independent MNDP bind returns a synthetic socket, so the sender never transmits UDP.
+        $udp = [pscustomobject]@{ Sends = 0; Closed = $false }
+        $udp | Add-Member ScriptMethod SendTo { param ($frame, $destination) $this.Sends++; $frame.Length }
+        $udp | Add-Member ScriptMethod Dispose { $this.Closed = $true }
+        $portLease = [pscustomobject]@{ StopRequested = [Threading.CancellationToken]::None; Socket = $udp }
+        $portLease | Add-Member ScriptMethod OpenLinuxSocket { $this.Socket }
+        $portLease | Add-Member ScriptMethod Dispose {}
+        $grant = [pscustomobject]@{ PacketLease = $lease; PortLease = $portLease; Opens = 0 }
+        $grant | Add-Member ScriptMethod BeginRun {
+            $this.Opens++
+            if ($this.Opens -eq 1) { return $this.PacketLease }
+            $this.PortLease
+        }
+        try {
+            $rows = @(Send-DiscoveryAdvertisement -Protocol $Protocols -UseEthernet -ElevationGrant $grant `
+                -NoElevationPrompt -SendEarly $early -StopToken $stop.Token -DurationSeconds 3 -WarningAction SilentlyContinue |
+                ForEach-Object {
+                    if ($_.Summary -eq 'Advertisement sent') {
+                        if ($lease.Closed -and $_.Protocol -eq 'MNDP') { $stop.Cancel() }
+                        elseif (!$lease.Closed -and $_.Protocol -eq $Protocols[-1]) {
+                            $release.Cancel()
+                            [void]$early.Set()
+                        }
+                    }
+                    $_
+                })
+            $lease.Closed | Should -BeTrue
+            $lease.Frames.Count | Should -Be 3
+            $wire::ReadEthernet($lease.Frames[-1]).Summary | Should -Be Shutdown
+            $released = @($rows.Where({ $_.Summary -eq 'Stopped. Fixture release.' }))
+            $released.Protocol | Should -Be @('LLDP','CDP')
+            foreach ($row in $released) {
+                $row.NextSend | Should -BeNullOrEmpty
+                $row.AwaitingProbe | Should -BeFalse
+            }
+            if ('MNDP' -in $Protocols) {
+                $rows.Protocol | Should -Be @('LLDP','CDP','MNDP','LLDP','CDP','MNDP')
+                $rows[-1].Summary | Should -Be 'Advertisement sent'
+                $udp.Sends | Should -Be 2
+                $udp.Closed | Should -BeTrue
+            } else { $rows.Protocol | Should -Be @('LLDP','CDP','LLDP','CDP') }
+        } finally { $early.Dispose(); $stop.Dispose(); $release.Dispose() }
+    }
+
     It 'reports the host identity and sends LLDP shutdown when cancellation stops the sender' {
         $adapter = [pscustomobject]@{ Name = 'discovery-fixture'; Mac = $mac }
         $adapter | Add-Member -MemberType ScriptMethod -Name GetPhysicalAddress -Value {
@@ -20732,6 +21490,7 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         $link | Add-Member -MemberType ScriptMethod -Name Send -Value { param($frame) $this.Frames.Add($frame) }
         $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Closed = $true }
         Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
+        Mock Test-DhcpPacketPrivileges { $true } -ModuleName Network-Tools
         Mock Get-NetworkToolsXdpStatus { @{ usable = $true } } -ModuleName Network-Tools
         Mock New-NetworkToolsEthernetTransmitter { $link } -ModuleName Network-Tools
         $stop = [Threading.CancellationTokenSource]::new()
@@ -20756,6 +21515,7 @@ Describe 'Discovery sender' -Tag 'Discovery', 'DiscoverySender' {
         $link | Add-Member -MemberType ScriptMethod -Name Send -Value { param($frame) throw 'Adapter disconnected' }
         $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed = $true }
         Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
+        Mock Test-DhcpPacketPrivileges { $true } -ModuleName Network-Tools
         Mock Get-NetworkToolsXdpStatus { @{ usable = $true } } -ModuleName Network-Tools
         Mock New-NetworkToolsEthernetTransmitter { $link } -ModuleName Network-Tools
         $rows = @(Send-DiscoveryAdvertisement -Protocol LLDP -AutomaticXdp:$IsWindows -DurationSeconds 2 -WarningAction SilentlyContinue |
@@ -20890,6 +21650,70 @@ namespace NetworkTools.Tests {
         }
     }
 
+    It 'marks administrator-only Npcap as available with approval when XDP fails the adapter probe' {
+        $probe = Start-ThreadJob -ArgumentList $modulePath {
+            param ($manifest)
+            $ErrorActionPreference = 'Stop'
+            Import-Module $manifest
+            Set-Variable IsWindows -Scope Global -Value $true -Force
+            Set-Variable IsLinux -Scope Global -Value $false -Force
+            & (Get-Module Network-Tools) {
+                function Get-DhcpAdapter {
+                    $adapter = [pscustomobject]@{ Name = 'Wi-Fi'; NetworkInterfaceType = 'Wireless80211' }
+                    $adapter | Add-Member ScriptMethod GetIPProperties {
+                        @{ UnicastAddresses = @(@{ Address = [ipaddress]::Loopback }) }
+                    }
+                    $adapter
+                }
+                function Initialize-DhcpClient { 'fixture' }
+                function Get-DiscoverySenderXdpAccess { @{ usable = $true } }
+                function New-DiscoveryXdpTransmitter { throw 'XDP cannot open this adapter.' }
+                function Test-DhcpPacketPrivileges { $false }
+                function Get-NpcapAccess { @{ available = $false; requiresElevation = $true; reason = 'Fixture approval required' } }
+                Get-DiscoverySenderAccess 'Wi-Fi' -ProbeTransports
+            }
+        }
+        try {
+            $null = Wait-Job $probe -Timeout 10
+            $access = Receive-Job $probe -ErrorAction Stop
+            $probe.State | Should -Be 'Completed'
+            $access.xdp.usable | Should -BeTrue
+            $access.xdpEligible | Should -BeOfType ([bool])
+            $access.xdpEligible | Should -BeFalse
+            $access.ethernetReason | Should -Match 'cannot open this adapter'
+            $access.npcapAvailable | Should -BeFalse
+            $access.npcapRequiresElevation | Should -BeTrue
+        } finally { Remove-Job $probe -Force }
+    }
+
+    It 'opens elevated Npcap for adapter fallback or explicit Wi-Fi Npcap' {
+        InModuleScope Network-Tools {
+            $xdp = @{ usable = $true }
+            $npcap = @{ available = $false; requiresElevation = $true }
+            $lease = [pscustomobject]@{ Opens = @() }
+            $lease | Add-Member ScriptMethod OpenDiscoverySender {
+                param ($adapter,$npcap)
+                $this.Opens += @{ Adapter = $adapter.Name; Npcap = $npcap }
+                'Elevated sender fixture'
+            }
+            $grant = [pscustomobject]@{ Lease = $lease }
+            $grant | Add-Member ScriptMethod BeginRun { $this.Lease }
+            Mock New-DiscoveryXdpTransmitter { throw 'XDP adapter fixture error' }
+            Mock New-DiscoveryNpcapTransmitter { throw 'Unexpected ordinary Npcap open' }
+            $wired = @{ Name = 'Wired'; NetworkInterfaceType = 'Ethernet' }
+            $wifi = @{ Name = 'Wi-Fi'; NetworkInterfaceType = 'Wireless80211' }
+            $first = Open-DiscoveryWindowsTransmitter $wired 'fixture' $xdp $npcap -WiredXdp -ElevationGrant $grant -NoElevationPrompt
+            $second = Open-DiscoveryWindowsTransmitter $wifi 'fixture' $xdp $npcap -WiredXdp -UseNpcap -ElevationGrant $grant -NoElevationPrompt
+            $first.xdpReason | Should -Match 'XDP adapter fixture error'
+            $second.transport | Should -Be 'Npcap'
+            $second.lease | Should -Be $lease
+            $lease.Opens.Adapter | Should -Be @('Wired','Wi-Fi')
+            $lease.Opens.Npcap | Should -Be @($true,$true)
+            Should -Invoke New-DiscoveryXdpTransmitter -Times 1 -Exactly
+            Should -Invoke New-DiscoveryNpcapTransmitter -Times 0 -Exactly
+        }
+    }
+
     It 'lists visible Windows adapters and asks for a choice when two have gateways' -Skip:(!$IsWindows) {
         InModuleScope Network-Tools {
             $gateway = [ipaddress]'192.0.2.1'
@@ -20999,6 +21823,7 @@ namespace NetworkTools.Tests {
         $link | Add-Member -MemberType ScriptMethod -Name Send -Value { param($frame) $this.Frames.Add($frame) }
         $link | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
         Mock Get-DhcpAdapter { $adapter } -ModuleName Network-Tools
+        Mock Test-DhcpPacketPrivileges { $true } -ModuleName Network-Tools
         Mock Get-NetworkToolsXdpStatus { @{ usable = $true } } -ModuleName Network-Tools
         Mock New-NetworkToolsEthernetTransmitter { $link } -ModuleName Network-Tools
         Mock Get-NpcapAccess { throw 'Unexpected Npcap fallback' } -ModuleName Network-Tools
@@ -21045,23 +21870,15 @@ namespace NetworkTools.Tests {
         }
     }
 
-    It 'builds one elevated setup command with the original user SID' -Skip:(!$IsWindows) {
+    It 'passes the original user SID to the fixed setup script without a second elevation verb' -Skip:(!$IsWindows) {
         InModuleScope Network-Tools {
-            Mock Test-DhcpPacketPrivileges { $false }
             $sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1001')
-            $launch = New-NetworkToolsXdpInstallStartInfo "C:\Setup\user's runtime\xdp.inf" $sid
-            $launch.Verb | Should -Be 'runas'
-            $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($launch.ArgumentList[2]))
-            $tokens = $parseErrors = $null
-            $null = [Management.Automation.Language.Parser]::ParseInput($command,[ref]$tokens,[ref]$parseErrors)
-            $parseErrors | Should -BeNullOrEmpty
-            $command | Should -Match ([regex]::Escape("C:\Setup\user''s runtime\xdp.inf"))
-            $command | Should -Match ([regex]::Escape("Grant('S-1-5-21-1-2-3-1001')"))
-            $command | Should -Match 'Add-Type -TypeDefinition \$configSource @compiler'
-            $command | Should -Not -Match '__[A-Z_]+__'
-            $launch = New-NetworkToolsXdpInstallStartInfo $null $sid
-            $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($launch.ArgumentList[2]))
-            $command | Should -Not -Match 'netcfg'
+            $launch = New-NetworkToolsXdpProcessStartInfo EnableForCaller $sid
+            $launch.Verb | Should -BeNullOrEmpty
+            $launch.ArgumentList | Should -Contain $sid.Value
+            $launch.ArgumentList | Should -Contain 'EnableForCaller'
+            $launch.ArgumentList | Should -Contain (Join-Path $script:NetworkToolsRoot 'features/Start-WindowsXdpMaintenance.ps1')
+            $launch.ArgumentList | Should -Not -Contain '-EncodedCommand'
         }
     }
 
@@ -21070,25 +21887,25 @@ namespace NetworkTools.Tests {
         $fixtureProcess | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
         $fixtureProcess | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
         Mock Get-NetworkToolsXdpStatus { @{ installed = $true; canEnableForCurrentUser = $true } } -ModuleName Network-Tools
+        Mock Test-DhcpPacketPrivileges { $true } -ModuleName Network-Tools
         Mock Save-NetworkToolsXdpDriver { throw 'Unexpected driver staging' } -ModuleName Network-Tools
         Mock Start-NetworkToolsXdpInstall { $fixtureProcess } -ModuleName Network-Tools
         (Install-NetworkToolsXdp -EnableForCurrentUser -Confirm:$false).state | Should -Be 'PendingDriverRestart'
-        Should -Invoke Start-NetworkToolsXdpInstall -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter { !$InfPath -and $UserSid }
+        Should -Invoke Start-NetworkToolsXdpInstall -ModuleName Network-Tools -Times 1 -Exactly -ParameterFilter { $UserSid }
         Should -Invoke Save-NetworkToolsXdpDriver -ModuleName Network-Tools -Times 0 -Exactly
     }
 
-    It 'requests elevation for XDP restart and restarts only the xdp service' {
+    It 'passes a fixed Restart action for the xdp service without a second elevation verb' -Skip:(!$IsWindows) {
         InModuleScope Network-Tools {
-            Mock Test-DhcpPacketPrivileges { $false }
-            $launch = New-NetworkToolsXdpRestartStartInfo
-            $launch.Verb | Should -Be 'runas'
-            $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($launch.ArgumentList[2]))
-            $tokens = $parseErrors = $null
-            $null = [Management.Automation.Language.Parser]::ParseInput($command,[ref]$tokens,[ref]$parseErrors)
-            $parseErrors | Should -BeNullOrEmpty
-            $command | Should -Match 'stop xdp'
-            $command | Should -Match 'start xdp'
-            $command | Should -Not -Match 'Restart-Computer|shutdown|Force'
+            $sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1001')
+            $launch = New-NetworkToolsXdpProcessStartInfo Restart $sid
+            $launch.Verb | Should -BeNullOrEmpty
+            $launch.ArgumentList | Should -Contain 'Restart'
+            $launch.ArgumentList | Should -Not -Contain '-EncodedCommand'
+            $entry = [IO.File]::ReadAllText($launch.ArgumentList[3])
+            $entry | Should -Match 'stop xdp'
+            $entry | Should -Match 'start xdp'
+            $entry | Should -Not -Match 'Restart-Computer|shutdown'
         }
     }
 
@@ -21097,6 +21914,7 @@ namespace NetworkTools.Tests {
             $fixture = [pscustomobject]@{ ExitCode = 0 }
             $fixture | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
             $fixture | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+            Mock Test-DhcpPacketPrivileges { $true }
             Mock Start-NetworkToolsXdpRestart { $fixture }
             Mock Get-NetworkToolsXdpStatus { @{ usable = $true } }
             (Restart-NetworkToolsXdpDriver).state | Should -Be 'Ready'
@@ -21104,6 +21922,19 @@ namespace NetworkTools.Tests {
             (Restart-NetworkToolsXdpDriver).message | Should -Match 'did not start'
             Should -Invoke Get-NetworkToolsXdpStatus -Times 1 -Exactly
         }
+    }
+
+    It 'compiles XDP current-user access with only the maintenance script dependencies' -Skip:(!$IsWindows) {
+        $features = Join-Path $PSScriptRoot '../features'
+        $maintenance = Join-Path $features 'Start-WindowsXdpMaintenance.ps1'
+        Get-Content -LiteralPath $maintenance -Raw | Should -Match '(?m)^\s*Initialize-NetworkToolsXdpSocketAccess -InMemory\s*$'
+        $xdp = (Join-Path $features 'Xdp.ps1').Replace("'", "''")
+        $moduleRoot = (Split-Path -Parent $PSScriptRoot).Replace("'", "''")
+        $probe = "`$script:NetworkToolsRoot = '$moduleRoot'; . '$xdp'; Initialize-NetworkToolsXdpSocketAccess -InMemory; [NetworkToolsXdpSocketAccess].FullName"
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
+        $result = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -EncodedCommand $encoded
+        $LASTEXITCODE | Should -Be 0
+        $result | Should -Be 'NetworkToolsXdpSocketAccess'
     }
 
     It 'rejects missing and modified bundled XDP packages before requesting elevation' {
@@ -21200,14 +22031,16 @@ namespace NetworkTools.Tests {
         }
     }
 
-    It 'handles declined elevation after staging the signed driver' {
+    It 'handles declined elevation before staging the signed driver' {
         Mock Get-NetworkToolsXdpStatus { @{ canInstall = $true } } -ModuleName Network-Tools
+        Mock Test-DhcpPacketPrivileges { $false } -ModuleName Network-Tools
+        Mock Open-NetworkToolsXdpPackage { [IO.MemoryStream]::new() } -ModuleName Network-Tools
         Mock Save-NetworkToolsXdpDriver {} -ModuleName Network-Tools
-        Mock Start-NetworkToolsXdpInstall { throw [ComponentModel.Win32Exception]::new(1223) } -ModuleName Network-Tools
+        Mock Invoke-NetworkToolsXdpMaintenance { throw [ComponentModel.Win32Exception]::new(1223) } -ModuleName Network-Tools
         $result = Install-NetworkToolsXdp -Confirm:$false
         $result.state | Should -Be 'Canceled'
-        Should -Invoke Save-NetworkToolsXdpDriver -ModuleName Network-Tools -Times 1 -Exactly
-        Should -Invoke Start-NetworkToolsXdpInstall -ModuleName Network-Tools -Times 1 -Exactly
+        Should -Invoke Save-NetworkToolsXdpDriver -ModuleName Network-Tools -Times 0 -Exactly
+        Should -Invoke Invoke-NetworkToolsXdpMaintenance -ModuleName Network-Tools -Times 1 -Exactly
     }
 
     It 'avoids staging and process startup with WhatIf for <operation>' -ForEach @(
@@ -21226,11 +22059,15 @@ namespace NetworkTools.Tests {
 
     It 'never requests elevation if package verification fails' {
         Mock Get-NetworkToolsXdpStatus { @{ canInstall = $true } } -ModuleName Network-Tools
-        Mock Save-NetworkToolsXdpDriver { throw 'The Microsoft XDP package checksum did not match.' } -ModuleName Network-Tools
+        Mock Test-DhcpPacketPrivileges { $false } -ModuleName Network-Tools
+        Mock Open-NetworkToolsXdpPackage { throw 'The Microsoft XDP package checksum did not match.' } -ModuleName Network-Tools
+        Mock Invoke-NetworkToolsXdpMaintenance { throw 'Unexpected elevation request' } -ModuleName Network-Tools
         Mock Start-NetworkToolsXdpInstall { throw 'Unexpected installer launch' } -ModuleName Network-Tools
         $result = Install-NetworkToolsXdp -Confirm:$false
         $result.state | Should -Be 'Failed'
         $result.message | Should -Match 'checksum'
+        Should -Invoke Open-NetworkToolsXdpPackage -ModuleName Network-Tools -Times 1 -Exactly
+        Should -Invoke Invoke-NetworkToolsXdpMaintenance -ModuleName Network-Tools -Times 0 -Exactly
         Should -Invoke Start-NetworkToolsXdpInstall -ModuleName Network-Tools -Times 0 -Exactly
     }
 
@@ -21250,6 +22087,8 @@ namespace NetworkTools.Tests {
         $process | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $this.Waited = $true }
         $process | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Closed = $true }
         Mock Get-NetworkToolsXdpStatus { @{ canInstall = $true; usable = $process.Waited } } -ModuleName Network-Tools
+        Mock Test-DhcpPacketPrivileges { $true } -ModuleName Network-Tools
+        Mock Open-NetworkToolsXdpPackage { [IO.MemoryStream]::new() } -ModuleName Network-Tools
         Mock Save-NetworkToolsXdpDriver {} -ModuleName Network-Tools
         Mock Start-NetworkToolsXdpInstall { $process } -ModuleName Network-Tools
         (Install-NetworkToolsXdp -Confirm:$false).state | Should -Be 'Ready'
@@ -21467,11 +22306,6 @@ CapAmb: 0000000000002000
         }
     }
 
-    It 'rejects commands outside the Linux elevation allowlist before launching anything' {
-        InModuleScope Network-Tools {
-            { Start-LinuxToolElevation '' '' @{} 'Invoke-NetworkScan' } | Should -Throw '*ValidateSet*'
-        }
-    }
 }
 
 Describe 'Network Tools web UI' -Tag 'WebUI' {
@@ -21670,10 +22504,7 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
     }
 
     It 'continues web traceroute ICMP rounds while UDP is still on its first route' -Skip:(!$IsWindows -and !$IsLinux) {
-        if ($IsLinux) {
-            try { Invoke-NetworkTraceroute 127.0.0.1 -Probe ICMP -Count 1 -MaxHops 1 -AsObject | Out-Null }
-            catch [UnauthorizedAccessException] { Set-ItResult -Skipped -Because 'ICMP sockets are restricted'; return }
-        }
+        if (!(Test-LocalIcmpSocket)) { Set-ItResult -Skipped -Because 'ICMP sockets are restricted'; return }
         # An open, silent port suppresses the destination's UDP port-unreachable response.
         # Its own address keeps it out of the other traceroute tests, which may run at the same time.
         $silent = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([ipaddress]'127.0.0.9',33434))
@@ -22305,13 +23136,12 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             Method = 'Post'; ContentType = 'application/json'; Headers = @{ 'X-Network-Tools' = '1' }
             Body = '{"Mode":"Host","ListenAddress":"127.0.0.1"}'; SkipHttpErrorCheck = $true
         }
-        (Invoke-WebRequest "$base/tools/snmpserver/elevate" @request).StatusCode | Should -Be 403
         if (!$catalog.udpBind.available -and $catalog.udpBind.firstUnprivilegedPort -gt 161) {
             $response = Invoke-WebRequest "$base/tools/snmpserver/start" @request
             $response.StatusCode | Should -Be 403
-            $response.Content | Should -Match 'UDP port 161 requires CAP_NET_BIND_SERVICE'
+            $response.Content | Should -Match 'UDP port 161 requires network access'
             $timeout = [Threading.CancellationTokenSource]::new(5000)
-            try { { Invoke-SnmpServer -StopToken $timeout.Token } | Should -Throw '*CAP_NET_BIND_SERVICE*' }
+            try { { Invoke-SnmpServer -StopToken $timeout.Token } | Should -Throw '*Start-NetworkToolsElevation*' }
             finally { $timeout.Dispose() }
         }
     }
@@ -22953,7 +23783,8 @@ Describe 'Network Tools web UI' -Tag 'WebUI' {
             # The Certificate tools panel uses its own upload and download endpoints.
             $_ -notin 'Start-NetworkToolsWebUI', 'Update-DnsTxtProviderList', 'Update-SnmpMib', 'Get-NetworkHostInfo',
                 'Install-NetworkToolsXdp', 'Convert-Certificate', 'Test-CertificatePassword', 'New-CertificateRequest', 'Start-NetworkToolsMcpBridge', 'Wait-NetworkToolsRun',
-                'Watch-NetworkToolsEvent', 'Invoke-NetworkToolsMcpClient', 'Get-NetworkToolsPeer', 'Set-NetworkToolsPeer', 'Remove-NetworkToolsPeer'
+                'Watch-NetworkToolsEvent', 'Invoke-NetworkToolsMcpClient', 'Get-NetworkToolsPeer', 'Set-NetworkToolsPeer', 'Remove-NetworkToolsPeer',
+                'Start-NetworkToolsElevation', 'Stop-NetworkToolsElevation', 'Get-NetworkToolsElevation'
         })
         $catalogCommands = @($catalog.tools | Where-Object command | ForEach-Object command)
         $catalogCommands.Count | Should -Be $webCommands.Count
@@ -23100,7 +23931,8 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
         $release = Join-Path $fixtureRoot 'probe-release'
         try {
             for ($i = 0; $i -lt 60; $i++) {
-                try { $null = $client.GetStringAsync("$fixtureBase/agent/info").GetAwaiter().GetResult(); break }
+                # The full catalog needs the adapter probes that this test deliberately holds.
+                try { $null = $client.GetStringAsync("$fixtureBase/tools.json?startup=1").GetAwaiter().GetResult(); break }
                 catch {
                     if ($fixtureServer.State -eq 'Failed' -or $i -eq 59) { Receive-Job $fixtureServer; throw }
                     Start-Sleep -Milliseconds 100
@@ -23258,10 +24090,10 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
         $reply = Invoke-WebRequest "$base/tools/discovery-sender/install-xdp" -Method Post -ContentType application/json `
             -Headers @{'X-Network-Tools'='1'} -Body '{}' -SkipHttpErrorCheck
         $reply.StatusCode | Should -Be 403
-        $reply = Invoke-WebRequest "$base/tools/discovery-sender/elevate" -Method Post -ContentType application/json `
+        $reply = Invoke-WebRequest "$base/network/access/start" -Method Post -ContentType application/json `
             -Headers @{'X-Network-Tools'='1'} -Body '{}' -SkipHttpErrorCheck
         $reply.StatusCode | Should -Be 403
-        $reply = Invoke-WebRequest "$base/tools/discovery-sender/elevate" -Method Post -ContentType application/json `
+        $reply = Invoke-WebRequest "$base/network/access/start" -Method Post -ContentType application/json `
             -Headers @{Origin=$base} -Body '{}' -SkipHttpErrorCheck
         $reply.StatusCode | Should -Be 403
         $reply = Invoke-WebRequest "$base/tools/discovery-sender/restart-xdp" -Method Post -ContentType application/json `
@@ -23578,18 +24410,16 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
         } finally { $peer.Dispose() }
     }
 
-    It 'reports TFTP bind permissions and guards the elevation route' -Tag 'TFTP' {
+    It 'reports when TFTP needs access to a protected port' -Tag 'TFTP' {
         $catalog.tftpBind.available | Should -BeOfType ([bool])
         $catalog.tftpBind.canElevate | Should -BeOfType ([bool])
         $settings = @{ Path = $TestDrive; Port = 1 } | ConvertTo-Json -Compress
         $headers = @{ 'X-Network-Tools' = '1' }
-        $response = Invoke-WebRequest "$base/tools/tftpserver/elevate" -Method Post -ContentType application/json -Body $settings -Headers $headers -SkipHttpErrorCheck
-        $response.StatusCode | Should -Be 403
         if (!$catalog.tftpBind.available -and $catalog.tftpBind.firstUnprivilegedPort -gt 1) {
             $response = Invoke-WebRequest "$base/tools/tftpserver/start" -Method Post -ContentType application/json -Body $settings -Headers $headers -SkipHttpErrorCheck
             $response.StatusCode | Should -Be 403
-            $response.Content | Should -Match 'UDP port 1 requires CAP_NET_BIND_SERVICE.*sudo'
-            { Start-TftpServer $TestDrive -Port 1 -ErrorAction Stop } | Should -Throw '*CAP_NET_BIND_SERVICE*'
+            $response.Content | Should -Match 'UDP port 1 requires network access'
+            { Start-TftpServer $TestDrive -Port 1 -ErrorAction Stop } | Should -Throw '*Start-NetworkToolsElevation*'
         }
     }
 
@@ -23714,21 +24544,13 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
         }
         $request = @{ Method = 'Post'; ContentType = 'application/json'; Body = '{}'; SkipHttpErrorCheck = $true
             Headers = @{'X-Network-Tools'='1'; Origin=$base} }
-        (Invoke-WebRequest "$base/tools/scan/elevate" @request).StatusCode | Should -Be 404
-        if ($IsLinux -and $catalog.discoveryAccess.canElevate) {
-            $slot = [guid]::NewGuid().ToString('N')
-            foreach ($id in 'dhcp','dhcpserver') {
-                (Invoke-WebRequest "$base/tools/$id/$slot/elevate" @request).StatusCode | Should -Be 403
-            }
-            $request.Headers['X-Network-Tools-Owner'] = $slot
+        if ($IsWindows -or $IsLinux) {
             $request.Headers.Origin = 'http://other.invalid'
-            foreach ($path in "dhcp/$slot","dhcpserver/$slot",'discovery','discovery-sender') {
-                (Invoke-WebRequest "$base/tools/$path/elevate" @request).StatusCode | Should -Be 403
-            }
+            (Invoke-WebRequest "$base/network/access/start" @request).StatusCode | Should -Be 403
             $request.Headers.Origin = $base
-            foreach ($id in 'discovery','discovery-sender') {
-                $request.Body = '{"Protocol":["MNDP"]}'
-                (Invoke-WebRequest "$base/tools/$id/elevate" @request).StatusCode | Should -Be 400
+            $request.Headers['X-Network-Tools-Grant-Tool'] = 'subnetcalc'
+            if (!$catalog.discoveryAccess.raw -or !$catalog.udpBind.available) {
+                (Invoke-WebRequest "$base/network/access/start" @request).StatusCode | Should -Be 403
             }
         }
         if ($IsLinux -and !$catalog.discoveryAccess.raw) {
@@ -23745,13 +24567,12 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
             Method = 'Post'; ContentType = 'application/json'; Headers = @{ 'X-Network-Tools' = '1' }
             Body = '{"ListenAddress":"127.0.0.1","MessagesPerSecond":100}'; SkipHttpErrorCheck = $true
         }
-        (Invoke-WebRequest "$base/tools/syslog/elevate" @request).StatusCode | Should -Be 403
         if (!$catalog.udpBind.available -and $catalog.udpBind.firstUnprivilegedPort -gt 514) {
             $response = Invoke-WebRequest "$base/tools/syslog/start" @request
             $response.StatusCode | Should -Be 403
-            $response.Content | Should -Match 'UDP port 514 requires CAP_NET_BIND_SERVICE'
+            $response.Content | Should -Match 'UDP port 514 requires network access'
             $timeout = [Threading.CancellationTokenSource]::new(3000)
-            try { { Invoke-SyslogServer -StopToken $timeout.Token } | Should -Throw '*CAP_NET_BIND_SERVICE*' }
+            try { { Invoke-SyslogServer -StopToken $timeout.Token } | Should -Throw '*Start-NetworkToolsElevation*' }
             finally { $timeout.Dispose() }
         }
     }
@@ -24026,13 +24847,23 @@ if ($timeout -ge 2000 -and $runs.sockets.View.status -eq 'Running') {
         $catalog.dhcpAccess.available | Should -BeOfType ([bool])
         $owner = [guid]::NewGuid().ToString('N')
         $headers = @{'X-Network-Tools' = '1'; 'X-Network-Tools-Owner' = $owner}
-        $elevation = Invoke-WebRequest "$base/tools/dhcp/elevate" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
+        $elevation = Invoke-WebRequest "$base/network/access/start" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
         $elevation.StatusCode | Should -Be 403
-        if (!$catalog.dhcpAccess.available) {
+        if ($IsLinux -or $IsWindows) {
+            $accessHeaders = @{ 'X-Network-Tools' = '1'; Origin = $base }
+            foreach ($action in 'status','stop') {
+                $result = Invoke-RestMethod "$base/network/access/$action" -Method Post -ContentType application/json -Body '{}' -Headers $accessHeaders
+                $result.State | Should -BeIn 'Direct','Inactive'
+            }
+            $accessHeaders['X-Network-Tools-Ticket'] = 'denied'
+            $result = Invoke-WebRequest "$base/network/access/stop" -Method Post -ContentType application/json -Body '{}' -Headers $accessHeaders -SkipHttpErrorCheck
+            $result.StatusCode | Should -Be 403
+        }
+        if (!$catalog.dhcpAccess.available -and !$catalog.discoveryAccess.npcap.available) {
             $response = Invoke-WebRequest "$base/tools/dhcp/$owner/start" -Method Post -ContentType application/json -Body '{}' -Headers $headers -SkipHttpErrorCheck
             $response.StatusCode | Should -Be 403
-            $response.Content | Should -Match 'requires (administrator access|CAP_NET_RAW)'
-            $response.Content | Should -Match 'restart the web UI|Choose Start as administrator'
+            $response.Content | Should -Match 'requires (administrator access|network access|CAP_NET_RAW)'
+            $response.Content | Should -Match 'restart the web UI|Choose Start with network access'
         }
     }
 

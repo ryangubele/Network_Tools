@@ -72,7 +72,7 @@ function Assert-NetworkToolsOutputPath {
     if ($NewFolder) { $suggested = Join-Path $suggested $NewFolder }
     elseif (!$Folder) { $suggested = Join-Path $suggested ([IO.Path]::GetFileName($Path)) }
     if ($Command) {
-        $hidden = 'StopToken', 'MemoryCsv', 'WebLog', 'BindIdentity', 'OwnFolder', 'InitialTool'
+        $hidden = 'StopToken', 'MemoryCsv', 'WebLog', 'OwnFolder', 'ElevationGrant', 'NoElevationPrompt'
         $arguments = @(
             foreach ($name in $Bound.Keys) {
                 if ($name -in $hidden -or $name -eq $Parameter) { continue }

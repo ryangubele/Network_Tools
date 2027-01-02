@@ -58,7 +58,8 @@ function Invoke-SyslogServer {
         [switch]$AsObject,
         [Parameter(DontShow)][Threading.CancellationToken]$StopToken = [Threading.CancellationToken]::None,
         [Parameter(DontShow)]$WebLog,
-        [Parameter(DontShow)][uint32[]]$BindIdentity
+        [Parameter(DontShow)]$ElevationGrant,
+        [Parameter(DontShow)][switch]$NoElevationPrompt
     )
 
     $ErrorActionPreference = 'Stop'
@@ -69,19 +70,20 @@ function Invoke-SyslogServer {
     $limit = 60 * $MessagesPerSecond
     $window = ("$namespace.SlidingWindow" -as [type])::new($limit)
     $endpoint = [Net.IPEndPoint]::new($ip, $Port)
-    $relay = $null -ne $BindIdentity
-    $web = $relay -or $null -ne $WebLog
+    $web = $null -ne $WebLog
     $udp = $file = $null
+    $portLease = $portStop = $null
     if ($Path) {
         $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
         Assert-NetworkToolsOutputPath $target -Command $MyInvocation.MyCommand.Name -Bound $PSBoundParameters -Parameter Path
     }
     try {
         try {
-            if ($relay) {
-                # The Linux worker drops privileges before receiving any datagrams.
-                $serverType = "$(Initialize-Tftp).Server" -as [type]
-                $udp = $serverType::BindUdpListener($ip, $Port, $BindIdentity)
+            if (Test-NetworkToolsProtectedPort $Port) {
+                $portLease = New-NetworkToolsProtectedPortLease $Port $ElevationGrant -NoElevationPrompt:$NoElevationPrompt
+                $portStop = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($StopToken, $portLease.StopRequested)
+                $StopToken = $portStop.Token
+                $udp = New-NetworkToolsBoundUdpClient $endpoint $portLease
             } else {
                 $udp = [Net.Sockets.UdpClient]::new($ip.AddressFamily)
                 $udp.ExclusiveAddressUse = $true
@@ -134,10 +136,7 @@ function Invoke-SyslogServer {
             $packet = $udp.Receive([ref]$peer)
             $arrived = [datetime]::UtcNow
             if (!$window.Accept($clock.ElapsedMilliseconds)) { $dropped++; continue }
-            if ($relay) {
-                # Keep raw bytes and UTC precision across the worker's JSON pipe.
-                [pscustomobject]@{ Event = 'Syslog'; Ticks = $arrived.Ticks; Source = $peer.ToString(); Data = [Convert]::ToBase64String($packet) }
-            } elseif ($WebLog) {
+            if ($WebLog) {
                 $WebLog.AppendPacket($arrived.Ticks, $peer.ToString(), $packet)
             } else {
                 $stamp = $arrived.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
@@ -165,9 +164,15 @@ function Invoke-SyslogServer {
         }
         if ($web) { [pscustomobject]@{ Event = 'Rate'; Used = $window.Count($clock.ElapsedMilliseconds); Dropped = $dropped } }
         if (!$web -and $warned -ne $dropped) { Write-Warning "Syslog rate limit dropped $dropped messages in total." }
+        Assert-NetworkToolsLeaseAvailable $portLease
+    } catch {
+        Assert-NetworkToolsLeaseAvailable $portLease
+        throw
     } finally {
         if ($udp) { $udp.Dispose() }
         if ($file) { $file.Dispose() }
+        if ($portStop) { $portStop.Dispose() }
+        if ($portLease) { $portLease.Dispose() }
     }
 }
 function Update-SyslogWebView {

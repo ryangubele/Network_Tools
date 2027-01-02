@@ -6,6 +6,8 @@ param (
     [switch]$BtestReferenceOneWayPaced
 )
 
+$env:NETWORK_TOOLS_TEST_NO_ELEVATION = '1'
+
 BeforeDiscovery {
     . (Join-Path $PSScriptRoot '../BandwidthInteropCases.ps1')
     $cases = switch ($Protocol) {

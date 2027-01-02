@@ -647,11 +647,16 @@ async function testTraceroute({find, update, window, catalog, clipboard, agentUp
     assert.equal(access.closest('.field').hidden,false);
     const originalFetch = window.fetch;
     let approval;
-    window.fetch = async (path,options) => { approval = {path,options}; return {ok:true}; };
-    find('#trace-elevate').dispatchEvent(new window.MouseEvent('click',{cancelable:true}));
-    await flush();
-    assert.equal(approval.path,'/tools/traceroute/elevate');
+    window.fetch = async (path,options) => {
+        approval = {path,options};
+        return {ok:true,json:async () => ({State:'Active'})};
+    };
+    assert.equal(find('#trace-elevate').type,'button','Enter in the form must use ordinary Start');
+    assert.equal(await access.form.startTraceAccess(),true);
+    assert.equal(approval.path,'/network/access/start');
     assert.equal(approval.options.headers['X-Network-Tools'],'1');
+    assert.equal(find('#release-network-access').hidden,false);
+    access.form.setTraceAccess('Inactive');
     window.fetch = originalFetch;
     const destination = '203.0.113.42';
     const gap = {Hop:1, DestinationReplies:0, Destination:destination, Responders:[], Sent:2, Received:0, LossPercent:100};
@@ -1725,13 +1730,40 @@ async function exerciseUi(fixture, catalogSnapshot, whoisEditBeforeReset = false
             window.document.head.append(startup);
         }
 
-        const linux = fixture === 'linux-elevation';
+        const linux = fixture?.startsWith('linux-');
+        const windowsWifi = fixture === 'windows-sender-wifi-approval';
+        const windowsSender = windowsWifi || ['windows-sender-approval','windows-sender-adapter-approval'].includes(fixture);
+        const dhcpNpcapStart = fixture === 'windows-dhcp-npcap-start';
+        const npcapRefreshTool = {'windows-dhcp-npcap-refresh':'dhcp','windows-bandwidth-npcap-refresh':'bandwidth'}[fixture];
+        const bandwidthInterop = fixture === 'windows-bandwidth-npcap-interop-refresh';
+        const bandwidthOptIn = fixture === 'windows-bandwidth-npcap-opt-in-refresh';
+        const npcapRefresh = npcapRefreshTool || bandwidthInterop || bandwidthOptIn;
         const launches = [];
+        const approvals = [];
+        const approvalFailures = [];
+        let finishApproval;
         if (linux) {
             catalog.dhcpAccess = {available:false,windows:false,canElevate:true};
             catalog.dhcpServerAccess = {available:false,canElevate:true};
             catalog.discoveryAccess = {windows:false,raw:false,canElevate:true,npcap:{},captureProtocols:['ARP','LLDP','CDP']};
             catalog.tools.find(t => t.id === 'dhcpserver').overrides.InterfaceName.options = ['Test adapter'];
+        }
+        if (fixture === 'linux-discovery-family-approval') {
+            catalog.capabilitiesPending = true;
+            Object.assign(catalog.udpBind,{available:false,firstUnprivilegedPort:2000});
+            catalog.discoveryAccess.udpPorts = {HSRP:[1985,2029],UBNT:[10001]};
+        }
+        if (windowsSender) catalog.dhcpAccess = {windows:true,available:false,canElevate:true};
+        if (dhcpNpcapStart || npcapRefresh) {
+            Object.assign(catalog.dhcpAccess,{available:false,canElevate:true,automaticAdapter:'XDP adapter'});
+            const npcap = dhcpNpcapStart ? {available:true} : {
+                available:false,requiresElevation:true,reason:'Npcap requires administrator network access.'
+            };
+            catalog.discoveryAccess.npcap = npcap;
+            for (const field of [catalog.fields.UseNpcap,catalog.tools.find(t => t.id === 'bandwidth').overrides.UseNpcap]) {
+                Object.assign(field,{disabled:!npcap.available,disabledReason:npcap.reason});
+            }
+            if (npcapRefresh) catalog.capabilitiesRefreshAfter = Date.now() - 1;
         }
         if (fixture === 'more-options') {
             const windows = process.argv[3] === 'windows';
@@ -1833,12 +1865,32 @@ async function exerciseUi(fixture, catalogSnapshot, whoisEditBeforeReset = false
                 return {ok:true};
             }
             if (linux && path === '/tools/validate') {
-                const {value} = JSON.parse(options.body);
+                const {kind,value} = JSON.parse(options.body);
+                if (kind === 'ntp-server-fault') return {ok:true,json:async () => ({
+                    ok:true, sourcePort:{'SOURCEPORT\t812 # reply port':812,'sourceport 1024':1024,'sourceport other':0}[value]
+                })};
                 return {ok:true,json:async () => value === '127.1' ?
                     {ok:false,message:'Enter four decimal octets.'} : {ok:true}};
             }
-            if (linux && path.endsWith('/elevate')) {
+            if ((linux || windowsSender) && path === '/network/access/start') {
+                approvals.push(options.headers['X-Network-Tools-Grant-Tool']);
+                if (approvalFailures.length) {
+                    const failure = approvalFailures.shift();
+                    return new Promise(resolve => { finishApproval = () => resolve({ok:false,status:409,text:async () => failure}); });
+                }
+                return {ok:true,json:async () => ({State:'Active'})};
+            }
+            if (linux && path === '/trace/peers') {
+                const args = JSON.parse(options.body);
+                if (args.action === 'local') launches.push({path,args});
+                return {ok:true,json:async () => ({})};
+            }
+            if ((linux || windowsSender) && /^\/tools\/(dhcp(?:server)?|discovery(?:-sender)?|ntpserver|syslog)(?:\/[a-f0-9]{32})?\/start$/.test(path)) {
                 launches.push({path,headers:options.headers,args:JSON.parse(options.body)});
+                return {ok:true};
+            }
+            if (bandwidthInterop && path === '/tools/bandwidth/start') {
+                launches.push({path,args:JSON.parse(options.body)});
                 return {ok:true};
             }
             const start = /^\/tools\/dhcp\/([^/]+)\/start$/.exec(path);
@@ -1849,11 +1901,17 @@ async function exerciseUi(fixture, catalogSnapshot, whoisEditBeforeReset = false
             if (path.startsWith('/tools/discovery-sender/capabilities?')) {
                 if (linux) return {ok:true,json:async () => ({adapters:['Test adapter'],automaticAdapter:'Test adapter',canElevate:true,
                     ethernetReason:'Needs CAP_NET_RAW',udpReason:''})};
+                if (windowsSender) return {ok:true,json:async () => ({
+                    windows:true,adapters:['Test adapter'],automaticAdapter:'Test adapter',adapterReason:'',udpReason:'',
+                    ethernetReason:'XDP cannot open the selected adapter.',npcapAvailable:false,npcapRequiresElevation:true,
+                    npcapReason:'This Npcap installation requires administrator network access.',
+                    xdpEligible:!windowsWifi,xdp:{usable:fixture === 'windows-sender-adapter-approval',canElevate:windowsWifi}
+                })};
                 const usable = path.includes('XDP+adapter');
                 return {ok:true,json:async () => ({
                     adapters:['Fallback adapter','XDP adapter'],automaticAdapter:'Fallback adapter',
                     adapterReason:'',udpReason:'',ethernetReason:usable ? '' : 'XDP unavailable.',
-                    npcapAvailable:true,xdp:{usable}
+                    npcapAvailable:true,xdpEligible:true,xdp:{usable}
                 })};
             }
             throw Error('Unexpected request to ' + path);
@@ -2104,8 +2162,384 @@ async function exerciseUi(fixture, catalogSnapshot, whoisEditBeforeReset = false
             return;
         }
 
-        if (linux) {
+        const publishAccess = (networkAccess = 'Inactive',extra = {}) => events.onmessage({data:JSON.stringify({
+            networkAccess,monitors:[],dnsTabs:[],runs:[],...extra
+        })});
+        if (dhcpNpcapStart) {
+            await navigate('dhcp');
+            publishAccess();
+            const form = find('#settings');
+            const {UseEthernet,UseNpcap} = form.elements;
+            const start = form.querySelector('button[type="submit"]');
+            assert.equal(start.disabled,true);
+            assert.equal(UseNpcap.disabled,false);
+            UseNpcap.click();
+            assert.equal(start.disabled,false,'Selecting available Npcap enables Start immediately');
+            UseEthernet.click();
+            assert.equal(UseNpcap.checked,false);
+            assert.equal(start.disabled,true,'Switching away from Npcap requires approval again');
+            UseNpcap.click();
+            assert.equal(UseEthernet.checked,false);
+            assert.equal(start.disabled,false);
+            UseNpcap.click();
+            assert.equal(start.disabled,true,'Clearing Npcap disables Start immediately');
+            return;
+        }
+        const refreshNpcapCapabilities = async () => {
+            await flush();
+            assert.equal(capabilityRequests,1);
+            finishCapabilities({adapters:['XDP adapter'],serverAdapters:[],automaticAdapter:'XDP adapter',
+                npcap:catalog.discoveryAccess.npcap,listenAddresses:[],xdp:{available:true}});
+            await flush();
+        };
+        if (bandwidthInterop || bandwidthOptIn) {
+            publishAccess(bandwidthInterop ? 'Active' : 'Inactive');
+            const form = find('#settings');
+            const {UseNpcap,Interop,InteropArgs} = form.elements;
+            const option = UseNpcap.closest('.npcap-option');
+            assert.equal(UseNpcap.disabled,false);
+            UseNpcap.click();
+            assert.equal(UseNpcap.checked,true);
+            const selectMode = mode => {
+                Interop.value = mode;
+                Interop.dispatchEvent(new window.Event('change',{bubbles:true}));
+            };
+            if (bandwidthOptIn) {
+                const access = form.querySelector('[data-windows-elevation]');
+                for (const protocol of ['iperf3','btest']) {
+                    selectMode(protocol);
+                    assert.equal(access.hidden,true,protocol + ' hides the network access action immediately');
+                    selectMode('');
+                    assert.equal(access.hidden,false,'Native mode restores the network access action immediately');
+                }
+            }
+            const mode = process.argv[3];
+            if (bandwidthInterop) selectMode(mode);
+            await refreshNpcapCapabilities();
+            assert.equal(UseNpcap.checked,true,bandwidthInterop ?
+                'A refresh retains the native Npcap selection in interop mode' :
+                'A refresh retains an enabled Npcap selection before approval');
+            assert.equal(option.hidden,bandwidthInterop);
+            assert.equal(UseNpcap.disabled,bandwidthInterop);
+            if (bandwidthInterop) {
+                InteropArgs.value = '-s';
+                form.querySelector('button[type="submit"]').click();
+                await flush();
+                assert.deepEqual(launches.map(({args}) => [args.Interop,Object.hasOwn(args,'UseNpcap')]),
+                    [[mode,false]],'The interop start omits the retained native option');
+                selectMode('');
+                assert.equal(UseNpcap.disabled,false);
+                assert.equal(UseNpcap.checked,true,'Returning to native mode shows the retained selection');
+                selectMode(mode);
+                publishAccess('Releasing');
+                selectMode('');
+                assert.equal(UseNpcap.checked,false,'Release clears a grant-dependent selection even while it is hidden');
+            } else {
+                assert.equal(form.querySelector('[data-windows-elevation]').hidden,false);
+            }
+            return;
+        }
+        if (npcapRefreshTool) {
+            publishAccess('Active');
+            await navigate(npcapRefreshTool === 'dhcp' ? 'bandwidth' : 'dhcp');
+            const optedOut = find('#settings').elements.UseNpcap;
+            optedOut.click();
+            optedOut.click();
+            assert.equal(optedOut.checked,false);
+            await navigate(npcapRefreshTool);
+            const form = find('#settings');
+            const {UseNpcap,Interop} = form.elements;
+            const start = form.querySelector('button[type="submit"]');
+            assert.equal(UseNpcap.disabled,false);
+            UseNpcap.click();
+            assert.equal(UseNpcap.checked,true);
+            await refreshNpcapCapabilities();
+            assert.equal(UseNpcap.checked,true,'A refresh keeps Npcap selected with an active grant');
+            assert.equal(UseNpcap.disabled,false);
+            assert.equal(optedOut.checked,false,'A refresh respects the explicit opt-out on the other form');
+            assert.equal(form.querySelector('.npcap-reason').textContent,'');
+
+            if (Interop) {
+                Interop.value = 'iperf3';
+                Interop.dispatchEvent(new window.Event('change',{bubbles:true}));
+                assert.equal(UseNpcap.disabled,true);
+                assert.equal(UseNpcap.closest('.npcap-option').hidden,true);
+                Interop.value = '';
+                Interop.dispatchEvent(new window.Event('change',{bubbles:true}));
+                assert.equal(UseNpcap.checked,true);
+            }
+            publishAccess('Inactive');
+            assert.equal(UseNpcap.checked,false,'Release clears the grant-dependent selection');
+            assert.equal(UseNpcap.disabled,!Interop,'Bandwidth can still opt in before requesting approval');
+            if (!Interop) assert.equal(start.disabled,true);
+            assert.match(form.querySelector('.npcap-reason').textContent,/requires administrator network access/);
+            publishAccess('Active');
+            assert.equal(UseNpcap.disabled,false);
+            assert.equal(UseNpcap.checked,false,'Renewed access leaves Npcap unselected');
+            return;
+        }
+        if (fixture === 'linux-ntp-fault-approval') {
+            catalog.udpBind.available = false;
+            await navigate('ntpserver');
+            publishAccess('Inactive',{ntpServers:['ntpserver']});
+            const form = find('#settings');
+            const {Port,Fault,LinuxElevate:elevate} = form.elements;
+            Port.value = '8123';
+            Port.dispatchEvent(new window.Event('input',{bubbles:true}));
+            for (const value of ['sourceport other','sourceport 1024','# sourceport 812','SOURCEPORT\t812 # reply port']) {
+                Fault.value = value;
+                Fault.dispatchEvent(new window.Event('input',{bubbles:true}));
+                await new Promise(resolve => setTimeout(resolve,180));
+                assert.equal(elevate.hidden,!value.startsWith('SOURCEPORT'),value);
+            }
+            assert.equal(form.querySelector('button[type="submit"]').disabled,true);
+            assert.equal(elevate.disabled,false);
+            elevate.click();
+            await flush();
+            assert.deepEqual(approvals,['ntpserver']);
+            assert.equal(launches.length,1);
+            assert.equal(launches[0].args.Fault,'SOURCEPORT\t812 # reply port');
+            return;
+        }
+        if (fixture === 'linux-nts-port-approval') {
+            catalog.udpBind.available = false;
+            await navigate('ntpserver');
+            publishAccess('Inactive',{ntpServers:['ntpserver']});
+            const form = find('#settings');
+            const {Port,Nts,NtsPort,LinuxElevate:elevate} = form.elements;
+            const start = form.querySelector('button[type="submit"]');
+            const input = (field,value) => {
+                field.value = value;
+                field.dispatchEvent(new window.Event('input',{bubbles:true}));
+            };
+            input(Port,'8123');
+            Nts.click();
+            assert.equal(elevate.hidden,true,'Default NTS port can use ordinary access');
+            input(NtsPort,'443');
+            assert.equal(elevate.hidden,false,'Editing the enabled NTS port offers approval immediately');
+            assert.equal(start.disabled,true);
+            Nts.click();
+            assert.equal(elevate.hidden,true,'Disabling NTS restores ordinary Start immediately');
+            Nts.click();
+            assert.equal(elevate.hidden,false,'Re-enabling NTS applies the existing protected port');
+            for (let i = 0; elevate.disabled && i < 40; i++) await new Promise(resolve => setTimeout(resolve,25));
+            assert.equal(elevate.disabled,false);
+            elevate.click();
+            await flush();
+            assert.deepEqual(approvals,['ntpserver']);
+            assert.equal(launches.length,1);
+            assert.equal(launches[0].args.Port,8123);
+            assert.equal(launches[0].args.NtsPort,443);
+            return;
+        }
+        if (fixture === 'linux-sender-port-approval') {
+            Object.assign(catalog.udpBind,{available:false,firstUnprivilegedPort:6000});
+            catalog.discoveryAccess.udpPorts = {NBNS:[137],MNDP:[5678],UBNT:[10001]};
+            await navigate('discovery-sender');
+            const form = find('#settings');
+            const start = form.querySelector('button[type="submit"]');
+            const elevate = form.elements.LinuxElevate;
+            const pick = value => form.querySelector('.protocol-picker input[value="' + value + '"]').click();
+            assert.equal(start.disabled,false,'Automatic can use the unprotected UBNT port');
+            pick('');
+            pick('MNDP');
+            assert.equal(start.disabled,true,'MNDP needs approval at this threshold');
+            assert.equal(elevate.hidden,false);
+            pick('UBNT');
+            assert.equal(start.disabled,false,'UBNT can run with ordinary access');
+            assert.equal(elevate.hidden,false);
+            pick('MNDP');
+            assert.equal(elevate.hidden,true,'UBNT alone needs no approval at this threshold');
+            catalog.udpBind.firstUnprivilegedPort = 12000;
+            publishAccess();
+            assert.equal(start.disabled,true,'UBNT needs approval at the higher threshold');
+            assert.equal(elevate.hidden,false);
+            pick('');
+            assert.equal(start.disabled,true,'Automatic also needs approval when all available send paths are protected');
+            pick('');
+            pick('UBNT');
+            Object.assign(catalog.discoveryAccess,{raw:true,canElevate:false});
+            publishAccess();
+            assert.equal(start.disabled,true,'Direct packet access does not grant protected UDP binds');
+            assert.equal(elevate.hidden,false);
+            elevate.click();
+            await flush();
+            assert.deepEqual(approvals,['discovery-sender']);
+            assert.deepEqual(launches.map(({args}) => args.Protocol),[['UBNT']]);
+            return;
+        }
+        if (fixture === 'linux-discovery-family-approval') {
+            await navigate('discovery');
+            const form = find('#settings');
+            const {InterfaceName,LinuxElevate:elevate} = form.elements;
+            const start = form.querySelector('button[type="submit"]');
+            const pick = value => form.querySelector('.protocol-picker input[value="' + value + '"]').click();
+            const selectAdapter = value => {
+                InterfaceName.value = value;
+                InterfaceName.dispatchEvent(new window.Event('change',{bubbles:true}));
+            };
+            pick('');
+            pick('HSRP');
+            const pendingDisabled = start.disabled;
+            finishCapabilities({
+                adapters:['IPv4','Dual stack','IPv6'],serverAdapters:[],automaticAdapter:'IPv4',xdp:{},npcap:{},
+                listenAddresses:[],listenerUdpPortsByAdapter:{
+                    IPv4:{HSRP:[1985],UBNT:[10001]},'Dual stack':{HSRP:[1985,2029],UBNT:[10001]},IPv6:{HSRP:[2029]}
+                }
+            });
+            await flush();
+            assert.equal(start.disabled,true,'Automatic selects IPv4, so HSRP needs approval');
+            assert.equal(elevate.hidden,false);
+            assert.equal(pendingDisabled,true,'Wait for adapter details before offering Start for a possibly protected port');
+            selectAdapter('Dual stack');
+            assert.equal(start.disabled,false,'Dual stack can use ordinary HSRP on IPv6');
+            assert.equal(elevate.hidden,false);
+            selectAdapter('IPv6');
+            assert.equal(start.disabled,false,'IPv6 alone can use ordinary HSRP');
+            assert.equal(elevate.hidden,true);
+            catalog.udpBind.firstUnprivilegedPort = 2100;
+            pick('UBNT');
+            assert.equal(start.disabled,true,'IPv4-only UBNT does not make Start available on IPv6');
+            assert.equal(elevate.hidden,false);
+            selectAdapter('IPv4');
+            assert.equal(start.disabled,false,'UBNT makes ordinary Start available on IPv4');
+            pick('UBNT');
+            assert.equal(start.disabled,true);
+            elevate.click();
+            await flush();
+            assert.deepEqual(approvals,['discovery']);
+            assert.deepEqual(launches.map(({args}) => [args.InterfaceName,args.Protocol]),[['IPv4',['HSRP']]]);
+            return;
+        }
+        if (fixture === 'linux-discovery-port-approval') {
+            catalog.udpBind.available = false;
+            catalog.discoveryAccess.udpPorts = {NBNS:[137],SLP:[427],PTP:[320],MNDP:[5678]};
+            const automatic = catalog.fields.InterfaceName.options[0];
+            catalog.discoveryAccess.automaticAdapter = automatic;
+            catalog.discoveryAccess.listenerUdpPortsByAdapter = {[automatic]:catalog.discoveryAccess.udpPorts};
+            await navigate('discovery');
+            const form = find('#settings');
+            const start = form.querySelector('button[type="submit"]');
+            const elevate = form.elements.LinuxElevate;
+            const pick = value => form.querySelector('.protocol-picker input[value="' + value + '"]').click();
+            assert.equal(start.disabled,false,'Automatic can still use ordinary UDP');
+            pick('');
+            for (const protocol of ['NBNS','SLP','PTP']) {
+                pick(protocol);
+                assert.equal(start.disabled,true,protocol + ' needs approval when its port and packet access are restricted');
+                assert.equal(elevate.hidden,false);
+                pick('MNDP');
+                assert.equal(start.disabled,false,'The mixed selection can still use MNDP');
+                assert.equal(elevate.hidden,false);
+                pick('MNDP');
+                pick(protocol);
+            }
+            pick('NBNS');
+            elevate.click();
+            await flush();
+            assert.deepEqual(approvals,['discovery']);
+            assert.deepEqual(launches.map(({args}) => args.Protocol),[['NBNS']]);
+            return;
+        }
+        if (fixture === 'linux-sender-release-status') {
+            await navigate('discovery-sender');
+            const sendEarly = find('#discovery-send-early');
+            const update = (state,sender) => publishAccess(state,{runs:[{
+                tool:'discovery-sender',slot:'discovery-sender',id:'sender-fixture',status:'Running',sender
+            }]});
+            const scheduled = {Protocol:'LLDP',NextSend:'2025-12-30T12:00:00Z',AwaitingProbe:false,Summary:'Advertisement sent'};
+            const waiting = {Protocol:'UBNT',NextSend:null,AwaitingProbe:true,Summary:'Waiting for probe'};
+            const stopped = {...scheduled,NextSend:null,AwaitingProbe:false,Summary:'Stopped. Fixture release.'};
+            update('Active',{LLDP:scheduled,UBNT:waiting});
+            assert.equal(sendEarly.hidden,false);
+            assert.match(find('#results').textContent,/On probe/);
+            update('Inactive',{LLDP:stopped,UBNT:waiting});
+            assert.equal(sendEarly.hidden,true,'A waiting probe does not keep Send early available');
+            assert.match(find('#results').textContent,/Stopped\. Fixture release/);
+            assert.match(find('#results').textContent,/On probe/);
+            const ordinary = {...scheduled,Protocol:'MNDP'};
+            update('Inactive',{LLDP:stopped,MNDP:ordinary,UBNT:waiting});
+            assert.equal(sendEarly.hidden,false,'An ordinary announcement can still be sent early');
+            return;
+        }
+        if (fixture === 'linux-approval-errors') {
+            catalog.udpBind.available = false;
+            await navigate('syslog');
+            const {ListenAddress,LinuxElevate:elevate} = find('#settings').elements;
+            ListenAddress.value = '127.0.0.1';
+            ListenAddress.dispatchEvent(new window.Event('input',{bubbles:true}));
+            for (let i = 0; elevate.disabled && i < 40; i++) await new Promise(resolve => setTimeout(resolve,25));
+            assert.equal(elevate.disabled,false);
+            for (const failure of ['Network access was declined.','The protected port worker did not start.']) {
+                approvalFailures.push(failure);
+                elevate.click();
+                assert.match(find('[data-elevation-notice]').textContent,/Waiting for network access approval/);
+                publishAccess();
+                const waiting = find('[data-elevation-notice]').textContent;
+                finishApproval();
+                await flush();
+                publishAccess();
+                assert.ok(find('[data-elevation-notice]').textContent.includes(failure));
+                assert.match(waiting,/Waiting for network access approval/);
+                assert.equal(elevate.disabled,false);
+                assert.equal(launches.length,0);
+            }
+            elevate.click();
+            await flush();
+            assert.deepEqual(approvals,['syslog','syslog','syslog']);
+            assert.equal(launches.length,1);
+            assert.doesNotMatch(find('[data-elevation-notice]').textContent,/declined|worker did not start/);
+            return;
+        }
+        if (windowsSender) {
+            await navigate('discovery-sender');
+            const form = find('#settings');
+            const {UseNpcap,LinuxElevate:elevate} = form.elements;
+            const start = form.querySelector('button[type="submit"]');
+            const pick = value => form.querySelector('.protocol-picker input[value="' + value + '"]');
+            assert.equal(form.querySelector('.npcap-option').hidden,false);
+            assert.equal(UseNpcap.disabled,false);
+            assert.equal(start.disabled,false,'Automatic can use UDP without opting in to Npcap');
+            assert.equal(elevate.hidden,true);
+            if (windowsWifi) {
+                assert.equal(find('#discovery-sender-access a[href="#discovery-sender"]'),null);
+                publishAccess('Active');
+                await flush();
+                assert.equal(pick('LLDP').disabled,true,'An active grant does not make XDP usable on Wi-Fi');
+                assert.equal(pick('CDP').disabled,true);
+                UseNpcap.click();
+                pick('').click();
+                pick('LLDP').click();
+                assert.equal(pick('LLDP').disabled,false);
+                start.click();
+                await flush();
+                assert.deepEqual(approvals,[]);
+                assert.deepEqual(launches.map(({args}) => [args.Protocol,args.UseNpcap]),[[['LLDP'],true]]);
+                return;
+            }
+            UseNpcap.click();
+            pick('').click();
+            pick('MNDP').click();
+            assert.equal(start.disabled,false,'An explicit UDP-only run needs no Npcap approval');
+            assert.equal(elevate.hidden,true);
+            pick('LLDP').click();
+            assert.equal(start.disabled,true,'Administrator-only Npcap requires approval alongside ordinary MNDP');
+            assert.equal(elevate.hidden,false);
+            assert.equal(elevate.disabled,false);
+            elevate.click();
+            await flush();
+            assert.deepEqual(approvals,['discovery-sender']);
+            assert.equal(launches.length,1);
+            assert.deepEqual(launches[0].args.Protocol,['LLDP','MNDP']);
+            assert.equal(launches[0].args.UseNpcap,true);
+            assert.equal(elevate.hidden,true);
+            assert.equal(UseNpcap.checked,true);
+            return;
+        }
+        if (fixture === 'linux-elevation') {
+            const accessState = networkAccess => events.onmessage({data:JSON.stringify({networkAccess,monitors:[],dnsTabs:[],runs:[]})});
             for (const id of ['dhcp','dhcpserver','discovery','discovery-sender']) {
+                accessState('Inactive');
                 await navigate(id);
                 const form = find('#settings');
                 const elevate = form.elements.LinuxElevate;
@@ -2146,26 +2580,29 @@ async function exerciseUi(fixture, catalogSnapshot, whoisEditBeforeReset = false
                 const launch = launches.pop();
                 assert.ok(launch,id + ' did not start: ' + find('#problem').textContent);
                 if (picker) {
-                    assert.equal(launch.path,'/tools/' + id + '/elevate');
+                    assert.equal(launch.path,'/tools/' + id + '/start');
                     assert.deepEqual(launch.args.Protocol,[id === 'discovery' ? 'OSPF' : 'LLDP']);
                 } else {
-                    assert.match(launch.path,new RegExp('^/tools/' + id + '/[a-f0-9]{32}/elevate$'));
+                    assert.match(launch.path,new RegExp('^/tools/' + id + '/[a-f0-9]{32}/start$'));
                     assert.match(launch.headers['X-Network-Tools-Owner'],/^[a-f0-9]{32}$/);
                     if (id === 'dhcpserver') assert.equal(launch.args.PoolEnd,'192.0.2.110');
                     const slot = launch.path.split('/')[3];
-                    const update = elevatedBind => events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[
-                        {id:slot,tool:id,slot,status:'Running',rows:[],elevatedBind}
+                    events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[
+                        {id:slot,tool:id,slot,status:'Running',rows:[]}
                     ]})});
-                    update(true);
-                    assert.equal(find('#state').textContent,'Waiting for approval');
                     assert.equal(elevate.hidden,true);
-                    update(false);
                     assert.equal(find('#state').textContent,'Running');
                 }
+                assert.equal(approvals.pop(),id);
             }
+            accessState('Inactive');
+            catalog.linuxIcmp = true;
             await navigate('traceroute');
             const trace = find('#settings');
             assert.ok(trace.elements.UdpCapture.closest('.field').hidden);
+            assert.equal(trace.elements.LinuxElevate.hidden,true);
+            catalog.linuxIcmp = false;
+            trace.elements.Probe.dispatchEvent(new window.Event('change',{bubbles:true}));
             assert.equal(trace.elements.LinuxElevate.hidden,false);
             assert.equal(trace.querySelector('.actions button').disabled,true,'Enter a destination before starting');
             trace.elements.Destination.value = '127.0.0.1';
@@ -2180,10 +2617,12 @@ async function exerciseUi(fixture, catalogSnapshot, whoisEditBeforeReset = false
             trace.elements.LinuxElevate.click();
             await flush();
             const approved = launches.pop();
-            assert.equal(approved.path,'/tools/traceroute/elevate');
-            assert.equal(approved.args.Probe,'ICMP');
+            assert.equal(approved.path,'/trace/peers');
+            assert.equal(approved.args.probe,'ICMP');
             assert.ok(!Object.hasOwn(approved.args,'UdpCapture'));
+            assert.equal(approvals.pop(),'traceroute');
             // NTP server shares the UDP-bind approval path with TFTP and SNMP.
+            accessState('Inactive');
             await navigate('ntpserver');
             events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],ntpServers:['ntpserver'],runs:[]})});
             const ntp = find('#settings');
@@ -2194,11 +2633,13 @@ async function exerciseUi(fixture, catalogSnapshot, whoisEditBeforeReset = false
             assert.equal(ntp.elements.LinuxElevate.hidden,false,'ntpserver offers approval for a protected port');
             assert.equal(find('#state').textContent,'Locked');
             await new Promise(resolve => setTimeout(resolve,200));
-            ntp.requestSubmit(ntp.elements.LinuxElevate);
+            ntp.elements.LinuxElevate.click();
             await flush();
             const ntpLaunch = launches.pop();
             assert.ok(ntpLaunch,'ntpserver did not start: ' + find('#problem').textContent);
-            assert.match(ntpLaunch.path,/^\/tools\/ntpserver(\/[a-f0-9]{32})?\/elevate$/);
+            assert.match(ntpLaunch.path,/^\/tools\/ntpserver(\/[a-f0-9]{32})?\/start$/);
+            assert.equal(approvals.pop(),'ntpserver');
+            accessState('Inactive');
             await navigate('syslog');
             const syslog = find('#settings');
             const port = syslog.elements.Port;
@@ -2218,13 +2659,11 @@ async function exerciseUi(fixture, catalogSnapshot, whoisEditBeforeReset = false
                 port.dispatchEvent(new window.Event('input'));
                 assert.equal(syslog.elements.LinuxElevate.hidden,Number(value || 514) >= 1024 || value === '0');
             }
-            syslog.requestSubmit(syslog.elements.LinuxElevate);
+            syslog.elements.LinuxElevate.click();
             await flush();
-            assert.equal(launches.pop().path,'/tools/syslog/elevate');
-            events.onmessage({data:JSON.stringify({monitors:[],dnsTabs:[],runs:[
-                {id:'restart',tool:'syslog',slot:'syslog',status:'Running',rows:[{Message:'previous'}],elevatedBind:true}
-            ]})});
-            assert.equal(find('#state').textContent,'Waiting for approval');
+            assert.equal(launches.pop().path,'/tools/syslog/start');
+            assert.equal(approvals.pop(),'syslog');
+            assert.equal(find('#release-network-access').hidden,false);
             catalog.udpBind.available = true;
             return;
         }
@@ -3157,6 +3596,10 @@ async function exerciseUi(fixture, catalogSnapshot, whoisEditBeforeReset = false
                 confirmations.push({path,...JSON.parse(options.body)});
                 return {ok:true};
             }
+            if (path === '/network/access/start') {
+                assert.equal(options.headers['X-Network-Tools-Grant-Tool'],'snmpserver');
+                return {ok:true,json:async () => ({State:'Active'})};
+            }
             assert.equal(path,route);
             submitted = JSON.parse(options.body);
             return {ok:true};
@@ -3183,9 +3626,9 @@ async function exerciseUi(fixture, catalogSnapshot, whoisEditBeforeReset = false
         portInput();
         assert.equal(find('#state').textContent,'Locked');
         assert.equal(snmp.elements.LinuxElevate.hidden,false);
-        route = '/tools/snmpserver/elevate';
+        route = '/tools/snmpserver/start';
         await new Promise(resolve => setTimeout(resolve,200));
-        snmp.requestSubmit(snmp.elements.LinuxElevate);
+        snmp.elements.LinuxElevate.click();
         await flush();
         assert.equal(submitted.ListenAddress,'127.0.0.2');
         route = '/tools/snmpserver/start';

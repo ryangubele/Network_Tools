@@ -10,8 +10,19 @@ Some tasks have additional requirements:
 - `Invoke-BandwidthMonitor` draws a full-screen dashboard and needs an interactive terminal. Use `-AsObject` for scripted output.
 - `Invoke-BandwidthTest` throughput accounting can use packet capture, and capture access can depend on privileges. Without it, socket counters are used. See [Bandwidth test](tools/invoke-bandwidthtest.md#reading-and-saving-results).
 - `Resolve-MacVendor -UseOnlineApi` needs outbound HTTPS access to the lookup API.
-- `Invoke-DhcpClient` needs an administrator session on Windows, or `CAP_NET_RAW` or root on Linux. See [DHCP client](tools/invoke-dhcpclient.md#requirements).
-- `Invoke-DhcpServer` uses built-in UDP sockets on Windows and needs inbound UDP 67 allowed on the provisioning adapter. On Linux, use root or grant `CAP_NET_RAW` and permission to bind UDP port 67. See [DHCP server](tools/invoke-dhcpserver.md).
+- `Invoke-DhcpClient` can request packet access on Windows and Linux. See [DHCP client](tools/invoke-dhcpclient.md#requirements).
+- `Invoke-DhcpServer` uses built-in UDP sockets on Windows and needs inbound UDP 67 allowed on the provisioning adapter. On Linux it can use the shared grant for packet access and UDP port 67. See [DHCP server](tools/invoke-dhcpserver.md).
+- Windows UDP traceroute can request packet capture access from its own page or from an interactive terminal. See [Windows traceroute access](tools/invoke-networktraceroute.md#windows).
+
+## Network access
+
+Choose **Start with network access** in the web UI when a tool needs it. Windows may label the approval dialog **PowerShell**. Linux desktop approval uses polkit and requires `setpriv` from util-linux. A terminal can use `Start-NetworkToolsElevation` to approve access through Windows, desktop polkit or Linux terminal sudo. The web UI and terminal each keep their own grant.
+
+Most network work still runs under the account that opened Network Tools. Helpers open privileged packet transports or bind protected ports. Use **Release access** in the web UI or `Stop-NetworkToolsElevation` in the terminal to end access. Access also ends when the owning process exits or after two hours without local use. Traces running only for peers do not extend this deadline. `Get-NetworkToolsElevation` shows the terminal grant status.
+
+On Linux, if one helper stops, tools using the other helper can keep running. Wait for all runs using the grant to finish or stop them before restoring access. Then run `Start-NetworkToolsElevation` again in the terminal or use the restore button in the web UI.
+
+Scripts can use a grant already approved in their PowerShell process. A noninteractive process that needs new approval returns an error. When PowerShell was started with administrator or root access, tools use the available permissions directly.
 
 ## Get the module
 
